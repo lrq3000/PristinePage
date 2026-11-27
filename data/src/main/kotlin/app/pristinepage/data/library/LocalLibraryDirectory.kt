@@ -443,10 +443,19 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         }
     }
 
+    /** Neither intent nor stage may already belong to this ID. Called under the same writer lane, before the first anchor side effect. */
+    fun requireUnusedDefaultImport(operation: String) {
+        requireOpaqueId(operation)
+        if (!Files.notExists(readPath("library-default-import-intents/$operation"), NOFOLLOW_LINKS) ||
+            !Files.notExists(readPath("library-default-import-stages/$operation"), NOFOLLOW_LINKS)) {
+            throw IOException("The private library import operation is already retained")
+        }
+    }
+
     /** An attempt directory is permanently spent on creation, even if its intent did not become positively durable. */
     fun beginDefaultImportIntent(operation: String, bytes: ByteArray, requireCurrent: () -> Unit) {
         requireOpaqueId(operation)
-        require(bytes.size in 1..512 * 1024)
+        require(bytes.size in 1..DefaultLibraryImportIntent.MAX_BYTES)
         val journal = paths.beneath("library-default-import-intents")
         val attempt = readPath("library-default-import-intents/$operation")
         requireCurrent()

@@ -20,12 +20,16 @@ internal data class DefaultLibraryImportBinding(
     init {
         requireOpaqueId(operationId)
         require(candidate.byteCount in 512..RoomLibraryCatalogReader.MAX_PORTABLE_BYTES && candidate.byteCount % 512 == 0L)
-        require(source.catalog.byteCount <= RoomLibraryCatalogReader.MAX_PORTABLE_BYTES)
+        require(source.catalog.byteCount in 512..RoomLibraryCatalogReader.MAX_PORTABLE_BYTES && source.catalog.byteCount % 512 == 0L)
     }
 
     fun receipt(): ByteArray =
-        "pristinepage-default-import-complete-v1\n$operationId\n${issuedAt.libraryId}\n${issuedAt.number}\n${candidate.byteCount}\n${candidate.sha256}\n"
+        "$RECEIPT_TAG\n$operationId\n${issuedAt.libraryId}\n${issuedAt.number}\n${candidate.byteCount}\n${candidate.sha256}\n"
             .toByteArray(Charsets.US_ASCII) + source.encode()
+
+    companion object {
+        internal const val RECEIPT_TAG = "pristinepage-default-import-complete-v1"
+    }
 }
 
 /** First live-store commit boundary: add independent albums to the existing Room database. The caller owns the activation fence, closed candidate proof, and verified missing-original publication. There are no provider calls or private file writes in this transaction. */
