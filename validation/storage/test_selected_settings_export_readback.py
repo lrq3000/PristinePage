@@ -9,7 +9,8 @@ from contextlib import closing
 
 from make_library_folder_picker_fixture import GENERATION, make_fixture, synthetic_scan
 from selected_settings_export_readback import (
-    CASE, exercise_selected_settings_export, selected_settings_export_command, verify_saved_projection, verify_selected_receipt,
+    CASE, exercise_selected_settings_export, require_source_grant_delta, selected_settings_export_command,
+    verify_saved_projection, verify_selected_receipt,
 )
 
 
@@ -75,6 +76,15 @@ class SelectedSettingsExportReadbackTest(unittest.TestCase):
         for destination in (self.source, self.source + "/child", "../Documents", self.destination + "\n"):
             with self.subTest(destination=destination), self.assertRaises(RuntimeError):
                 selected_settings_export_command(self.source, destination)
+
+    def test_api_28_grant_readback_uses_provider_package_not_content_authority(self):
+        old = ("retained", True, "com.android.externalstorage", 1, 1)
+        source = ("exact-source-tree", True, "com.android.externalstorage", 3, 2)
+        require_source_grant_delta((old,), (old, source), "exact-source-tree")
+        for current in ((source,), (old, (*source[:2], "com.android.externalstorage.documents", 3, 2)),
+                        (old, source, ("destination", *source[1:]))):
+            with self.subTest(current=current), self.assertRaisesRegex(RuntimeError, "exact source grant"):
+                require_source_grant_delta((old,), current, "exact-source-tree")
 
     def test_nonempty_destination_cannot_spend_or_launch_the_selected_writer(self):
         source = f"/sdcard/Documents/{self.source}"
