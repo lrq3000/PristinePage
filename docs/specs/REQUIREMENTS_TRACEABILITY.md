@@ -12,6 +12,8 @@ The isolated `RoomLibraryLocalRestoreTest` and `validation/storage/test_library_
 
 [Android portability evidence](../../validation/storage/library-restore-runtime.md) covers the exact private export/restore, detached merge after a deliberately interrupted directory sync, idempotent replay, and private selection-record recovery. It does not cover a user-selected folder, an actual active Room graph switch, stale background work crossing that switch, source retirement, or real power-loss survival.
 
+The later [Settings portability evidence](../../validation/storage/library-folder-android.md#populated-default-settings-import-on-api-28) covers one real copy from Files into an already populated Default Room store with unchanged database identity, active pointer, existing scan, and source tree. This is separate from the isolated private restore and does not cover matched-album updates, interrupted-result discovery, or source retirement.
+
 | Requirement | Authoritative specification | Owning tasks | Required acceptance evidence |
 |---|---|---|---|
 | FR-01 | CAPTURE_IMPORT_EXPORT; UX_SPECIFICATION | T-05 | CaptureLifecycleTest, denial/revocation, orientation/mirror, manual shutter without models; V-04,V-06. |
