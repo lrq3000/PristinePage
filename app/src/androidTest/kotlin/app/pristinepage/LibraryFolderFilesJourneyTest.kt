@@ -145,6 +145,7 @@ class LibraryFolderFilesJourneyTest {
     private val ownedMain = AndroidComposeTestRule(RunnerOwnedLibraryActivity(MainActivity::class.java)) { it.activity }
     private val ownedPicker = AndroidComposeTestRule(RunnerOwnedLibraryActivity(LibraryInterruptionPickerActivity::class.java)) { it.activity }
     private fun runnerOwnsMoveActivity() = InstrumentationRegistry.getArguments().getString("runnerOwnsMoveActivity") == "1"
+    private val pickerDeathControl = "endsProcessAfterRealFilesCancellationWithoutAWrite"
     private val defaultReadback = "settingsShowsTheRetainedDefaultImportWithoutReplayingIt"
     private val coldMoveMutations = TestRule { next, description ->
         if (description.methodName !in setOf("coldSettingsRecoversTheExactCompletedMoveWithoutWriting", defaultReadback)) next else
@@ -178,7 +179,7 @@ class LibraryFolderFilesJourneyTest {
             }
     }
     private val chooseHost = TestRule { next, description ->
-        if (description.methodName == "runnerOwnedFilesCancelsWithoutSelection") {
+        if (description.methodName == "runnerOwnedFilesCancelsWithoutSelection" || description.methodName == pickerDeathControl) {
             return@TestRule if (runnerOwnsMoveActivity()) ownedPicker.apply(next, description) else object : Statement() {
                 override fun evaluate() = org.junit.Assume.assumeTrue("Requires the exact runner-owned Files qualification", false)
             }
@@ -1041,7 +1042,6 @@ class LibraryFolderFilesJourneyTest {
             ?.takeIf { it.matches(Regex("PristinePage-tree-[0-9a-f]{12}")) }
             ?: error("No exact synthetic folder was staged")
 
-    @Test fun settingsPublishesOneBackupOfTheSyntheticDefaultLibrary() {
     @Test fun settingsExportsTheSelectedLibraryWithoutChangingItsSourceOrGrants() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext.applicationContext as PristinePageApplication
@@ -1151,6 +1151,7 @@ class LibraryFolderFilesJourneyTest {
         } finally { instrumentation.removeMonitor(monitor) }
     }
 
+    @Test fun settingsPublishesOneBackupOfTheSyntheticDefaultLibrary() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val args = InstrumentationRegistry.getArguments()
         val fixture = args.getString("librarySettingsFixture")
@@ -2892,7 +2893,31 @@ class LibraryFolderFilesJourneyTest {
 
     @Test fun checksTheBackupDeathPickerRouteWithoutSelection() = verifyJourney(backupDeathPickerOnly = true)
 
-    @Test fun runnerOwnedFilesCancelsWithoutSelection() {
+    @Test fun runnerOwnedFilesCancelsWithoutSelection() = cancelRunnerOwnedFiles()
+
+    /** Qualifies only the real Files cancellation and process boundary; this does not issue a Move. */
+    @Test fun endsProcessAfterRealFilesCancellationWithoutAWrite() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val challenge = requireNotNull(InstrumentationRegistry.getArguments().getString("libraryPickerDeathChallenge"))
+        check(Build.VERSION.SDK_INT == 28 && UUID.fromString(challenge).toString() == challenge)
+        check(instrumentation.targetContext.packageName == "app.pristinepage.debug" && runnerOwnsMoveActivity())
+        LibraryProviderMutationWitness.start().use { witness ->
+            cancelRunnerOwnedFiles()
+            assertEquals(listOf(0, 0, 0), witness.counts())
+            assertEquals(0, witness.readAttemptCount())
+        }
+        instrumentation.sendStatus(76, Bundle().apply {
+            putString("pickerDeathChallenge", challenge)
+            putInt("pickerDeathPid", Process.myPid())
+            putString("pickerDeathCanceled", "1")
+            putString("pickerDeathProvider", "0:0:0:0")
+        })
+        Process.killProcess(Process.myPid())
+        java.util.concurrent.CountDownLatch(1).await()
+        error("The process survived after arming the exact Files-cancellation diagnostic")
+    }
+
+    private fun cancelRunnerOwnedFiles() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext.applicationContext
         val folder = settingsFixtureFolder()
@@ -2918,6 +2943,8 @@ class LibraryFolderFilesJourneyTest {
             } > 0)
             ownedPicker.waitUntil(10_000) { result.get() != null }
             val canceled = requireNotNull(result.get())
+            assertEquals(Activity.RESULT_CANCELED, canceled.resultCode)
+            assertEquals(null, canceled.data)
             assertEquals(LibraryFolderPickerContract.Canceled, platform.parseResult(canceled.resultCode, canceled.data))
             assertEquals(before, witness.inventory(app))
         } finally {
