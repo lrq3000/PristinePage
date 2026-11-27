@@ -1,5 +1,6 @@
 package app.pristinepage.data.library
 
+import app.pristinepage.data.library.LocalLibraryDirectory.MergeNode
 import app.pristinepage.data.model.requireOpaqueId
 import java.io.IOException
 import java.nio.file.DirectoryIteratorException
@@ -12,6 +13,24 @@ import java.nio.file.attribute.BasicFileAttributes
 /** Requires the selected writer lane and a stable, app-private parent. It never reopens a provider or removes evidence. */
 internal class LocalSelectedMergeAttempts(private val root: Path, private val openJournal: (Path) -> LocalLibraryMergeJournal) {
     data class Fresh(val journal: LocalLibraryMergeJournal, val stage: Path)
+
+    /** This read-only admission does not allocate an attempt, consume a grant, or nominate a new writer. */
+    fun inspectCompletedMove(operation: String, checkpoint: () -> Unit = {}): LocalLibraryMergeJournal.SelectedState? {
+        requireOpaqueId(operation)
+        if (!directoryPresent(root)) return null
+        requireKnownNamespace()
+        val stages = root.resolve("merge-stages")
+        val attempt = stages.resolve(operation)
+        if (!directoryPresent(stages) || !directoryPresent(attempt)) return null
+        val journal = openJournal(root)
+        if (journal.rootPath != root) throw IOException("The selected Move journal does not match the attempt root")
+        return journal.inspectCompletedMove(operation, checkpoint) { identity ->
+            requireKnownNamespace()
+            if (!directoryPresent(stages) || !directoryPresent(attempt)) throw unknownEvidence()
+            try { readSettledInventory(attempt, isMove = true, checkpoint, identity) }
+            catch (_: DirectoryIteratorException) { throw unknownEvidence() }
+        }
+    }
 
     /** Exact-ID refusal only. Absence neither admits a new write nor clears the rest of the namespace. */
     fun requireUnused(operation: String) {
@@ -53,18 +72,21 @@ internal class LocalSelectedMergeAttempts(private val root: Path, private val op
                     if (state?.completed != true) {
                         throw IOException("An earlier selected merge is unresolved")
                     }
-                    requireSettledInventory(entry, state.move != null, checkpoint)
+                    readSettledInventory(entry, state.move != null, checkpoint)
                 }
             }
         } catch (_: DirectoryIteratorException) { throw unknownEvidence() }
         return Fresh(journal, createFresh(stage))
     }
 
-    private fun requireSettledInventory(attempt: Path, isMove: Boolean, checkpoint: () -> Unit) {
+    private fun readSettledInventory(attempt: Path, isMove: Boolean, checkpoint: () -> Unit,
+        identity: ((Path, BasicFileAttributes) -> Any)? = null,
+    ): Map<String, MergeNode> {
         val journalRecords = if (isMove) JOURNAL_RECORDS + "move.intent" else JOURNAL_RECORDS
         val records = journalRecords + "catalog.sqlite"
         val knownRecords = HashSet<String>()
         val linkedRecords = HashSet<String>()
+        val inventory = HashMap<String, MergeNode>()
         var spends = 0
         Files.newDirectoryStream(attempt).use { entries ->
             for (entry in entries) {
@@ -87,9 +109,11 @@ internal class LocalSelectedMergeAttempts(private val root: Path, private val op
                     }
                     else -> throw unknownEvidence()
                 }
+                if (identity != null && inventory.put(name, MergeNode(identity(entry, attrs), attrs.size())) != null) throw unknownEvidence()
             }
         }
         if (knownRecords != records) throw unknownEvidence()
+        return inventory
     }
 
     private fun requireKnownNamespace() {

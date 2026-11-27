@@ -2,6 +2,7 @@ package app.pristinepage.data.library
 
 import app.pristinepage.data.files.DirectorySync
 import app.pristinepage.data.files.PlatformDirectorySync
+import app.pristinepage.data.library.LocalLibraryDirectory.MergeNode
 import app.pristinepage.data.library.LocalLibraryDirectory.SelectedMergeEvidence
 import app.pristinepage.data.library.LocalLibraryDirectory.SelectedMoveRecord
 import java.io.File
@@ -67,9 +68,17 @@ internal class LocalLibraryMergeJournal(
 
     /** Revalidate known private records without authorizing provider access, delivery, or another write. */
     fun inspectSelected(generation: String, checkpoint: () -> Unit = {}): SelectedState? =
-        inspectSelected(generation, checkpoint, null)
+        inspectSelected(generation, checkpoint, null, null)
 
-    private fun inspectSelected(generation: String, checkpoint: () -> Unit, expected: SelectedMergeEvidence?): SelectedState? {
+    /** Admit only a complete Move and only while the caller verifies its bounded retained inventory. */
+    fun inspectCompletedMove(generation: String, checkpoint: () -> Unit,
+        observeInventory: ((Path, BasicFileAttributes) -> Any) -> Map<String, MergeNode>,
+    ): SelectedState? =
+        inspectSelected(generation, checkpoint, null) { observeInventory(nodeIdentity) }?.takeIf { it.completed && it.move != null }
+
+    private fun inspectSelected(generation: String, checkpoint: () -> Unit, expected: SelectedMergeEvidence?,
+        observeMoveInventory: (() -> Map<String, MergeNode>)? = null,
+    ): SelectedState? {
         checkpoint()
         val evidence = scratch.selectedMergeEvidence(generation, nodeIdentity) ?: return null
         if (expected != null && evidence != expected) conflict()
@@ -81,10 +90,13 @@ internal class LocalLibraryMergeJournal(
         fun requireEvidence() {
             if (scratch.selectedMergeEvidence(generation, nodeIdentity) != evidence) conflict()
         }
+        val observeInventory = observeMoveInventory?.takeIf { state.completed && state.move != null }
+        val retained = observeInventory?.invoke()
         requireEvidence()
         scratch.forceMergeStage(generation, durableAncestor, exactBytes)
         verifyStage(state.intent, checkpoint)
         if (readSelected(generation) != state) conflict()
+        if (observeInventory?.invoke() != retained) conflict()
         requireEvidence()
         checkpoint()
         return state
