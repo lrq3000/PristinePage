@@ -196,6 +196,7 @@ RECIPE_DEATH_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#endsProcessA
 RECIPE_COLD_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#coldProcessReconnectsTheCompletedRecipeWithoutRepublishing"
 MOVE_DEATH_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#endsProcessAfterSelectedMoveCompletionBeforePointerReplacement"
 MOVE_COLD_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#coldProcessAdoptsTheCompletedMoveWithoutRepublishing"
+SETTINGS_MOVE_DEATH_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#endsProcessWithAnUnacknowledgedSettingsMove"
 
 
 def read_recipe_writer_death(output, operation):
@@ -213,6 +214,18 @@ def read_move_writer_death(output, source, destination):
     """The authenticated process transcript nominates readback only; the host must still prove process absence and exact evidence."""
     error = "Missing exact selected Move checkpoint and ensuing Android process crash"
     fields = read_deliberate_process_death(output, MOVE_DEATH_CASE, "74", error)
+    return verify_move_death_fields(fields, source, destination, error)
+
+
+def read_settings_move_writer_death(output, source, destination):
+    error = "Missing exact Settings Move checkpoint, positive provider counts, or ensuing process crash"
+    fields = read_deliberate_process_death(output, SETTINGS_MOVE_DEATH_CASE, "74", error)
+    counts = fields.pop("moveDeathProviderCalls", "")
+    need(re.fullmatch(r"[1-9][0-9]{0,4}(?:,[1-9][0-9]{0,4}){2}", counts), error)
+    return (*verify_move_death_fields(fields, source, destination, error), tuple(map(int, counts.split(","))))
+
+
+def verify_move_death_fields(fields, source, destination, error):
     need(all(re.fullmatch(UUID_TEXT, value) for value in (source, destination)) and source != destination and
          set(fields) == {"moveDeathOperation", "moveDeathPid", "moveDeathPointer", "moveDeathDestination", "moveDeathGrantInventory"} and
          fields["moveDeathDestination"] == destination and re.fullmatch(UUID_TEXT, fields["moveDeathOperation"]) and
