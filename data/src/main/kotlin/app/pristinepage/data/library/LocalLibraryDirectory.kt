@@ -460,7 +460,12 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         nodeIdentity: (Path, BasicFileAttributes) -> Any = { _, attrs ->
             attrs.fileKey() ?: throw IOException("The private import file cannot be identified")
         },
-    ): DefaultLibraryImportIntent? {
+    ): DefaultLibraryImportIntent? = withObservedDefaultImport(operation, requireCurrent, nodeIdentity) { it }
+
+    /** Keep a read-only metadata lookup inside the file identity proof without hashing the catalog again. */
+    fun <T> withObservedDefaultImport(operation: String, requireCurrent: () -> Unit,
+        nodeIdentity: (Path, BasicFileAttributes) -> Any, read: (DefaultLibraryImportIntent?) -> T,
+    ): T {
         requireOpaqueId(operation)
         fun unresolved(): Nothing = throw IOException("The retained Default import attempt could not be verified")
         val intentParent = rootPath.resolve(DEFAULT_IMPORT_INTENTS)
@@ -512,10 +517,11 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         }
         requireCurrent()
         if (evidence() != before) unresolved()
+        val result = read(observed)
         // An authority callback may observe a changed owner after the first readback. Do not deliver its old file proof.
         requireCurrent()
         if (evidence() != before) unresolved()
-        return observed
+        return result
     }
 
     /** An attempt directory is permanently spent on creation, even if its intent did not become positively durable. */

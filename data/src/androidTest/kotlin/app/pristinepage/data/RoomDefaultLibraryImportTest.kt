@@ -7,9 +7,15 @@ import app.pristinepage.core.pipeline.OutputSpec
 import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.RenderPurpose
 import app.pristinepage.data.library.DefaultLibraryImportBinding
+import app.pristinepage.data.library.DefaultLibraryImportIntent
+import app.pristinepage.data.library.DefaultImportObservation
+import app.pristinepage.data.library.DefaultImportReceiptRead
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryCatalogMerge
 import app.pristinepage.data.library.LibraryGeneration
+import app.pristinepage.data.library.LibraryObjectTransfer
+import app.pristinepage.data.library.LocalLibraryDirectory
+import app.pristinepage.data.library.RoomDefaultImportHistory
 import app.pristinepage.data.library.RoomDefaultLibraryImport
 import app.pristinepage.data.library.RoomLibraryCatalogStage
 import app.pristinepage.data.library.RoomLibrarySavedCatalog
@@ -37,6 +43,89 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class RoomDefaultLibraryImportTest {
+    @Test fun anEarlierDefaultCopyNeedsAnExactRoomCommitAndItsRetainedFilePair() = runBlocking {
+        withPreparedImport { local, baseline, plan, binding, imported, staged ->
+            val context = InstrumentationRegistry.getInstrumentation().context
+            val root = local.root.canonicalFile
+            val journal = LocalLibraryDirectory(root)
+            val incoming = plan.catalog.originals.filter { it.sourceBlobId in plan.incomingBlobByCandidate }
+                .associate { it.sourceBlobId to LibraryObjectTransfer.ObjectId(it.byteSha256, it.byteCount) }
+            val intent = DefaultLibraryImportIntent(binding, "b".repeat(64), incoming)
+            val database = local.database
+            val sql = database.openHelper.readableDatabase
+            val exact = Os.stat(sql.path).let { it.st_dev to it.st_ino }
+            val guard = { check(Os.stat(sql.path).let { it.st_dev to it.st_ino } == exact) }
+            val history = RoomDefaultImportHistory(sql, context.filesDir.canonicalFile.toPath(), root)
+            fun assertEvidenceRetained() {
+                assertArrayEquals(intent.encode(), File(root, "library-default-import-intents/${binding.operationId}/intent").readBytes())
+                assertTrue(Files.isSameFile(staged.toPath(),
+                    File(root, "library-default-import-stages/${binding.operationId}/candidate.sqlite").toPath()))
+            }
+            assertEquals(DefaultImportObservation.NotObserved, history.observe(binding.operationId, binding.issuedAt, guard))
+            journal.retainDefaultImportCatalog(binding.operationId, staged.toPath(), guard)
+            assertEquals(DefaultImportObservation.NeedsVerification, history.observe(binding.operationId, binding.issuedAt, guard))
+            journal.beginDefaultImportIntent(binding.operationId, intent.encode(), guard)
+            assertEquals(DefaultImportObservation.NeedsVerification, history.observe(binding.operationId, binding.issuedAt, guard))
+            assertEvidenceRetained()
+            assertNull(database.catalog().page(imported.pageId.value))
+            val writer = RoomDefaultLibraryImport(context, database)
+            assertTrue(writer.commit(binding, baseline, plan, staged, guard))
+            assertEquals(listOf(binding.operationId), DefaultImportReceiptRead(sql).retainedReceiptIds(2, guard))
+            assertEquals(DefaultImportObservation.Completed, history.observe(binding.operationId, binding.issuedAt, guard))
+            assertEquals(DefaultImportObservation.NeedsVerification,
+                history.observe(binding.operationId, binding.issuedAt.copy(number = binding.issuedAt.number + 1), guard))
+            assertEvidenceRetained()
+            assertEquals(1L, receiptCount(sql, binding.operationId))
+            assertEquals(2, RoomLibrarySavedCatalog(database).capture().albums.size)
+            assertEquals(exact, Os.stat(sql.path).let { it.st_dev to it.st_ino })
+            local.assertForeignKeys()
+        }
+    }
+
+    @Test fun aRoomReceiptWithoutItsFilePairIsUnresolvedNotAbsent() = runBlocking {
+        withPreparedImport { local, baseline, plan, binding, imported, staged ->
+            val context = InstrumentationRegistry.getInstrumentation().context
+            val sql = local.database.openHelper.readableDatabase
+            val guard = { check(sql.isOpen) }
+            val writer = RoomDefaultLibraryImport(context, local.database)
+            assertTrue(writer.commit(binding, baseline, plan, staged, guard))
+            val history = RoomDefaultImportHistory(sql, context.filesDir.canonicalFile.toPath(), local.root.canonicalFile)
+            assertEquals(DefaultImportObservation.NeedsVerification, history.observe(binding.operationId, binding.issuedAt, guard))
+            assertFalse(File(local.root, "library-default-import-intents").exists())
+            assertFalse(File(local.root, "library-default-import-stages").exists())
+            assertEquals(1L, receiptCount(sql, binding.operationId))
+            assertTrue(local.database.catalog().page(imported.pageId.value) != null)
+        }
+    }
+
+    @Test fun aClosedReceiptHandleIsNeverReopenedByDefaultImportObservation() = runBlocking {
+        withPreparedImport { local, _, _, binding, _, _ ->
+            val database = local.database
+            val handle = database.openHelper.readableDatabase
+            val privateFiles = InstrumentationRegistry.getInstrumentation().context.filesDir.canonicalFile.toPath()
+            val history = RoomDefaultImportHistory(handle, privateFiles, local.root.canonicalFile)
+            database.close()
+            assertFalse(handle.isOpen)
+            assertEquals(DefaultImportObservation.NeedsVerification, history.observe(binding.operationId, binding.issuedAt) {})
+            assertFalse(database.isOpen)
+        }
+    }
+
+    @Test fun aFailedReceiptQueryIsUnresolvedNotClean() = runBlocking {
+        withPreparedImport { local, _, _, binding, _, _ ->
+            val handle = local.database.openHelper.writableDatabase
+            val privateFiles = InstrumentationRegistry.getInstrumentation().context.filesDir.canonicalFile.toPath()
+            val history = RoomDefaultImportHistory(handle, privateFiles, local.root.canonicalFile)
+            handle.execSQL("ALTER TABLE FileTransaction RENAME TO TestHiddenFileTransaction")
+            try {
+                assertEquals(DefaultImportObservation.NeedsVerification, history.observe(binding.operationId, binding.issuedAt) {})
+                assertTrue(handle.isOpen)
+            } finally {
+                handle.execSQL("ALTER TABLE TestHiddenFileTransaction RENAME TO FileTransaction")
+            }
+        }
+    }
+
     @Test fun importsIntoTheSameRoomStoreAndRecognizesItsReceiptWithoutRepeatingTheDelta() = runBlocking {
         withPreparedImport { local, baseline, candidate, binding, imported, staged ->
             val database = local.database
@@ -52,14 +141,14 @@ class RoomDefaultLibraryImportTest {
             val existingExport = exportSnapshots(local).load(snapshotId)
             val existingUndo = localAlbum.undo.single()
             val writer = RoomDefaultLibraryImport(InstrumentationRegistry.getInstrumentation().context, database)
+            val receipts = DefaultImportReceiptRead(sql)
 
             val requireCurrent = { check(Os.stat(sql.path).let { it.st_dev to it.st_ino } == node) }
-            assertFalse(writer.observeReceipt(binding, requireCurrent))
+            assertFalse(receipts.completed(binding))
             assertTrue(writer.commit(binding, baseline, candidate, staged, requireCurrent))
-            assertTrue(writer.observeReceipt(binding, requireCurrent))
+            assertTrue(receipts.completed(binding))
             assertFalse(writer.commit(binding, baseline, candidate, File(staged.parentFile, "not-retained.sqlite"), requireCurrent))
-            val foreign = runCatching { writer.observeReceipt(binding.copy(issuedAt = binding.issuedAt.copy(number = 2)),
-                requireCurrent) }.exceptionOrNull()
+            val foreign = runCatching { receipts.completed(binding.copy(issuedAt = binding.issuedAt.copy(number = 2))) }.exceptionOrNull()
             assertTrue(foreign is IOException && foreign.message.orEmpty().contains("another exact binding"))
 
             val catalog = database.catalog()
@@ -101,8 +190,8 @@ class RoomDefaultLibraryImportTest {
             local.reopen()
             val reopened = local.database.openHelper.readableDatabase
             assertEquals(node, Os.stat(reopened.path).let { it.st_dev to it.st_ino })
-            val reader = RoomDefaultLibraryImport(InstrumentationRegistry.getInstrumentation().context, local.database)
-            for (receipt in listOf(binding, secondBinding)) assertTrue(reader.observeReceipt(receipt) { check(reopened.isOpen) })
+            val reader = DefaultImportReceiptRead(reopened)
+            for (receipt in listOf(binding, secondBinding)) assertTrue(reader.completed(receipt))
             assertEquals(existingExport.snapshotHash, exportSnapshots(local).load(snapshotId).snapshotHash)
         }
     }
@@ -151,7 +240,7 @@ class RoomDefaultLibraryImportTest {
             assertNull(local.database.catalog().page(imported.pageId.value))
             assertEquals(0L, receiptCount(sql, binding.operationId))
             assertFalse(local.files.finalFile(candidate.incomingBlobByCandidate.keys.single()).exists())
-            assertFalse(writer.observeReceipt(binding) { check(sql.isOpen) })
+            assertFalse(DefaultImportReceiptRead(sql).completed(binding))
         }
     }
 
