@@ -4,6 +4,8 @@ import app.pristinepage.data.library.LibraryObjectTransfer
 import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
 import app.pristinepage.data.library.LibraryObjectTransfer.Requirement
 import app.pristinepage.data.library.LibraryObjectTransfer.Store
+import app.pristinepage.data.library.SelectedBackupOriginals
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -17,7 +19,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class LibraryObjectTransferTest {
-    @get:Rule val temporary = TemporaryFolder()
+    @get:Rule val temporary = TemporaryFolder.builder().assureDeletion().build()
     private val abc = ObjectId("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", 3)
     private val hello = ObjectId("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", 5)
 
@@ -91,6 +93,56 @@ class LibraryObjectTransferTest {
         plan.copyAndVerify()
         assertEquals(listOf(abc.sha256), target.root.list()!!.toList())
         assertEquals("abc", target.file(abc).readText())
+    }
+
+    @Test fun aSelectedBackupReadsOnePhysicalObjectForMultipleCatalogReferences() {
+        val target = folder("selected-export-target")
+        val source = folder("selected-export-source").apply {
+            file(abc).writeText("abc")
+            file(hello).writeText("hello")
+        }
+        val reads = mutableListOf<ObjectId>()
+        val admitted = SelectedBackupOriginals.admit(listOf(abc, abc, hello), 8) {}
+        admitted.withReadLoan(requireCurrent = {}, open = { id ->
+            reads += id
+            source.file(id).inputStream()
+        }) { objects ->
+            val prepared = LibraryObjectTransfer(target).prepare(objects, 1, 9)
+            assertEquals(8L, prepared.missingBytes)
+            assertEquals(emptyList<String>(), target.root.list()!!.toList())
+            prepared.copyAndVerify()
+        }
+        assertEquals(listOf(abc, hello, abc, abc, hello, hello), reads)
+        assertEquals("abc", target.file(abc).readText())
+        assertEquals("hello", target.file(hello).readText())
+    }
+
+    @Test fun aSelectedBackupAdmitsAllUniqueBytesAndRejectsConflictingExtents() {
+        assertThrows(IOException::class.java) { SelectedBackupOriginals.admit(listOf(abc, hello), 7) {} }
+        assertThrows(IOException::class.java) { SelectedBackupOriginals.admit(listOf(abc, abc.copy(byteCount = 4)), 7) {} }
+    }
+
+    @Test fun selectedSourceOpenersCannotExceedTheVerifiedTransferOrSurviveTheirLoan() {
+        var opened = 0
+        var closed = 0
+        val admitted = SelectedBackupOriginals.admit(listOf(abc, hello), 8) {}
+        val (opener, escapedStream) = admitted.withReadLoan(requireCurrent = {}, open = { id ->
+            opened++
+            object : ByteArrayInputStream((if (id == abc) "abc" else "hello").toByteArray()) {
+                override fun close() { closed++ }
+            }
+        }) { objects ->
+            val borrow = checkNotNull(objects.single { it.id == abc }.openIncoming)
+            repeat(3) { borrow().use { assertEquals('a'.code, it.read()) } }
+            assertThrows(IOException::class.java) { borrow() }
+            val unclosed = checkNotNull(objects.single { it.id == hello }.openIncoming).invoke()
+            borrow to unclosed
+        }
+        assertEquals(4, opened)
+        assertEquals(4, closed)
+        assertThrows(IOException::class.java) { opener() }
+        assertThrows(IOException::class.java) { escapedStream.read() }
+        assertEquals(4, opened)
     }
 
     @Test fun conflictingLengthsForOneDigestCannotProduceAPlan() {
