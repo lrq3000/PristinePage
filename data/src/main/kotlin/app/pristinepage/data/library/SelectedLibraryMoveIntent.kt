@@ -51,8 +51,11 @@ internal data class SelectedLibraryMoveIntent(
         requireExactMerge(merge.intent)
         val child = merge.intent.candidate
         return when (current) {
-            folder(issuingActivation, sourceGrant, source) -> Recovery.AdoptVerifiedChild(child)
-            folder(issuingActivation + 1, destinationGrant, child) -> Recovery.VerifyAdoptedChild(child)
+            folder(issuingActivation, sourceGrant, source) -> {
+                if (merge.acknowledged) throw IOException("An acknowledged Move cannot return to its issuing selection")
+                Recovery.AdoptVerifiedChild(child)
+            }
+            adoptedSelection(child) -> Recovery.VerifyAdoptedChild(child)
             else -> throw IOException("The active selection does not match this Move intent")
         }
     }
@@ -60,11 +63,17 @@ internal data class SelectedLibraryMoveIntent(
     /** Discovery matches the exact private binding, not boot eligibility or permission to adopt. */
     fun belongsTo(merge: LocalLibraryMergeJournal.SelectedState, current: Selected.Folder): Boolean {
         requireExactMerge(merge.intent)
-        if (current == folder(issuingActivation, sourceGrant, source)) return true
-        if (current != folder(issuingActivation + 1, destinationGrant, merge.intent.candidate)) return false
+        if (current == folder(issuingActivation, sourceGrant, source)) {
+            if (merge.acknowledged) throw IOException("An acknowledged Move cannot return to its issuing selection")
+            return true
+        }
+        if (current != adoptedSelection(merge.intent.candidate)) return false
         if (!merge.completed) throw IOException("The selected Move child has no retained completion")
         return true
     }
+
+    fun adoptedSelection(child: LibraryGeneration): Selected.Folder =
+        folder(issuingActivation + 1, destinationGrant, child)
 
     fun requireExactMerge(intent: LibraryMergeIntent) {
         if (intent.candidate.id != operation || intent.destinationRootKey != destinationRootKey ||

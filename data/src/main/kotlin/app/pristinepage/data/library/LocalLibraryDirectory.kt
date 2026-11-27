@@ -136,7 +136,36 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
     fun openSelectedMoveIntent(generation: String) = open(mergeStagePath(generation) + "/move.intent")
 
     enum class SelectedMoveRecord(val leaf: String) {
-        MOVE_INTENT("move.intent"), MERGE_INTENT("merge.intent"), COMPLETION("selected-merge.complete"),
+        MOVE_INTENT("move.intent"), MERGE_INTENT("merge.intent"), COMPLETION("selected-merge.complete"), ADOPTED("move.ack"),
+    }
+
+    fun openSelectedMoveAcknowledgment(generation: String) = open(mergeStagePath(generation) + "/" + SelectedMoveRecord.ADOPTED.leaf)
+
+    fun createBoundMoveAcknowledgment(generation: String, bytes: ByteArray, identity: (Path, BasicFileAttributes) -> Any,
+        requireOwner: (Path?) -> Unit,
+    ): MergeNode {
+        fun node(path: Path): MergeNode {
+            val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+            if (!attrs.isDirectory && (!attrs.isRegularFile || attrs.size() != bytes.size.toLong())) {
+                throw IOException("The selected Move acknowledgment node changed")
+            }
+            return MergeNode(identity(path, attrs), if (attrs.isDirectory) 0 else attrs.size())
+        }
+        var published: MergeNode? = null
+        create(mergeStagePath(generation) + "/" + SelectedMoveRecord.ADOPTED.leaf, beforeStage = { requireOwner(null) },
+            recordIdentity = ::node, verifyRecordLink = { stage ->
+                val expected = node(stage)
+                requireOwner(stage)
+                // A same-inode, same-size write does not change the stage identity. Authenticate all forced bytes after the owner barriers.
+                Files.newInputStream(stage, READ, NOFOLLOW_LINKS).buffered(bytes.size + 1).use { input ->
+                    for (byte in bytes) {
+                        if (input.read() != (byte.toInt() and 255)) throw IOException("The forced Move acknowledgment bytes changed")
+                    }
+                    if (input.read() != -1 || node(stage) != expected) throw IOException("The forced Move acknowledgment bytes changed")
+                }
+            }, discardDefiniteRefusal = true,
+            onVerifiedLink = { published = it as MergeNode }) { it.write(bytes) }
+        return published ?: throw IOException("The selected Move acknowledgment was not published")
     }
 
     fun createBoundMoveRecord(generation: String, record: SelectedMoveRecord, bytes: ByteArray,
@@ -153,7 +182,8 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
     }
 
     data class MergeNode(val identity: Any, val byteCount: Long)
-    data class SelectedMergeEvidence(val attempt: Any, val catalog: MergeNode?, val intent: MergeNode?, val completion: MergeNode?, val move: MergeNode?)
+    data class SelectedMergeEvidence(val attempt: Any, val catalog: MergeNode?, val intent: MergeNode?, val completion: MergeNode?,
+        val move: MergeNode?, val acknowledgment: MergeNode?)
 
     /** Pin the exact observed nodes across the directory barrier; an unexplained SQLite sidecar invalidates the closed-stage proof. */
     fun selectedMergeEvidence(generation: String, identity: (Path, BasicFileAttributes) -> Any): SelectedMergeEvidence? {
@@ -173,7 +203,8 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         for (suffix in listOf("-wal", "-shm", "-journal")) {
             if (attributes(readPath("$relative/catalog.sqlite$suffix")) != null) throw IOException("The selected merge catalog is not closed")
         }
-        return SelectedMergeEvidence(identity(attempt, parent), file("catalog.sqlite"), file("merge.intent"), file("selected-merge.complete"), file("move.intent"))
+        return SelectedMergeEvidence(identity(attempt, parent), file("catalog.sqlite"), file("merge.intent"), file("selected-merge.complete"),
+            file("move.intent"), file(SelectedMoveRecord.ADOPTED.leaf))
     }
 
     enum class ExportRecord(val nameOnDisk: String) {
