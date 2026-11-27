@@ -304,7 +304,11 @@ class AndroidLibraryStartup(context: Context) {
                 val receipt = RoomSelectedLibraryMerge.inspectCompletedMove(files, move.operation, requireLane)
                     ?.takeIf { it.move == move && it.intent.candidate == published }
                     ?: throw IOException("The exact completed Move is unavailable")
-                RoomSelectedLibraryMerge.acknowledgeMove(files, receipt, next, requireLane, requireCutover)
+                reader.withSelectedMoveAcknowledgmentRoots(move, requireCutover) { checkPhysicalRoots ->
+                    RoomSelectedLibraryMerge.acknowledgeMove(files, receipt, next, requireLane) {
+                        requireSelectedMoveAcknowledgment(move.bootCount, ::selectedMoveBootCount, requireCutover, checkPhysicalRoots)
+                    }
+                }
             }
             requireCutover()
             next.activation()
@@ -356,26 +360,30 @@ class AndroidLibraryStartup(context: Context) {
             val reader = AndroidLibraryTreeRead(app, scratchDirectory)
             val destination = AndroidLibraryTreeRead.PairInput(Uri.parse(move.destinationGrant.exactUri), recovery.child)
             val source = AndroidLibraryTreeRead.PairInput(Uri.parse(move.sourceGrant.exactUri), move.source)
-            val activation = reader.reopenSelectedMove(destination, source, move, ::requireSelection) { child, checkRoots ->
+            val adopted = reader.reopenSelectedMove(destination, source, move, ::requireSelection) { child, checkRoots ->
                 when (recovery) {
                     is SelectedLibraryMoveIntent.Recovery.AdoptVerifiedChild ->
                         authority.switchVerifiedFolder(expected, move.destinationGrant, child, ::androidPrivateLibraryNode) {
                             requireEvidence()
                             checkRoots()
-                        }.also { expected = it }.activation()
+                        }.also { expected = it }
                     is SelectedLibraryMoveIntent.Recovery.VerifyAdoptedChild -> {
                         requireEvidence()
                         checkRoots()
-                        expected.activation()
+                        expected
                     }
                 }
             }
             requireEvidence()
             if (issuedAt != null) {
-                RoomSelectedLibraryMerge.acknowledgeMove(files, receipt, expected, ::requireLease, ::requireSelection)
+                reader.withSelectedMoveAcknowledgmentRoots(move, ::requireSelection) { checkPhysicalRoots ->
+                    RoomSelectedLibraryMerge.acknowledgeMove(files, receipt, adopted, ::requireLease) {
+                        requireSelectedMoveAcknowledgment(boot, ::selectedMoveBootCount, ::requireSelection, checkPhysicalRoots)
+                    }
+                }
             }
             requireSelection()
-            activation
+            adopted.activation()
         }
     }
 
@@ -599,6 +607,19 @@ class AndroidLibraryStartup(context: Context) {
 }
 
 /** A blocked Move must stay visible, but a reboot cannot offer an action that requires the original boot. */
+internal fun requireSelectedMoveAcknowledgment(expectedBoot: Int?, readBoot: () -> Int?, requireSelection: () -> Unit,
+    requirePhysicalRoots: () -> Unit,
+) {
+    fun requireBoot() {
+        if (expectedBoot == null || readBoot() != expectedBoot) throw IOException("The Move acknowledgment no longer belongs to this boot")
+    }
+    requireSelection()
+    requireBoot()
+    requirePhysicalRoots()
+    requireBoot()
+    requireSelection()
+}
+
 internal fun selectedMoveStatusFor(retained: LocalLibraryMergeJournal.SelectedState?, observedBoot: () -> Int?):
     AndroidLibraryStartup.SelectedMoveStatus {
     if (retained == null) return AndroidLibraryStartup.SelectedMoveStatus.Clear
