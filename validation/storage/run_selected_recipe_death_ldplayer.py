@@ -913,6 +913,7 @@ def run_headless_pair(receipt, expected_receipt, manifest):
         try:
             preserve()
             c.recheck_target(run, ns)
+            require_idle_installer(adb)
             old = run.installed_hash(c.TEST)
             c.need(old == old_pair[c.TEST] and c.sha(test) == pair[c.TEST], "Exact test update inputs changed")
             flags = c.install_flags(c.TEST, old, pair[c.TEST], old_pair[c.TEST], require_installed=True)
