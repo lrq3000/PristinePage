@@ -19,6 +19,7 @@ INSTALL_TIMEOUT_RELEASE = "28d0e1396d6d5805aee61fa0d51f264de3ef2060500a222be3221
 INSTALL_PROBE_RELEASE = "1f9008d12688fb8e5d48447d931eb55ac9d234f749da405e024e7c0c75d467d0"
 INSTALL_HELP_RELEASE = "101e33f6cba752ae69c70503ef7856ca1c77e24947ab1d92e95556215c600586"
 RECIPE_DEATH_RELEASE = "33b8c2ab0c20a23d08e11b7626460c2633fef885ab588276166b01010ef39615"
+COLD_RECIPE_REFUSAL = "30dfe46cc7175c3026a6ad205a7ec1ddcf363ecc6f4ebd32d87d06355a1ad357"
 GUEST_PURPOSE = "pristinepage-library-app-tree"
 
 
@@ -34,6 +35,11 @@ def require_local_transport(record):
 def require_build_receipt(receipt, source, pair):
     c.need(0 < len(receipt) <= 65536 and json.loads(receipt) == dict(source=source, sha256=pair),
            "The retained exact build receipt does not bind this source and APK pair")
+
+
+def require_headless_test_successor(prior, candidate):
+    c.need(set(prior) == set(candidate) == {c.APP, c.TEST} and candidate[c.APP] == prior[c.APP] and
+           candidate[c.TEST] != prior[c.TEST], "The headless witness may replace only the exact prior test APK")
 
 
 def require_released_slot(coordinator):
@@ -209,7 +215,16 @@ def require_recipe_death_handoff(trace, prefix, output):
            "The retained writer handoff is not exact")
 
 
-def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_writer=None):
+def grant_fingerprint(inventory):
+    uris = {uri: mode for uri, _, _, mode in inventory}
+    c.need(len(uris) == len(inventory) and all(mode in (1, 2, 3) and uri.isascii() for uri, mode in uris.items()),
+           "Unexpected exact starting grant inventory")
+    records = (f"{len(uri)}:{uri}:{str(bool(mode & 1)).lower()}:{str(bool(mode & 2)).lower()}\n"
+               for uri, mode in sorted(uris.items()))
+    return sha256("".join(records).encode("ascii")).hexdigest()
+
+
+def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_writer=None, baseline=(), require_boot=None):
     guest_root = f"/sdcard/Documents/{folder}"
     docs = require_guest_documents(adb)
     if retained_writer is None:
@@ -263,12 +278,15 @@ def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_wr
         pid, _, _ = c.read_recipe_writer_death(retained_writer, operation)
         c.require_selected_cold_process(adb, pid)
     require_no_ordinary_selection()
-    baseline = ()
     if retained_writer is None:
         c.require_cold_backup_app(adb)
-        c.need(not c.read_app_persisted_grants(adb), "This witness requires a fresh app with no other persisted grants")
+        c.need(c.read_app_persisted_grants(adb) == baseline, "The exact starting grants changed")
+        if require_boot is not None:
+            require_boot()
+            c.require_selected_cold_process(adb, None)
         # The invocation is permanently spent even if the writer's device response is lost.
-        c.spend_settings_retry(run.raw.parent, "recipe-writer-death-v1", dict(operation=operation, folder=folder, generation=run.generation))
+        c.spend_settings_retry(run.raw.parent, "recipe-writer-death-headless-v2" if require_boot else "recipe-writer-death-v1",
+                               dict(operation=operation, folder=folder, generation=run.generation))
         run.save(run.path("recipe-death-attempt.json"), {"operation": operation, "folder": folder}, durable=True)
         output = adb("shell", "am", "instrument", "-w", "-r", "-e", "class", c.RECIPE_DEATH_CASE,
                      "-e", "libraryFixtureFolder", folder, "-e", "librarySelectedAppendOperation", operation, c.RUNNER,
@@ -276,8 +294,8 @@ def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_wr
         run.path("recipe-death-instrumentation.txt").write_text(output, encoding="utf-8")
     else:
         output = retained_writer
-    pid, pointer_hash, grant_fingerprint = c.read_recipe_writer_death(output, operation)
-    c.need(grant_fingerprint == sha256(b"").hexdigest(), "The writer did not start with the verified empty grant inventory")
+    pid, pointer_hash, initial_grant_hash = c.read_recipe_writer_death(output, operation)
+    c.need(initial_grant_hash == grant_fingerprint(baseline), "The writer did not start with the verified grant inventory")
     c.recheck_target(run, ns)
     if retained_writer is None:
         await_writer_exit(adb, pid)
@@ -286,8 +304,9 @@ def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_wr
     child, digest, nodes = observe_publication()
     pointer = read(private, pointer_path, 320)
     c.need(sha256(pointer.encode("ascii")).hexdigest() == pointer_hash, "The writer process already changed its pointer")
-    granting = c.read_app_persisted_grants(adb)
-    c.need(len(granting) == 1 and granting[0][1:] == (True, "com.android.externalstorage", 3),
+    grants = c.read_app_persisted_grants(adb)
+    granting = sorted(set(grants) - set(baseline))
+    c.need(set(baseline) <= set(grants) and len(granting) == 1 and granting[0][1:] == (True, "com.android.externalstorage", 3),
            "Cold Reconnect needs exactly the synthetic writable grant")
     c.require_bound_recipe_grant_destination(granting[0][0], left)
     c.read_bound_recipe_evidence(adb, scope, attempt, left, previous, child, digest, captured_pointer=pointer)
@@ -318,19 +337,24 @@ def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_wr
              "retainedRecordHashes": {leaf: sha256(value.encode("ascii")).hexdigest() for leaf, value in retained_records.items()},
              "revisionSpendSha256": sha256(prior_spend.encode("ascii")).hexdigest()}, durable=True)
     c.recheck_target(run, ns)
+    if require_boot is not None:
+        require_boot()
     c.require_selected_cold_process(adb, pid)
-    c.spend_settings_retry(run.raw.parent, "recipe-cold-reconnect-v1", dict(operation=operation, folder=folder, generation=run.generation))
+    c.spend_settings_retry(run.raw.parent, "recipe-cold-headless-v2" if require_boot else "recipe-cold-reconnect-v1",
+                           dict(operation=operation, folder=folder, generation=run.generation))
     try:
         output = adb("shell", "am", "instrument", "-w", "-r", "-e", "class", c.RECIPE_COLD_CASE,
                      "-e", "libraryFixtureFolder", folder, "-e", "librarySelectedAppendOperation", operation,
                      "-e", "libraryRecipeDeathPreviousPid", pid, "-e", "libraryRecipeDeathPointer", pointer_hash,
-                     "-e", "libraryRecipeDeathGrantInventory", grant_fingerprint, c.RUNNER, timeout=90)
+                     "-e", "libraryRecipeDeathGrantInventory", initial_grant_hash, c.RUNNER, timeout=90)
         run.path("recipe-death-reconnect-instrumentation.txt").write_text(output, encoding="utf-8")
         c.need(c.read_results(output, (c.RECIPE_COLD_CASE,)) == ([c.RECIPE_COLD_CASE], []), "Cold recipe Reconnect did not pass")
     except Exception as failure:
         verification = dict(publicationMatches="unknown", grantMatchesStartingInventory="unknown", replayPermitted=False)
         try:
             c.recheck_target(run, ns)
+            if require_boot is not None:
+                require_boot()
             c.require_selected_cold_process(adb, pid)
             verification["publicationMatches"] = observe_publication() == (child, digest, nodes)
             verification["grantMatchesStartingInventory"] = c.read_app_persisted_grants(adb) == baseline
@@ -339,6 +363,8 @@ def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_wr
         run.save(run.path("recipe-death-reconnect-refusal.json"), verification, durable=True)
         raise
     c.recheck_target(run, ns)
+    if require_boot is not None:
+        require_boot()
     await_writer_exit(adb, pid)
     c.need(observe_publication() == (child, digest, nodes), "Reconnect republished or replaced the recipe")
     archived = f"{scope}/catalog-recipe-acknowledged-v1/{operation}"
@@ -352,7 +378,7 @@ def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_wr
 MOVE_SPEND = "move-writer-death-v1"
 
 
-def exercise_move(run, adb, folder, fixtures, *, require_target):
+def exercise_move(run, adb, folder, fixtures, *, require_target, starting_grants=(), expected_boot=None):
     """One spent writer, then at most one independently gated private recovery phase on that same guest."""
     c.need(not (run.raw.parent / f"settings-retry-spent-{MOVE_SPEND}.json").exists(), "The Move writer admission is already spent")
     (source_fixture, source_files), (destination_fixture, destination_files) = fixtures
@@ -370,8 +396,9 @@ def exercise_move(run, adb, folder, fixtures, *, require_target):
         return int(observed)
 
     def require_grants():
-        actual = c.read_app_persisted_grants(adb)
-        c.need(len(actual) == 2 and all(entry[1:] == (True, "com.android.externalstorage", 3) for entry in actual),
+        all_grants = set(c.read_app_persisted_grants(adb))
+        actual = sorted(all_grants - set(starting_grants))
+        c.need(set(starting_grants) <= all_grants and len(actual) == 2 and all(entry[1:] == (True, "com.android.externalstorage", 3) for entry in actual),
                "Move recovery requires exactly the two writable synthetic grants")
         selected = []
         for name in (source_name, destination_name):
@@ -386,9 +413,10 @@ def exercise_move(run, adb, folder, fixtures, *, require_target):
     require_target()
     c.require_cold_backup_app(adb)
     boot = read_boot()
+    c.need(expected_boot is None or expected_boot == boot, "The Android boot changed before the Move batch")
     docs = require_guest_documents(adb)
     starting_files = set(private("ls", "-A", "-1", "files").splitlines())
-    c.need(not c.read_app_persisted_grants(adb) and not {"library-settings", scope} & starting_files,
+    c.need(c.read_app_persisted_grants(adb) == starting_grants and not {"library-settings", scope} & starting_files,
            "The Move witness needs an untouched ordinary selection and no persisted grants")
     c.stage_independent_fixture_pair(adb, parent, folder, fixtures,
         lambda: c.need(require_guest_documents(adb) == docs, "The guest Documents parent changed"))
@@ -397,6 +425,8 @@ def exercise_move(run, adb, folder, fixtures, *, require_target):
     destination = c.parse_move_fixture_marker(baseline["destination_marker"])
     require_target()
     c.need(read_boot() == boot, "The Android boot changed before the Move writer")
+    if expected_boot is not None:
+        c.require_selected_cold_process(adb, None)
     c.spend_settings_retry(run.raw.parent, MOVE_SPEND, dict(generation=run.generation, folder=folder, boot=boot))
     phase = "writer-spent"
     operation, pid, publication, prior, pinned = None, None, None, None, None
@@ -413,8 +443,8 @@ def exercise_move(run, adb, folder, fixtures, *, require_target):
         writer = adb("shell", "am", "instrument", "-w", "-r", "-e", "class", c.MOVE_DEATH_CASE,
                      "-e", "libraryFixtureFolder", folder, c.RUNNER, timeout=240, allowed=(0, 1))
         run.path("move-death-instrumentation.txt").write_text(writer, encoding="utf-8")
-        operation, pid, pointer_sha, grant_fingerprint = c.read_move_writer_death(writer, source[1], destination[1])
-        c.need(grant_fingerprint == sha256(b"").hexdigest(), "The Move writer did not start with the verified empty grant inventory")
+        operation, pid, pointer_sha, initial_grant_hash = c.read_move_writer_death(writer, source[1], destination[1])
+        c.need(initial_grant_hash == grant_fingerprint(starting_grants), "The Move writer did not start with the verified grant inventory")
         phase = "armed-crash-observed"
         require_target()
         await_writer_exit(adb, pid)
@@ -444,7 +474,7 @@ def exercise_move(run, adb, folder, fixtures, *, require_target):
         cold = adb("shell", "am", "instrument", "-w", "-r", "-e", "class", c.MOVE_COLD_CASE, "-e", "libraryFixtureFolder", folder,
                    "-e", "libraryMoveDeathOperation", operation, "-e", "libraryMoveDeathPreviousPid", pid,
                    "-e", "libraryMoveDeathPointer", pointer_sha, "-e", "libraryMoveDeathDestination", destination[1],
-                   "-e", "libraryMoveDeathGrantInventory", grant_fingerprint, c.RUNNER, timeout=180)
+                   "-e", "libraryMoveDeathGrantInventory", initial_grant_hash, c.RUNNER, timeout=180)
         run.path("move-death-cold-instrumentation.txt").write_text(cold, encoding="utf-8")
         c.need(c.read_results(cold, (c.MOVE_COLD_CASE,)) == ([c.MOVE_COLD_CASE], []), "Cold Move did not pass")
         phase = "cold-instrumentation-returned"
@@ -454,7 +484,7 @@ def exercise_move(run, adb, folder, fixtures, *, require_target):
                "Cold Move changed its boot, parent or external file inventory")
         after = observe_private()
         c.verify_move_private_transition(prior, after, pinned)
-        c.need(not c.read_app_persisted_grants(adb) and set(private("ls", "-A", "-1", "files").splitlines()) == starting_files | {scope},
+        c.need(c.read_app_persisted_grants(adb) == starting_grants and set(private("ls", "-A", "-1", "files").splitlines()) == starting_files | {scope},
                "Cold Move did not restore its starting grant and ordinary app-file inventory")
         return {"operation": operation, "boot": boot, "private": after, "catalogSha256": publication["payloads"][leaf][1],
                 "completionSha256": pinned[0], "providerInventoryUnchanged": True, "grantsRestored": True}
@@ -481,7 +511,7 @@ def exercise_move(run, adb, folder, fixtures, *, require_target):
                     check("providerInventory", lambda: observe_folders() == publication)
                     if pinned is not None:
                         check("privateEvidence", lambda: bool(c.verify_move_private_transition(prior, observe_private(), pinned)))
-                check("grants", lambda: not c.read_app_persisted_grants(adb))
+                check("grants", lambda: c.read_app_persisted_grants(adb) == starting_grants)
                 check("ordinaryFiles", lambda: set(private("ls", "-A", "-1", "files").splitlines()) == starting_files | {scope})
         try:
             run.save(run.path("move-death-refusal.json"), {"lastPhase": phase, "failureType": type(failure).__name__,
@@ -736,8 +766,197 @@ def continue_recipe_recovery(manifest):
     print("Recovered the exact spent recipe publication; no writer or install ran.", flush=True)
 
 
+def run_headless_pair(receipt, expected_receipt, manifest):
+    """A different witness: new synthetic roots and test scopes, with the spent recipe preserved verbatim."""
+    c.need(__debug__ and Path.cwd().resolve() == c.ROOT and not any(os.environ.get(k) for k in c.LOCAL_ADB_OVERRIDES),
+           "Require the assigned worktree and default scoped ADB")
+    parent = c.ROOT / "validation/raw/storage"
+    manifest = manifest.absolute()
+    prior = manifest.parent
+    c.need(manifest.resolve(strict=True) == manifest and prior.parent == parent
+           and manifest.name == f"{prior.name}-final-manifest.json", "Unexpected prior cold refusal")
+    anchor = c.settings_run_anchors(prior, COLD_RECIPE_REFUSAL)
+    original, evidence, retained, refusal = (json.loads(anchor(leaf)) for leaf in
+        ("claim.json", "artifacts.json", "recipe-death-pre-reconnect.json", "recipe-death-reconnect-refusal.json"))
+    snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
+    c.need(refusal == dict(publicationMatches=True, grantMatchesStartingInventory=False, replayPermitted=False)
+           and evidence["recipeWriterRelease"] == RECIPE_DEATH_RELEASE, "The historical refusal must remain spent")
+    old_writer = parent / "picker-adapter-recipe-death-41430081a25c"
+    recipe_run = c.settings_run_anchors(old_writer, RECIPE_DEATH_RELEASE)
+    old_inventory = json.loads(recipe_run("artifacts.json"))["fixture"]
+    old_folder, old_operation = (evidence[x] for x in ("folder", "operation"))
+    c.need(re.fullmatch(r"PristinePage-tree-[a-f0-9]{12}", old_folder) and re.fullmatch(c.UUID_TEXT, old_operation),
+           "Invalid prior synthetic fixture identity")
+    old_left, old_right = (f"/sdcard/Documents/{old_folder}/{name}" for name in c.independent_fixture_children(old_folder))
+    prior_trace = [json.loads(line) for line in anchor("commands.jsonl").splitlines()]
+    prior_grants = [c.parse_app_persisted_grants(call["stdout"]) for call in prior_trace
+                    if call.get("exit") == 0 and call.get("stdout", "").startswith(c.URI_PERMISSIONS_HEADER)]
+    c.need(len(prior_grants) == 2 and prior_grants[0] == prior_grants[1] and len(prior_grants[0]) == 1
+           and prior_grants[0][0][1:] == (True, "com.android.externalstorage", 3), "The exact prior grant is not anchored")
+    c.require_bound_recipe_grant_destination(prior_grants[0][0][0], old_left)
+    old_marker, = (leaf for leaf in old_inventory if leaf.startswith("generations/"))
+    old_marker_path = old_writer / "synthetic-library" / old_marker
+    c.need(c.sha(old_marker_path) == old_inventory[old_marker], "The prior fixture marker changed")
+    predecessor = old_marker_path.read_text(encoding="ascii")
+    old_child_leaf = f"generations/{old_operation}.complete"
+    expected_child, = {call["stdout"] for call in prior_trace if call.get("exit") == 0 and call["argv"][-1] == f"{old_left}/{old_child_leaf}"
+                       and call.get("stdout", "").startswith("pristinepage-library-v1\n")}
+    old_pair = evidence["pair"]
+    c.need(json.loads((parent / "settings-retry-spent-recipe-cold-reconnect-v1.json").read_bytes()) ==
+           dict(operation=old_operation, folder=old_folder, generation=original["generation"]), "Prior cold admission changed")
+    source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    c.need(not subprocess.check_output(["git", "status", "--porcelain"], text=True)
+           and receipt.is_file() and 0 < receipt.stat().st_size <= 65536, "Require the exact clean committed build")
+    build = receipt.read_bytes()
+    c.need(sha256(build).hexdigest() == expected_receipt, "The independently reviewed build receipt changed")
+    pair = json.loads(build)["sha256"]
+    require_build_receipt(build, source, pair)
+    require_headless_test_successor(old_pair, pair)
+    labels = ("recipe-headless-batch-v2", "recipe-writer-death-headless-v2", "recipe-cold-headless-v2", MOVE_SPEND)
+    c.need(not any((parent / f"settings-retry-spent-{label}.json").exists() for label in labels)
+           and shutil.disk_usage(c.ROOT).free >= 13 * 1024**3, "Headless batch authority or capacity is unavailable")
+    paths = {c.APP: old_writer / f"{c.APP}.apk",
+             c.TEST: c.ROOT / "app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"}
+    artifact_proofs = {name: c.exact_apk(path, pair[name], c.ROOT / "validation/raw/providers/ocr-app-standard-full", name == c.TEST)
+                       for name, path in paths.items()}
+    c.require_independent_manifests(artifact_proofs.values())
+    prefix = "picker-adapter-headless-writers-" + uuid4().hex[:12]
+    raw = parent / prefix
+    ns = c.load_allocator(c.ROOT, original["name"], raw, "pristinepage-tree-" + os.environ["OPENCODE_SESSION_ID"])
+    raw.mkdir()
+    # The app APK already has a retained, released witness; retain only the new test APK here.
+    test = raw / f"{c.TEST}.apk"
+    with paths[c.TEST].open("rb") as input_file, test.open("xb") as output:
+        shutil.copyfileobj(input_file, output)
+    c.need(c.sha(test) == pair[c.TEST], "The retained test APK copy changed")
+    fixture = raw / "synthetic-library"
+    inventory = c.make_fixture(fixture, with_scan=True, library=str(uuid4()))
+    move_fixtures = []
+    for side, alternate in (("source", True), ("destination", False)):
+        path = raw / f"synthetic-move-{side}"
+        move_fixtures.append((path, c.make_fixture(path, with_scan=True, alternate_scan=alternate, library=str(uuid4()))))
+    with (raw / f"{prefix}-artifacts.json").open("x", encoding="utf8") as output:
+        json.dump(dict(source=source, proof=artifact_proofs, prior=COLD_RECIPE_REFUSAL, recipeFixture=inventory,
+                       buildReceiptSha256=sha256(build).hexdigest()), output)
+        output.flush()
+        os.fsync(output.fileno())
+
+    def admit_released(record):
+        require_released_slot(ns["COORD"])
+        c.verify_bound_recipe_release(original, record, manifest, snapshot)
+        require_local_transport(record)
+        c.need(not (parent / f"settings-retry-spent-{labels[0]}.json").exists(), "The successor installation admission is already spent")
+
+    class Headless(c.run_type(ns, purpose=GUEST_PURPOSE, operation="PristinePage headless writer witnesses", admit_released=admit_released)):
+        def process(self, pid):
+            return c.inspect_prior_pid(super().process, pid)
+
+    run = Headless(prefix, None, 0)
+    try:
+        c.wait_for_allocator(run, lambda: run.prepare(False, None, False), before_claim=True)
+        c.recheck_target(run, ns)
+        c.need(run.owned()["api"] == original["api"], "The exact guest API changed")
+
+        def adb(*args, **options):
+            return run.command([ns["ADB"], "-s", run.serial, *args], **options)
+
+        def private(*args):
+            return adb("shell", "run-as", c.APP, *args)
+
+        def boot():
+            value = adb("shell", "settings", "get", "global", "boot_count").strip()
+            c.need(re.fullmatch(r"[1-9][0-9]{0,9}", value) and int(value) <= 2**31 - 1, "Cannot verify a positive Android boot identity")
+            return int(value)
+
+        c.need({name: run.installed_hash(name) for name in old_pair} == old_pair, "Exact prior installed pair changed")
+        c.require_selected_cold_process(adb, None)
+        starting_boot = boot()
+        def require_boot():
+            c.need(boot() == starting_boot, "The Android boot changed")
+
+        starting_grants = c.read_app_persisted_grants(adb)
+        c.need(starting_grants == prior_grants[0], "The exact previously retained fixture grant changed")
+
+        def preserve(*, allow_new_grants=False):
+            marker = old_child_leaf
+            catalog = f"catalogs/{old_operation}.sqlite"
+            stage = f"merge-staging-{old_operation}"
+            read = c.read_selected_history_record
+            child = read(lambda *args: adb("shell", *args), f"{old_left}/{marker}", 256)
+            c.need(child == expected_child and child.splitlines()[2] == old_operation and child.splitlines()[-1] == retained["catalogSha256"],
+                   "Prior published recipe identity changed")
+            c.verify_unchanged_settings_destination(adb, old_left, old_inventory | {marker: sha256(child.encode("ascii")).hexdigest(),
+                                                    catalog: retained["catalogSha256"]}, extra_names=(stage,))
+            c.verify_unchanged_settings_destination(adb, old_right, old_inventory)
+            c.need(not adb("shell", "ls", "-A", "-1", f"{old_left}/{stage}").strip(), "Prior provider stage changed")
+            scope = f"files/library-recipe-death-{old_operation}"
+            pointer = read(private, f"{scope}/library-settings/active-library", 320)
+            c.need(sha256(pointer.encode("ascii")).hexdigest() == retained["pointerSha256"], "Prior refusal pointer changed")
+            prior_attempt = f"{scope}/catalog-recipe-attempts-v1/{old_operation}"
+            c.read_bound_recipe_evidence(adb, scope, prior_attempt, old_left, predecessor, child,
+                                         retained["catalogSha256"], captured_pointer=pointer)
+            for leaf, digest in retained["retainedRecordHashes"].items():
+                record = read(private, f"{prior_attempt}/{leaf}", 1024)
+                c.need(sha256(record.encode("ascii")).hexdigest() == digest, "Prior private evidence changed")
+            spend = read(private, f"{scope}/catalog-revision-spends/{old_operation}.spent", 1024)
+            c.need(sha256(spend.encode("ascii")).hexdigest() == retained["revisionSpendSha256"], "Prior revision spend changed")
+            grants = c.read_app_persisted_grants(adb)
+            c.need(set(starting_grants) <= set(grants) and (allow_new_grants or grants == starting_grants),
+                   "The prior exact persisted grant or baseline inventory changed")
+            require_boot()
+            return grants == starting_grants
+
+        def require_move_target():
+            c.recheck_target(run, ns)
+            c.need(all(run.installed_hash(package) == expected for package, expected in pair.items()), "The verified APK pair changed")
+
+        try:
+            preserve()
+            c.recheck_target(run, ns)
+            old = run.installed_hash(c.TEST)
+            c.need(old == old_pair[c.TEST] and c.sha(test) == pair[c.TEST], "Exact test update inputs changed")
+            flags = c.install_flags(c.TEST, old, pair[c.TEST], old_pair[c.TEST], require_installed=True)
+            require_boot()
+            c.require_selected_cold_process(adb, None)
+            c.spend_settings_retry(parent, labels[0], dict(source=source, prior=original["generation"], buildReceipt=expected_receipt))
+            c.need(adb("install", *flags, "--no-streaming", test, timeout=130).strip().splitlines()[-1:] == ["Success"],
+                   "Exact test successor install failed")
+            require_move_target()
+            c.need(adb("shell", "pm", "list", "instrumentation", c.APP).strip() == f"instrumentation:{c.RUNNER} (target={c.APP})",
+                   "Wrong installed instrumentation target")
+            c.require_selected_cold_process(adb, None)
+            preserve()
+            recipe = exercise(run, ns, fixture, inventory, "PristinePage-tree-" + uuid4().hex[:12], str(uuid4()), adb,
+                              baseline=starting_grants, require_boot=require_boot)
+            preserve()
+            run.save(run.path("outcomes.json"), dict(recipe=recipe, boot=starting_boot, oldRecipePreserved=True), durable=True)
+            move = exercise_move(run, adb, "PristinePage-tree-" + uuid4().hex[:12], move_fixtures,
+                                 require_target=require_move_target, starting_grants=starting_grants, expected_boot=starting_boot)
+            preserve()
+            run.save(run.path("move-death-outcomes.json"), move, durable=True)
+        except Exception as failure:
+            intact = "unknown"
+            grant_baseline = "unknown"
+            try:
+                c.recheck_target(run, ns)
+                require_boot()
+                c.require_selected_cold_process(adb, None)
+                grant_baseline = preserve(allow_new_grants=True)
+                intact = "verified"
+            except Exception as observation:
+                failure.add_note(f"Prior evidence preservation not established: {observation}")
+            run.save(run.path("headless-refusal.json"), dict(oldRecipePreservation=intact, grantBaseline=grant_baseline, replayPermitted=False), durable=True)
+            raise
+    finally:
+        if run.claimed:
+            c.close_owned(run)
+    print("Both isolated headless writer witnesses and prior refusal preservation were verified.", flush=True)
+
+
 if __name__ == "__main__":
     if len(os.sys.argv) == 3 and os.sys.argv[1] == "--continue-spent-recipe":
         continue_recipe_recovery(Path(os.sys.argv[2]))
+    elif len(os.sys.argv) == 5 and os.sys.argv[1] == "--headless-pair":
+        run_headless_pair(Path(os.sys.argv[2]), os.sys.argv[3], Path(os.sys.argv[4]))
     else:
         main()

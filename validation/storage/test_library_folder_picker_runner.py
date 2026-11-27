@@ -138,6 +138,20 @@ class LibraryFolderPickerRunnerTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "read-only continuation"):
                 await_writer_exit(lambda *args, **kw: self.fail("Process probe started past its deadline"), "2441")
 
+    def test_package_absence_can_be_checked_without_matching_a_pid_from_an_older_boot(self):
+        from run_library_folder_picker_ldplayer import require_selected_cold_process
+
+        def adb(verb, command, *, allowed):
+            self.assertEqual("shell", verb)
+            self.assertIn("ps -A", command)
+            self.assertIn("app.pristinepage.debug", command)
+            self.assertNotIn("writer-pid-present", command)
+            return "selected-processes-absent:package\n"
+
+        require_selected_cold_process(adb, None)
+        with self.assertRaisesRegex(RuntimeError, "package-present"):
+            require_selected_cold_process(lambda *a, **kw: "selected-processes-refused:package-present\n", None)
+
     def test_recipe_death_admission_binds_both_build_artifacts_and_release_state(self):
         from run_selected_recipe_death_ldplayer import require_build_receipt, require_released_slot
 
@@ -262,6 +276,27 @@ class LibraryFolderPickerRunnerTest(unittest.TestCase):
                       [dict(writer, stdout="unrelated crash")], [writer, {"argv": [*apk, "shell", "rm", "something"]}]):
             with self.subTest(trace=trace), self.assertRaises(RuntimeError):
                 require_recipe_death_handoff(trace, apk, output)
+
+    def test_recipe_reconnect_fingerprint_preserves_every_exact_starting_grant(self):
+        from run_selected_recipe_death_ldplayer import grant_fingerprint
+
+        read = ("content://com.android.externalstorage.documents/tree/home%3AOld", True, "com.android.externalstorage", 1)
+        write = ("content://com.android.externalstorage.documents/tree/home%3AElse", True, "com.android.externalstorage", 3)
+        self.assertEqual("badc91eb2b878a7fe58c5316db6054961065ecda5b3f012f0a669e1b875f5fe2",
+                         grant_fingerprint((read, write)))
+        self.assertEqual(sha256(b"").hexdigest(), grant_fingerprint(()))
+        with self.assertRaises(RuntimeError):
+            grant_fingerprint((read, read))
+
+    def test_headless_writer_admission_accepts_only_a_new_test_apk_on_the_exact_prior_app(self):
+        from run_selected_recipe_death_ldplayer import require_headless_test_successor
+        from run_library_folder_picker_ldplayer import APP, TEST
+
+        prior = {APP: "a" * 64, TEST: "b" * 64}
+        require_headless_test_successor(prior, {APP: "a" * 64, TEST: "c" * 64})
+        for candidate in (prior, {APP: "c" * 64, TEST: "d" * 64}, {TEST: "c" * 64}):
+            with self.subTest(candidate=candidate), self.assertRaises(RuntimeError):
+                require_headless_test_successor(prior, candidate)
 
     def test_main_settings_open_admits_only_a_standalone_fresh_graph(self):
         from run_library_folder_picker_ldplayer import MAIN_SETTINGS_OPEN_CASE, select_main_settings_open
