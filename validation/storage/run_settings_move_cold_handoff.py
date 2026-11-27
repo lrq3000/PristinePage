@@ -1,6 +1,7 @@
 """One-shot Settings Move crash and actual cold Settings recovery, on an already-qualified claim."""
 import json
 import re
+import subprocess
 from uuid import uuid4
 
 import run_library_folder_picker_ldplayer as c
@@ -16,9 +17,16 @@ from run_settings_move_ldplayer import publication_digest, require_clean_working
 COLD_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#coldSettingsRecoversTheExactCompletedMoveWithoutWriting"
 PICKER_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#checksTheBackupDeathPickerRouteWithoutSelection"
 PICKER_ADMISSION = "settings-move-fixture-provider-control-v1"
+PICKER_DIAGNOSTIC_ADMISSION = "settings-move-files-cancel-process-diagnostic-v1"
 WRITER_ADMISSION = "settings-move-cold-writer-v1"
 RECOVERY_ADMISSION = "settings-move-cold-recover-v1"
 COLD_SPENDS = (PICKER_ADMISSION, WRITER_ADMISSION, RECOVERY_ADMISSION)
+# Unlike the older best-effort event excerpt, this reports a logcat failure before trying to filter its output.
+PICKER_START_EVENTS = (
+    'events=$(logcat -b events -d -t 150 -v epoch -s am_proc_start:I) || exit 72; '
+    r"""printf '%s\n' "$events" | grep -E ',app\.pristinepage\.debug(\.test)?(:[^, ]+)?,|$^'; """
+    'status=$?; [ "$status" = 0 ] || [ "$status" = 1 ]'
+)
 
 
 def require_isolated_files_manifest(manifest):
@@ -72,6 +80,26 @@ def cold_settings_command(folder, issuing, activation, *, initial_grants=None, r
     return ("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", case, *common, *specific, c.RUNNER)
 
 
+def picker_only_command(folder):
+    c.independent_fixture_children(folder)
+    return ("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", PICKER_CASE, "-e",
+            "libraryFixtureFolder", folder, "-e", "libraryFixtureOriginal", c.synthetic_scan()[0], c.RUNNER)
+
+
+def require_returned_picker_refusal(rows, folder, transcript):
+    """Confirm the retained attempt spent only cancel-and-return, never a Move or recovery launch."""
+    picker = list(picker_only_command(folder))
+    seen = [i for i, row in enumerate(rows) if "instrument" in row["argv"]]
+    c.need(len(seen) == 1 and rows[seen[0]].get("exit") == 0 and rows[seen[0]]["argv"] == picker and
+           rows[seen[0]].get("stdout") == transcript and c.read_results(transcript, (PICKER_CASE,)) == ([PICKER_CASE], []),
+           "The retained cancelled Files instrumentation is not exact")
+    absence, _ = c.selected_process_absence_command(None)
+    after = rows[seen[0] + 1:]
+    c.need(1 <= len(after) <= 64 and all(row["argv"] == list(absence) and row.get("exit") == 71 and
+           row.get("stdout") == "selected-processes-refused:package-present\n" for row in after),
+           "The released cancellation was not a bounded process-presence refusal")
+
+
 def confirm_no_writer_files_cancellation(run, adb, require_current, boot, grants, verify_retained):
     """Qualify actual Files and package exit without spending the writer or adding a URI grant."""
     require_current()
@@ -85,8 +113,7 @@ def confirm_no_writer_files_cancellation(run, adb, require_current, boot, grants
     verify_retained()
     require_current()
     c.spend_settings_retry(run.raw.parent, PICKER_ADMISSION, dict(generation=run.generation, boot=boot, folder=folder))
-    output = adb("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", PICKER_CASE, "-e", "libraryFixtureFolder", folder,
-                 "-e", "libraryFixtureOriginal", c.synthetic_scan()[0], c.RUNNER, timeout=105, allowed=(0, 1))
+    output = adb(*picker_only_command(folder), timeout=105, allowed=(0, 1))
     run.path("fixture-provider-picker-instrumentation.txt").write_text(output, encoding="utf8")
     c.need(c.read_results(output, (PICKER_CASE,)) == ([PICKER_CASE], []), "The real no-writer Files control did not cancel")
     await_writer_exit(adb, None)
@@ -97,6 +124,100 @@ def confirm_no_writer_files_cancellation(run, adb, require_current, boot, grants
     verify_retained()
     run.save(run.path("fixture-provider-picker-confirmed.json"),
              dict(boot=boot, closedWithoutSelection=True, packagesAbsent=True, providerWritePermitted=False), durable=True)
+
+
+def picker_process_attribution(processes, before, after, earliest, latest):
+    event = re.compile(r"([0-9]+)(?:\.[0-9]+)?\s+[0-9]+\s+[0-9]+\s+I am_proc_start:\s*"
+                       r"\[0,([1-9][0-9]{0,8}),[1-9][0-9]*,([^,]+),([^,]{1,100}),([^,\]]{1,300})\]")
+    eligible = []
+    if before is not None and after is not None and earliest is not None and latest is not None and 0 <= latest - earliest <= 150:
+        old = set(before.splitlines())
+        for line in after.splitlines():
+            match = event.fullmatch(line.strip())
+            # The upper bound is read before that particular ps sample. Reject its whole boundary second.
+            if line not in old and match and earliest <= int(match[1]) < latest:
+                eligible.append((int(match[2]), *match.groups()[2:]))
+    result = []
+    for process in processes:
+        matches = [(reason, component) for pid, name, reason, component in eligible
+                   if (pid, name) == (process["pid"], process["name"])]
+        if len(matches) == 1:
+            reason, component = matches[0]
+            result.append(dict(process, attribution="matched-start-event", reason=reason, component=component))
+        else:
+            result.append(dict(process, attribution="unattributed"))
+    return result
+
+
+def normalize_picker_command_exit(command, argv, **options):
+    try:
+        return command(argv, **options)
+    except AssertionError as failure:
+        # The shared allocator expresses unexpected process exits as its exact traced command entry.
+        # Do not translate any other internal assertion or target/lifecycle failure.
+        entry = failure.args[0] if len(failure.args) == 1 else None
+        if type(entry) is not dict or entry.get("argv") != list(map(str, argv)) or type(entry.get("exit")) is not int:
+            raise
+        raise subprocess.CalledProcessError(entry["exit"], argv) from failure
+
+
+def record_picker_probe(run, require_boot, name, probe):
+    """Save each independent read-only observation even if the next ADB command loses its response."""
+    require_boot()
+    try:
+        value = probe()
+    except (RuntimeError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as failure:
+        run.save(run.path(f"picker-diagnostic-{name}.json"),
+                 dict(status="unknown", failureType=type(failure).__name__), durable=True)
+        return None
+    run.save(run.path(f"picker-diagnostic-{name}.json"), dict(status="observed", value=value), durable=True)
+    return value
+
+
+def diagnose_no_writer_files_cancellation(run, adb, observe_adb, require_current, require_boot, boot, grants, retained, verify_retained):
+    """Run only an observational cancel-with-diagnostics control on the already staged synthetic fixture."""
+    folder, inventory = retained
+    target = f"/sdcard/Documents/{folder}"
+    verify_retained()
+    c.verify_unchanged_settings_destination(adb, target, inventory)
+    require_current()
+    def probe(name, operation):
+        return record_picker_probe(run, require_boot, name, operation)
+
+    def device_epoch():
+        epoch = observe_adb("shell", "date", "+%s", timeout=10).strip()
+        c.need(re.fullmatch(r"[0-9]{1,10}", epoch), "No exact Android event clock")
+        return int(epoch)
+
+    before = probe("before-start-events", lambda: observe_adb("shell", PICKER_START_EVENTS, timeout=15))
+    earliest = probe("before-epoch", device_epoch)
+    c.need(before is not None and earliest is not None, "The diagnostic cannot prove its event window before opening Files")
+    require_current()
+    c.spend_settings_retry(run.raw.parent, PICKER_DIAGNOSTIC_ADMISSION, dict(generation=run.generation, boot=boot, folder=folder))
+    result = adb(*picker_only_command(folder), timeout=105, allowed=(0, 1))
+    run.path("picker-diagnostic-instrumentation.txt").write_text(result, encoding="utf8")
+    def observe_absence():
+        await_writer_exit(observe_adb, None)
+        return True
+
+    immediate_epoch = probe("immediate-before-epoch", device_epoch)
+    immediate = probe("immediate-processes", lambda: c.observe_selected_writer_processes(observe_adb, None))
+    absence_verified = probe("absence", observe_absence)
+    terminal_epoch = probe("terminal-before-epoch", device_epoch)
+    terminal = probe("terminal-processes", lambda: c.observe_selected_writer_processes(observe_adb, None))
+    after = probe("after-start-events", lambda: observe_adb("shell", PICKER_START_EVENTS, timeout=15))
+    require_boot()
+    c.need(c.read_results(result, (PICKER_CASE,)) == ([PICKER_CASE], []) and
+           c.read_app_persisted_grants(adb, with_created=True) == grants,
+           "The diagnostic cancellation or preserved grants changed")
+    # The existing private/provider preservation checks do not require package launch or any writable access.
+    c.verify_unchanged_settings_destination(adb, target, inventory)
+    verify_retained()
+    attributed = [None if sample is None else picker_process_attribution(sample["packageProcesses"], before, after, earliest, cutoff)
+                  for sample, cutoff in ((immediate, immediate_epoch), (terminal, terminal_epoch))]
+    run.save(run.path("picker-diagnostic-outcome.json"), dict(boot=boot, immediate=attributed[0], terminal=attributed[1],
+             absenceVerified=absence_verified is True, pickerReturned=True,
+             providerWriterLaunched=False, recoveryLaunched=False, grantsUnchanged=True, fixtureUnchanged=True), durable=True)
 
 
 def exercise_cold_settings(run, adb, private, require_boot, boot, grants, ordinary, source_catalog):
