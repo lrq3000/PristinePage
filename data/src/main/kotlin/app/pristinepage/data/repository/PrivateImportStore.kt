@@ -31,6 +31,7 @@ import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.OrdinaryExportProfile
 import app.pristinepage.data.model.RepositoryFailure
 import java.io.File
+import java.io.IOException
 import java.nio.file.Path
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -69,8 +70,16 @@ class PrivateImportStore private constructor(
     /** Observe the existing owner only, without reopening Room or obtaining a file or provider write lane. */
     suspend fun defaultFolderImportStatus(activation: LibraryActivation, operation: String?): DefaultImportStatus =
         exportLifetime.retainLibraryBackup {
-            val startup = AndroidLibraryStartup(context)
-            defaultImportHistory.discover(activation, { startup.requireRecordedDefaultOnIo(privateFiles, activation) }, operation)
+            withContext(Dispatchers.IO) {
+                val startup = AndroidLibraryStartup(context)
+                val checkpoint = { coroutineContext.ensureActive() }
+                checkpoint()
+                val origin = startup.observeDefaultImportOrigin(privateFiles, activation)
+                defaultImportHistory.discoverOnIo(activation, operation, origin, checkpoint) {
+                    checkpoint()
+                    if (startup.observeDefaultImportOrigin(privateFiles, activation) != origin) throw IOException("The Default library history owner changed")
+                }
+            }
         }
 
     /** Refuse an unfinished draft/import under the old graph's cutover fence. This reads existing rows and does not retire anything. */
