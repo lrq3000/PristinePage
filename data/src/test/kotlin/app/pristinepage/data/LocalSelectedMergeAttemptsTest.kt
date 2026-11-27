@@ -14,6 +14,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.MessageDigest
 import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Rule
@@ -132,6 +133,158 @@ class LocalSelectedMergeAttemptsTest {
         val issuing = selected(move.issuingActivation, move.sourceGrant, move.source)
         assertThrows(IOException::class.java) { attempts.discoverMove(issuing) }
         assertEquals((1..2).map(::id), File(root, "merge-stages").list()?.sorted())
+    }
+
+    @Test fun aVerifiedAcknowledgmentLeavesTheNextMoveDiscoverableFromTheSamePointer() {
+        val (root, attempts) = fixture()
+        val first = intent(1)
+        val move = move(first).copy(bootCount = 9)
+        val live = attempts.allocate(first.candidate.id)
+        live.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+        live.journal.startSelected(first, move = move).recordCompletion(first.candidate)
+        val adopted = selected(3, move.destinationGrant, first.candidate)
+        val receipt = checkNotNull(attempts.discoverMove(adopted))
+        val other = destination.copy(libraryId = id(300), id = id(301))
+        val next = LibraryMergeIntent("c".repeat(64), move.destinationRootKey, other, first.candidate,
+            other.copy(id = id(2), predecessorId = other.id))
+        val nextMove = SelectedLibraryMoveIntent(next.candidate.id, 3, next.incomingRootKey, next.destinationRootKey,
+            move.destinationGrant, LibraryFolderGrantRecord(id(52), "content://com.android.externalstorage.documents/tree/home%3AOther", 3),
+            next.incoming, next.destination, 9)
+        val following = attempts.allocate(next.candidate.id)
+        following.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+        following.journal.startSelected(next, move = nextMove)
+        assertThrows(IOException::class.java) { attempts.discoverMove(adopted) }
+
+        // Build the acknowledgment from the closed receipt's actual bytes, independently of the writer.
+        val completion = live.stage.resolve("selected-merge.complete").toFile().readBytes()
+        val digest = MessageDigest.getInstance("SHA-256").digest(completion).joinToString("") { "%02x".format(it.toInt() and 255) }
+        val proof = (adopted.selection.location as ActiveLibraryFence.Location.Folder).verificationSha256
+        live.stage.resolve("move.ack").toFile().writeText("pristinepage-selected-move-adopted-v1\n$digest\n3\n$proof\n")
+        val closed = LocalSelectedMergeAttempts(root.toPath()) { journal(it) }
+        val pending = checkNotNull(closed.discoverMove(adopted))
+        assertEquals(nextMove, pending.move)
+        assertFalse(pending.completed)
+        assertEquals(receipt.intent, closed.inspectCompletedMove(first.candidate.id)?.intent)
+        assertArrayEquals(completion, live.stage.resolve("selected-merge.complete").toFile().readBytes())
+        assertThrows(IOException::class.java) { closed.allocate(first.candidate.id) }
+    }
+
+    @Test fun onlyTheExactAdoptedBindingCanAcknowledgeACompletedMove() {
+        val (root, attempts) = fixture()
+        val merge = intent(1)
+        val move = move(merge).copy(bootCount = 9)
+        val live = attempts.allocate(id(1))
+        val catalog = live.stage.resolve("catalog.sqlite").toFile()
+        catalog.writeText("a".repeat(512))
+        live.journal.startSelected(merge, move = move).recordCompletion(merge.candidate)
+        val spend = live.stage.resolve("d".repeat(64) + ".spent").toFile().apply { writeText("one shot") }
+        val issuing = selected(2, move.sourceGrant, move.source)
+        val receipt = checkNotNull(attempts.discoverMove(issuing))
+        val ack = live.stage.resolve("move.ack").toFile()
+        assertThrows(IOException::class.java) { attempts.acknowledgeMove(receipt, issuing) { } }
+        assertFalse(ack.exists())
+        assertEquals(receipt, attempts.discoverMove(issuing))
+
+        val adopted = selected(3, move.destinationGrant, merge.candidate)
+        attempts.acknowledgeMove(receipt, adopted) { }
+        val closed = LocalSelectedMergeAttempts(root.toPath()) { journal(it) }
+        assertNull(closed.discoverMove(adopted))
+        assertThrows(IOException::class.java) { closed.discoverMove(issuing) }
+        assertEquals("a".repeat(512), catalog.readText())
+        assertEquals("one shot", spend.readText())
+
+        val exact = ack.readText()
+        val tampered = exact.replace("\n3\n", "\n4\n")
+        assertNotEquals(exact, tampered)
+        ack.writeText(tampered)
+        assertThrows(IOException::class.java) { closed.discoverMove(adopted) }
+        assertEquals(tampered, ack.readText())
+    }
+
+    @Test fun incompleteMoveEvidenceCannotAcquireAnAcknowledgment() {
+        val (_, attempts) = fixture()
+        val merge = intent(1)
+        val move = move(merge).copy(bootCount = 9)
+        val live = attempts.allocate(id(1))
+        live.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+        live.journal.startSelected(merge, move = move)
+        val adopted = selected(3, move.destinationGrant, merge.candidate)
+        val pending = checkNotNull(attempts.discoverMove(selected(2, move.sourceGrant, move.source)))
+        assertThrows(IOException::class.java) { attempts.acknowledgeMove(pending.copy(completed = true), adopted) { } }
+        assertFalse(Files.exists(live.stage.resolve("move.ack")))
+    }
+
+    @Test fun losingTheAdoptedBindingAfterAckStagingCannotHideTheCompletedMove() {
+        var authorized = true
+        var armed = false
+        val (_, attempts) = fixture(DirectorySync { parent ->
+            if (armed && parent.name == id(1) && !File(parent, "move.ack").exists() &&
+                parent.list()?.any { it.endsWith(".part") } == true
+            ) authorized = false
+            true
+        })
+        val merge = intent(1)
+        val move = move(merge).copy(bootCount = 9)
+        val live = attempts.allocate(id(1))
+        live.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+        live.journal.startSelected(merge, move = move).recordCompletion(merge.candidate)
+        val adopted = selected(3, move.destinationGrant, merge.candidate)
+        val receipt = checkNotNull(attempts.discoverMove(adopted))
+        armed = true
+        assertThrows(IOException::class.java) {
+            attempts.acknowledgeMove(receipt, adopted) { if (!authorized) throw IOException("The exact pointer changed") }
+        }
+        assertFalse(authorized)
+        assertFalse(Files.exists(live.stage.resolve("move.ack")))
+        assertEquals(receipt, attempts.discoverMove(adopted))
+    }
+
+    @Test fun aSameLengthChangeToTheOwnedAcknowledgmentCannotBeLinked() {
+        var armed = false
+        var tampered = false
+        val (_, attempts) = fixture(DirectorySync { parent ->
+            if (armed && !tampered && parent.name == id(1) && !File(parent, "move.ack").exists()) {
+                parent.listFiles()?.singleOrNull { it.name.endsWith(".part") }?.let { temp ->
+                    java.io.RandomAccessFile(temp, "rw").use { it.writeByte('X'.code) }
+                    tampered = true
+                }
+            }
+            true
+        })
+        val merge = intent(1)
+        val move = move(merge).copy(bootCount = 9)
+        val live = attempts.allocate(id(1))
+        live.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+        live.journal.startSelected(merge, move = move).recordCompletion(merge.candidate)
+        val adopted = selected(3, move.destinationGrant, merge.candidate)
+        val receipt = checkNotNull(attempts.discoverMove(adopted))
+        armed = true
+        assertThrows(IOException::class.java) { attempts.acknowledgeMove(receipt, adopted) { } }
+        assertTrue(tampered)
+        assertFalse(Files.exists(live.stage.resolve("move.ack")))
+        assertEquals(receipt, attempts.discoverMove(adopted))
+    }
+
+    @Test fun anUncertainLinkedAcknowledgmentNeedsAFreshSuccessfulDurabilityBarrier() {
+        var refuse = false
+        val (root, attempts) = fixture(DirectorySync { parent -> !refuse || !File(parent, "move.ack").exists() })
+        val merge = intent(1)
+        val move = move(merge).copy(bootCount = 9)
+        val live = attempts.allocate(id(1))
+        live.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+        live.journal.startSelected(merge, move = move).recordCompletion(merge.candidate)
+        val adopted = selected(3, move.destinationGrant, merge.candidate)
+        val receipt = checkNotNull(attempts.discoverMove(adopted))
+        refuse = true
+        assertThrows(IOException::class.java) { attempts.acknowledgeMove(receipt, adopted) { } }
+        val final = live.stage.resolve("move.ack")
+        val bytes = Files.readAllBytes(final)
+        assertThrows(IOException::class.java) { attempts.discoverMove(adopted) }
+        val reopened = LocalSelectedMergeAttempts(root.toPath()) { journal(it) }
+        assertNull(reopened.discoverMove(adopted))
+        assertArrayEquals(bytes, Files.readAllBytes(final))
+        assertTrue(checkNotNull(reopened.inspectCompletedMove(id(1))).acknowledged)
+        assertThrows(IOException::class.java) { reopened.allocate(id(1)) }
     }
 
     @Test fun discoveryRefusesTwoIncompleteMovesEvenWithDifferentIssuingBindings() {
