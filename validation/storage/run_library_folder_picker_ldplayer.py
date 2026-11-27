@@ -988,22 +988,23 @@ def verify_selected_append_records(intent, completion, baseline_marker, incoming
     return fields.groups()
 
 
-def verify_move_recovery_records(*, move, merge, completion, source_marker, destination_marker, child_marker,
-                                 source_uri, destination_uri, boot, operation, issuing_pointer, adopted_pointer):
-    """Reconstruct the exact canonical evidence independently of the Android decoder and pointer reader."""
+def verify_pending_move_records(*, move, merge, completion, source_marker, destination_marker, child_marker,
+                                source_uri, destination_uri, boot, operation, issuing_pointer, issuing_pointer_sha256,
+                                source_grant, destination_grant, source_verification, destination_verification):
+    """Authenticate the pre-swap readback and derive the only acceptable successor pointer."""
     error = "The selected Move receipt or pointer does not match its exact confirmation"
     need(type(boot) is int and 0 < boot <= 2**31 - 1 and re.fullmatch(UUID_TEXT, operation) and source_uri != destination_uri, error)
     marker_pattern = (rf"pristinepage-library-v1\n({UUID_TEXT})\n({UUID_TEXT})\n({UUID_TEXT}|-)\n8\n"
                       r"([1-9][0-9]{0,6})\n([a-f0-9]{64})\n")
     source, dest, child = [re.fullmatch(marker_pattern, value) for value in (source_marker, destination_marker, child_marker)]
-    need(all(match is not None and 512 <= int(match[4]) <= 2 * 1024 * 1024 and int(match[4]) % 512 == 0
+    need(all(match is not None and match[2] != match[3] and 512 <= int(match[4]) <= 2 * 1024 * 1024 and int(match[4]) % 512 == 0
              for match in (source, dest, child)), error)
     need(source[1] != dest[1] and child[1] == dest[1] and child[2] == operation and child[3] == dest[2] and
          operation not in {source[2], source[3], dest[2], dest[3]}, error)
     dest_root, source_root = verify_selected_append_records(merge, None, destination_marker, source_marker, child_marker)
-    pointer_pattern = rf"pristinepage-active-library-v2\n({UUID_TEXT})\n([1-9][0-9]{{0,18}})\n({UUID_TEXT})\n({UUID_TEXT})\n[a-f0-9]{{64}}\n[a-f0-9]{{64}}\n"
-    prior, adopted = [re.fullmatch(pointer_pattern, value) for value in (issuing_pointer, adopted_pointer)]
-    need(prior is not None and adopted is not None and prior[2] == "2" and adopted[2] == "3" and prior[3] != adopted[3], error)
+    grant_pattern = rf"pristinepage-library-grant-v1\n({UUID_TEXT})\n3\n[!-~]{{1,4096}}\n[a-f0-9]{{64}}\n"
+    left, right = [re.fullmatch(grant_pattern, record) for record in (source_grant, destination_grant)]
+    need(left is not None and right is not None and left[1] != right[1], error)
 
     def checked(body):
         return body + sha256(body.encode("ascii")).hexdigest() + "\n"
@@ -1014,17 +1015,27 @@ def verify_move_recovery_records(*, move, merge, completion, source_marker, dest
              not any(bad in uri[len(prefix):] for bad in "/?#"), error)
         return checked(f"pristinepage-library-grant-v1\n{grant_id}\n3\n{uri}\n")
 
-    def pointer(marker, observed, binding):
+    def pointer(marker, activation, grant_id, binding):
         digest = sha256((binding + marker).encode("ascii")).hexdigest()
         fields = marker.splitlines()
-        return checked(f"pristinepage-active-library-v2\n{fields[1]}\n{observed[2]}\n{observed[3]}\n{fields[2]}\n{digest}\n")
+        return checked(f"pristinepage-active-library-v2\n{fields[1]}\n{activation}\n{grant_id}\n{fields[2]}\n{digest}\n")
 
-    left, right = grant(prior[3], source_uri), grant(adopted[3], destination_uri)
+    need(source_grant == grant(left[1], source_uri) and destination_grant == grant(right[1], destination_uri) and
+         source_verification == source_marker and destination_verification == child_marker, error)
     move_body = (f"pristinepage-selected-move-intent-v2\n{boot}\n{operation}\n2\n{source_root}\n{dest_root}\n" +
-                 left + right + source_marker + destination_marker)
+                 source_grant + destination_grant + source_marker + destination_marker)
     need(move == checked(move_body) and completion == "pristinepage-selected-move-complete-v1\n" + merge + move and
-         issuing_pointer == pointer(source_marker, prior, left) and adopted_pointer == pointer(child_marker, adopted, right), error)
-    return sha256(completion.encode("ascii")).hexdigest()
+         issuing_pointer == pointer(source_marker, 2, left[1], source_grant) and
+         sha256(issuing_pointer.encode("ascii")).hexdigest() == issuing_pointer_sha256, error)
+    return sha256(completion.encode("ascii")).hexdigest(), pointer(child_marker, 3, right[1], destination_grant)
+
+
+def verify_move_recovery_records(pending, *, adopted_pointer, observed_completion_sha256):
+    """Compare against evidence pinned before the cold launch, not a new parse of mutable support records."""
+    digest, expected = pending
+    need(adopted_pointer == expected and observed_completion_sha256 == digest,
+         "The recovered Move pointer or completion does not match the pre-launch proof")
+    return digest
 
 
 def exercise_selected_repeat(run, adb, ns, raw, guest_root, folder, files, received, hashes, operation, repeat, missing, missing_bytes):

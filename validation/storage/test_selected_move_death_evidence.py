@@ -58,7 +58,7 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
             self.assertFalse((base / "invalid").exists())
 
     def test_move_receipt_and_both_pointers_bind_exact_independent_evidence(self):
-        from run_library_folder_picker_ldplayer import verify_move_recovery_records
+        from run_library_folder_picker_ldplayer import verify_move_recovery_records, verify_pending_move_records
 
         def checked(body):
             return body + sha256(body.encode("ascii")).hexdigest() + "\n"
@@ -86,14 +86,42 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
         adopted = checked(f"pristinepage-active-library-v2\n{TARGET}\n3\n{target_grant}\n{OPERATION}\n{target_binding}\n")
         evidence = dict(move=move, merge=merge, completion=completion, source_marker=old_source, destination_marker=old_target,
                         child_marker=child, source_uri=source_uri, destination_uri=target_uri, boot=42, operation=OPERATION,
-                        issuing_pointer=prior, adopted_pointer=adopted)
-        self.assertEqual(sha256(completion.encode("ascii")).hexdigest(), verify_move_recovery_records(**evidence))
-        for change in ({"boot": 43}, {"destination_uri": source_uri}, {"adopted_pointer": prior},
+                        issuing_pointer=prior, issuing_pointer_sha256=sha256(prior.encode("ascii")).hexdigest(),
+                        source_grant=left, destination_grant=right, source_verification=old_source, destination_verification=child)
+        digest = sha256(completion.encode("ascii")).hexdigest()
+        pending = verify_pending_move_records(**evidence)
+        self.assertEqual((digest, adopted), pending)
+        self.assertEqual(digest, verify_move_recovery_records(pending, adopted_pointer=adopted, observed_completion_sha256=digest))
+        changed_right = checked(right.rsplit("\n", 2)[0].replace(target_grant, source_generation) + "\n")
+        changed_move = checked(move_body.replace(right, changed_right))
+        changed_completion = "pristinepage-selected-move-complete-v1\n" + merge + changed_move
+        changed_digest, changed_pointer = verify_pending_move_records(**(evidence | {
+            "destination_grant": changed_right, "move": changed_move, "completion": changed_completion,
+        }))
+        for actual, receipt in ((prior, digest), (changed_pointer, digest), (adopted, changed_digest), (changed_pointer, changed_digest)):
+            with self.subTest(actual=actual, receipt=receipt), self.assertRaises(RuntimeError):
+                verify_move_recovery_records(pending, adopted_pointer=actual, observed_completion_sha256=receipt)
+        wrong_uri = checked(right.rsplit("\n", 2)[0].replace(target_uri, uri + "home%3AOther") + "\n")
+        wrong_checksum = right.rsplit("\n", 2)[0] + "\n" + ("0" * 64) + "\n"
+        for change in ({"boot": 43}, {"destination_uri": source_uri}, {"issuing_pointer_sha256": BEFORE},
+                       {"source_grant": right}, {"destination_grant": left}, {"destination_grant": wrong_uri},
+                       {"destination_grant": wrong_checksum}, {"source_grant": ""}, {"destination_grant": ""},
+                       {"source_verification": old_target}, {"destination_verification": old_target},
+                       {"source_verification": ""}, {"destination_verification": ""},
                        {"issuing_pointer": adopted}, {"completion": "pristinepage-selected-merge-complete-v1\n" + merge},
                        {"move": checked(move_body.replace("\n42\n", "\n042\n"))},
                        {"child_marker": child.replace(target_generation, source_generation)}):
             with self.subTest(change=change), self.assertRaises(RuntimeError):
-                verify_move_recovery_records(**(evidence | change))
+                verify_pending_move_records(**(evidence | change))
+        self_linked = old_source.replace("\n-\n", f"\n{source_generation}\n")
+        impossible_merge = merge.replace(old_source, self_linked)
+        impossible_move = checked(move_body.replace(old_source, self_linked))
+        impossible_binding = sha256((left + self_linked).encode("ascii")).hexdigest()
+        impossible_pointer = checked(prior.rsplit("\n", 2)[0].replace(source_binding, impossible_binding) + "\n")
+        with self.assertRaises(RuntimeError):
+            verify_pending_move_records(**(evidence | dict(source_marker=self_linked, source_verification=self_linked,
+                merge=impossible_merge, move=impossible_move, completion="pristinepage-selected-move-complete-v1\n" + impossible_merge + impossible_move,
+                issuing_pointer=impossible_pointer, issuing_pointer_sha256=sha256(impossible_pointer.encode("ascii")).hexdigest())))
 
 
 if __name__ == "__main__":
