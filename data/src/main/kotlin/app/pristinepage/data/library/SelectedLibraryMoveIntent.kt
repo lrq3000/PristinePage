@@ -1,0 +1,100 @@
+package app.pristinepage.data.library
+
+import app.pristinepage.core.pipeline.requireSha256
+import app.pristinepage.data.library.ActiveLibraryFence.Identity
+import app.pristinepage.data.library.ActiveLibraryFence.Location
+import app.pristinepage.data.library.ActiveLibraryFence.Selection
+import app.pristinepage.data.library.LocalSelectedLibraryAuthority.Selected
+import app.pristinepage.data.model.requireOpaqueId
+import java.io.IOException
+import java.io.InputStream
+
+/** A private confirmation binding, not a grant, publication receipt, or authority to switch or retire either folder. */
+internal data class SelectedLibraryMoveIntent(
+    val operation: String,
+    val issuingActivation: Long,
+    val sourceRootKey: String,
+    val destinationRootKey: String,
+    val sourceGrant: LibraryFolderGrantRecord,
+    val destinationGrant: LibraryFolderGrantRecord,
+    val source: LibraryGeneration,
+    val destination: LibraryGeneration,
+) {
+    init {
+        requireOpaqueId(operation)
+        require(issuingActivation in 1 until Long.MAX_VALUE)
+        requireSha256(sourceRootKey)
+        requireSha256(destinationRootKey)
+        require(sourceRootKey != destinationRootKey)
+        require(sourceGrant.returnedModes == 3 && destinationGrant.returnedModes == 3 &&
+            sourceGrant.grantId != destinationGrant.grantId && sourceGrant.exactUri != destinationGrant.exactUri)
+        require(operation !in listOf(source.id, source.predecessorId, destination.id, destination.predecessorId))
+        require(source.catalogSchema == destination.catalogSchema && listOf(source, destination).all {
+            it.catalog.byteCount in 512..RoomLibraryCatalogReader.MAX_PORTABLE_BYTES && it.catalog.byteCount % 512 == 0L
+        })
+    }
+
+    sealed interface Recovery {
+        val child: LibraryGeneration
+        data class AdoptVerifiedChild(override val child: LibraryGeneration) : Recovery
+        data class VerifyAdoptedChild(override val child: LibraryGeneration) : Recovery
+    }
+
+    /** Nominate only a readback of one completed child; no observation from this classifier can renew a grant or retry a writer. */
+    fun recovery(merge: LocalLibraryMergeJournal.SelectedState?, current: Selected?): Recovery? {
+        if (merge == null || !merge.completed) return null
+        val intent = merge.intent
+        if (intent.candidate.id != operation || intent.destinationRootKey != destinationRootKey ||
+            intent.incomingRootKey != sourceRootKey || intent.destination != destination || intent.incoming != source
+        ) throw IOException("The completed merge does not match this Move intent")
+        val child = intent.candidate
+        return when (current) {
+            folder(issuingActivation, sourceGrant, source) -> Recovery.AdoptVerifiedChild(child)
+            folder(issuingActivation + 1, destinationGrant, child) -> Recovery.VerifyAdoptedChild(child)
+            else -> throw IOException("The active selection does not match this Move intent")
+        }
+    }
+
+    private fun folder(activation: Long, grant: LibraryFolderGrantRecord, generation: LibraryGeneration): Selected.Folder {
+        val selection = Selection(Location.Folder(grant.grantId, generation.id), Identity(generation.libraryId, activation))
+        return Selected.Folder(LocalSelectedLibraryAuthority.boundSelection(selection, grant, generation), grant, generation)
+    }
+
+    fun encode(): ByteArray {
+        val body = "$TAG\n$operation\n$issuingActivation\n$sourceRootKey\n$destinationRootKey\n".toByteArray(Charsets.US_ASCII) +
+            sourceGrant.encode() + destinationGrant.encode() + source.encode() + destination.encode()
+        return body + "${backupSha256(body)}\n".toByteArray(Charsets.US_ASCII)
+    }
+
+    companion object {
+        private const val TAG = "pristinepage-selected-move-intent-v1"
+        private const val MAX_BYTES = 10 * 1024
+
+        fun read(input: InputStream): SelectedLibraryMoveIntent {
+            val bytes = ByteArray(MAX_BYTES)
+            var extent = 0
+            while (true) {
+                val value = input.read()
+                if (value == -1) break
+                if (extent == bytes.size || (value != 10 && value !in 32..126)) invalid()
+                bytes[extent++] = value.toByte()
+            }
+            val raw = String(bytes, 0, extent, Charsets.US_ASCII)
+            if (!raw.endsWith('\n')) invalid()
+            val fields = raw.dropLast(1).split('\n', limit = 31)
+            if (fields.size != 30 || fields[0] != TAG) invalid()
+            fun slice(at: Int, count: Int) = fields.subList(at, at + count).joinToString("\n", postfix = "\n")
+                .toByteArray(Charsets.US_ASCII)
+            fun grant(at: Int) = LibraryFolderGrantRecord.decode(slice(at, 5), fields[at + 1])
+            fun generation(at: Int) = slice(at, 7).inputStream().use(LibraryGeneration::read)
+            val intent = try {
+                SelectedLibraryMoveIntent(fields[1], fields[2].toLongOrNull() ?: invalid(), fields[3], fields[4],
+                    grant(5), grant(10), generation(15), generation(22))
+            } catch (_: IllegalArgumentException) { invalid() }
+            if (intent.encode().toString(Charsets.US_ASCII) != raw) invalid()
+            return intent
+        }
+
+        private fun invalid(): Nothing = throw IOException("Unrecognized or incomplete selected library Move intent")
+    }
+}
