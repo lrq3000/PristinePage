@@ -1,8 +1,10 @@
 import unittest
+from subprocess import TimeoutExpired
 from types import SimpleNamespace
 from urllib.parse import quote
 
 from run_settings_move_ldplayer import bound_move_grants, record_settings_refusal, require_clean_working_scratch, retained_pre_open_grants
+from run_settings_move_readback_ldplayer import retry_read_once
 
 
 class SettingsMoveRunnerTest(unittest.TestCase):
@@ -59,3 +61,21 @@ class SettingsMoveRunnerTest(unittest.TestCase):
         record_settings_refusal(run, "instrumentation-returned", RuntimeError("not admitted"))
         self.assertEqual([("settings-move-refusal.json", dict(lastPhase="instrumentation-returned", failureType="RuntimeError",
             cutover="unknown", preservation="unverified", replayPermitted=False), {"durable": True})], writes)
+
+    def test_only_a_known_read_can_rebind_and_retry_after_a_timeout(self):
+        calls = []
+        def command(*args, **_):
+            calls.append(args)
+            if calls.count(args) == 1:
+                raise TimeoutExpired(args, 15)
+            return "readback"
+
+        def bind():
+            calls.append("exact claimed guest")
+
+        path = "/sdcard/Documents/PristinePage-tree-0123456789ab"
+        self.assertEqual("readback", retry_read_once(command, bind, "shell", "stat", "-c", "%F", path))
+        self.assertEqual([("shell", "stat", "-c", "%F", path), "exact claimed guest", ("shell", "stat", "-c", "%F", path)], calls)
+        with self.assertRaises(TimeoutExpired):
+            retry_read_once(command, bind, "shell", "mkdir", path)
+        self.assertEqual(4, len(calls))

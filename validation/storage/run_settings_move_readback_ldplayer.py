@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+from subprocess import TimeoutExpired
 import sys
 from uuid import uuid4
 
@@ -18,12 +19,48 @@ from run_settings_move_ldplayer import (
 MOVE_RUN = "picker-adapter-settings-move-c5ffd59fdc97"
 MOVE_RELEASE = "d406a998410033d7523414a4ef78faa4066b0f1e8a0e021d0e16a692fb8891fd"
 STAGE = "files/library-selected-merge-v1/merge-stages"
+TIMED_OUT_RUN = "picker-adapter-settings-move-readback-aa10dd83ec47"
+TIMED_OUT_RELEASE = "332b5f16dbecf84bc3a84a8ae0a2bc157742fa040335557b2b061ab57c030e7a"
 
 
 def exact_output(rows, args):
     outputs = {row["stdout"] for row in rows if row["argv"][3:] == args and row.get("exit") == 0}
     c.need(len(outputs) == 1, "Missing or inconsistent exact observation in the spent Settings trace")
     return next(iter(outputs))
+
+
+def retry_read_once(command, rebind, *args, **options):
+    """Repeat only the exact positively read-only probe, not a lifecycle command or a guest write."""
+    try:
+        return command(*args, **options)
+    except TimeoutExpired:
+        direct = args[:2] in (("shell", "stat"), ("shell", "ls"), ("shell", "sha256sum"), ("shell", "head"))
+        private = args[:3] == ("shell", "run-as", c.APP) and args[3:4] in (("stat",), ("ls",), ("sha256sum",), ("head",))
+        if not (direct or private):
+            raise
+        rebind()
+        return command(*args, **options)
+
+
+def admit_readback_timeout(raw, writer_claim, installed, operation, folder):
+    anchor = c.settings_run_anchors(raw, TIMED_OUT_RELEASE)
+    claim, artifacts, shutdown = (json.loads(anchor(key)) for key in ("claim.json", "artifacts.json", "shutdown.json"))
+    trace = [json.loads(line) for line in anchor("commands.jsonl").splitlines()]
+    prefix = [str(Path(claim["installation"]) / "adb.exe"), "-s", claim["serial"]]
+    scoped = [row for row in trace if row["argv"][:3] == prefix]
+    _, destination = c.independent_fixture_children(folder)
+    limit = f"/sdcard/Documents/{folder}/{destination}/catalogs/"
+    last = scoped[-1]
+    c.need(artifacts == dict(priorRelease=MOVE_RELEASE, installedSha256=installed, operation=operation, readOnly=True) and
+           claim["name"] == writer_claim["name"] and claim["ownership_history"][-1]["generation"] == writer_claim["generation"] and
+           claim["generation"] == shutdown["generation"] and shutdown["originalProcesses"] == claim["runtime_processes"] and
+           shutdown["ownedShutdownVerified"] is True and shutdown["storageDeleted"] is False and
+           all(not {"install", "instrument", "push", "mkdir", "rm", "force-stop"}.intersection(row["argv"][3:]) for row in scoped) and
+           exact_output(scoped, ["shell", "settings", "get", "global", "boot_count"]) == "11\n" and
+           last.get("timeout") == 15 and last["argv"][3:7] == ["shell", "stat", "-c", "%F:%d:%i:%s:%Y:%Z"] and
+           len(last["argv"]) == 8 and re.fullmatch(re.escape(limit) + c.UUID_TEXT + r"\.sqlite", last["argv"][-1]),
+           "The retained readback is not an exact released read timeout")
+    return claim
 
 
 def retained_move(raw):
@@ -65,7 +102,7 @@ def retained_move(raw):
 
 
 def main():
-    c.need(__debug__ and len(sys.argv) == 1 and Path.cwd().resolve() == c.ROOT and
+    c.need(__debug__ and sys.argv[1:] in ([], ["--after-read-timeout"]) and Path.cwd().resolve() == c.ROOT and
            not any(os.environ.get(key) for key in c.LOCAL_ADB_OVERRIDES), "Require the exact worktree and local ADB")
     storage = c.ROOT / "validation/raw/storage"
     prior = storage / MOVE_RUN
@@ -83,7 +120,11 @@ def main():
     first_snapshot = json.loads(anchor("prior-fixtures-before.json"))
     fixtures = [(prior / f"synthetic-{name}", artifacts[f"{name}Inventory"]) for name in ("source", "destination")]
     installed = {name: proof["sha256"] for name, proof in artifacts["proof"].items()}
-    manifest = prior / f"{prior.name}-final-manifest.json"
+    lease_from = prior
+    if sys.argv[1:]:
+        lease_from = storage / TIMED_OUT_RUN
+        claim = admit_readback_timeout(lease_from, claim, installed, operation, folder)
+    manifest = lease_from / f"{lease_from.name}-final-manifest.json"
     snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
     label = "picker-adapter-settings-move-readback-" + uuid4().hex[:12]
     raw = storage / label
@@ -99,16 +140,30 @@ def main():
             return c.inspect_prior_pid(super().process, pid)
 
     raw.mkdir()
+    with (raw / f"{label}-artifacts.json").open("x", encoding="ascii") as receipt:
+        json.dump(dict(priorRelease=MOVE_RELEASE, installedSha256=installed, operation=operation, readOnly=True), receipt)
+        receipt.flush()
+        os.fsync(receipt.fileno())
     run = Run(label, None, 0)
-    run.save(run.path("artifacts.json"), dict(priorRelease=MOVE_RELEASE, installedSha256=installed, operation=operation, readOnly=True), durable=True)
     try:
         c.wait_for_allocator(run, lambda: run.prepare(False, None, False), before_claim=True)
         c.recheck_target(run, ns)
         c.need(run.owned()["api"] == 28 and {name: run.installed_hash(name) for name in installed} == installed,
                "The retained app and test packages changed")
 
-        def adb(*args, **options):
+        def raw_adb(*args, **options):
             return run.command([ns["ADB"], "-s", run.serial, *args], **options)
+
+        retry_available = True
+
+        def rebind_read():
+            nonlocal retry_available
+            c.need(retry_available, "The bounded readback transport retry is already used")
+            retry_available = False
+            require_current()
+
+        def adb(*args, **options):
+            return retry_read_once(raw_adb, rebind_read, *args, **options)
 
         def private(*args):
             return adb("shell", "run-as", c.APP, *args)
@@ -130,6 +185,9 @@ def main():
         c.need(c.read_app_persisted_grants(adb) == post_move, "The Settings Move grants did not survive release")
         results = verify_settings_publication(run, adb, private, folder, fixtures, 10, pre_move, baseline, require_current,
                                               initial_pointer=origin, expected_operation=operation)
+        original_receipt = exact_output(after, ["shell", "run-as", c.APP, "head", "-c", "12289", f"{STAGE}/{operation}/selected-merge.complete"])
+        c.need(results["completionSha256"] == c.sha256(original_receipt.encode("ascii")).hexdigest(),
+               "The completed Settings Move differs from the original boot's readback")
         protected = preserve_spent_recipes(storage, adb, post_move, original_grants)
         c.need(protected == retained_recipes == json.loads(anchor("retained-recipes-before.json")), "An earlier recipe publication changed")
         first_after = c.observe_move_folders(adb, first_folder, first_artifacts["sourceInventory"], first_artifacts["destinationInventory"])
