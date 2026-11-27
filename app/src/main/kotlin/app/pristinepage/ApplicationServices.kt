@@ -13,6 +13,7 @@ import app.pristinepage.capture.PhotoImportKind
 import app.pristinepage.capture.PhotoImportRequest
 import app.pristinepage.data.library.AndroidLibraryStartup
 import app.pristinepage.data.library.AndroidLibraryBackupHistory
+import app.pristinepage.data.library.DefaultImportStatus
 import app.pristinepage.data.library.DefaultLibraryOperations
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryFolderExportReceipt
@@ -123,6 +124,8 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
 
     internal suspend fun storageLocation() = libraryStartup.location()
 
+    internal suspend fun existingStorageLocation() = libraryStartup.location(allowBootstrap = false)
+
     private suspend fun selectedLibraryScratch(): File = withContext(Dispatchers.IO) {
         val files = context.filesDir.canonicalFile
         val requested = File(files, "library-working-scratch")
@@ -155,6 +158,14 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
 
     internal suspend fun selectedMoveStatus(activation: LibraryActivation): AndroidLibraryStartup.SelectedMoveStatus =
         withSelectedLibraryLane { libraryStartup.selectedMoveStatus(activation) }
+
+    /** Settings can inspect the exact initialized graph, but cannot initialize or reconcile one. */
+    internal suspend fun defaultImportStatus(activation: LibraryActivation, operation: String?): DefaultImportStatus = withSelectedLibraryLane {
+        val operations = initialization.withLock {
+            if (initialized?.activation == activation) defaultOperations else null
+        }
+        operations?.use(activation) { it.store.defaultFolderImportStatus(activation, operation) } ?: DefaultImportStatus.Unavailable
+    }
 
     internal suspend fun inspectSelectedMove(target: AndroidLibraryStartup.ExistingFolderPreview): AndroidLibraryStartup.SelectedMovePreview =
         withSelectedLibraryLane { libraryStartup.prepareSelectedMove(selectedLibraryScratch(), target) }

@@ -13,53 +13,129 @@ import kotlinx.coroutines.withContext
 
 internal enum class DefaultImportObservation { NotObserved, NeedsVerification, Completed }
 
+/** Detached status only. It cannot resume an attempt or hand out a new confirmation. */
+sealed interface DefaultImportStatus {
+    data object Clear : DefaultImportStatus
+    data object Unavailable : DefaultImportStatus
+    data class Retained(val completed: Int, val unresolved: Int, val confirmedOperation: String? = null) : DefaultImportStatus
+
+    val permitsAnotherImport: Boolean
+        get() = this == Clear || (this is Retained && unresolved == 0)
+}
+
 /** Reports the historical copy result in the already-open Default graph. It does not open Files or settle an interrupted write. */
 internal class RoomDefaultImportHistory(sql: SupportSQLiteDatabase, private val files: Path, private val root: File) {
     private val receipts = DefaultImportReceiptRead(sql)
 
-    suspend fun observe(operation: String, issuedAt: LibraryActivation, requireCurrent: () -> Unit): DefaultImportObservation =
-        withContext(Dispatchers.IO) {
-            requireOpaqueId(operation)
-            val job = coroutineContext
-            fun current() {
-                job.ensureActive()
-                requireCurrent()
-            }
-            current()
-            fun withoutFileProof(): DefaultImportObservation =
-                if (receipts.hasRetainedAttempt(operation)) DefaultImportObservation.NeedsVerification else DefaultImportObservation.NotObserved
+    suspend fun observe(operation: String, issuedAt: LibraryActivation, requireCurrent: () -> Unit): DefaultImportObservation {
+        requireOpaqueId(operation)
+        return withContext(Dispatchers.IO) {
+            val checkpoint = { coroutineContext.ensureActive(); requireCurrent() }
             try {
-                val parent = canonicalLibraryDirectory(checkNotNull(root.parentFile), files)
-                val owner = androidPrivateLibraryNode(parent)
-                val exactRoot = parent.resolve(root.name)
-                if (exactRoot != root.absoluteFile.toPath()) throw IOException("The private Default storage could not be identified")
-                fun requireParent() {
-                    current()
-                    if (parent.toRealPath() != parent || androidPrivateLibraryNode(parent) != owner) {
-                        throw IOException("The private Default storage changed")
-                    }
-                }
-                requireParent()
-                if (Files.notExists(exactRoot, NOFOLLOW_LINKS)) {
-                    val observed = withoutFileProof()
-                    requireParent()
-                    if (!Files.notExists(exactRoot, NOFOLLOW_LINKS)) throw IOException("The private Default storage appeared during readback")
-                    return@withContext observed
-                }
-                val canonical = canonicalLibraryDirectory(root, files)
-                LocalLibraryDirectory(canonical.toFile()).withObservedDefaultImport(
-                    operation, ::requireParent, { path, _ -> androidPrivateLibraryNode(path) },
-                ) { intent ->
-                    when {
-                        intent == null -> withoutFileProof()
-                        intent.binding.issuedAt == issuedAt && receipts.completed(intent.binding) -> DefaultImportObservation.Completed
-                        else -> DefaultImportObservation.NeedsVerification
-                    }
+                withRoot(checkpoint) { journal, requireRoot ->
+                    observeAt(journal, operation, issuedAt, requireRoot, requireRoot) {}
                 }
             } catch (_: IOException) {
-                // Refuse mismatched or partial evidence; still propagate a lost caller/graph guard.
-                current()
+                checkpoint()
                 DefaultImportObservation.NeedsVerification
             }
         }
+    }
+
+    suspend fun discover(issuedAt: LibraryActivation, requireCurrent: () -> Unit,
+        requestedOperation: String? = null,
+    ): DefaultImportStatus = withContext(Dispatchers.IO) {
+        val checkpoint = { coroutineContext.ensureActive() }
+        discoverOnIo(issuedAt, requestedOperation, checkpoint) { checkpoint(); requireCurrent() }
+    }
+
+    fun discoverOnIo(issuedAt: LibraryActivation, requestedOperation: String? = null, hashCheckpoint: () -> Unit,
+        requireCurrent: () -> Unit,
+    ): DefaultImportStatus {
+        requestedOperation?.let(::requireOpaqueId)
+        requireCurrent()
+        return try {
+            withRoot(requireCurrent) { journal, requireRoot ->
+                fun indexedIds(): Set<String> {
+                    val ids = receipts.retainedReceiptIds(MAX_ATTEMPTS + 1, requireRoot)
+                    if (ids.size > MAX_ATTEMPTS || ids.any(String::isEmpty) || ids.toSet().size != ids.size) unverifiable()
+                    return ids.toSet()
+                }
+                fun classify(fileIds: Set<String>): DefaultImportStatus {
+                    val receiptIds = indexedIds()
+                    val all = (fileIds + receiptIds).sorted()
+                    if (all.size > MAX_ATTEMPTS) unverifiable()
+                    var remaining = MAX_READ_BYTES
+                    var completed = 0
+                    var confirmed: String? = null
+                    for (operation in all) {
+                        requireRoot()
+                        val observed = try {
+                            observeAt(journal, operation, issuedAt, requireRoot, hashCheckpoint) { bytes ->
+                                if (bytes > remaining) unverifiable()
+                                remaining -= bytes
+                            }
+                        } catch (_: IOException) {
+                            requireRoot()
+                            DefaultImportObservation.NeedsVerification
+                        }
+                        // Inventory under a vanished known ID is not a clean absence.
+                        if (observed == DefaultImportObservation.NotObserved) unverifiable()
+                        if (observed == DefaultImportObservation.Completed) {
+                            completed++
+                            if (requestedOperation == operation) confirmed = operation
+                        }
+                    }
+                    if (indexedIds() != receiptIds) unverifiable()
+                    return if (all.isEmpty()) DefaultImportStatus.Clear else DefaultImportStatus.Retained(completed, all.size - completed, confirmed)
+                }
+                journal?.withRetainedDefaultImportIds(MAX_ATTEMPTS, requireRoot, { path, _ -> androidPrivateLibraryNode(path) }, ::classify)
+                    ?: classify(emptySet())
+            }
+        } catch (_: IOException) {
+            requireCurrent()
+            DefaultImportStatus.Unavailable
+        }
+    }
+
+    private fun observeAt(journal: LocalLibraryDirectory?, operation: String, issuedAt: LibraryActivation,
+        requireRoot: () -> Unit, hashCheckpoint: () -> Unit, admitBytes: (Long) -> Unit,
+    ): DefaultImportObservation {
+        fun outcome(intent: DefaultLibraryImportIntent?): DefaultImportObservation = when {
+            intent == null && !receipts.hasRetainedAttempt(operation) -> DefaultImportObservation.NotObserved
+            intent != null && intent.binding.issuedAt == issuedAt && receipts.completed(intent.binding) -> DefaultImportObservation.Completed
+            else -> DefaultImportObservation.NeedsVerification
+        }
+        return journal?.withObservedDefaultImport(
+            operation, requireRoot, { path, _ -> androidPrivateLibraryNode(path) }, admitBytes, hashCheckpoint, ::outcome,
+        ) ?: outcome(null)
+    }
+
+    private fun <T> withRoot(requireCurrent: () -> Unit, read: (LocalLibraryDirectory?, () -> Unit) -> T): T {
+        requireCurrent()
+        val parent = canonicalLibraryDirectory(checkNotNull(root.parentFile), files)
+        val owner = androidPrivateLibraryNode(parent)
+        val exact = parent.resolve(root.name)
+        if (exact != root.absoluteFile.toPath()) unverifiable()
+        val node = if (Files.notExists(exact, NOFOLLOW_LINKS)) null else {
+            canonicalLibraryDirectory(root, files)
+            androidPrivateLibraryNode(exact)
+        }
+        fun requireRoot() {
+            requireCurrent()
+            if (parent.toRealPath() != parent || androidPrivateLibraryNode(parent) != owner) unverifiable()
+            if (node == null) {
+                if (!Files.notExists(exact, NOFOLLOW_LINKS)) unverifiable()
+            } else if (canonicalLibraryDirectory(root, files) != exact || androidPrivateLibraryNode(exact) != node) unverifiable()
+        }
+        requireRoot()
+        return read(node?.let { LocalLibraryDirectory(root) }, ::requireRoot).also { requireRoot() }
+    }
+
+    private fun unverifiable(): Nothing = throw IOException("The retained Default import history could not be verified")
+
+    private companion object {
+        const val MAX_ATTEMPTS = 128
+        const val MAX_READ_BYTES = 128L * 1024 * 1024
+    }
 }

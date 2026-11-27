@@ -26,6 +26,7 @@ class DefaultFolderImportPreview internal constructor(
     internal val baseline: RoomLibrarySavedCatalog.Snapshot,
     internal val candidate: LibraryCatalogMerge.Candidate,
 ) {
+    val operationId: String get() = operation
     private val available = AtomicBoolean(true)
     internal fun claim() = available.compareAndSet(true, false)
 }

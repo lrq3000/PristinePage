@@ -21,6 +21,8 @@
     <string name="library_copy_confirm">Copy the library in %2$s into %1$s? PristinePage will not change the source folder or its files.</string>
     <string name="library_folder_unavailable">The library folder is unavailable or could not be verified.</string>
     <string name="library_default_import_unconfirmed">The import could not be confirmed. Check Default app storage before importing again.</string>
+    <string name="library_default_import_completed">An earlier library import completed.</string>
+    <string name="library_check_import_status">Check import status again</string>
     <string name="library_open_folder_confirm">Open the library in %2$s instead of %1$s? PristinePage will leave both libraries where they are.</string>
     <string name="library_empty_folder_confirm">Start an empty library in %2$s instead of %1$s? PristinePage will leave your previous library where it is.</string>
     <string name="library_backup_export">Export library</string>

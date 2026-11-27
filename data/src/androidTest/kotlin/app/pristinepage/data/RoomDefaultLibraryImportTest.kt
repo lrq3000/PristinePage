@@ -10,6 +10,7 @@ import app.pristinepage.data.library.DefaultLibraryImportBinding
 import app.pristinepage.data.library.DefaultLibraryImportIntent
 import app.pristinepage.data.library.DefaultImportObservation
 import app.pristinepage.data.library.DefaultImportReceiptRead
+import app.pristinepage.data.library.DefaultImportStatus
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryCatalogMerge
 import app.pristinepage.data.library.LibraryGeneration
@@ -62,8 +63,10 @@ class RoomDefaultLibraryImportTest {
                     File(root, "library-default-import-stages/${binding.operationId}/candidate.sqlite").toPath()))
             }
             assertEquals(DefaultImportObservation.NotObserved, history.observe(binding.operationId, binding.issuedAt, guard))
+            assertEquals(DefaultImportStatus.Clear, history.discover(binding.issuedAt, guard))
             journal.retainDefaultImportCatalog(binding.operationId, staged.toPath(), guard)
             assertEquals(DefaultImportObservation.NeedsVerification, history.observe(binding.operationId, binding.issuedAt, guard))
+            assertEquals(DefaultImportStatus.Retained(0, 1), history.discover(binding.issuedAt, guard))
             journal.beginDefaultImportIntent(binding.operationId, intent.encode(), guard)
             assertEquals(DefaultImportObservation.NeedsVerification, history.observe(binding.operationId, binding.issuedAt, guard))
             assertEvidenceRetained()
@@ -72,6 +75,9 @@ class RoomDefaultLibraryImportTest {
             assertTrue(writer.commit(binding, baseline, plan, staged, guard))
             assertEquals(listOf(binding.operationId), DefaultImportReceiptRead(sql).retainedReceiptIds(2, guard))
             assertEquals(DefaultImportObservation.Completed, history.observe(binding.operationId, binding.issuedAt, guard))
+            assertEquals(DefaultImportStatus.Retained(1, 0), history.discover(binding.issuedAt, guard))
+            assertEquals(DefaultImportStatus.Retained(1, 0, binding.operationId), history.discover(binding.issuedAt, guard, binding.operationId))
+            assertEquals(DefaultImportStatus.Retained(1, 0), history.discover(binding.issuedAt, guard, UUID.randomUUID().toString()))
             assertEquals(DefaultImportObservation.NeedsVerification,
                 history.observe(binding.operationId, binding.issuedAt.copy(number = binding.issuedAt.number + 1), guard))
             assertEvidenceRetained()
@@ -91,6 +97,7 @@ class RoomDefaultLibraryImportTest {
             assertTrue(writer.commit(binding, baseline, plan, staged, guard))
             val history = RoomDefaultImportHistory(sql, context.filesDir.canonicalFile.toPath(), local.root.canonicalFile)
             assertEquals(DefaultImportObservation.NeedsVerification, history.observe(binding.operationId, binding.issuedAt, guard))
+            assertEquals(DefaultImportStatus.Retained(0, 1), history.discover(binding.issuedAt, guard))
             assertFalse(File(local.root, "library-default-import-intents").exists())
             assertFalse(File(local.root, "library-default-import-stages").exists())
             assertEquals(1L, receiptCount(sql, binding.operationId))

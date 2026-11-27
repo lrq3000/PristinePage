@@ -20,6 +20,7 @@ import app.pristinepage.data.repository.SearchableAlbumCatalog
 import java.io.File
 import java.io.IOException
 import java.nio.file.DirectoryIteratorException
+import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
@@ -54,6 +55,11 @@ class AndroidLibraryStartup(context: Context) {
     fun recordedDefaultActivationOnIo(): LibraryActivation? =
         (readSelectionOnIo(allowBootstrap = false)?.selected as? LocalSelectedLibraryAuthority.Selected.Default)?.activation()
 
+    internal fun requireRecordedDefaultOnIo(files: Path, issuedAt: LibraryActivation) {
+        val observed = LocalLibrarySettingsBootstrap(files.toFile()).observeExistingDefault()
+        if (observed?.libraryId != issuedAt.libraryId || observed.activation != issuedAt.number) activationChanged()
+    }
+
     data class Location(val activation: LibraryActivation, val folderLabel: String?, val needsReconnect: Boolean,
         val selectedRecipeWritable: Boolean = false)
 
@@ -86,8 +92,8 @@ class AndroidLibraryStartup(context: Context) {
     }
 
     /** Read the remembered location without opening Room, acquiring a grant, or assuming that a known folder is currently usable. */
-    suspend fun location(): Location {
-        val state = checkNotNull(readSelection(allowBootstrap = true)).selected
+    suspend fun location(allowBootstrap: Boolean = true): Location {
+        val state = readSelection(allowBootstrap)?.selected ?: selectionUnavailable()
         return when (state) {
             is LocalSelectedLibraryAuthority.Selected.Default -> Location(state.activation(), null, false)
             is LocalSelectedLibraryAuthority.Selected.Reconnect -> Location(state.activation(), "", true)

@@ -972,6 +972,8 @@ The known-operation Default file reader now requires the canonical private root,
 
 The local receipt join (`05f9c06`) compares the exact private intent with the already-open SQLite receipt under the graph owner's guard. A missing co-record, closed handle or SQLite read failure is unresolved; the reader has no database opener or provider authority. The actual exported-schema SQLite tests verify the exact receipt and bounded indexed ID read. Four additional Android controls compiled and did not run. Recovery from Settings still requires bounded inventory, an exact active graph presentation, and a real interruption witness.
 
+The Default Settings observer now combines bounded private and indexed Room inventory without opening or reconciling a graph. It rechecks the active owner and file identities after scanning, hashes only each admitted file extent, and leaves a live warning in place unless the exact issuing activation and operation have a matching receipt. The independent review's inventory, byte-bound, directory force and warning findings were addressed; 28 focused data JVM cases and 10 app routing cases passed, and data release plus both Android test source sets compiled. This is not native recovery or copy authority. An authoritative read in the real writer lane, historical-owner handling after a deliberate return, and actual interruption and repeat-import witnesses remain open.
+
 ### Current coordination: transition to `main`
 
 - [x] Operator approved the local fast-forward and `main`-based PR/handoff cadence; see [operational authority](OPERATIONAL_PLAN.md) and [queue rules](PARALLEL_EXECUTION_PLAN.md#coordination). Earlier branch/base references below describe their historical claims.

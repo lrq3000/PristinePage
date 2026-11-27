@@ -14,8 +14,11 @@ import app.pristinepage.data.db.LibraryScanNameMigration
 import app.pristinepage.data.files.DerivedFiles
 import app.pristinepage.data.files.SourceFiles
 import app.pristinepage.data.files.SourceInspector
-import app.pristinepage.data.library.LibraryFolderExportReceipt
 import app.pristinepage.data.library.AndroidLibraryBackupHistory
+import app.pristinepage.data.library.AndroidLibraryStartup
+import app.pristinepage.data.library.DefaultImportStatus
+import app.pristinepage.data.library.LibraryFolderExportReceipt
+import app.pristinepage.data.library.RoomDefaultImportHistory
 import app.pristinepage.data.library.RoomLibraryFolderExport
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryFolderExportRequest
@@ -28,6 +31,7 @@ import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.OrdinaryExportProfile
 import app.pristinepage.data.model.RepositoryFailure
 import java.io.File
+import java.nio.file.Path
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -38,6 +42,8 @@ class PrivateImportStore private constructor(
     private val context: Context,
     private val database: PristineDatabase,
     private val root: File,
+    private val privateFiles: Path,
+    private val defaultImportHistory: RoomDefaultImportHistory,
     private val owners: FileOperationOwners,
     private val terminalPngVerification: RoomTerminalPngReads.AcquiredSetVerification?,
     val documents: DocumentRepository,
@@ -59,6 +65,13 @@ class PrivateImportStore private constructor(
     val sourceMetadata: RoomSourceMetadataSearch by lazy { SourceMetadataComposition.bind(this) }
 
     override fun close() = exportLifetime.close()
+
+    /** Observe the existing owner only, without reopening Room or obtaining a file or provider write lane. */
+    suspend fun defaultFolderImportStatus(activation: LibraryActivation, operation: String?): DefaultImportStatus =
+        exportLifetime.retainLibraryBackup {
+            val startup = AndroidLibraryStartup(context)
+            defaultImportHistory.discover(activation, { startup.requireRecordedDefaultOnIo(privateFiles, activation) }, operation)
+        }
 
     /** Refuse an unfinished draft/import under the old graph's cutover fence. This reads existing rows and does not retire anything. */
     suspend fun requireNoUnfinishedLibraryWork() = withContext(Dispatchers.IO) {
@@ -183,8 +196,9 @@ class PrivateImportStore private constructor(
                      .addMigrations(AtelierDraftMigration, OcrIndexMigration, OcrWorkMigration, SourceCaptureDayMigration,
                           OcrTextPublicationMigration, OcrTextPublicationRetryMigration, LibraryScanNameMigration).build()
                     opened = database
-                    database.openHelper.writableDatabase
-                    val root = File(context.applicationContext.filesDir, "store").canonicalFile
+                     val sql = database.openHelper.writableDatabase
+                     val privateFiles = context.applicationContext.filesDir.canonicalFile.toPath()
+                     val root = privateFiles.resolve("store").toFile().canonicalFile
                     val files = SourceFiles(root)
                     val owners = FileOperationOwners(root)
                     val metadata = RoomMetadataAccess(database)
@@ -199,7 +213,8 @@ class PrivateImportStore private constructor(
                     val drafts = database.atelierDrafts()
                     val draftOwner = RoomAtelierDrafts(metadata, drafts, sessions)
                     val editable = RoomEditablePages(metadata, database.catalog())
-                     PrivateImportStore(context.applicationContext, database, root, owners, verification, documents, sessions, sessions, sessions, sources,
+                      PrivateImportStore(context.applicationContext, database, root, privateFiles, RoomDefaultImportHistory(sql, privateFiles, root),
+                         owners, verification, documents, sessions, sessions, sessions, sources,
                         RoomCommittedSources(metadata, database.catalog(), files),
                         RoomDocumentCatalog(metadata, database.catalog()),
                         editable, draftOwner, AtelierAcquisition(draftOwner, drafts, editable, documents))
