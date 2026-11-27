@@ -152,6 +152,56 @@ class LibraryFolderPickerRunnerTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "package-present"):
             require_selected_cold_process(lambda *a, **kw: "selected-processes-refused:package-present\n", None)
 
+    def test_post_crash_observation_distinguishes_writer_absence_from_a_replacement_package_process(self):
+        from run_library_folder_picker_ldplayer import observe_selected_writer_processes
+
+        def adb(verb, command, *, allowed):
+            self.assertEqual("shell", verb)
+            self.assertIn("ps -A -o PID,NAME", command)
+            self.assertIn("2441", command)
+            self.assertEqual((0, 71), allowed)
+            return ("selected-process:2874:app.pristinepage.debug\n"
+                    "selected-process:2993:app.pristinepage.debug.test:worker\n"
+                    "selected-process-observed:2441:absent\n")
+
+        self.assertEqual({"writerPid": 2441, "writerPresent": False, "packageProcesses": [
+            {"pid": 2874, "name": "app.pristinepage.debug"}, {"pid": 2993, "name": "app.pristinepage.debug.test:worker"},
+        ]}, observe_selected_writer_processes(adb, "2441"))
+
+    def test_post_crash_observation_refuses_truncated_conflicting_or_unrelated_process_rows(self):
+        from run_library_folder_picker_ldplayer import observe_selected_writer_processes
+
+        for reply in ("", "selected-process-observed:2442:absent\n",
+                      "selected-process:2441:app.pristinepage.debug\nselected-process-observed:2441:absent\n",
+                      "selected-process:2447:android\nselected-process-observed:2441:absent\n",
+                      "selected-process:2447:app.pristinepage.debug\nselected-process:2447:app.pristinepage.debug.test\n"
+                      "selected-process-observed:2441:absent\n", "selected-process-observed:2441:present\ntrailing\n"):
+            with self.subTest(reply=reply):
+                with self.assertRaises(RuntimeError):
+                    observe_selected_writer_processes(lambda *a, **kw: reply, "2441")
+
+    def test_cold_admission_remains_refused_even_if_the_later_diagnostic_sees_no_process(self):
+        from run_selected_recipe_death_ldplayer import await_writer_exit_with_evidence
+
+        class Evidence:
+            saved = None
+
+            def path(self, label):
+                return label
+
+            def save(self, path, observed, *, durable):
+                self.saved = (path, observed, durable)
+
+        run = Evidence()
+        boots = []
+        with patch("run_selected_recipe_death_ldplayer.await_writer_exit", side_effect=RuntimeError("No cold admission")):
+            with self.assertRaisesRegex(RuntimeError, "No cold admission"):
+                await_writer_exit_with_evidence(run, lambda *a, **kw: "selected-process-observed:2441:absent\n", "2441",
+                                               lambda: boots.append(3), "refusal.json")
+        self.assertEqual([3, 3], boots)
+        self.assertEqual(("refusal.json", {"writerPid": 2441, "writerPresent": False, "packageProcesses": [],
+                                          "coldLaunchAdmitted": False}, True), run.saved)
+
     def test_recipe_death_admission_binds_both_build_artifacts_and_release_state(self):
         from run_selected_recipe_death_ldplayer import require_build_receipt, require_released_slot
 

@@ -924,6 +924,8 @@ Settings recovery slice, after private discovery: add an activation-bound, priva
 
 A durable pointer proves cutover, not successful delivery or grant availability. Before allowing consecutive Settings Moves, distinguish an independently verified, acknowledged prior cutover from an unacknowledged adopted pointer. The earlier Move's adopted pointer can also be the next Move's issuing pointer; do not choose either receipt by directory order or loosen the discovery ambiguity refusal. Reuse private bound acknowledgment patterns and preserve both operations' spends. Until qualified, refuse a new Move rather than treating an adopted pointer alone as settlement.
 
+Course check: the [same-boot headless batch](../../validation/storage/library-folder-android.md#same-boot-follow-up-stopped-before-recovery) installed only the verified test successor and armed a new recipe writer. Closing its picker Activity did not eliminate the process-presence refusal; writer replay is prohibited and neither cold nor Move admission was spent. Both VM exits and release were verified. Keep the recipe gate open and diagnose process identity without a new provider write; do not lengthen the timeout or relax the absence/root checks merely to reach a green result. Continue the independent exact Move acknowledgment and Settings admission work on the same worktree. Check again at the acknowledgment RED/GREEN or the next bounded runtime diagnostic.
+
 ### Current coordination: transition to `main`
 
 - [x] Operator approved the local fast-forward and `main`-based PR/handoff cadence; see [operational authority](OPERATIONAL_PLAN.md) and [queue rules](PARALLEL_EXECUTION_PLAN.md#coordination). Earlier branch/base references below describe their historical claims.

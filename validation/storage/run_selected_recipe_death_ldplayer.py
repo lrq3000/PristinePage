@@ -205,6 +205,21 @@ def await_writer_exit(adb, pid, timeout=12):
             time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
 
 
+def await_writer_exit_with_evidence(run, adb, pid, require_boot, evidence):
+    """Record why a checked cold launch was withheld; do not stop any package or admit the launch here."""
+    try:
+        await_writer_exit(adb, pid)
+    except (RuntimeError, subprocess.TimeoutExpired) as failure:
+        try:
+            require_boot()
+            observed = c.observe_selected_writer_processes(adb, pid)
+            require_boot()
+            run.save(run.path(evidence), dict(observed, coldLaunchAdmitted=False), durable=True)
+        except Exception as observation:
+            failure.add_note(f"Scoped process classification unavailable: {observation}")
+        raise
+
+
 def require_recipe_death_handoff(trace, prefix, output):
     writers = [i for i, row in enumerate(trace) if "instrument" in row["argv"]]
     c.need(len(writers) == 1, "A cold handoff requires exactly one prior instrumentation launch")
@@ -299,7 +314,10 @@ def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_wr
     c.need(initial_grant_hash == grant_fingerprint(baseline), "The writer did not start with the verified grant inventory")
     c.recheck_target(run, ns)
     if retained_writer is None:
-        await_writer_exit(adb, pid)
+        if require_boot is None:
+            await_writer_exit(adb, pid)
+        else:
+            await_writer_exit_with_evidence(run, adb, pid, require_boot, "recipe-death-process-refusal.json")
     else:
         c.require_selected_cold_process(adb, pid)
     child, digest, nodes = observe_publication()
@@ -448,7 +466,10 @@ def exercise_move(run, adb, folder, fixtures, *, require_target, starting_grants
         c.need(initial_grant_hash == grant_fingerprint(starting_grants), "The Move writer did not start with the verified grant inventory")
         phase = "armed-crash-observed"
         require_target()
-        await_writer_exit(adb, pid)
+        def require_boot():
+            c.need(read_boot() == boot, "The Android boot changed after the Move writer")
+
+        await_writer_exit_with_evidence(run, adb, pid, require_boot, "move-death-process-refusal.json")
         phase = "writer-absence-verified"
         c.need(read_boot() == boot and require_guest_documents(adb) == docs, "The Move boot or Documents parent changed")
         uris = require_grants()
