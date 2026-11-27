@@ -33,14 +33,14 @@ import app.pristinepage.data.library.LibraryFolderExportState
 
 internal class LibraryBackupViewModel(services: ApplicationServices) : ViewModel() {
     val session = LibraryBackupSession(object : LibraryBackupSession.Port {
-        override suspend fun activation() = services.recordedDefaultActivation()
+        override suspend fun activation() = services.recordedBackupActivation()
         override suspend fun discover(issuedAt: LibraryActivation) =
-            services.discoverDefaultBackups(issuedAt).let { LibraryBackupSession.History(it.receipts, it.unresolvedCount) }
-        override suspend fun write(delivery: LibraryBackupPickerRegistration.Delivery) = services.exportConfirmedDefaultLibrary(delivery)
-        override suspend fun inspect(ticket: LibraryBackupConfirmation.Ticket) = services.inspectConfirmedDefaultBackup(ticket)
+            services.discoverLibraryBackups(issuedAt).let { LibraryBackupSession.History(it.receipts, it.unresolvedCount) }
+        override suspend fun write(delivery: LibraryBackupPickerRegistration.Delivery) = services.exportConfirmedLibrary(delivery)
+        override suspend fun inspect(ticket: LibraryBackupConfirmation.Ticket) = services.inspectConfirmedLibraryBackup(ticket)
         override suspend fun acknowledge(ticket: LibraryBackupConfirmation.Ticket, receipt: LibraryFolderExportReceipt) =
-            services.acknowledgeConfirmedDefaultBackup(ticket, receipt)
-        override suspend fun archive(ticket: LibraryBackupConfirmation.Ticket) = services.archiveAcknowledgedDefaultBackup(ticket)
+            services.acknowledgeConfirmedLibraryBackup(ticket, receipt)
+        override suspend fun archive(ticket: LibraryBackupConfirmation.Ticket) = services.archiveAcknowledgedLibraryBackup(ticket)
     }, viewModelScope)
 }
 
@@ -64,13 +64,14 @@ internal fun LibraryBackupPickerHost(session: LibraryBackupSession, registry: Ac
 }
 
 @Composable
-internal fun LibraryBackupSettings(session: LibraryBackupSession, allowExport: Boolean = true) {
+internal fun LibraryBackupSettings(session: LibraryBackupSession, allowExport: Boolean = true, selectedSource: String? = null) {
     val state by session.state.collectAsStateWithLifecycle()
+    LaunchedEffect(allowExport) { if (!allowExport) session.leaveSettings() }
     if (state.issuedAt == null) {
         Text(stringResource(R.string.library_backup_unavailable))
         return
     }
-    Text(stringResource(R.string.library_default_location), style = MaterialTheme.typography.titleMedium)
+    if (selectedSource == null) Text(stringResource(R.string.library_default_location), style = MaterialTheme.typography.titleMedium)
     Text(stringResource(R.string.library_backup_description))
     Button(onClick = session::review, enabled = state.canReview && allowExport,
         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("library-backup-export")) {
@@ -85,6 +86,7 @@ internal fun LibraryBackupSettings(session: LibraryBackupSession, allowExport: B
     state.history?.let { history ->
         if (history.unresolvedCount > 0) {
             Text(pluralStringResource(R.plurals.library_backup_unresolved, history.unresolvedCount, history.unresolvedCount))
+            if (selectedSource != null) Text(stringResource(R.string.library_backup_default_history_hint))
         }
         history.receipts.forEach { confirmed ->
             Column {
@@ -111,10 +113,13 @@ internal fun LibraryBackupSettings(session: LibraryBackupSession, allowExport: B
         }
         Text(stringResource(label))
     }
-    if (state.reviewing) AlertDialog(
+    if (state.reviewing && allowExport) AlertDialog(
         onDismissRequest = session::cancelReview,
         title = { Text(stringResource(R.string.library_backup_export)) },
-        text = { Text(stringResource(R.string.library_backup_confirmation)) },
+        text = {
+            Text(if (selectedSource == null) stringResource(R.string.library_backup_confirmation)
+                else stringResource(R.string.library_backup_selected_confirmation, selectedSource))
+        },
         confirmButton = {
             TextButton(onClick = session::confirm, modifier = Modifier.heightIn(min = 48.dp).testTag("library-backup-choose-folder")) {
                 Text(stringResource(R.string.library_backup_choose_folder))

@@ -491,8 +491,9 @@ internal fun AndroidLibraryStartup.Location.requiresLibraryReconnect(refusedActi
             }
         }
         if (state.error) Text(stringResource(R.string.library_folder_unavailable))
-        LibraryBackupSettings(backup, allowExport = location?.activation == active && !reconnect &&
-            !state.busy && state.picker == null && state.review == null && !state.returnReview)
+        LibraryBackupSettings(backup, allowExport = location != null && location.activation == active && backupState.issuedAt == active && !reconnect &&
+            clearForNewAction && !state.busy && state.picker == null && state.review == null && !state.returnReview,
+            selectedSource = location?.folderLabel?.let { label })
     }
     if (state.returnReview) AlertDialog(
         onDismissRequest = owner::cancelDefaultReview,

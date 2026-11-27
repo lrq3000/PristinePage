@@ -83,6 +83,7 @@ import app.pristinepage.design.AtelierPreferences
 import app.pristinepage.image.decode.AndroidSourceInspector
 import app.pristinepage.image.decode.SourceDecoder
 import app.pristinepage.library.LibraryBackupConfirmation
+import app.pristinepage.library.LibraryBackupSession
 import app.pristinepage.library.LibraryBackupViewModel
 import app.pristinepage.library.LibraryFolderGrantHandoff
 import app.pristinepage.library.LibraryFolderPickerContract
@@ -103,6 +104,7 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -1040,6 +1042,115 @@ class LibraryFolderFilesJourneyTest {
             ?: error("No exact synthetic folder was staged")
 
     @Test fun settingsPublishesOneBackupOfTheSyntheticDefaultLibrary() {
+    @Test fun settingsExportsTheSelectedLibraryWithoutChangingItsSourceOrGrants() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        val destination = settingsFixtureFolder()
+        val source = InstrumentationRegistry.getArguments().getString("librarySelectedBackupSourceFolder")
+            ?.takeIf { it != destination && it.matches(Regex("PristinePage-tree-[0-9a-f]{12}")) }
+            ?: error("No separate synthetic source was admitted")
+        val grants = LibraryIndependentRootGrants
+        val baseline = grants.inventory(app)
+        grants.refuseEffectiveWrite(app, grants.spellings(source) + grants.spellings(destination))
+        check((grants.spellings(source) + grants.spellings(destination)).none { it.toString() in baseline })
+        val files = app.filesDir.canonicalFile
+        val spent = File(files, "library-settings-selected-backup-witness-$destination")
+        val evidence = File(files, "library-settings-selected-backup-evidence-$destination")
+        check(!spent.exists() && !evidence.exists()) { "Refusing to replay a possibly spent Selected export" }
+        fun attempts() = checkNotNull(files.list()).filter { it.startsWith("library-out-") }.toSet()
+        val earlierAttempts = attempts()
+        val original = runBlocking { app.services.storageLocation() }
+        check(original.folderLabel == null && !original.needsReconnect)
+        val storage = compose.runOnUiThread { ViewModelProvider(compose.activity)[LibraryStorageViewModel::class.java] }
+        val backup = compose.runOnUiThread { ViewModelProvider(compose.activity)[LibraryBackupViewModel::class.java].session }
+        fun enabled(tag: String) = compose.onAllNodes(hasTestTag(tag) and isEnabled()).fetchSemanticsNodes().size == 1
+
+        compose.onNodeWithTag("atelier-settings").performClick()
+        compose.onNodeWithTag("settings-open-library_storage").performClick()
+        compose.waitUntil(20_000) { enabled("library-storage-folder") }
+        selectHintedSettingsFiles(instrumentation, app, storage, original.activation, source, select = true)
+        compose.waitUntil(25_000) { storage.state.value.let { !it.busy && (it.review != null || it.error) } }
+        assertFalse(storage.state.value.error)
+        compose.onNodeWithTag("library-storage-open").performClick()
+        compose.waitUntil(25_000) {
+            storage.state.value.let { !it.busy && it.location?.activation?.number == original.activation.number + 1 }
+        }
+        val issuing = checkNotNull(storage.state.value.location).activation
+        val sourceGrant = (grants.inventory(app).keys - baseline.keys).single()
+        assertTrue(Uri.parse(sourceGrant) in grants.spellings(source))
+        val retainedGrants = baseline + (sourceGrant to (true to true))
+        assertEquals(retainedGrants, grants.inventory(app))
+        val pointer = File(files, "library-settings/active-library")
+        val pointerBefore = pointer.readBytes()
+        val album = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000001")
+        val overview = runBlocking { app.services.loadLibraryAlbum(issuing, album) }
+        assertTrue("The selected source must contain a saved scan", overview.pages.isNotEmpty())
+        compose.waitUntil(25_000) { backup.state.value.issuedAt == issuing && enabled("library-backup-export") }
+        compose.onNodeWithTag("library-backup-export").performScrollTo().performClick()
+        val sourceLabel = checkNotNull(storage.state.value.location?.folderLabel)
+        compose.onNodeWithText(app.getString(R.string.library_backup_selected_confirmation, sourceLabel)).assertIsDisplayed()
+        assertEquals(earlierAttempts, attempts())
+        Files.write(spent.toPath(), pointerBefore, CREATE_NEW)
+        val mutations = LibraryProviderMutationWitness.start().use { witness ->
+            selectHintedSettingsBackupDestination(instrumentation, app, backup, issuing, destination)
+            compose.waitUntil(60_000) { backup.state.value.let { !it.busy && (it.completed != null || it.notice != null) } }
+            witness.counts().also { counts -> assertTrue("The real writer must create, move, and open for writing", counts.all { it > 0 }) }
+        }
+        val completed = checkNotNull(backup.state.value.completed) { "The Selected backup was not acknowledged by the live writer" }
+        assertEquals(setOf("library-out-${completed.operationId}"), attempts() - earlierAttempts)
+        assertEquals(retainedGrants, grants.inventory(app))
+        assertArrayEquals(pointerBefore, pointer.readBytes())
+        assertEquals(issuing, runBlocking { app.services.storageLocation().activation })
+        assertEquals(overview, runBlocking { app.services.loadLibraryAlbum(issuing, album) })
+        val attempt = File(files, "library-out-${completed.operationId}")
+        val intent = File(attempt, "export.intent").readLines()
+        val terminal = File(attempt, "export.complete").readLines()
+        val binding = pointerBefore.toString(Charsets.US_ASCII).lines()
+        assertEquals("pristinepage-selected-library-export-intent-v1", intent[0])
+        assertEquals(listOf(completed.operationId, issuing.libraryId, issuing.number.toString()), intent.subList(1, 4))
+        assertEquals(binding.subList(3, 6), intent.subList(18, 21))
+        assertEquals(listOf("pristinepage-selected-library-export-complete-v1", completed.operationId,
+            sha256(File(attempt, "export.intent").readBytes())), terminal)
+        Files.write(evidence.toPath(), (listOf(source, destination, completed.operationId, completed.libraryId,
+            completed.generationId, completed.folderName, sha256(pointerBefore)) + mutations.map(Int::toString))
+            .joinToString("\n", postfix = "\n").toByteArray(Charsets.US_ASCII), CREATE_NEW)
+        // The host must independently verify the entire source and closed child inventories and exact catalog projection.
+    }
+
+    private fun selectHintedSettingsBackupDestination(instrumentation: Instrumentation, app: Context,
+        backup: LibraryBackupSession, issuing: LibraryActivation, destination: String,
+    ) {
+        val expected = LibraryFolderPickerContract(writable = true).createIntent(app, Unit)
+        val component = checkNotNull(expected.component)
+        val initial = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Documents/$destination")
+        val launches = AtomicInteger()
+        val invalid = AtomicBoolean()
+        val monitor = object : Instrumentation.ActivityMonitor() {
+            override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
+                if (intent.action != Intent.ACTION_OPEN_DOCUMENT_TREE) return null
+                if (launches.incrementAndGet() != 1 || intent.component != component || intent.flags != expected.flags ||
+                    !intent.getBooleanExtra(Intent.EXTRA_LOCAL_ONLY, false) || intent.data != null ||
+                    intent.hasExtra(DocumentsContract.EXTRA_INITIAL_URI)
+                ) invalid.set(true)
+                else intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, initial)
+                return null
+            }
+        }
+        instrumentation.addMonitor(monitor)
+        try {
+            compose.onNodeWithTag("library-backup-choose-folder").performClick()
+            compose.waitUntil(12_000) { invalid.get() || backup.state.value.notice != null ||
+                instrumentation.uiAutomation.rootInActiveWindow?.packageName?.toString() == component.packageName }
+            assertFalse(invalid.get())
+            assertEquals(1, launches.get())
+            assertEquals(issuing, checkNotNull(backup.state.value.picker).ticket.issuedAt)
+            selectSettingsDestination(instrumentation, component.packageName, destination, navigateFromRoot = false,
+                expectedChildren = emptySet(), allowExactWindowTitle = true)
+            assertFalse(invalid.get())
+            assertEquals(1, launches.get())
+        } finally { instrumentation.removeMonitor(monitor) }
+    }
+
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val args = InstrumentationRegistry.getArguments()
         val fixture = args.getString("librarySettingsFixture")
