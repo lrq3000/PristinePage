@@ -110,6 +110,9 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
             catch (failure: ErrnoException) { throw IOException("The private selected merge evidence cannot be identified", failure) }
         })
 
+        fun inspectCompletedMove(files: Path, operationId: String, checkpoint: () -> Unit): LocalLibraryMergeJournal.SelectedState? =
+            LocalSelectedMergeAttempts(files.resolve(STORAGE)) { journal(it, files) }.inspectCompletedMove(operationId, checkpoint)
+
         /** Inspect one retained private attempt. A completion is historical, not proof the external folder is still accessible. */
         suspend fun inspect(context: Context, operationId: String): LocalLibraryMergeJournal.SelectedState? = withContext(Dispatchers.IO) {
             requireOpaqueId(operationId)

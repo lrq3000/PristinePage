@@ -2,6 +2,7 @@ package app.pristinepage.data.library
 
 import android.content.Context
 import android.net.Uri
+import android.provider.Settings
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.data.model.DocumentId
 import app.pristinepage.data.model.EditablePage
@@ -229,7 +230,8 @@ class AndroidLibraryStartup(context: Context) {
         ) throw IOException("Move requires an exact, distinct source and destination")
         val destinationGrant = LibraryFolderGrantRecord(UUID.randomUUID().toString(), preview.destination.tree.toString(), 3)
         val move = SelectedLibraryMoveIntent(preview.operation, source.activation().number, selectedMergeRootKey(preview.source.tree, sourceRoot),
-            selectedMergeRootKey(preview.destination.tree, destinationRoot), source.grant, destinationGrant, source.expectedGeneration, generation)
+            selectedMergeRootKey(preview.destination.tree, destinationRoot), source.grant, destinationGrant, source.expectedGeneration, generation,
+            bootCount = selectedMoveBootCount() ?: throw IOException("Cannot observe the current Android boot"))
         fun requireSelection(expected: LocalSelectedLibraryAuthority.Selected.Folder) {
             coroutineContext.ensureActive()
             if (authority.read() != expected) activationChanged()
@@ -250,14 +252,70 @@ class AndroidLibraryStartup(context: Context) {
             }
             var adopted: LocalSelectedLibraryAuthority.Selected.Folder? = null
             val requireCutover = { requireLane(); requireSelection(adopted ?: source) }
-            val next = reader.reopenSelectedMove(preview.destination.copy(expected = published), generation, preview.source, requireCutover) { verified, checkRoots ->
-                authority.switchVerifiedFolder(source, destinationGrant, verified, beforePointerReplace, checkRoots).also { adopted = it }
+            val next = reader.reopenSelectedMove(preview.destination.copy(expected = published), preview.source, move, requireCutover) { verified, checkRoots ->
+                authority.switchVerifiedFolder(source, destinationGrant, verified, ::androidPrivateLibraryNode, beforePointerReplace, checkRoots)
+                    .also { adopted = it }
             }
             // A late write-grant refusal withholds delivery; it must not restore the old pointer or replay the merge.
             requireCutover()
             next.activation()
         }
     }
+
+    /** Recover a known exact Move without invoking its writer or retiring the source. This is not a discovery or picker API. */
+    internal suspend fun recoverSelectedMove(scratchDirectory: File, operation: String): LibraryActivation? = withContext(Dispatchers.IO) {
+        requireOpaqueId(operation)
+        val (authority, _) = readSelection(allowBootstrap = false) ?: return@withContext null
+        val files = app.filesDir.toPath().toRealPath()
+        withSelectedLibraryWriteLane(files) { lease ->
+            fun requireLease() {
+                coroutineContext.ensureActive()
+                lease.requireCurrent(files)
+            }
+            val receipt = RoomSelectedLibraryMerge.inspectCompletedMove(files, operation, ::requireLease) ?: return@withSelectedLibraryWriteLane null
+            val move = checkNotNull(receipt.move)
+            val boot = selectedMoveBootCount()
+            val current = authority.read()
+            val recovery = move.recovery(receipt, current, boot) ?: return@withSelectedLibraryWriteLane null
+            var expected = current as LocalSelectedLibraryAuthority.Selected.Folder
+            fun requireSelection() {
+                requireLease()
+                if (authority.read() != expected) activationChanged()
+                if (!canUseRecordedGrant(move.sourceGrant) || !canUseRecordedGrant(move.destinationGrant)) reconnect()
+            }
+            fun requireEvidence() {
+                requireSelection()
+                if (selectedMoveBootCount() != boot || RoomSelectedLibraryMerge.inspectCompletedMove(files, operation, ::requireLease) != receipt) {
+                    throw IOException("The completed Move evidence changed")
+                }
+                requireSelection()
+            }
+            requireSelection()
+            val reader = AndroidLibraryTreeRead(app, scratchDirectory)
+            val destination = AndroidLibraryTreeRead.PairInput(Uri.parse(move.destinationGrant.exactUri), recovery.child)
+            val source = AndroidLibraryTreeRead.PairInput(Uri.parse(move.sourceGrant.exactUri), move.source)
+            val activation = reader.reopenSelectedMove(destination, source, move, ::requireSelection) { child, checkRoots ->
+                when (recovery) {
+                    is SelectedLibraryMoveIntent.Recovery.AdoptVerifiedChild ->
+                        authority.switchVerifiedFolder(expected, move.destinationGrant, child, ::androidPrivateLibraryNode) {
+                            requireEvidence()
+                            checkRoots()
+                        }.also { expected = it }.activation()
+                    is SelectedLibraryMoveIntent.Recovery.VerifyAdoptedChild -> {
+                        requireEvidence()
+                        checkRoots()
+                        expected.activation()
+                    }
+                }
+            }
+            requireEvidence()
+            activation
+        }
+    }
+
+    private fun selectedMoveBootCount(): Int? = try {
+        Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT, 0).takeIf { it > 0 }
+    } catch (_: SecurityException) { null }
 
     /** Select the existing root without moving, copying or altering it. The foreground caller must drain the previous graph. */
     suspend fun openVerifiedExistingFolder(scratchDirectory: File, preview: ExistingFolderPreview,
@@ -303,7 +361,7 @@ class AndroidLibraryStartup(context: Context) {
                 val offered = ActiveLibraryFence.Selection(ActiveLibraryFence.Location.Folder(grant.grantId, generation.id), identity)
                 val exact = LocalSelectedLibraryAuthority.boundSelection(offered, grant, generation)
                 try {
-                    authority.chooseFolder(before.selection, exact, grant, generation, beforePointerReplace, checkDestination)
+                     authority.chooseFolder(before.selection, exact, grant, generation, beforePointerReplace, checkpoint = checkDestination)
                 } catch (failure: IOException) {
                     if (authority.read()?.selection != exact) throw failure
                 }

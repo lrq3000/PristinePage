@@ -201,13 +201,17 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
 
     /** Independently reopen both verified catalogs and their originals after the merge writer closes. Keep both roots bound through cutover. */
     internal suspend fun <T : Any> reopenSelectedMove(
-        destination: PairInput, predecessor: LibraryGeneration, source: PairInput, requireAuthority: () -> Unit,
+        destination: PairInput, source: PairInput, move: SelectedLibraryMoveIntent, requireAuthority: () -> Unit,
         choose: (LibraryGeneration, () -> Unit) -> T,
     ): T {
-        if (destination.expected == null || source.expected == null || destination.root == null || source.root == null) {
+        val child = destination.expected
+        if (child == null || child.id != move.operation || child.predecessorId != move.destination.id ||
+            child.libraryId != move.destination.libraryId || child.catalogSchema != move.destination.catalogSchema ||
+            source.expected != move.source
+        ) {
             throw IOException("Move requires two exact folder bindings")
         }
-        return withVerifiedPairOriginals(destination, source, requireAuthority, retainedDestination = predecessor) { reopened, _, pair ->
+        return withVerifiedPairOriginals(destination, source, requireAuthority, confirmedMove = move) { reopened, _, pair ->
             val target = pair.writableDestination()
             fun requireMoveRoots() {
                 target.requireExactAccess()
@@ -736,7 +740,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     }
 
     private suspend fun <T : Any> withVerifiedPairOriginals(left: PairInput, right: PairInput, requireAuthority: () -> Unit,
-        appended: LibraryGeneration? = null, retainedDestination: LibraryGeneration? = null,
+        appended: LibraryGeneration? = null, confirmedMove: SelectedLibraryMoveIntent? = null,
         project: (PairMember, PairMember, PairedOriginals) -> T,
     ): T = withContext(Dispatchers.IO) {
         LibraryProviderAttempt.runOwned { owner ->
@@ -762,6 +766,9 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                             if (left.root?.let { it != leftIdentity } == true || right.root?.let { it != rightIdentity } == true) {
                                 throw LibraryTreeUnavailable("A confirmed library folder changed")
                             }
+                            if (confirmedMove != null && (selectedMergeRootKey(left.tree, leftIdentity) != confirmedMove.destinationRootKey ||
+                                selectedMergeRootKey(right.tree, rightIdentity) != confirmedMove.sourceRootKey)
+                            ) throw LibraryTreeUnavailable("The confirmed Move roots changed")
                             AndroidLibraryDescriptorAncestry.withDerivedAnchor(heldLeft, heldRight, hints, checkpoint) { requireAncestry ->
                                 fun requireCurrent() {
                                     requireIssuingAuthority()
@@ -777,10 +784,10 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                                 requireCurrent()
                                 val verifiedLeft = readCatalog(leftRead, left.expected, checkpoint, first::member).value
                                 requireCurrent()
-                                val verifiedRight = readCatalog(rightRead, right.expected, checkpoint, second::member).value
-                                fun requireBothTips() {
-                                    requireCurrent()
-                                     leftRead.requireCurrent(verifiedLeft.generation, retainedDestination, verifyRetainedCatalog = retainedDestination != null)
+                                 val verifiedRight = readCatalog(rightRead, right.expected, checkpoint, second::member).value
+                                 fun requireBothTips() {
+                                     requireCurrent()
+                                     leftRead.requireCurrent(verifiedLeft.generation, confirmedMove?.destination, verifyRetainedCatalog = confirmedMove != null)
                                     rightRead.requireCurrent(verifiedRight.generation)
                                     requireCurrent()
                                  }
@@ -1165,14 +1172,14 @@ internal fun selectedMergeRootKey(tree: Uri, observation: AndroidLibraryDescript
 internal class UnsettledSelectedRecipeEdit(cause: Throwable? = null) : IOException("The selected edit could not be settled", cause)
 
 internal fun androidRecipeEditJournal(attempt: File, checkpoint: () -> Unit = {}): LocalLibraryRecipeEditJournal =
-    LocalLibraryRecipeEditJournal(attempt, checkpoint = checkpoint, nodeIdentity = { path, _ -> androidRecipeNode(path) })
+    LocalLibraryRecipeEditJournal(attempt, checkpoint = checkpoint, nodeIdentity = { path, _ -> androidPrivateLibraryNode(path) })
 
 private fun androidRecipeAttempts(files: Path, checkpoint: () -> Unit) =
-    LocalSelectedRecipeAttempts(files, checkpoint = checkpoint, nodeIdentity = { path, _ -> androidRecipeNode(path) })
+    LocalSelectedRecipeAttempts(files, checkpoint = checkpoint, nodeIdentity = { path, _ -> androidPrivateLibraryNode(path) })
 
-private fun androidRecipeNode(path: Path): Pair<Long, Long> =
+internal fun androidPrivateLibraryNode(path: Path): Pair<Long, Long> =
     try { Os.lstat(path.toString()).let { it.st_dev to it.st_ino } }
-    catch (failure: ErrnoException) { throw IOException("The private recipe edit evidence cannot be identified", failure) }
+    catch (failure: ErrnoException) { throw IOException("The private library file cannot be identified", failure) }
 
 /** Register before calling the synchronous resolver. The caller owns any returned descriptor while checking cancellation. */
 internal suspend fun <T> withLibraryProviderSignal(block: (CancellationSignal) -> T): T =
