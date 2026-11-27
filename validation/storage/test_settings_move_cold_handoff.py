@@ -1,5 +1,6 @@
 import subprocess
 import unittest
+from pathlib import Path
 from urllib.parse import quote
 
 from run_settings_move_cold_handoff import bound_cold_destination, cold_settings_command, c
@@ -92,6 +93,40 @@ class SettingsMoveColdHandoffTest(unittest.TestCase):
                          stdout="selected-processes-absent:package\n")):
             with self.subTest(row=row), self.assertRaises(RuntimeError):
                 require_returned_picker_refusal([picker, denied, row], FOLDER, transcript)
+
+    def test_returning_control_requires_the_exact_activity_attribution_and_no_second_launch(self):
+        from run_settings_move_cold_handoff import PICKER_CASE, picker_only_command, require_picker_activity_diagnosis
+
+        fields = (f"INSTRUMENTATION_STATUS: class={PICKER_CASE.split('#')[0]}\n"
+                  f"INSTRUMENTATION_STATUS: test={PICKER_CASE.split('#')[1]}\n")
+        transcript = (fields + "INSTRUMENTATION_STATUS_CODE: 1\n" + fields + "INSTRUMENTATION_STATUS_CODE: 0\n"
+                      "INSTRUMENTATION_RESULT: stream=\nOK (1 test)\nINSTRUMENTATION_CODE: -1\n")
+        launch = dict(argv=list(picker_only_command(FOLDER)), exit=0, stdout=transcript)
+        process = {"pid": 8504, "name": c.TEST}
+        event = (f"12345.062  1597  1614 I am_proc_start: [0,8504,10061,{c.TEST},activity,"
+                 f"{c.TEST}/androidx.test.core.app.InstrumentationActivityInvoker$EmptyActivity]\n")
+        require_picker_activity_diagnosis([launch], FOLDER, transcript, [process], [process], "", event, 12345, 12346, 12347)
+        for rows, later, starts in (([launch, launch], [process], event),
+                                    ([launch], [dict(process, pid=8505)], event),
+                                    ([launch], [process], event.replace("EmptyActivity", "OtherActivity")),
+                                    ([launch], [process], event.replace("[0,", "[1,"))):
+            with self.subTest(rows=rows, later=later, starts=starts), self.assertRaises(RuntimeError):
+                require_picker_activity_diagnosis(rows, FOLDER, transcript, [process], later, "", starts, 12345, 12346, 12347)
+
+    def test_direct_finish_replaces_only_the_new_reviewed_test_package(self):
+        from run_settings_move_interlock_ldplayer import successor_package_files
+
+        installed = {c.APP: "a" * 64, c.TEST: "b" * 64}
+        corrected = dict(installed)
+        corrected[c.TEST] = "c" * 64
+        original = Path("retained") / "exact-original.apk"
+        self.assertEqual({c.APP: original, c.TEST: c.ROOT / "app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"},
+                         successor_package_files(installed, corrected, retained_app=original))
+        for pair in (installed, {c.APP: "d" * 64, c.TEST: corrected[c.TEST]}, {c.TEST: corrected[c.TEST]}):
+            with self.subTest(pair=pair), self.assertRaises(RuntimeError):
+                successor_package_files(installed, pair, retained_app=original)
+        with self.assertRaises(RuntimeError):
+            successor_package_files(installed, corrected)
 
     def test_start_reason_requires_new_unique_user_zero_event_for_the_exact_process(self):
         from run_settings_move_cold_handoff import picker_process_attribution

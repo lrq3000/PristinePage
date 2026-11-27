@@ -18,6 +18,7 @@ COLD_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#coldSettingsRecovers
 PICKER_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#checksTheBackupDeathPickerRouteWithoutSelection"
 PICKER_ADMISSION = "settings-move-fixture-provider-control-v1"
 PICKER_DIAGNOSTIC_ADMISSION = "settings-move-files-cancel-process-diagnostic-v1"
+PICKER_DIRECT_FINISH_ADMISSION = "settings-move-files-cancel-direct-finish-v1"
 WRITER_ADMISSION = "settings-move-cold-writer-v1"
 RECOVERY_ADMISSION = "settings-move-cold-recover-v1"
 COLD_SPENDS = (PICKER_ADMISSION, WRITER_ADMISSION, RECOVERY_ADMISSION)
@@ -100,23 +101,35 @@ def require_returned_picker_refusal(rows, folder, transcript):
            "The released cancellation was not a bounded process-presence refusal")
 
 
-def confirm_no_writer_files_cancellation(run, adb, require_current, boot, grants, verify_retained):
+def confirm_no_writer_files_cancellation(run, adb, require_current, boot, grants, verify_retained, *, retained=None, require_boot=None):
     """Qualify actual Files and package exit without spending the writer or adding a URI grant."""
     require_current()
     doc = require_guest_documents(adb)
-    folder = "PristinePage-tree-" + uuid4().hex[:12]
-    target = f"/sdcard/Documents/{folder}"
-    fixture = run.raw / "component-control-fixture"
-    inventory = c.make_fixture(fixture, with_scan=True, library=str(uuid4()))
-    c.need(require_guest_documents(adb) == doc, "The synthetic Files staging parent changed")
-    c.stage_synthetic_files(adb, fixture, target, inventory)
+    if retained is None:
+        folder = "PristinePage-tree-" + uuid4().hex[:12]
+        target = f"/sdcard/Documents/{folder}"
+        fixture = run.raw / "component-control-fixture"
+        inventory = c.make_fixture(fixture, with_scan=True, library=str(uuid4()))
+        c.need(require_guest_documents(adb) == doc, "The synthetic Files staging parent changed")
+        c.stage_synthetic_files(adb, fixture, target, inventory)
+        admission = PICKER_ADMISSION
+    else:
+        c.need(require_boot is not None, "The direct Activity finish needs an independent boot check")
+        folder, inventory = retained
+        c.independent_fixture_children(folder)
+        target = f"/sdcard/Documents/{folder}"
+        c.verify_unchanged_settings_destination(adb, target, inventory)
+        admission = PICKER_DIRECT_FINISH_ADMISSION
     verify_retained()
     require_current()
-    c.spend_settings_retry(run.raw.parent, PICKER_ADMISSION, dict(generation=run.generation, boot=boot, folder=folder))
+    c.spend_settings_retry(run.raw.parent, admission, dict(generation=run.generation, boot=boot, folder=folder))
     output = adb(*picker_only_command(folder), timeout=105, allowed=(0, 1))
     run.path("fixture-provider-picker-instrumentation.txt").write_text(output, encoding="utf8")
     c.need(c.read_results(output, (PICKER_CASE,)) == ([PICKER_CASE], []), "The real no-writer Files control did not cancel")
-    await_writer_exit(adb, None)
+    if retained is None:
+        await_writer_exit(adb, None)
+    else:
+        await_writer_exit_with_evidence(run, adb, None, require_boot, "fixture-provider-picker-process-refusal.json")
     require_current()
     c.need(c.read_app_persisted_grants(adb, with_created=True) == grants and require_guest_documents(adb) == doc,
            "The no-writer Files control changed the exact grants or Documents parent")
@@ -147,6 +160,21 @@ def picker_process_attribution(processes, before, after, earliest, latest):
         else:
             result.append(dict(process, attribution="unattributed"))
     return result
+
+
+def require_picker_activity_diagnosis(rows, folder, transcript, immediate, terminal, before, after, earliest, first, last):
+    """A changed test host is justified only by an attributed companion Activity after the single cancelled chooser."""
+    launches = [row for row in rows if "instrument" in row["argv"]]
+    c.need(len(launches) == 1 and launches[0].get("exit") == 0 and
+           launches[0]["argv"] == list(picker_only_command(folder)) and launches[0].get("stdout") == transcript and
+           c.read_results(transcript, (PICKER_CASE,)) == ([PICKER_CASE], []),
+           "The diagnostic does not show exactly one passing Files cancellation")
+    samples = [picker_process_attribution(processes, before, after, earliest, cutoff)
+               for processes, cutoff in ((immediate, first), (terminal, last))]
+    c.need(len(samples[0]) == 1 and samples[0] == samples[1] and samples[0][0]["name"] == c.TEST and
+           samples[0][0].get("reason") == "activity" and samples[0][0].get("component") ==
+           f"{c.TEST}/androidx.test.core.app.InstrumentationActivityInvoker$EmptyActivity",
+           "The same surviving test package process was not uniquely attributed to the AndroidX companion Activity")
 
 
 def normalize_picker_command_exit(command, argv, **options):
