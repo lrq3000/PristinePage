@@ -906,6 +906,8 @@ The first continuation refused at a read-only installer probe, before any APK or
 
 The next exact probe verified that no ADB installer session remained and printed the API 28 package help documenting `-R`. Its exit 255 stopped the runner before any install. Retain that read-only refusal and all three verified releases. Accept the observed help exit only for its exact no-replace capability output; install and other commands retain their own stricter outcomes. All 329 host storage checks pass, and both writer admissions remain unspent.
 
+The corrected non-streaming continuation installed and hash-verified both exact packages. The real recipe writer emitted the operation-bound armed checkpoint after durable completion and Android reported its process crash. The host repeatedly observed that a PristinePage package process was still present, then the final too-short observation timed out. No cold launch occurred; the writer admission is spent for good and the guest shut down and released. Reentry is recovery-only on that exact released guest, binding the original trace, grants, successor bytes and issuing pointer with no staging, installation or writer call. This reentry starts a fresh Android boot and cannot count as a same-boot Reconnect witness. Move did not run.
+
 ### Current coordination: transition to `main`
 
 - [x] Operator approved the local fast-forward and `main`-based PR/handoff cadence; see [operational authority](OPERATIONAL_PLAN.md) and [queue rules](PARALLEL_EXECUTION_PLAN.md#coordination). Earlier branch/base references below describe their historical claims.
