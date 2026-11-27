@@ -119,6 +119,28 @@ class LocalSelectedMergeAttemptsTest {
         assertTrue(Files.exists(live.stage.resolve("selected-merge.complete")))
     }
 
+    @Test fun competingWritesAreBlockedUntilTheExactMoveIsAcknowledged() {
+        val (_, attempts) = fixture()
+        val merge = intent(1)
+        val move = move(merge).copy(bootCount = 9)
+        val live = attempts.allocate(id(1))
+        live.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+        live.journal.startSelected(merge, move = move).recordCompletion(merge.candidate)
+        val issuing = selected(2, move.sourceGrant, move.source)
+        val adopted = selected(3, move.destinationGrant, merge.candidate)
+        val receipt = checkNotNull(attempts.discoverMove(issuing))
+        fun inventory() = checkNotNull(live.stage.toFile().listFiles()).associate { it.name to it.readBytes().toList() }
+        val retained = inventory()
+        for (selection in listOf(issuing, adopted)) {
+            assertThrows(IOException::class.java) { attempts.requireNoUnsettledMove(selection) }
+            assertEquals(receipt, attempts.discoverMove(selection))
+            assertEquals(retained, inventory())
+        }
+        attempts.acknowledgeMove(receipt, adopted) { }
+        attempts.requireNoUnsettledMove(adopted)
+        assertNull(attempts.discoverMove(adopted))
+    }
+
     @Test fun discoveryRefusesUnexplainedFilesEvenBesideAGenericReceiptOrAnIncompleteMove() {
         val (root, attempts) = fixture()
         complete(attempts, 1)

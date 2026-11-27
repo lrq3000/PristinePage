@@ -310,6 +310,10 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         files: Path, binding: LocalSelectedLibraryAuthority.Selected.Folder, authority: LocalSelectedLibraryAuthority,
         checkpoint: () -> Unit, requireSelection: () -> Unit, recipeOperation: String? = null,
     ): Verified? {
+        // Apply, Import and Move all hold the writer lane here. None may take an unresolved Move off its recoverable selection.
+        requireSelection()
+        RoomSelectedLibraryMerge.requireNoUnsettledMove(files, binding, checkpoint)
+        requireSelection()
         val attempts = androidRecipeAttempts(files, checkpoint)
         val readPredecessor = { authority.readVerifiedRecipePredecessor(binding) }
         val verifySpend: (LocalLibraryRecipeEditJournal.Intent) -> Unit = { intent ->
@@ -361,6 +365,11 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                 (expectedBinding != null && binding != expectedBinding)
             ) {
                 throw UnsettledSelectedRecipeEdit()
+            }
+            if (advancePointer) RoomSelectedLibraryMerge.requireNoUnsettledMove(files, binding) {
+                coroutineContext.ensureActive()
+                lane.requireCurrent(files)
+                if (authority.read() != binding) throw UnsettledSelectedRecipeEdit()
             }
             var expected = binding
             val tree = Uri.parse(binding.grant.exactUri)
@@ -705,7 +714,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     /** Runs the commit under the admitted roots and provider owner. The private completion token stays provisional until all provider scopes close. */
     internal suspend fun appendMerge(plan: MergePlan, generation: LibraryGeneration, scratch: Path,
         journal: LocalLibraryMergeJournal, spend: LocalLibraryMoveAuthorization, requireAuthority: () -> Unit,
-        move: SelectedLibraryMoveIntent?,
+        move: SelectedLibraryMoveIntent?, beforeFirstMutation: () -> Unit,
         verifyReopened: (File) -> Unit,
     ): SelectedAppend = withVerifiedPairOriginals(plan.destination, plan.incoming, requireAuthority, appended = generation) { left, right, pair ->
         val writable = pair.writableDestination()
@@ -719,7 +728,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         val metadata = generation.catalog.byteCount + 16L * 1024 * (plan.candidate.catalog.originals.size + 8L)
         if (scratch.toFile().usableSpace < maximum) throw IOException("Not enough private space to reopen the merged library")
         writable.guarded {
-            AndroidSelectedLibraryDestination.use(writable, pair.destinationIdentity, scratch, spend, generation, ::requireRoots) { target ->
+            AndroidSelectedLibraryDestination.use(writable, pair.destinationIdentity, scratch, spend, generation, ::requireRoots, beforeFirstMutation) { target ->
                 val originalNames = plan.candidate.catalog.originals.mapTo(HashSet()) { it.byteSha256 }
                 target.requireReady(originalNames)
                 val available = pair.availableDestinationBytes()
