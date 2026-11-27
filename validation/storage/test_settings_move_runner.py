@@ -70,6 +70,23 @@ class SettingsMoveRunnerTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             phase_command(folder, "issuing-fresh")
 
+    def test_late_grant_readback_only_accepts_exact_spend_and_earlier_adopted_readback(self):
+        from run_settings_move_interlock_ldplayer import verify_late_grant_handoff
+
+        folder, generation = "PristinePage-tree-0123456789ab", "known-release"
+        adopted = dict(writerBoot=17, readbackBoot=18, appLaunched=False, processDeathExercised=False, replayPermitted=False)
+        spend = dict(generation=generation, phase="late-grant", boot=18, folder=folder)
+        refused = dict(lastPhase="instrumentation-returned", failureType="RuntimeError", preservation="unverified", replayPermitted=False)
+        verify_late_grant_handoff(adopted, spend, refused, generation, folder, 17, 18)
+        for prior, spent, failed in (
+            (adopted | {"readbackBoot": 17}, spend, refused), (adopted | {"appLaunched": True}, spend, refused),
+            (adopted, spend | {"phase": "adopted-fresh"}, refused), (adopted, spend | {"boot": 17}, refused),
+            (adopted, spend, refused | {"lastPhase": "instrumentation-unconfirmed"}),
+            (adopted, spend, refused | {"replayPermitted": True}),
+        ):
+            with self.subTest(prior=prior, spent=spent, failed=failed), self.assertRaises(RuntimeError):
+                verify_late_grant_handoff(prior, spent, failed, generation, folder, 17, 18)
+
     def test_unsettled_normal_return_allows_readback_but_not_an_extra_launch_or_force_stop(self):
         from run_settings_move_interlock_ldplayer import CASE, c, phase_command, verify_returned_control
 
