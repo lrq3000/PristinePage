@@ -1,11 +1,13 @@
 package app.pristinepage.data
 
 import app.pristinepage.data.files.DirectorySync
+import app.pristinepage.data.library.LibraryFolderGrantRecord
 import app.pristinepage.data.library.LibraryGeneration
 import app.pristinepage.data.library.LibraryMergeIntent
 import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
 import app.pristinepage.data.library.LocalLibraryMergeJournal
 import app.pristinepage.data.library.LocalSelectedMergeAttempts
+import app.pristinepage.data.library.SelectedLibraryMoveIntent
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -17,7 +19,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class LocalSelectedMergeAttemptsTest {
-    @get:Rule val temporary = TemporaryFolder()
+    @get:Rule val temporary = TemporaryFolder.builder().assureDeletion().build()
     private val payload = ObjectId("471be6558b665e4f6dd49f1184814d1491b0315d466beea768c153cc5500c836", 512)
     private val destination = LibraryGeneration(id(100), id(101), null, 8, payload)
     private val incoming = LibraryGeneration(id(200), id(201), null, 8, payload)
@@ -32,6 +34,22 @@ class LocalSelectedMergeAttemptsTest {
         assertEquals(id(2), second.candidate.id)
         assertEquals(first, firstReceipt(root, 1))
         assertArrayEquals(before, File(firstStage, "selected-merge.complete").readBytes())
+    }
+
+    @Test fun aBoundMoveReceiptRetainsItsIntentWithoutConsumingAnotherMergeSlot() {
+        val (_, attempts) = fixture()
+        val allocated = attempts.allocate(id(1))
+        allocated.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+        val first = intent(1)
+        val move = SelectedLibraryMoveIntent(first.candidate.id, 2, first.incomingRootKey, first.destinationRootKey,
+            LibraryFolderGrantRecord(id(50), "content://com.android.externalstorage.documents/tree/home%3ASource", 3),
+            LibraryFolderGrantRecord(id(51), "content://com.android.externalstorage.documents/tree/home%3ATarget", 3), incoming, destination)
+        val receipt = allocated.stage.resolve("move.intent").toFile()
+        allocated.journal.startSelected(first, move = move).recordCompletion(first.candidate)
+        Files.createLink(allocated.stage.resolve(".pristinepage-move.part"), receipt.toPath())
+        assertThrows(IOException::class.java) { attempts.allocate(id(1)) }
+        assertEquals(intent(2), complete(attempts, 2))
+        assertArrayEquals(move.encode(), receipt.readBytes())
     }
 
     @Test fun anUnresolvedPriorAttemptBlocksAnotherWriteWithoutChangingEvidence() {

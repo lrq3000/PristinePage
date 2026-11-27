@@ -133,8 +133,27 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
     fun createSelectedMergeCompletion(generation: String, bytes: ByteArray, beforeLink: () -> Unit) =
         create(mergeStagePath(generation) + "/selected-merge.complete", beforeLink = beforeLink) { it.write(bytes) }
 
+    fun openSelectedMoveIntent(generation: String) = open(mergeStagePath(generation) + "/move.intent")
+
+    enum class SelectedMoveRecord(val leaf: String) {
+        MOVE_INTENT("move.intent"), MERGE_INTENT("merge.intent"), COMPLETION("selected-merge.complete"),
+    }
+
+    fun createBoundMoveRecord(generation: String, record: SelectedMoveRecord, bytes: ByteArray,
+        identity: (Path, BasicFileAttributes) -> Any, beforeLink: () -> Unit,
+    ): MergeNode {
+        var published: MergeNode? = null
+        create(mergeStagePath(generation) + "/" + record.leaf, beforeLink = beforeLink,
+            recordIdentity = { path ->
+                val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                if (!attrs.isRegularFile || attrs.size() != bytes.size.toLong()) throw IOException("The selected Move record extent changed")
+                MergeNode(identity(path, attrs), attrs.size())
+            }, onVerifiedLink = { published = it as MergeNode }) { it.write(bytes) }
+        return published ?: throw IOException("The closed Move record did not publish its exact forced file")
+    }
+
     data class MergeNode(val identity: Any, val byteCount: Long)
-    data class SelectedMergeEvidence(val attempt: Any, val catalog: MergeNode?, val intent: MergeNode?, val completion: MergeNode?)
+    data class SelectedMergeEvidence(val attempt: Any, val catalog: MergeNode?, val intent: MergeNode?, val completion: MergeNode?, val move: MergeNode?)
 
     /** Pin the exact observed nodes across the directory barrier; an unexplained SQLite sidecar invalidates the closed-stage proof. */
     fun selectedMergeEvidence(generation: String, identity: (Path, BasicFileAttributes) -> Any): SelectedMergeEvidence? {
@@ -154,7 +173,7 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         for (suffix in listOf("-wal", "-shm", "-journal")) {
             if (attributes(readPath("$relative/catalog.sqlite$suffix")) != null) throw IOException("The selected merge catalog is not closed")
         }
-        return SelectedMergeEvidence(identity(attempt, parent), file("catalog.sqlite"), file("merge.intent"), file("selected-merge.complete"))
+        return SelectedMergeEvidence(identity(attempt, parent), file("catalog.sqlite"), file("merge.intent"), file("selected-merge.complete"), file("move.intent"))
     }
 
     enum class ExportRecord(val nameOnDisk: String) {

@@ -222,10 +222,14 @@ class AndroidLibraryStartup(context: Context) {
         val source = preview.issuing
         val generation = checkNotNull(preview.destination.expected)
         source.requireExact(preview.source.tree.toString(), checkNotNull(preview.source.expected))
+        val sourceRoot = preview.source.root
+        val destinationRoot = preview.destination.root
         if (source.grant.returnedModes != 3 || source.grant.exactUri == preview.destination.tree.toString() ||
-            preview.source.root == null || preview.destination.root == null || source.activation().number == Long.MAX_VALUE
+            sourceRoot == null || destinationRoot == null || source.activation().number == Long.MAX_VALUE
         ) throw IOException("Move requires an exact, distinct source and destination")
         val destinationGrant = LibraryFolderGrantRecord(UUID.randomUUID().toString(), preview.destination.tree.toString(), 3)
+        val move = SelectedLibraryMoveIntent(preview.operation, source.activation().number, selectedMergeRootKey(preview.source.tree, sourceRoot),
+            selectedMergeRootKey(preview.destination.tree, destinationRoot), source.grant, destinationGrant, source.expectedGeneration, generation)
         fun requireSelection(expected: LocalSelectedLibraryAuthority.Selected.Folder) {
             coroutineContext.ensureActive()
             if (authority.read() != expected) activationChanged()
@@ -238,7 +242,7 @@ class AndroidLibraryStartup(context: Context) {
             prepare = { lease ->
                 if (!preview.claim()) throw IOException("The Move confirmation was already used")
                 reader.requireCurrentRecipeSettlement(source, authority, lease, requireSource)
-            }) { published, requireLane ->
+            }, move = move) { published, requireLane ->
             if (published.id != preview.operation || published.libraryId != generation.libraryId || published.predecessorId != generation.id ||
                 published.catalogSchema != generation.catalogSchema
             ) {

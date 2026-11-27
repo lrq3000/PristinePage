@@ -32,7 +32,7 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
 
     /** An active merge consumes the one live result under the exact lane. No cold inspection can enter this continuation. */
     suspend fun <T> appendAndAdopt(operationId: String, destination: AndroidLibraryTreeRead.PairInput, incoming: AndroidLibraryTreeRead.PairInput,
-        requireAuthority: () -> Unit, prepare: suspend (SelectedLibraryWriteLease) -> Unit = {},
+        requireAuthority: () -> Unit, prepare: suspend (SelectedLibraryWriteLease) -> Unit = {}, move: SelectedLibraryMoveIntent? = null,
         adopt: suspend (LibraryGeneration, () -> Unit) -> T,
     ): T = withContext(Dispatchers.IO) {
         requireOpaqueId(operationId)
@@ -50,14 +50,14 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
             requireLane()
             prepare(lane)
             requireLane()
-            val published = appendOwned(operationId, destination, incoming, files, checkpoint, ::requireLane)
+            val published = appendOwned(operationId, destination, incoming, files, checkpoint, ::requireLane, move)
             requireLane()
             adopt(published) { checkpoint(); lane.requireCurrent(files) }
         }
     }
 
     private suspend fun appendOwned(operationId: String, destination: AndroidLibraryTreeRead.PairInput, incoming: AndroidLibraryTreeRead.PairInput,
-        files: Path, checkpoint: () -> Unit, requireAuthority: () -> Unit,
+        files: Path, checkpoint: () -> Unit, requireAuthority: () -> Unit, move: SelectedLibraryMoveIntent?,
     ): LibraryGeneration {
         val storage = files.resolve(STORAGE)
         val attempts = LocalSelectedMergeAttempts(storage) { journal(it, files) }
@@ -90,7 +90,7 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
         if (fingerprintClosedLibraryCatalog(file, ::requireOwner) != proof) throw IOException("The private selected library catalog changed")
         val baseline = checkNotNull(plan.destination.expected)
         val child = LibraryGeneration(baseline.libraryId, operationId, baseline.id, schema, proof)
-        val published = reader.appendMerge(plan, child, attempt, journal, LocalLibraryMoveAuthorization(attempt.toFile()), ::requireOwner) {
+        val published = reader.appendMerge(plan, child, attempt, journal, LocalLibraryMoveAuthorization(attempt.toFile()), ::requireOwner, move) {
             verifier.verifyStagedProjection(it, plan.candidate.catalog, ::requireOwner)
         }
         // The paired reader, writer, and scratch owners have all unwound. A late I/O failure or canceled result before this boundary leaves only intent.

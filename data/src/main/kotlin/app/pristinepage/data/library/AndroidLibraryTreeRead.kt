@@ -701,6 +701,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     /** Runs the commit under the admitted roots and provider owner. The private completion token stays provisional until all provider scopes close. */
     internal suspend fun appendMerge(plan: MergePlan, generation: LibraryGeneration, scratch: Path,
         journal: LocalLibraryMergeJournal, spend: LocalLibraryMoveAuthorization, requireAuthority: () -> Unit,
+        move: SelectedLibraryMoveIntent?,
         verifyReopened: (File) -> Unit,
     ): SelectedAppend = withVerifiedPairOriginals(plan.destination, plan.incoming, requireAuthority, appended = generation) { left, right, pair ->
         val writable = pair.writableDestination()
@@ -708,9 +709,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
             pair.requireCurrent()
             writable.requireExactAccess()
         }
-        fun rootKey(member: PairMember, observation: AndroidLibraryDescriptorAncestry.Observation) =
-            backupSha256("pristinepage-selected-root-v1\n${member.tree}\n$observation".toByteArray(Charsets.UTF_8))
-        val intent = LibraryMergeIntent(rootKey(left, pair.destinationIdentity), rootKey(right, pair.incomingIdentity),
+        val intent = LibraryMergeIntent(selectedMergeRootKey(left.tree, pair.destinationIdentity), selectedMergeRootKey(right.tree, pair.incomingIdentity),
             left.generation, right.generation, generation)
         val maximum = RoomLibraryCatalogReader.MAX_PORTABLE_BYTES
         val metadata = generation.catalog.byteCount + 16L * 1024 * (plan.candidate.catalog.originals.size + 8L)
@@ -726,7 +725,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                 requireRoots()
                 if (target.generationInventory(pair.checkpoint).tip != intent.destination) throw IOException("The destination generation changed")
                 if (pair.incoming.generationInventory(pair.checkpoint).tip != intent.incoming) throw IOException("The incoming generation changed")
-                val completion = journal.startSelected(intent, pair.checkpoint, ::requireRoots)
+                val completion = journal.startSelected(intent, pair.checkpoint, ::requireRoots, move)
                 target.requireReady(originalNames)
                 val published = LibraryMergePublication(target, pair.incoming, scratch, ::requireRoots, pair.checkpoint)
                     .publish(intent, LibraryMergeIntent.Resume.WRITE_MISSING, plan.candidate, left.snapshot.originals, right.snapshot.originals,
@@ -1158,6 +1157,9 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
 
 /** Known loss of provider identity or access; private scratch and callback exceptions are not this state. */
 internal open class LibraryTreeUnavailable(message: String) : IOException(message)
+
+internal fun selectedMergeRootKey(tree: Uri, observation: AndroidLibraryDescriptorAncestry.Observation): String =
+    backupSha256("pristinepage-selected-root-v1\n$tree\n$observation".toByteArray(Charsets.UTF_8))
 
 /** An unverified interruption is not proof of lost platform access or permission to replay. */
 internal class UnsettledSelectedRecipeEdit(cause: Throwable? = null) : IOException("The selected edit could not be settled", cause)

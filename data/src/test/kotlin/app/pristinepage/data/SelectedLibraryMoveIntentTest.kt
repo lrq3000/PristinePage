@@ -49,12 +49,13 @@ class SelectedLibraryMoveIntentTest {
 
     @Test fun absentOrIncompleteMergeEvidenceCannotNominateAnyRecovery() {
         assertNull(move.recovery(null, issuing))
-        assertNull(move.recovery(SelectedState(merge, completed = false), issuing))
-        assertNull(move.recovery(SelectedState(merge, completed = false), adopted))
+        assertNull(move.recovery(SelectedState(merge, completed = false, move = move), issuing))
+        assertNull(move.recovery(SelectedState(merge, completed = false, move = move), adopted))
+        assertNull(move.recovery(SelectedState(merge, completed = true), issuing))
     }
 
     @Test fun onlyTheExactSourceOrDestinationPointerCanNominateAnAdoptionState() {
-        val completion = SelectedState(merge, completed = true)
+        val completion = SelectedState(merge, completed = true, move = move)
         assertEquals(Recovery.AdoptVerifiedChild(child), move.recovery(completion, issuing))
         assertEquals(Recovery.VerifyAdoptedChild(child), move.recovery(completion, adopted))
         assertFailsWith<IOException> { move.recovery(completion, folder(14, destinationGrant.copy(grantId = id(9)), child)) }
@@ -69,7 +70,7 @@ class SelectedLibraryMoveIntentTest {
             merge.copy(incoming = source.copy(catalog = ObjectId("f".repeat(64), 512))),
             merge.copy(destination = destination.copy(catalog = ObjectId("f".repeat(64), 1024))),
             merge.copy(candidate = child.copy(id = id(10))),
-        )) assertFailsWith<IOException> { move.recovery(SelectedState(wrong, completed = true), issuing) }
+        )) assertFailsWith<IOException> { move.recovery(SelectedState(wrong, completed = true, move = move), issuing) }
     }
 
     private fun folder(activation: Long, grant: LibraryFolderGrantRecord, generation: LibraryGeneration): LocalSelectedLibraryAuthority.Selected.Folder {
