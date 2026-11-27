@@ -153,12 +153,14 @@ class LibraryFolderFilesJourneyTest {
             }
     }
     private val chooseHost = TestRule { next, description ->
-        if (description.methodName == "coldProcessReconnectsTheCompletedRecipeWithoutRepublishing") return@TestRule next
+        if (description.methodName in setOf("coldProcessReconnectsTheCompletedRecipeWithoutRepublishing",
+                "coldProcessAdoptsTheCompletedMoveWithoutRepublishing")) return@TestRule next
         val rule = if (description.methodName in setOf("endsProcessAfterPayloadBeforeTheCompletionMarker", "persistsIndependentFilesRootsAndAnchor",
                  "separatesIndependentlySelectedRootsWithoutAParentGrant", "selectedFilesMergeAppendsOnlyTheMissingOriginalAndKeepsItsPredecessor",
                  "selectedFilesMergeCanAppendTwiceWithoutReusingAnOlderStage", "endsProcessAfterSelectedAppendCompletionBeforeDelivery",
                   "oneFilesSelectionPublishesOnlyAClosedEditedCatalog", "selectedRecipeReceiptBindsTheExactIssuingActivation",
-                  "endsProcessAfterSelectedRecipeCompletionBeforeAdoption",
+                   "endsProcessAfterSelectedRecipeCompletionBeforeAdoption",
+                   "endsProcessAfterSelectedMoveCompletionBeforePointerReplacement",
                    "selectedRecipeAdvancesOnlyTheVerifiedDirectSuccessor", "selectedRecipeSettlesTwoEditsWithoutRetainingCatalogStages",
                    "selectedRecipeDoesNotReclaimOrWriteAgainAfterLosingWriteAuthority",
                    "opensSelectedAlbumGridAndVerifiedOriginalWhileBrowsing",
@@ -1440,7 +1442,7 @@ class LibraryFolderFilesJourneyTest {
         withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, singleDestination = true) { app, _, selections, before ->
             val tree = selections.single()
             val files = File(app.filesDir.canonicalFile, "library-recipe-death-$operation").apply { check(mkdir()) }
-            val scope = isolatedRecipeDeathContext(app, files)
+            val scope = isolatedFolderDeathContext(app, files)
             val scratch = File(files, "scratch").apply { check(mkdir()) }
             val witness = LibraryDescriptorAncestryWitness
             val startup = AndroidLibraryStartup(scope)
@@ -1504,7 +1506,7 @@ class LibraryFolderFilesJourneyTest {
         assertFalse(settled.exists())
 
         val published = reconnectPublication(app.contentResolver, tree, operation)
-        val startup = AndroidLibraryStartup(isolatedRecipeDeathContext(app, files))
+        val startup = AndroidLibraryStartup(isolatedFolderDeathContext(app, files))
         val album = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000001")
         runBlocking {
             val issuing = startup.location().activation
@@ -1532,9 +1534,91 @@ class LibraryFolderFilesJourneyTest {
         grants.releaseReadDelta(app, listOf(tree)) { assertEquals(baseline, grants.inventory(app)) }
     }
 
-    private fun isolatedRecipeDeathContext(app: Context, files: File): Context = object : ContextWrapper(app) {
+    private fun isolatedFolderDeathContext(app: Context, files: File): Context = object : ContextWrapper(app) {
         override fun getApplicationContext(): Context = this
         override fun getFilesDir(): File = files
+    }
+
+    @Test fun endsProcessAfterSelectedMoveCompletionBeforePointerReplacement() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, bothWritable = true) { app, folder, trees, before ->
+            val (source, target) = trees
+            val files = File(app.filesDir.canonicalFile, "library-move-death-$folder").apply { check(mkdir()) }
+            val scope = isolatedFolderDeathContext(app, files)
+            val scratch = File(files, "scratch").apply { check(mkdir()) }
+            val pointer = File(files, "library-settings/active-library")
+            val witness = LibraryDescriptorAncestryWitness
+            runBlocking {
+                val issuing = witness.seedRecipeEditBinding(scope, scratch, source)
+                val predecessor = pointer.readBytes()
+                assertEquals(2L, issuing.number)
+                assertEquals(before + trees.associate { it.toString() to (true to true) }, LibraryIndependentRootGrants.inventory(app))
+                witness.moveBeforePointerReplacement(scope, scratch, issuing, target) { operation, destinationId ->
+                    assertArrayEquals(predecessor, pointer.readBytes())
+                    check(destinationId != issuing.libraryId)
+                    val attempt = File(files, "library-selected-merge-v1/merge-stages/$operation")
+                    check(File(attempt, "move.intent").isFile && File(attempt, "selected-merge.complete").isFile)
+                    instrumentation.sendStatus(74, Bundle().apply {
+                        putString("moveDeathOperation", operation)
+                        putInt("moveDeathPid", Process.myPid())
+                        putString("moveDeathPointer", sha256(predecessor))
+                        putString("moveDeathDestination", destinationId)
+                        putString("moveDeathGrantInventory", LibraryAncestryGrantWitness.fingerprint(before))
+                    })
+                    // Never return to the pointer replacement, even if process termination is delayed.
+                    Process.killProcess(Process.myPid())
+                    java.util.concurrent.CountDownLatch(1).await()
+                    error("The Move writer survived its armed death boundary")
+                }
+            }
+            error("Move returned without proving its death boundary")
+        }
+    }
+
+    @Test fun coldProcessAdoptsTheCompletedMoveWithoutRepublishing() {
+        val args = InstrumentationRegistry.getArguments()
+        val operation = requireNotNull(args.getString("libraryMoveDeathOperation"))
+        val previousPid = requireNotNull(args.getString("libraryMoveDeathPreviousPid")?.toIntOrNull())
+        val predecessor = requireNotNull(args.getString("libraryMoveDeathPointer"))
+        val destinationId = requireNotNull(args.getString("libraryMoveDeathDestination"))
+        val startingGrantFingerprint = requireNotNull(args.getString("libraryMoveDeathGrantInventory"))
+        require(listOf(operation, destinationId).all { UUID.fromString(it).toString() == it })
+        require(previousPid > 0 && Process.myPid() != previousPid)
+        require(listOf(predecessor, startingGrantFingerprint).all { it.matches(Regex("[a-f0-9]{64}")) })
+
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext
+        val grants = LibraryIndependentRootGrants
+        val folder = requireNotNull(args.getString("libraryFixtureFolder"))
+        val inventory = grants.inventory(app)
+        val trees = grants.paths(folder).take(2).map { path ->
+            grants.spellings(path).single { inventory[it.toString()] == (true to true) }
+        }
+        val baseline = inventory - trees.map(Uri::toString).toSet()
+        assertEquals(startingGrantFingerprint, LibraryAncestryGrantWitness.fingerprint(baseline))
+        val files = File(app.filesDir.canonicalFile, "library-move-death-$folder")
+        val scratch = File(files, "scratch")
+        check(files.isDirectory && files.canonicalFile == files && scratch.isDirectory && scratch.canonicalFile == scratch)
+        val pointer = File(files, "library-settings/active-library")
+        assertEquals(predecessor, sha256(pointer.readBytes()))
+        val scope = isolatedFolderDeathContext(app, files)
+        val target = trees[1]
+        val publication = reconnectPublication(app.contentResolver, target, operation)
+        val witness = LibraryDescriptorAncestryWitness
+        runBlocking {
+            val issued = AndroidLibraryStartup(scope).location().activation
+            assertEquals(2L, issued.number)
+            check(issued.libraryId != destinationId)
+            val adopted = LibraryActivation(destinationId, 3L)
+            assertEquals(adopted, witness.recoverSelectedMove(scope, scratch, operation))
+            val switched = pointer.readBytes()
+            assertEquals(adopted, AndroidLibraryStartup(scope).location().activation)
+            assertEquals(adopted, witness.recoverSelectedMove(scope, scratch, operation))
+            assertArrayEquals(switched, pointer.readBytes())
+        }
+        assertEquals(publication, reconnectPublication(app.contentResolver, target, operation))
+        assertEquals(inventory, grants.inventory(app))
+        trees.forEach { app.contentResolver.releasePersistableUriPermission(it, Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
+        grants.releaseReadDelta(app, trees) { assertEquals(baseline, grants.inventory(app)) }
     }
 
     @Test fun selectedRecipeAdvancesOnlyTheVerifiedDirectSuccessor() {
@@ -1947,11 +2031,12 @@ class LibraryFolderFilesJourneyTest {
     }
 
     private fun withIndependentFilesSelections(chooseAnchor: Boolean, writableDestination: Boolean = false, singleDestination: Boolean = false,
-        nestedEmptyLeaf: String? = null,
+        nestedEmptyLeaf: String? = null, bothWritable: Boolean = false,
         use: (Context, String, List<Uri>, Map<String, Pair<Boolean, Boolean>>) -> Unit,
     ) {
         check(!writableDestination || !chooseAnchor)
         check(!singleDestination || writableDestination)
+        check(!bothWritable || (writableDestination && !chooseAnchor && !singleDestination && nestedEmptyLeaf == null))
         check(nestedEmptyLeaf == null || (!chooseAnchor && writableDestination && !singleDestination))
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext.applicationContext
@@ -1977,7 +2062,7 @@ class LibraryFolderFilesJourneyTest {
         witness.requireNewRecord(app, folder)
         witness.refuseEffectiveWrite(app, all)
         val selected = ArrayList<Uri>(paths.size)
-        fun isWritable(index: Int) = writableDestination && (index == 0 || nested != null)
+        fun isWritable(index: Int) = writableDestination && (index == 0 || nested != null || bothWritable)
         fun expectedModes() = selected.mapIndexed { index, uri -> uri.toString() to (true to isWritable(index)) }.toMap()
         var handedOff = false
         try {
