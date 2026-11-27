@@ -934,6 +934,8 @@ The first acknowledgment build passed 67 focused data JVM tests. The independent
 
 The [isolated no-library process control](../../validation/storage/library-folder-android.md#same-boot-follow-up-stopped-before-recovery) passed on the released API 28 guest without replacing the app or writing a catalog. It established that scoped same-boot absence is achievable after this instrumentation death, but not after the original library journey. Preserve both spent operations and continue the production Settings Move slice. Revisit native process diagnosis when the next specific picker/Activity lifecycle control or the exact Settings recovery candidate can distinguish process ownership without replaying a spent operation.
 
+Settings Move status: an earlier unacknowledged Move on a different activation reproduced a false-clear decision. The bounded read now refuses that namespace, reads the requested selection after acquiring the selected-write lane, and rechecks it before delivery. Settings refresh discards a delayed result after the screen state advances and replaces a previously clear status on inspection failure. The strict-offline 27 focused data and six app JVM cases passed; the actual Settings Move witness compiled but was not run. Next, connect the separate review, confirmation, provisional-grant handoff and recovery action to the exact retained writer and witness. A clear status alone grants nothing.
+
 ### Current coordination: transition to `main`
 
 - [x] Operator approved the local fast-forward and `main`-based PR/handoff cadence; see [operational authority](OPERATIONAL_PLAN.md) and [queue rules](PARALLEL_EXECUTION_PLAN.md#coordination). Earlier branch/base references below describe their historical claims.

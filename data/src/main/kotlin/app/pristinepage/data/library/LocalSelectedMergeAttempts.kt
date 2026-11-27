@@ -47,7 +47,11 @@ internal class LocalSelectedMergeAttempts(private val root: Path, private val op
                         incomplete = true
                     }
                     val move = retained.move ?: continue // Only a completed, bounded generic receipt reaches this branch.
-                    if (!move.belongsTo(retained, current)) continue
+                    if (!move.belongsTo(retained, current)) {
+                        // An unrelated binding excludes recovery, not the unresolved operation itself.
+                        if (!retained.acknowledged) throw unknownEvidence()
+                        continue
+                    }
                     if (retained.acknowledged) continue // Exact adopted receipt, not the next Move's issuing evidence.
                     if (matching != null) throw IOException("Multiple retained Moves match the current selection")
                     matching = retained

@@ -57,6 +57,39 @@ class AndroidLibraryStartup(context: Context) {
     data class Location(val activation: LibraryActivation, val folderLabel: String?, val needsReconnect: Boolean,
         val selectedRecipeWritable: Boolean = false)
 
+    sealed interface SelectedMoveStatus {
+        data object Clear : SelectedMoveStatus
+        data object Incomplete : SelectedMoveStatus
+        data object Unavailable : SelectedMoveStatus
+        data class Recoverable(val operation: String) : SelectedMoveStatus
+    }
+
+    /** Private evidence for the presentation that requested the read. No provider or Room catalog is opened. */
+    suspend fun selectedMoveStatus(issuedAt: LibraryActivation): SelectedMoveStatus = withContext(Dispatchers.IO) {
+        val files = app.filesDir.toPath().toRealPath()
+        withSelectedLibraryWriteLane(files) { lease ->
+            fun checkpoint() {
+                coroutineContext.ensureActive()
+                lease.requireCurrent(files)
+            }
+            checkpoint()
+            val (authority, observed) = readSelectionOnIo(allowBootstrap = false) ?: activationChanged()
+            val current = observed as? LocalSelectedLibraryAuthority.Selected.Folder ?: activationChanged()
+            if (current.activation() != issuedAt) activationChanged()
+            val retained = RoomSelectedLibraryMerge.discoverMove(files, current, ::checkpoint)
+            val status = when {
+                retained == null -> SelectedMoveStatus.Clear
+                !retained.completed || retained.move?.bootCount == null -> SelectedMoveStatus.Incomplete
+                // Recovery independently checks the current boot, both grants and both roots.
+                else -> SelectedMoveStatus.Recoverable(retained.intent.candidate.id)
+            }
+            checkpoint()
+            if (authority.read() != current) activationChanged()
+            checkpoint()
+            status
+        }
+    }
+
     /** Read the remembered location without opening Room, acquiring a grant, or assuming that a known folder is currently usable. */
     suspend fun location(): Location {
         val state = checkNotNull(readSelection(allowBootstrap = true)).selected
