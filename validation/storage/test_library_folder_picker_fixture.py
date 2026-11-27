@@ -4,13 +4,35 @@ from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 import sqlite3
-from tempfile import mkdtemp
+from tempfile import TemporaryDirectory, mkdtemp
 import unittest
 
 from make_library_folder_picker_fixture import GENERATION, LIBRARY, make_fixture
 
 
 class LibraryFolderPickerFixtureTest(unittest.TestCase):
+    def test_second_default_copy_can_use_a_disjoint_album_and_original(self):
+        with TemporaryDirectory(prefix="pristinepage-default-repeat-fixture-") as directory:
+            parent = Path(directory)
+            existing, incoming = parent / "existing", parent / "incoming"
+            make_fixture(existing, with_scan=True)
+            album = "bbbbbbbb-bbbb-4bbb-8bbb-000000000010"
+            title = "Synthetic Default repeat"
+            inventory = make_fixture(incoming, with_scan=True, alternate_scan=True, document=album, title=title)
+
+            def row(root):
+                db_file = root / f"catalogs/{GENERATION}.sqlite"
+                with closing(sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True)) as db:
+                    return db.execute("""SELECT documentId,title,pageId,sourceBlobId,byteSha256
+                        FROM Document JOIN Page USING(documentId) JOIN LibraryScanName USING(documentId,pageId)
+                        JOIN Source USING(sourceId) JOIN SourceBlob USING(sourceBlobId)""").fetchone()
+
+            old, new = row(existing), row(incoming)
+            self.assertEqual((album, title), new[:2])
+            self.assertTrue(all(before != after for before, after in zip(old, new)))
+            self.assertEqual(new[-1], inventory[f"objects/{new[-1]}"])
+        self.assertFalse(parent.exists())
+
     def test_exact_closed_catalog_and_independent_fixture_album(self):
         parent = Path(mkdtemp(prefix="pristinepage-library-files-test-"))
         root = parent / "fixture"

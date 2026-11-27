@@ -17,12 +17,15 @@ ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = ROOT / "data/schemas/app.pristinepage.data.db.PristineDatabase/8.json"
 LIBRARY = "9e940d7b-76c7-45ea-b5e4-0ad86f26ea13"
 GENERATION = "25c49d9b-02d8-418f-b982-154980d89cfb"
+UUID = r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
 
 
-def synthetic_scan(alternate=False, *, conversion=None):
+def synthetic_scan(alternate=False, *, conversion=None, document=DOC):
     """One 3×2 RGB image and two canonical revisions. Default fixtures keep their historical non-codec binding."""
     if conversion is not None and not re.fullmatch(r"android-imagedecoder-v2/api28/[a-f0-9]{16}/srgb-straight-white-exif-v1", conversion):
         raise ValueError("The native synthetic preview requires the exact API 28 unprofiled decode identity")
+    if not re.fullmatch(UUID, document):
+        raise ValueError("The synthetic document identity must be a canonical UUID")
     width, height = 3, 2
     rgb = bytes((19, 43, 71, 255, 250, 240, 211, 233, 191, 17, 90, 126, 50, 8, 200, 99, 123, 137))
     blob, source, page, transaction, filename = BLOB, SOURCE, PAGE, DRAFT, "Synthetic.png"
@@ -47,8 +50,8 @@ def synthetic_scan(alternate=False, *, conversion=None):
     rows = [
         f"INSERT INTO SourceBlob VALUES ('{blob}','{digest}',{len(payload)},'image/png',3,2,'sources/{blob}/original.bin','READY',1,'{transaction}',0)",
         f"INSERT INTO Source VALUES ('{source}','{blob}','{pixel}',3,2,1,'{conversion}',NULL,3,'READY',0)",
-        f"INSERT INTO Page VALUES ('{page}','{DOC}','{source}',2,'ACTIVE',0,NULL,0)",
-        f"INSERT INTO LibraryScanName VALUES ('{page}','{DOC}','{filename}','{filename.lower()}')",
+        f"INSERT INTO Page VALUES ('{page}','{document}','{source}',2,'ACTIVE',0,NULL,0)",
+        f"INSERT INTO LibraryScanName VALUES ('{page}','{document}','{filename}','{filename.lower()}')",
         f"INSERT INTO SourceReference VALUES ('PAGE','{page}','{source}',0)",
     ]
     for turns in range(2):
@@ -68,19 +71,22 @@ def synthetic_scan(alternate=False, *, conversion=None):
     return digest, payload, rows
 
 
-def make_fixture(destination: Path, *, with_scan=False, alternate_scan=False, conversion=None, library=LIBRARY):
-    if not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", library):
-        raise ValueError("The synthetic library identity must be a canonical UUID")
+def make_fixture(destination: Path, *, with_scan=False, alternate_scan=False, conversion=None, library=LIBRARY,
+                 document=DOC, title="Synthetic folder test"):
+    if not all(re.fullmatch(UUID, value) for value in (library, document)):
+        raise ValueError("The synthetic library and document identities must be canonical UUIDs")
+    if not re.fullmatch(r"Synthetic [A-Za-z][A-Za-z0-9 -]{0,62}[A-Za-z0-9]", title):
+        raise ValueError("The folder fixture title must be bounded synthetic text")
     if (alternate_scan or conversion is not None) and not with_scan:
         raise ValueError("The requested fixture must contain a scan")
     cli = shutil.which("sqlite3")
     if not cli:
         raise RuntimeError("The existing FTS4-capable SQLite CLI is required")
     schema = json.loads(SCHEMA.read_text(encoding="utf-8"))["database"]
-    scan = synthetic_scan(alternate_scan, conversion=conversion) if with_scan else None
+    scan = synthetic_scan(alternate_scan, conversion=conversion, document=document) if with_scan else None
     commands = [*create_tables(schema["version"]), *sync_triggers(), *schema["setupQueries"],
                 "PRAGMA user_version=8", "PRAGMA foreign_keys=ON", "BEGIN",
-                f"INSERT INTO Document VALUES ('{DOC}','Synthetic folder test',{2 if scan else 1},'ACTIVE',0,0,NULL)",
+                f"INSERT INTO Document VALUES ('{document}','{title}',{2 if scan else 1},'ACTIVE',0,0,NULL)",
                 *(scan[2] if scan else []), "COMMIT", "PRAGMA integrity_check", "PRAGMA foreign_key_check"]
     destination.mkdir()
     catalogs = destination / "catalogs"
