@@ -1,0 +1,218 @@
+"""One-shot Settings Move crash and actual cold Settings recovery, on an already-qualified claim."""
+import json
+import re
+from uuid import uuid4
+
+import run_library_folder_picker_ldplayer as c
+from make_library_folder_picker_fixture import GENERATION
+from run_selected_recipe_death_ldplayer import await_writer_exit, await_writer_exit_with_evidence, grant_fingerprint
+from run_settings_move_cold_evidence import (
+    cold_settings_rows, observe_cold_move_target, observe_cold_settings_move_private, verify_cold_settings_rows,
+    verify_settings_cold_transition,
+)
+from run_settings_move_ldplayer import publication_digest, require_clean_working_scratch, require_guest_documents
+
+
+COLD_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#coldSettingsRecoversTheExactCompletedMoveWithoutWriting"
+PICKER_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#checksTheBackupDeathPickerRouteWithoutSelection"
+PICKER_ADMISSION = "settings-move-fixture-provider-control-v1"
+WRITER_ADMISSION = "settings-move-cold-writer-v1"
+RECOVERY_ADMISSION = "settings-move-cold-recover-v1"
+COLD_SPENDS = (PICKER_ADMISSION, WRITER_ADMISSION, RECOVERY_ADMISSION)
+
+
+def bound_cold_destination(previous, observed, path):
+    old, current = set(previous), set(observed)
+    new = current - old
+    c.need(len(old) == len(previous) and len(current) == len(observed) and old <= current and len(new) == 1,
+           "Cold Settings Move requires the complete old grant set plus one writable destination")
+    uri, prefix, provider, mode, created = next(iter(new))
+    c.need((prefix, provider, mode) == (True, "com.android.externalstorage", 3) and type(created) is int and created > 0,
+           "The cold Settings destination did not retain the exact writable Files grant")
+    c.require_bound_recipe_grant_destination(uri, path)
+    return uri
+
+
+def cold_settings_command(folder, issuing, activation, *, initial_grants=None, recovery=None):
+    c.independent_fixture_children(folder)
+    c.need(re.fullmatch(r"[a-f0-9]{64}", issuing) and type(activation) is int and 2 <= activation < 2**63 - 1 and
+           (recovery is None) != (initial_grants is None), "The Settings Move witness command has ambiguous authority")
+    common = ("-e", "libraryFixtureFolder", folder, "-e", "settingsMoveIssuingPointer", issuing,
+              "-e", "settingsMoveIssuingActivation", str(activation))
+    if recovery is None:
+        c.need(re.fullmatch(r"[a-f0-9]{64}", initial_grants), "The Settings writer needs its starting grant fingerprint")
+        case, specific = c.SETTINGS_MOVE_DEATH_CASE, ("-e", "settingsMoveIssuingGrantInventory", initial_grants)
+    else:
+        operation, pid, destination, adopted, boot = recovery
+        c.need(all(re.fullmatch(c.UUID_TEXT, ident) for ident in (operation, destination)) and
+               re.fullmatch(r"[1-9][0-9]{0,8}", pid) and re.fullmatch(r"[a-f0-9]{64}", adopted) and adopted != issuing and
+               type(boot) is int and 0 < boot <= 2**31 - 1, "Cold Settings recovery needs the exact death handoff")
+        case = COLD_CASE
+        specific = ("-e", "libraryMoveDeathOperation", operation, "-e", "libraryMoveDeathPreviousPid", pid,
+                    "-e", "libraryMoveDeathDestination", destination, "-e", "settingsMoveAdoptedPointer", adopted,
+                    "-e", "settingsMoveBoot", str(boot))
+    return ("shell", "am", "instrument", "-w", "-r", "-e", "class", case, *common, *specific, c.RUNNER)
+
+
+def confirm_no_writer_files_cancellation(run, adb, require_current, boot, grants, verify_retained):
+    """Qualify actual Files and package exit without spending the writer or adding a URI grant."""
+    require_current()
+    doc = require_guest_documents(adb)
+    folder = "PristinePage-tree-" + uuid4().hex[:12]
+    target = f"/sdcard/Documents/{folder}"
+    fixture = run.raw / "component-control-fixture"
+    inventory = c.make_fixture(fixture, with_scan=True, library=str(uuid4()))
+    c.need(require_guest_documents(adb) == doc, "The synthetic Files staging parent changed")
+    c.stage_synthetic_files(adb, fixture, target, inventory)
+    verify_retained()
+    require_current()
+    c.spend_settings_retry(run.raw.parent, PICKER_ADMISSION, dict(generation=run.generation, boot=boot, folder=folder))
+    output = adb("shell", "am", "instrument", "-w", "-r", "-e", "class", PICKER_CASE, "-e", "libraryFixtureFolder", folder,
+                 "-e", "libraryFixtureOriginal", c.synthetic_scan()[0], c.RUNNER, timeout=105, allowed=(0, 1))
+    run.path("fixture-provider-picker-instrumentation.txt").write_text(output, encoding="utf8")
+    c.need(c.read_results(output, (PICKER_CASE,)) == ([PICKER_CASE], []), "The real no-writer Files control did not cancel")
+    await_writer_exit(adb, None)
+    require_current()
+    c.need(c.read_app_persisted_grants(adb, with_created=True) == grants and require_guest_documents(adb) == doc,
+           "The no-writer Files control changed the exact grants or Documents parent")
+    c.verify_unchanged_settings_destination(adb, target, inventory)
+    verify_retained()
+    run.save(run.path("fixture-provider-picker-confirmed.json"),
+             dict(boot=boot, closedWithoutSelection=True, packagesAbsent=True, providerWritePermitted=False), durable=True)
+
+
+def exercise_cold_settings(run, adb, private, require_boot, boot, grants, ordinary, source_catalog):
+    build, ordinary_folder, prior_id, ordinary_baseline, previous = ordinary
+    prior = previous["private"]
+    pointer, activation = prior["active"], 3
+    issuing_digest = publication_digest(pointer)
+    source_uri = prior["records"]["destination_grant"].splitlines()[3]
+    source_marker = previous["publication"]["child_marker"]
+    source_id = c.parse_move_fixture_marker(source_marker)[1]
+    original_digest, original_bytes, _ = c.synthetic_scan(alternate=True)
+    original = len(original_bytes), original_digest
+    c.need(tuple(previous["publication"]["payloads"][f"objects/{original_digest}"]) == original and
+           any(item[0] == source_uri and item[1:4] == (True, "com.android.externalstorage", 3) for item in grants),
+           "The original Settings Move no longer supplies the exact writable source and incoming original")
+    source_identity = tuple(previous["publication"]["payloads"][f"catalogs/{prior_id}.sqlite"])
+    c.need((source_catalog.stat().st_size, c.sha(source_catalog)) == source_identity, "The retained source catalog changed")
+    source_rows = cold_settings_rows(source_catalog)
+    require_boot()
+    c.require_selected_cold_process(adb, None)
+    require_clean_working_scratch(private)
+    files = set(private("ls", "-A", "-1", "files").splitlines())
+    c.need("library-working-scratch" in files and c.read_app_persisted_grants(adb, with_created=True) == grants,
+           "Cold Settings requires the exact starting grants and existing clean scratch")
+    documents = require_guest_documents(adb)
+
+    def same_source():
+        c.need(require_guest_documents(adb) == documents, "The guest-local Documents parent changed")
+        publication = c.observe_move_folders(adb, ordinary_folder, build["sourceInventory"], build["destinationInventory"],
+                                             operation=prior_id, baseline=ordinary_baseline)
+        c.need(json.loads(json.dumps(publication)) == previous["publication"], "The retained ordinary source or its predecessor changed")
+        return publication
+
+    original_scope = c.observe_move_private(private, ordinary_folder, prior_id,
+        c.parse_move_fixture_marker(same_source()["source_marker"])[2], previous["publication"]["payloads"], settings_move=True)
+    c.need(json.loads(json.dumps(original_scope)) == prior, "The active selection or earlier acknowledged journal changed")
+    c.need(not any((run.raw.parent / f"settings-retry-spent-{spend}.json").exists() for spend in (WRITER_ADMISSION, RECOVERY_ADMISSION)),
+           "A cold Settings phase is already spent")
+    folder = "PristinePage-tree-" + uuid4().hex[:12]
+    target_name, _ = c.independent_fixture_children(folder)
+    destination_id = str(uuid4())
+    fixture = run.raw / "cold-settings-destination"
+    inventory = c.make_fixture(fixture, with_scan=True, library=destination_id)
+    destination_rows = cold_settings_rows(fixture / f"catalogs/{GENERATION}.sqlite")
+    c.need(source_id != destination_id and len(destination_rows) == 2 and len(source_rows) == 4 and
+           source_rows[:2] == destination_rows and f"objects/{original_digest}" not in inventory,
+           "The new destination does not have the exact matching base scan")
+    parent = f"/sdcard/Documents/{folder}"
+    target = f"{parent}/{target_name}"
+    grants_digest = grant_fingerprint(tuple(row[:-1] for row in grants))
+    require_boot()
+    c.require_selected_cold_process(adb, None)
+    c.need(require_guest_documents(adb) == documents, "The staging parent changed")
+    adb("shell", "mkdir", parent)
+    c.stage_synthetic_files(adb, fixture, target, inventory)
+    baseline = observe_cold_move_target(adb, folder, inventory)
+    run.save(run.path("cold-settings-destination-before.json"), dict(folder=folder, inventory=inventory,
+             boot=boot, baseline=baseline, issuingPointerSha256=issuing_digest), durable=True)
+    require_boot()
+    c.need(c.read_app_persisted_grants(adb, with_created=True) == grants and
+           c.read_selected_history_record(private, "files/library-settings/active-library", 320) == pointer,
+           "The exact starting selection or grant set changed")
+    c.require_selected_cold_process(adb, None)
+    phase, operation, pid = "writer-unconfirmed", None, None
+    c.spend_settings_retry(run.raw.parent, WRITER_ADMISSION, dict(generation=run.generation, folder=folder, boot=boot))
+    try:
+        writer = cold_settings_command(folder, issuing_digest, activation, initial_grants=grants_digest)
+        output = adb(*writer, timeout=240, allowed=(0, 1))
+        run.path("cold-settings-writer-instrumentation.txt").write_text(output, encoding="utf8")
+        operation, pid, reported_pointer, reported_grants, writes = c.read_settings_move_writer_death(output, source_id, destination_id)
+        c.need(reported_pointer == issuing_digest and reported_grants == grants_digest,
+               "The armed writer did not bind the exact issuing selection")
+        phase = "writer-death-observed"
+        require_boot()
+        await_writer_exit_with_evidence(run, adb, pid, require_boot, "cold-settings-writer-process-refusal.json")
+        require_boot()
+        phase = "writer-absence-verified"
+        complete_grants = c.read_app_persisted_grants(adb, with_created=True)
+        destination_uri = bound_cold_destination(grants, complete_grants, target)
+        same_source()
+
+        def target_publication():
+            return observe_cold_move_target(adb, folder, inventory, operation=operation, baseline=baseline, original=original)
+
+        published = target_publication()
+        nodes = {leaf: published["nodes"][leaf]["node"][:2] for leaf in published["payloads"]}
+
+        def evidence(adopted):
+            return observe_cold_settings_move_private(private, prior, prior_id, operation, published["payloads"], nodes, adopted=adopted)
+
+        before = evidence(False)
+        pending = c.verify_pending_move_private(before, source_marker=source_marker, destination_marker=published["predecessor"],
+            child_marker=published["child"], source_uri=source_uri, destination_uri=destination_uri, boot=boot,
+            operation=operation, issuing_pointer_sha256=issuing_digest, issuing_activation=activation)
+        leaf = f"catalogs/{operation}.sqlite"
+        catalog = run.path("cold-settings-child-catalog.sqlite")
+        adb("pull", f"{target}/{leaf}", catalog, timeout=25)
+        size, digest = published["payloads"][leaf]
+        c.need((catalog.stat().st_size, c.sha(catalog)) == (size, digest), "The closed cold Settings catalog changed")
+        verify_cold_settings_rows(destination_rows, source_rows, cold_settings_rows(catalog))
+        run.save(run.path("cold-settings-pre-recovery.json"), dict(boot=boot, operation=operation, writerPid=pid,
+            writerProviderMutationCalls=writes, prior=before, published=published, expectedAdoptedPointer=pending[1],
+            completionSha256=pending[0], grants=complete_grants), durable=True)
+        require_boot()
+        c.need(c.read_app_persisted_grants(adb, with_created=True) == complete_grants and
+               set(private("ls", "-A", "-1", "files").splitlines()) == files and
+               c.read_selected_history_record(private, "files/library-settings/active-library", 320) == before["active"],
+               "The activation, grants or private scope changed before Settings recovery")
+        require_boot()
+        c.require_selected_cold_process(adb, pid)
+        c.spend_settings_retry(run.raw.parent, RECOVERY_ADMISSION, dict(generation=run.generation, boot=boot, operation=operation, writerPid=pid))
+        phase = "recovery-unconfirmed"
+        recover = cold_settings_command(folder, issuing_digest, activation,
+            recovery=(operation, pid, destination_id, publication_digest(pending[1]), boot))
+        output = adb(*recover, timeout=180, allowed=(0, 1))
+        run.path("cold-settings-recovery-instrumentation.txt").write_text(output, encoding="utf8")
+        c.need(c.read_results(output, (COLD_CASE,)) == ([COLD_CASE], []), "Cold recovery did not pass in actual Settings")
+        phase = "recovery-returned"
+        require_boot()
+        await_writer_exit_with_evidence(run, adb, pid, require_boot, "cold-settings-recovery-process-refusal.json")
+        require_boot()
+        same_source()
+        after = evidence(True)
+        verify_settings_cold_transition(before, after, pending[1])
+        ack = c.verify_move_acknowledgment(pending, after["active"], after["records"]["completion"], after["acknowledgment"])
+        c.need(target_publication() == published and c.read_app_persisted_grants(adb, with_created=True) == complete_grants and
+               set(private("ls", "-A", "-1", "files").splitlines()) == files,
+               "Settings recovery changed provider bytes, file nodes, grant lifetime or the private scope")
+        require_boot()
+        c.require_selected_cold_process(adb, pid)
+        return dict(boot=boot, operation=operation, private=after, published=published, destinationCatalogSha256=digest,
+            grants=complete_grants, completionSha256=pending[0], acknowledgmentSha256=ack,
+            writerProviderMutationCalls=writes, recoveryProviderMutationCalls=[0, 0, 0], sourcePreserved=True, replayPermitted=False)
+    except Exception as failure:
+        run.save(run.path("cold-settings-refusal.json"), dict(lastPhase=phase, failureType=type(failure).__name__,
+                 writerPid=pid, operation=operation, preservation="unverified", replayPermitted=False), durable=True)
+        raise
