@@ -101,34 +101,38 @@ internal class LibraryObjectTransfer(private val destination: Store, private val
     private fun verify(input: InputStream, id: ObjectId, output: OutputStream? = null) =
         transferExactBytes(input, output, id.byteCount, id.sha256, checkpoint)
 
-    private fun compare(input: InputStream, other: InputStream, id: ObjectId) {
-        val comparator = object : OutputStream() {
-            private val buffer = ByteArray(65_536)
+    private fun compare(input: InputStream, other: InputStream, id: ObjectId) =
+        compareExactLibraryObjects(input, other, id, checkpoint)
+}
 
-            override fun write(value: Int) {
-                checkpoint()
-                val expected = other.read()
-                checkpoint()
-                if (expected != value.and(255)) throw IOException("Library objects disagree")
-            }
+/** Compare both streams byte for byte and authenticate their common length and digest. Both streams remain caller-owned. */
+internal fun compareExactLibraryObjects(input: InputStream, other: InputStream, id: LibraryObjectTransfer.ObjectId, checkpoint: () -> Unit) {
+    val comparator = object : OutputStream() {
+        private val buffer = ByteArray(65_536)
 
-            override fun write(bytes: ByteArray, offset: Int, length: Int) {
-                var compared = 0
-                while (compared < length) {
-                    val requested = minOf(length - compared, buffer.size)
-                    checkpoint()
-                    val n = other.read(buffer, 0, requested)
-                    checkpoint()
-                    if (n !in 1..requested) throw IOException("Invalid library object read size")
-                    for (i in 0 until n) if (buffer[i] != bytes[offset + compared + i]) throw IOException("Library objects disagree")
-                    compared += n
-                }
+        override fun write(value: Int) {
+            checkpoint()
+            val expected = other.read()
+            checkpoint()
+            if (expected != value.and(255)) throw IOException("Library objects disagree")
+        }
+
+        override fun write(bytes: ByteArray, offset: Int, length: Int) {
+            var compared = 0
+            while (compared < length) {
+                val requested = minOf(length - compared, buffer.size)
+                checkpoint()
+                val n = other.read(buffer, 0, requested)
+                checkpoint()
+                if (n !in 1..requested) throw IOException("Invalid library object read size")
+                for (i in 0 until n) if (buffer[i] != bytes[offset + compared + i]) throw IOException("Library objects disagree")
+                compared += n
             }
         }
-        verify(input, id, comparator)
-        checkpoint()
-        val eof = other.read() == -1
-        checkpoint()
-        if (!eof) throw IOException("Invalid library object length")
     }
+    transferExactBytes(input, comparator, id.byteCount, id.sha256, checkpoint)
+    checkpoint()
+    val eof = other.read() == -1
+    checkpoint()
+    if (!eof) throw IOException("Invalid library object length")
 }

@@ -980,6 +980,8 @@ After an explicit Return to Default, the exact current pointer and the retained 
 
 The authoritative Default import confirmation now checks for an unused attempt ID and leaves room for one new receipt, the closed candidate and the maximum encoded intent within the existing discovery limits. Slot refusal precedes staging; byte refusal precedes provider access and durable attempt work in the confirmation path. The Settings review may already have read the source. Sixteen focused JVM cases passed, data release and Android test Kotlin compiled, and independent static review found no blocker. A composed last-slot writer control and native execution remain open. This bounded admission does not reclaim storage, settle earlier attempts or make a used confirmation reusable.
 
+The matched Default import byte-proof primitive now pre-admits all proposed pairs and compares each exact private original locator against the admitted source object, even if several private originals advertise the same digest. It reuses the ordinary transfer comparator and does not authorize a write. Thirty-five focused JVM cases passed, including three proof controls, and data release compiled. Live Room matched-album append, OCR replacement, Settings consumption and Android verification remain open.
+
 ### Current coordination: transition to `main`
 
 - [x] Operator approved the local fast-forward and `main`-based PR/handoff cadence; see [operational authority](OPERATIONAL_PLAN.md) and [queue rules](PARALLEL_EXECUTION_PLAN.md#coordination). Earlier branch/base references below describe their historical claims.
