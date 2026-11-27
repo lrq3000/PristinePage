@@ -84,12 +84,12 @@ class PrivateImportStore private constructor(
     /** A detached review of the current Default graph and the exact read-only Files source. */
     suspend fun inspectDefaultFolderImport(activation: app.pristinepage.data.library.LibraryActivation, source: android.net.Uri, scratch: File):
         app.pristinepage.data.library.DefaultFolderImportPreview =
-        app.pristinepage.data.library.RoomDefaultFolderImport(context, database, root, scratch).prepare(activation, source)
+        app.pristinepage.data.library.RoomDefaultFolderImport(context, database, root, scratch, defaultImportHistory).prepare(activation, source)
 
     /** Application retains the exclusive Default graph loan; this does not replace or close that graph. */
     suspend fun importIntoDefaultFolder(preview: app.pristinepage.data.library.DefaultFolderImportPreview, scratch: File,
         beforeIntent: () -> Unit,
-    ) = app.pristinepage.data.library.RoomDefaultFolderImport(context, database, root, scratch).confirm(preview, beforeIntent)
+    ) = app.pristinepage.data.library.RoomDefaultFolderImport(context, database, root, scratch, defaultImportHistory).confirm(preview, beforeIntent)
 
     /** Caller must have obtained the exact writable Files capability for an explicit backup. Does not change the active location. */
     suspend fun exportLibraryTo(request: LibraryFolderExportRequest): LibraryFolderExportReceipt =

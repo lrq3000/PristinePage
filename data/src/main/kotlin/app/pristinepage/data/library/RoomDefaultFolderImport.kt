@@ -32,7 +32,9 @@ class DefaultFolderImportPreview internal constructor(
 }
 
 /** Copies into the current private store without choosing, closing or replacing that store. Only disjoint album additions are admitted by this first transaction. */
-internal class RoomDefaultFolderImport(context: Context, private val database: PristineDatabase, private val root: File, private val scratch: File) {
+internal class RoomDefaultFolderImport(context: Context, private val database: PristineDatabase, private val root: File,
+    private val scratch: File, private val history: RoomDefaultImportHistory,
+) {
     private val app = context.applicationContext
     private val startup = AndroidLibraryStartup(app)
     private val reader = AndroidLibraryTreeRead(app, scratch)
@@ -75,6 +77,10 @@ internal class RoomDefaultFolderImport(context: Context, private val database: P
             }
             current()
             if (!preview.claim()) throw IOException("The confirmed library import was already used")
+            // Settings' detached status may predate this confirmation. Recheck the exact open store under this writer lane before allocating a stage.
+            if (!history.discoverOnIo(preview.issuedAt, hashCheckpoint = checkpoint, requireCurrent = ::current).permitsAnotherImport) {
+                throw IOException("An earlier library import needs verification")
+            }
             withStage(preview, ::current) { stage, binding, requireStage ->
                 rooms.requireFreshFileAdmission(binding, preview.baseline, preview.candidate, stage, requireStage)
                 val originals = validateOriginals(preview, binding.candidate.byteCount, requireStage)

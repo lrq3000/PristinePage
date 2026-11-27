@@ -974,6 +974,8 @@ The local receipt join (`e6021d6c7a6d7940df248c742c5968f40478fc62`) compares the
 
 The Default Settings observer now combines bounded private and indexed Room inventory without opening or reconciling a graph. It rechecks the active owner and file identities after scanning, hashes only each admitted file extent, and leaves a live warning in place unless the exact issuing activation and operation have a matching receipt. The independent review's inventory, byte-bound, directory force and warning findings were addressed; 28 focused data JVM cases and 10 app routing cases passed, and data release plus both Android test source sets compiled. This is not native recovery or copy authority. An authoritative read in the real writer lane, historical-owner handling after a deliberate return, and actual interruption and repeat-import witnesses remain open.
 
+The confirmed Default writer now spends its one-use review and rechecks retained history on the same already-open graph while holding its actual writer lane, before allocating a new attempt stage. The isolated conflict fixture reached the missing history binding at Kotlin compilation and subsequently compiled, along with the data release variant. Its behavioral assertions have not run on Android. Independent static review cleared the narrow interlock. Historical continuity after Return, prospective retention capacity, and repeated and interrupted Settings delivery remain open.
+
 ### Current coordination: transition to `main`
 
 - [x] Operator approved the local fast-forward and `main`-based PR/handoff cadence; see [operational authority](OPERATIONAL_PLAN.md) and [queue rules](PARALLEL_EXECUTION_PLAN.md#coordination). Earlier branch/base references below describe their historical claims.
