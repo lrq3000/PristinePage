@@ -3,6 +3,7 @@ package app.pristinepage.data
 import app.pristinepage.data.library.ActiveLibraryFence.Identity
 import app.pristinepage.data.library.ActiveLibraryFence.Location
 import app.pristinepage.data.library.ActiveLibraryFence.Selection
+import app.pristinepage.data.library.AndroidLibraryStartup.SelectedMoveStatus
 import app.pristinepage.data.library.LibraryFolderGrantRecord
 import app.pristinepage.data.library.LibraryGeneration
 import app.pristinepage.data.library.LibraryMergeIntent
@@ -11,6 +12,7 @@ import app.pristinepage.data.library.LocalLibraryMergeJournal.SelectedState
 import app.pristinepage.data.library.LocalSelectedLibraryAuthority
 import app.pristinepage.data.library.SelectedLibraryMoveIntent
 import app.pristinepage.data.library.SelectedLibraryMoveIntent.Recovery
+import app.pristinepage.data.library.selectedMoveStatusFor
 import java.io.IOException
 import java.security.MessageDigest
 import kotlin.test.Test
@@ -80,6 +82,18 @@ class SelectedLibraryMoveIntentTest {
         }
         assertFailsWith<IOException> { move.recovery(SelectedState(merge, completed = true, move = move), issuing, observedBoot = 42) }
         assertFailsWith<IllegalArgumentException> { move.copy(bootCount = 0) }
+    }
+
+    @Test fun settingsOnlyOffersRecoveryForACompletedMoveFromTheCurrentBoot() {
+        val pending = SelectedState(merge, completed = false, move = move.copy(bootCount = 42))
+        val completed = pending.copy(completed = true)
+        assertEquals(SelectedMoveStatus.Clear, selectedMoveStatusFor(null) { error("No attempt needs a boot check") })
+        assertEquals(SelectedMoveStatus.Incomplete, selectedMoveStatusFor(pending) { error("An incomplete move must stay blocked") })
+        assertEquals(SelectedMoveStatus.Recoverable(child.id), selectedMoveStatusFor(completed) { 42 })
+        for (boot in listOf(null, 0, 41, 43)) {
+            assertEquals(SelectedMoveStatus.Incomplete, selectedMoveStatusFor(completed) { boot })
+        }
+        assertEquals(SelectedMoveStatus.Incomplete, selectedMoveStatusFor(completed.copy(move = move)) { 42 })
     }
 
     @Test fun exactOperationCannotBeReboundByAnUnrelatedCompletedMerge() {
