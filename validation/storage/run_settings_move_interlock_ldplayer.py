@@ -34,6 +34,10 @@ ADOPTED_TRANSPORT_RELEASE = "9282a6db31cf132a466ae08c12ee91d1ab6aca6cedd8266fe7b
 SUCCESSOR_REVIEW = "settings-move-interlock-successor-review.json"
 SUCCESSOR_PHASES = ("adopted-fresh", "late-grant")
 INSTALL_ADMISSION = "settings-move-interlock-reviewed-install-v1"
+FRESH_ADOPTED_RUN = "picker-adapter-settings-move-interlock-86477c5ab64b"
+FRESH_ADOPTED_RELEASE = "d193fcaf9808936187f1e7c702843ae548a6654453af7c642280fc0991e80f17"
+LATE_GRANT_RUN = "picker-adapter-settings-move-interlock-93ec5c2382d2"
+LATE_GRANT_RELEASE = "ae43c2ca1c415f507d196d8e0fbaab95175d8e9a879753eb763ef744d7c99b2e"
 SCOPED_START_EVENTS = (
     "set -o pipefail; logcat -b events -d -t 150 -v brief -s am_proc_start:I | "
     r"""grep -E ',app\.pristinepage\.debug(\.test)?(:[^, ]+)?,|$^' || [ "$?" = 1 ]"""
@@ -284,6 +288,39 @@ def retained_fresh_adopted(storage, release, digest, previous, installed, approv
     return claim, manifest, (folder, retained_fixtures(raw, phase, folder, baseline), baseline, boot)
 
 
+def verify_late_grant_handoff(adopted, spend, refusal, generation, folder, adopted_boot, late_boot):
+    c.need(late_boot > adopted_boot and
+           adopted == dict(writerBoot=adopted_boot, readbackBoot=late_boot, appLaunched=False, processDeathExercised=False,
+                           replayPermitted=False) and
+           spend == dict(generation=generation, phase="late-grant", boot=late_boot, folder=folder) and
+           refusal == dict(lastPhase="instrumentation-returned", failureType="RuntimeError", preservation="unverified", replayPermitted=False),
+           "The retained late-grant case is not a spent return following the independently verified adopted control")
+
+
+def retained_late_grant(storage, previous, approved, adopted_boot):
+    raw = storage / LATE_GRANT_RUN
+    anchor = c.settings_run_anchors(raw, LATE_GRANT_RELEASE)
+    manifest = raw / f"{raw.name}-final-manifest.json"
+    claim, inputs, staged, refusal, shutdown, adopted, verified_adopted = (json.loads(anchor(key)) for key in
+        ("claim.json", "artifacts.json", "late-grant-baseline.json", "late-grant-refusal.json", "shutdown.json",
+         "fresh-adopted-reconciled.json", "adopted-fresh-verified.json"))
+    folder, baseline, boot = (staged[key] for key in ("folder", "baseline", "boot"))
+    c.independent_fixture_children(folder)
+    spend = json.loads((storage / "settings-retry-spent-settings-move-interlock-late-grant-v1.json").read_bytes())
+    verify_late_grant_handoff(adopted, spend, refusal, claim["generation"], folder, adopted_boot, boot)
+    prefix = [str(Path(claim["installation"]) / "adb.exe"), "-s", claim["serial"]]
+    rows = [row for line in anchor("commands.jsonl").splitlines() if (row := json.loads(line))["argv"][:3] == prefix]
+    c.need(claim["name"] == previous["name"] and claim["ownership_history"][-1]["generation"] == previous["generation"] and
+           claim["generation"] == shutdown["generation"] and shutdown["originalProcesses"] == claim["runtime_processes"] and
+           shutdown["ownedShutdownVerified"] is True and shutdown["storageDeleted"] is False and
+           inputs == dict(priorRelease=FRESH_ADOPTED_RELEASE, installedSha256=approved["sha256"], phases=["late-grant"],
+                          installsPermitted=False, independentReview=approved, returningAdoptedReadback=True, processDeathExercised=False) and
+           not any(row["argv"][3:4] == ["install"] for row in rows),
+           "The late-grant readback must start from the same pair with no intervening install")
+    verify_returned_control(rows, prefix, "late-grant", folder, anchor("late-grant-instrumentation.txt"))
+    return claim, manifest, (folder, retained_fixtures(raw, "late-grant", folder, baseline), baseline, boot, verified_adopted)
+
+
 def verify_phase(run, adb, private, require_current, starting_grants, phase, boot, folder, fixtures, baseline):
     originals = f"/sdcard/Documents/{folder}"
     source_name, destination_name = c.independent_fixture_children(folder)
@@ -430,6 +467,10 @@ def main():
     build_receipt = None
     continuation = None
     run_late = False
+    late_readback_only = args == ["--readback-spent-late-grant"]
+    if late_readback_only:
+        continuation = FRESH_ADOPTED_RUN, FRESH_ADOPTED_RELEASE
+        args = ["--after-adopted-readiness-timeout"]
     if len(args) == 3 and args[0] == "--verify-adopted-successor":
         build_receipt = Path(args[1]), args[2]
         args = ["--after-adopted-readiness-timeout"]
@@ -467,6 +508,7 @@ def main():
     old_pair = pair
     checked = None
     fresh_adopted = None
+    spent_late_grant = None
     if build_receipt is not None:
         checked = check_successor(*build_receipt, pair, storage / SUCCESSOR_REVIEW)
         phases = SUCCESSOR_PHASES
@@ -475,16 +517,22 @@ def main():
         c.need(review_path.is_file() and 0 < review_path.stat().st_size <= 4096, "The independently reviewed successor is not sealed")
         approved = json.loads(review_path.read_bytes())
         current = subprocess.check_output(["git", "--no-optional-locks", "rev-parse", "HEAD"], text=True).strip()
-        c.need(current == approved["harness"] and not subprocess.check_output(["git", "--no-optional-locks", "status", "--porcelain"]),
-               "Require the exact unchanged reviewed readback harness")
+        c.need(not subprocess.check_output(["git", "--no-optional-locks", "status", "--porcelain"]) and
+               (current == approved["harness"] or (late_readback_only and subprocess.run(
+                   ["git", "--no-optional-locks", "diff", "--quiet", approved["harness"], current, "--", ".",
+                    ":(exclude)docs", ":(exclude)validation"], check=False).returncode == 0)),
+               "Require unchanged APK inputs and a clean, approved harness for any native admission")
         claim, manifest, fresh_adopted = retained_fresh_adopted(storage, *continuation, claim, old_pair, approved)
         pair = old_pair = approved["sha256"]
         prior_release = continuation[1]
         phases = (SUCCESSOR_PHASES[1],) if run_late else ()
+        if late_readback_only:
+            claim, manifest, spent_late_grant = retained_late_grant(storage, claim, approved, fresh_adopted[3])
+            prior_release = LATE_GRANT_RELEASE
     phase_spends = [storage / f"settings-retry-spent-settings-move-interlock-{phase}-v1.json" for phase in phases]
     if checked is not None:
         phase_spends.append(storage / f"settings-retry-spent-{INSTALL_ADMISSION}.json")
-    if fresh_adopted is not None and not run_late:
+    if fresh_adopted is not None and not run_late and not late_readback_only:
         phase_spends.append(storage / f"settings-retry-spent-settings-move-interlock-{SUCCESSOR_PHASES[1]}-v1.json")
     snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
     if prior_release == ADOPTED_TRANSPORT_RELEASE:
@@ -509,6 +557,8 @@ def main():
     installed_input = dict(priorRelease=prior_release, installedSha256=old_pair, phases=list(phases), installsPermitted=checked is not None)
     if continuation is not None:
         installed_input.update(independentReview=approved, returningAdoptedReadback=True, processDeathExercised=False)
+    if late_readback_only:
+        installed_input.update(spentLateGrantReadback=True, fixtureWritesPermitted=False, appLaunchPermitted=False)
     if checked is not None:
         pair, files, inspection, approved = checked
         for name, path in files.items():
@@ -558,7 +608,8 @@ def main():
             c.require_selected_cold_process(adb, None)
 
         require_current()
-        original_boot = (fresh_adopted[3] if fresh_adopted else 15 if prior_release in (ADOPTED_GRANT_RELEASE, ADOPTED_TRANSPORT_RELEASE)
+        original_boot = (spent_late_grant[3] if spent_late_grant else fresh_adopted[3] if fresh_adopted else
+                         15 if prior_release in (ADOPTED_GRANT_RELEASE, ADOPTED_TRANSPORT_RELEASE)
                          else 14 if refused_adopted is not None else 13 if retained else 12)
         c.need(starting_boot > original_boot and adb("shell", "pm", "list", "instrumentation", c.APP).strip() ==
                f"instrumentation:{c.RUNNER} (target={c.APP})", "The interlock entry is not the exact released Android test")
@@ -567,6 +618,8 @@ def main():
         expected = {f"library-move-interlock-{retained[0]}"} if retained is not None else set()
         if fresh_adopted is not None:
             expected.add(f"library-move-interlock-{fresh_adopted[0]}")
+        if spent_late_grant is not None:
+            expected.add(f"library-move-interlock-{spent_late_grant[0]}")
         c.need({x for x in leaves if x.startswith("library-move-interlock-")} == expected, "Unexpected private interlock scopes")
 
         def check_ordinary():
@@ -619,9 +672,19 @@ def main():
             folder, fixtures, preflight, writer_boot = fresh_adopted
             phase = SUCCESSOR_PHASES[0]
             _, attempt, verified = verify_phase(run, adb, private, require_current, grants, phase, writer_boot, folder, fixtures, preflight)
+            if spent_late_grant is not None:
+                pinned = spent_late_grant[4]
+                c.need(frozen(verified) == [pinned["publication"], pinned["private"]], "The earlier adopted readback changed")
             cases.append((attempt, verified))
             completed.append(phase)
             run.save(run.path("fresh-adopted-reconciled.json"), dict(writerBoot=writer_boot, readbackBoot=starting_boot,
+                appLaunched=False, processDeathExercised=False, replayPermitted=False), durable=True)
+        if spent_late_grant is not None:
+            folder, fixtures, preflight, writer_boot, _ = spent_late_grant
+            _, attempt, verified = verify_phase(run, adb, private, require_current, grants, "late-grant", writer_boot, folder, fixtures, preflight)
+            cases.append((attempt, verified))
+            completed.append("late-grant")
+            run.save(run.path("late-grant-reconciled.json"), dict(writerBoot=writer_boot, readbackBoot=starting_boot,
                 appLaunched=False, processDeathExercised=False, replayPermitted=False), durable=True)
         for phase in phases:
             name = "PristinePage-tree-" + uuid4().hex[:12]
