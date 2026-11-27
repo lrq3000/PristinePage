@@ -291,6 +291,28 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
             residue = scope / "scratch" / "library-pair-123"
             residue.mkdir(parents=True)
 
+            ordinary = root / "files"
+            for path, content in paths.items():
+                if path.name.endswith(".pending"):
+                    continue
+                new = ordinary / path.relative_to(scope)
+                new.parent.mkdir(parents=True, exist_ok=True)
+                new.write_bytes(b"new pointer\n" if new.name == "active-library" else content)
+            (ordinary / "library-working-scratch").mkdir()
+            issued = ordinary / f"library-settings-move-witness-{folder}"
+            issued.write_bytes(b"old pointer\n")
+            ordinary_attempt = ordinary / attempt.relative_to(scope)
+            ack = ordinary_attempt / "move.ack"
+            ack.write_bytes(b"acknowledged\n")
+            ordinary_receipt = observe_move_private(private_transport(root), folder, OPERATION, SOURCE, payloads, settings_move=True)
+            self.assertEqual("new pointer\n", ordinary_receipt["active"])
+            self.assertEqual("old pointer\n", ordinary_receipt["issuing"])
+            self.assertEqual("acknowledged\n", ordinary_receipt["acknowledgment"])
+            (ordinary_attempt / "alien.part").write_bytes(b"preserve")
+            with self.assertRaises(RuntimeError):
+                observe_move_private(private_transport(root), folder, OPERATION, SOURCE, payloads, settings_move=True)
+            self.assertEqual(b"preserve", (ordinary_attempt / "alien.part").read_bytes())
+
             def observe():
                 return observe_move_private(private_transport(root), folder, OPERATION, SOURCE, payloads)
 
