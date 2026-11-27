@@ -1248,19 +1248,19 @@ def read_stable_move_leaf(command, path, maximum, *, text=True):
     return record, {"node": before, "sha256": fields[0]}
 
 
-def observe_move_private(private, folder, operation, source_generation, payloads):
-    """Capture one synthetic Move at the exact pre-swap hook or after cold recovery, without changing any guest file."""
+def observe_move_private(private, folder, operation, source_generation, payloads, *, settings_move=False):
+    """Capture an exact private Move attempt, without changing any guest file."""
     independent_fixture_children(folder)
     need(all(re.fullmatch(UUID_TEXT, item) for item in (operation, source_generation)) and operation != source_generation,
          "Invalid synthetic Move generation")
-    scope = f"files/library-move-death-{folder}"
+    scope = "files" if settings_move else f"files/library-move-death-{folder}"
     settings = f"{scope}/library-settings"
     grants, verifications = (f"{settings}/{leaf}" for leaf in ("folder-grants", "folder-verifications"))
     storage = f"{scope}/library-selected-merge-v1"
     stages = f"{storage}/merge-stages"
     attempt = f"{stages}/{operation}"
     lane = "library-selected-merge-v1.lock"
-    scratch = f"{scope}/scratch"
+    scratch = f"{scope}/{'library-working-scratch' if settings_move else 'scratch'}"
 
     def directory_nodes(paths):
         observed = {path: private("stat", "-c", "%F:%d:%i", path) for path in paths}
@@ -1274,12 +1274,16 @@ def observe_move_private(private, folder, operation, source_generation, payloads
         return set(entries)
 
     parents = directory_nodes(("files", scope, settings, grants, verifications, storage, stages, attempt, scratch))
-    # Death occurs inside the final pair verification, after the two temporary catalog readers already closed.
     residues = listing(scratch)
-    need(len(residues) == 1 and all(re.fullmatch(r"library-pair-[0-9]+", leaf) for leaf in residues),
-         "Unexpected Move writer-death scratch inventory")
-    residue = f"{scratch}/{next(iter(residues))}"
-    parents.update(directory_nodes((residue,)))
+    residue = None
+    if settings_move:
+        need(not residues, "The acknowledged Settings Move left private scratch")
+    else:
+        # Death occurs inside the final pair verification, after the two temporary catalog readers already closed.
+        need(len(residues) == 1 and all(re.fullmatch(r"library-pair-[0-9]+", leaf) for leaf in residues),
+             "Unexpected Move writer-death scratch inventory")
+        residue = f"{scratch}/{next(iter(residues))}"
+        parents.update(directory_nodes((residue,)))
     stable = {}
 
     def read(path, maximum, *, text=True):
@@ -1318,26 +1322,37 @@ def observe_move_private(private, folder, operation, source_generation, payloads
     settings_entries = listing(settings)
     known = {"active-library", "folder-grants", "folder-verifications", "default-origin"}
     pending = settings_entries - known
-    need(len(pending) == 1 and all(re.fullmatch(r"\.active-library-[0-9]+\.pending", item) for item in pending),
-         "The exact unpublished Move pointer stage was not retained")
-    pending_path = f"{settings}/{next(iter(pending))}"
-    pending_text = read(pending_path, 320)
     active, active_node = read_stable_move_leaf(private, f"{settings}/active-library", 320)
-    need(active_node["node"][:2] != stable[pending_path]["node"][:2], "The active Move pointer aliases the dead writer's pending file")
+    attempt_records = {"catalog.sqlite", "merge.intent", "move.intent", "selected-merge.complete"} | {f"{key}.spent" for key in spent}
+    if settings_move:
+        need(not pending, "The acknowledged Settings Move has unexpected private pointer stages")
+        issuing_path = f"{scope}/library-settings-move-witness-{folder}"
+        issuing = read(issuing_path, 320)
+        need(active_node["node"][:2] != stable[issuing_path]["node"][:2], "The Settings Move pointer aliases the witness")
+        acknowledgment = read(f"{attempt}/move.ack", 256)
+        settlement = {"issuing": issuing, "acknowledgment": acknowledgment}
+        attempt_records.add("move.ack")
+    else:
+        need(len(pending) == 1 and all(re.fullmatch(r"\.active-library-[0-9]+\.pending", item) for item in pending),
+             "The exact unpublished Move pointer stage was not retained")
+        pending_path = f"{settings}/{next(iter(pending))}"
+        settlement = {"pending": read(pending_path, 320)}
+        need(active_node["node"][:2] != stable[pending_path]["node"][:2], "The active Move pointer aliases the dead writer's pending file")
     expected = {
-        scope: {"library-settings", "library-selected-merge-v1", lane, "scratch"},
         settings: known | pending,
         grants: {source_id, destination_id},
         verifications: {source_name, destination_name},
         storage: {"merge-stages"},
         stages: {operation},
-        attempt: {"catalog.sqlite", "merge.intent", "move.intent", "selected-merge.complete"} | {f"{key}.spent" for key in spent},
+        attempt: attempt_records,
         scratch: residues,
-        residue: set(),
     }
+    if not settings_move:
+        expected[scope] = {"library-settings", "library-selected-merge-v1", lane, "scratch"}
+        expected[residue] = set()
     need(all(listing(path) == entries for path, entries in expected.items()) and directory_nodes(parents) == parents,
          "Unexpected retained private Move inventory")
-    return {"active": active, "activeNode": active_node, "pending": pending_text, "records": records, "stable": stable, "parents": parents}
+    return {"active": active, "activeNode": active_node, **settlement, "records": records, "stable": stable, "parents": parents}
 
 
 def verify_move_private_transition(before, after, pending):
