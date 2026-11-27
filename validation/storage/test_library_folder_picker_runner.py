@@ -202,6 +202,44 @@ class LibraryFolderPickerRunnerTest(unittest.TestCase):
         self.assertEqual(("refusal.json", {"writerPid": 2441, "writerPresent": False, "packageProcesses": [],
                                           "coldLaunchAdmitted": False}, True), run.saved)
 
+    def test_a_headless_process_diagnostic_requires_the_exact_challenge_and_death(self):
+        from run_selected_recipe_death_ldplayer import read_headless_diagnostic_death
+
+        challenge = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        test = "endsInstrumentedProcessWithoutOpeningTheLibrary"
+        witness = ("INSTRUMENTATION_STATUS: class=app.pristinepage.LibraryFolderFilesJourneyTest\n"
+                   f"INSTRUMENTATION_STATUS: test={test}\n"
+                   "INSTRUMENTATION_STATUS_CODE: 1\n"
+                   f"INSTRUMENTATION_STATUS: diagnosticChallenge={challenge}\n"
+                   "INSTRUMENTATION_STATUS: diagnosticPid=2441\n"
+                   "INSTRUMENTATION_STATUS_CODE: 75\n"
+                   "INSTRUMENTATION_RESULT: shortMsg=Process crashed.\n"
+                   "INSTRUMENTATION_CODE: 0\n")
+        self.assertEqual("2441", read_headless_diagnostic_death(witness, challenge))
+        for wrong in (witness.replace(challenge, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+                      witness.replace("75\n", "73\n"),
+                      witness.replace("Process crashed.", "No diagnostic death"),
+                      witness.replace("diagnosticPid=2441", "diagnosticPid=0")):
+            with self.assertRaises(RuntimeError):
+                read_headless_diagnostic_death(wrong, challenge)
+
+    def test_a_no_library_diagnostic_binds_both_readback_grant_observations(self):
+        from run_recipe_process_diagnostic_ldplayer import reconciled_grant_inventory
+
+        # The real permission parser is covered separately; this gate joins both records from the anchored readback.
+        header = "ACTIVITY MANAGER URI PERMISSIONS (dumpsys activity permissions)"
+        responses = [{"exit": 0, "stdout": header + f"\n{n}"} for n in (1, 2)]
+        same = (("content://one", True, "com.android.externalstorage", 3),
+                ("content://two", True, "com.android.externalstorage", 3))
+        with patch("run_recipe_process_diagnostic_ldplayer.c.parse_app_persisted_grants", side_effect=[same, same]):
+            self.assertEqual(same, reconciled_grant_inventory(responses))
+        with patch("run_recipe_process_diagnostic_ldplayer.c.parse_app_persisted_grants", side_effect=[same, same[:1]]):
+            with self.assertRaises(RuntimeError):
+                reconciled_grant_inventory(responses)
+        with patch("run_recipe_process_diagnostic_ldplayer.c.parse_app_persisted_grants", return_value=same):
+            with self.assertRaises(RuntimeError):
+                reconciled_grant_inventory(responses[:1])
+
     def test_recipe_death_admission_binds_both_build_artifacts_and_release_state(self):
         from run_selected_recipe_death_ldplayer import require_build_receipt, require_released_slot
 

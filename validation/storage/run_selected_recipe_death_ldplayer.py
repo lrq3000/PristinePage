@@ -22,6 +22,7 @@ INSTALL_HELP_RELEASE = "830b4932793115ff8afba9ba12b0cb59b1b765d6531230365dce9569
 RECIPE_DEATH_RELEASE = "bd09e336735b0d21fd0965f21d5268bef1c6e5715bba0c1cdf6641c721c2574f"
 COLD_RECIPE_REFUSAL = "3bf0d587dd29444d6090d975240287b1581218b83cc9a108d10ea70444783bf6"
 GUEST_PURPOSE = "pristinepage-library-app-tree"
+PROCESS_DIAGNOSTIC_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#endsInstrumentedProcessWithoutOpeningTheLibrary"
 
 
 def require_local_transport(record):
@@ -203,6 +204,14 @@ def await_writer_exit(adb, pid, timeout=12):
             if not str(refusal).endswith(("(package-present)", "(writer-pid-present)")) or time.monotonic() >= deadline:
                 raise
             time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+
+
+def read_headless_diagnostic_death(output, challenge):
+    error = "Missing exact no-library diagnostic checkpoint and ensuing Android process crash"
+    fields = c.read_deliberate_process_death(output, PROCESS_DIAGNOSTIC_CASE, "75", error)
+    c.need(re.fullmatch(c.UUID_TEXT, challenge) and set(fields) == {"diagnosticChallenge", "diagnosticPid"} and
+           fields["diagnosticChallenge"] == challenge and re.fullmatch(r"[1-9][0-9]{0,8}", fields["diagnosticPid"]), error)
+    return fields["diagnosticPid"]
 
 
 def await_writer_exit_with_evidence(run, adb, pid, require_boot, evidence):
