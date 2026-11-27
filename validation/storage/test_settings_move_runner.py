@@ -24,6 +24,21 @@ class SettingsMoveRunnerTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             parse_app_persisted_grants(grant.replace(" persistedCreate=1795790535190", ""), with_created=True)
 
+    def test_failed_adopted_picker_can_leave_only_its_exact_first_writable_grant(self):
+        from run_settings_move_interlock_ldplayer import require_adopted_picker_grants
+
+        root = "content://com.android.externalstorage.documents/tree/"
+        common = True, "com.android.externalstorage", 3
+        folder = "PristinePage-tree-0123456789ab"
+        origin = (root + "home%3Abefore", *common, 100)
+        left = (root + quote(f"home:{folder}/Library-Left-0123456789ab", safe=""), *common, 101)
+        right = (root + quote(f"home:{folder}/Library-Right-0123456789ab", safe=""), *common, 101)
+        require_adopted_picker_grants((origin,), (origin, left), folder)
+        for actual in ((origin,), (left,), (origin, right), (origin, left, right),
+                       (origin[:-1] + (102,), left), (origin, left[:3] + (1, 101))):
+            with self.subTest(actual=actual), self.assertRaises(RuntimeError):
+                require_adopted_picker_grants((origin,), actual, folder)
+
     def test_grants_bind_both_exact_children_and_preserve_predecessors(self):
         parent = "/sdcard/Documents/PristinePage-tree-0123456789ab"
         source, destination = "Library-Left-0123456789ab", "Library-Right-0123456789ab"
