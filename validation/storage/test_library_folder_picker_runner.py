@@ -197,8 +197,21 @@ class LibraryFolderPickerRunnerTest(unittest.TestCase):
 
         complete = "Active install sessions:\n\nHistorical install sessions:\n\nLegacy install sessions:\n  {}\n"
         require_idle_installer(lambda *args, **kw: complete)
+        system = ("  Session 1829126036:\n"
+                  "    userId=0 mOriginalInstallerUid=1000 mInstallerPackageName=com.android.coreservice mInstallerUid=1000 \n"
+                  "    createdMillis=1795777943978 stageDir=/data/app/vmdl1829126036.tmp stageCid=null \n"
+                  "    mode=1 installFlags=0x12 installLocation=1 sizeBytes=12698527 appPackageName=null appIcon=false appLabel=null \n"
+                  "    mDestroyed=false mFds=0 mBridges=1 mFinalStatus=0 mFinalMessage=null \n")
+        def dump(rows):
+            return complete.replace("\n\nHistorical", f"\n{rows}\nHistorical")
+        require_idle_installer(lambda *args, **kw: dump(system))
         for output in ("", "Active install sessions:\n", complete.replace("\n\nHistorical", "\n  Session 7:\n\nHistorical"),
-                       complete.replace("  {}", "  {7=true}"), complete + "DUMP TIMEOUT\n"):
+                       complete.replace("  {}", "  {7=true}"), complete + "DUMP TIMEOUT\n",
+                       dump(system.replace("com.android.coreservice", "com.android.shell")),
+                       dump(system.replace("mInstallerUid=1000", "mInstallerUid=2000")),
+                       dump(system.replace("appPackageName=null", "appPackageName=app.pristinepage.debug")),
+                       dump(system.replace("sizeBytes=12698527", "sizeBytes=218798095")),
+                       dump(system + "  Session 7:\n    unidentified\n")):
             with self.subTest(output=output), self.assertRaises(RuntimeError):
                 require_idle_installer(lambda *args, **kw: output)
 

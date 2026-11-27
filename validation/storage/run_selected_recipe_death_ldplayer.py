@@ -16,6 +16,7 @@ from run_settings_reconnect_ldplayer import checks as c, import_recipe_history, 
 
 
 INSTALL_TIMEOUT_RELEASE = "28d0e1396d6d5805aee61fa0d51f264de3ef2060500a222be322127a6e7bf833"
+INSTALL_PROBE_RELEASE = "1f9008d12688fb8e5d48447d931eb55ac9d234f749da405e024e7c0c75d467d0"
 GUEST_PURPOSE = "pristinepage-library-app-tree"
 
 
@@ -74,14 +75,51 @@ def admit_install_timeout(manifest, parent, source, pair, guest, include_move):
     return claim, stopped
 
 
+INSTALLER_PROBE = ["shell", "dumpsys", "-t", "10", "package", "installs"]
+
+
 def require_idle_installer(adb):
-    output = adb("shell", "dumpsys", "-t", "10", "package", "installs")
+    output = adb(*INSTALLER_PROBE)
     # Android 9 retains active install sessions across boot. A missing header or truncated/different dump is not absence.
-    c.need(len(output) <= 256 * 1024 and re.fullmatch(
-        r"\s*Active install sessions:\s*\n\s*Historical install sessions:\n[\s\S]*?"
-        r"^Legacy install sessions:[ \t]*\n[ \t]*\{\}[ \t]*\s*", output, re.MULTILINE)
-        and output.count("Active install sessions:") == output.count("Legacy install sessions:") == 1,
-        "Cannot prove that the prior APK install session ended")
+    envelope = re.fullmatch(r"\s*Active install sessions:[ \t]*\n([\s\S]*?)^Historical install sessions:[ \t]*\n[\s\S]*?"
+                            r"^Legacy install sessions:[ \t]*\n[ \t]*\{\}[ \t]*\s*", output, re.MULTILINE)
+    error = "Cannot prove that the prior APK install session ended"
+    c.need(len(output) <= 256 * 1024 and envelope and all(output.count(f"{kind} install sessions:") == 1
+           for kind in ("Active", "Historical", "Legacy")), error)
+    active = envelope[1].strip("\n")
+    if not active.strip():
+        return
+    # The exact image may have one System UID CoreService update staged. Its owner, flags and payload extent cannot be the timed-out ADB APK.
+    session = re.fullmatch(r"  Session ([1-9][0-9]*):\n((?:    [^\n]+\n)+)\s*", active + "\n")
+    c.need(session and re.search(r"(?m)^    userId=0 mOriginalInstallerUid=1000 mInstallerPackageName=com\.android\.coreservice mInstallerUid=1000 *$",
+                                 session[2])
+           and re.search(r"(?m)^    mode=1 installFlags=0x12 installLocation=1 sizeBytes=12698527 appPackageName=null appIcon=false appLabel=null *$",
+                         session[2])
+           and re.search(rf"(?m)^    createdMillis=[0-9]+ stageDir=/data/app/vmdl{session[1]}\.tmp stageCid=null *$", session[2])
+           and all(session[2].count(field) == 1 for field in ("mInstallerUid=", "appPackageName=", "installFlags=", "stageDir=")), error)
+
+
+def admit_install_probe_refusal(manifest, parent, pair, guest, prior, initial_manifest):
+    raw = manifest.parent
+    c.need(manifest.resolve(strict=True) == manifest and raw.parent == parent
+           and manifest.name == f"{raw.name}-final-manifest.json", "Unexpected installer probe refusal location")
+    anchor = c.settings_run_anchors(raw, INSTALL_PROBE_RELEASE)
+    claim, artifacts, shutdown = (json.loads(anchor(name)) for name in ("claim.json", "artifacts.json", "shutdown.json"))
+    proof = json.loads(manifest.read_bytes())
+    trace = [json.loads(line) for line in anchor("commands.jsonl").splitlines()]
+    scoped = [row for row in trace if row["argv"][1:3] == ["-s", claim["serial"]]]
+    c.need(claim["name"] == guest and claim["index"] == prior["index"] and claim["created"] == prior["created"]
+           and claim["ownership_history"][-1]["generation"] == prior["generation"] and artifacts["resumeInstallTimeout"] is True
+           and artifacts["admissionSha256"] == c.sha(initial_manifest)
+           and {name: value["sha256"] for name, value in artifacts["proof"].items()} == pair
+           and claim["generation"] == shutdown["generation"] == proof["generation"]
+           and shutdown["ownedShutdownVerified"] is True and shutdown["storageDeleted"] is False
+           and shutdown["originalProcesses"] == claim["runtime_processes"] and scoped[-1]["argv"][3:] == INSTALLER_PROBE
+           and scoped[-1]["exit"] == 0
+           and all(not {"install", "instrument", "push", "mkdir", "rm", "force-stop"}.intersection(row["argv"]) for row in trace),
+           "No exact ended pre-install probe refusal")
+    require_idle_installer(lambda *_: scoped[-1]["stdout"])
+    return claim, proof["recordSnapshot"]
 
 
 def install_exact_absent_pair(adb, installed_hash, artifacts, require_target, *, reconcile=False):
@@ -410,6 +448,8 @@ def main():
                         help="Local coordinator decision: no compatible released guest, bound to the allocator generation and exact pool inventory")
     admission_choice.add_argument("--resume-install-timeout", type=Path,
                                   help="Exact released prior manifest for the first install timeout; reuse the same guest and APKs")
+    parser.add_argument("--prior-install-probe-refusal", type=Path,
+                        help="Exact subsequent release after a read-only installer probe, without any APK write")
     parser.add_argument("--include-move", action="store_true", help="After recipe recovery, spend one separate synthetic Move witness in this same claim")
     args = parser.parse_args()
     runner_source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -417,6 +457,8 @@ def main():
     c.need(re.fullmatch(r"[a-f0-9]{40}", source) and not subprocess.check_output(["git", "status", "--porcelain"], text=True),
            "Require committed candidate and clean runner sources")
     resume = args.resume_install_timeout is not None
+    probe_refused = args.prior_install_probe_refusal is not None
+    c.need(not probe_refused or resume, "A probe continuation needs the original install timeout release")
     if resume:
         unchanged = subprocess.run(["git", "diff", "--quiet", source, runner_source, "--", ".",
             ":(exclude)docs/specs/TODO.md", ":(exclude)validation/storage/library-folder-android.md",
@@ -441,8 +483,16 @@ def main():
     if resume:
         manifest = args.resume_install_timeout.absolute()
         original, prior = admit_install_timeout(manifest, parent, source, pair, args.guest, args.include_move)
-        c.need(json.loads(provisioning_spend.read_bytes()) == dict(guest=args.guest, generation=prior["generation"], commit=source)
-               and not (parent / f"settings-retry-spent-{continuation_id}.json").exists(), "No exact unspent install continuation")
+        c.need(json.loads(provisioning_spend.read_bytes()) == dict(guest=args.guest, generation=prior["generation"], commit=source),
+               "No exact prior provisioning evidence")
+        if probe_refused:
+            spent = parent / f"settings-retry-spent-{continuation_id}.json"
+            c.need(json.loads(spent.read_bytes()) == dict(guest=args.guest, prior=prior["generation"], source=source),
+                   "The exact pre-install probe admission changed")
+            initial_manifest, manifest = manifest, args.prior_install_probe_refusal.absolute()
+            original, prior = admit_install_probe_refusal(manifest, parent, pair, args.guest, prior, initial_manifest)
+            continuation_id = "recipe-writer-death-probed-install-v1"
+        c.need(not (parent / f"settings-retry-spent-{continuation_id}.json").exists(), "No exact unspent install continuation")
         admission_bytes = manifest.read_bytes()
     else:
         admission = args.fresh_admission
