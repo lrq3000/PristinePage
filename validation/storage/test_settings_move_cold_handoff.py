@@ -263,3 +263,24 @@ class SettingsMoveColdHandoffTest(unittest.TestCase):
                           "picker-diagnostic-events.json": {"status": "observed", "value": "later"}}, run.proofs)
         with self.assertRaises(AssertionError):
             normalize_picker_command_exit(lambda *_: command_failure(["not-exact"]), ["adb", "shell", "logcat"])
+
+    def test_picker_self_death_requires_exact_challenge_positive_pid_and_zero_provider_mutations(self):
+        from run_settings_move_cold_handoff import PICKER_SELF_DEATH_CASE, read_picker_self_death
+
+        challenge = "aaaaaaaa-aaaa-4aaa-8aaa-000000000091"
+        owner, method = PICKER_SELF_DEATH_CASE.split("#")
+        transcript = (
+            f"INSTRUMENTATION_STATUS: class={owner}\nINSTRUMENTATION_STATUS: test={method}\n"
+            "INSTRUMENTATION_STATUS_CODE: 1\n"
+            f"INSTRUMENTATION_STATUS: pickerDeathChallenge={challenge}\n"
+            "INSTRUMENTATION_STATUS: pickerDeathPid=1234\n"
+            "INSTRUMENTATION_STATUS: pickerDeathCanceled=1\n"
+            "INSTRUMENTATION_STATUS: pickerDeathProvider=0:0:0:0\n"
+            "INSTRUMENTATION_STATUS_CODE: 76\n"
+            "INSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0\n"
+        )
+        self.assertEqual("1234", read_picker_self_death(transcript, challenge))
+        for old, new in ((challenge, challenge[:-1] + "2"), ("1234", "0"), ("0:0:0:0", "0:1:0:0"),
+                         ("pickerDeathCanceled=1", "pickerDeathCanceled=0"), ("Process crashed.", "finished")):
+            with self.subTest(changed=old), self.assertRaises(RuntimeError):
+                read_picker_self_death(transcript.replace(old, new), challenge)
