@@ -215,6 +215,18 @@ class LibraryFolderPickerRunnerTest(unittest.TestCase):
             with self.subTest(output=output), self.assertRaises(RuntimeError):
                 require_idle_installer(lambda *args, **kw: output)
 
+    def test_recipe_install_accepts_the_api28_help_exit_only_with_exact_no_replace_support(self):
+        from run_selected_recipe_death_ldplayer import require_no_replace_install
+
+        def sdk_help(*argv, allowed):
+            self.assertEqual(("shell", "cmd", "package", "help"), argv)
+            self.assertIn(255, allowed)
+            return "Package manager (package) commands:\n      -R: disallow replacement of existing application\n"
+
+        require_no_replace_install(sdk_help)
+        with self.assertRaisesRegex(RuntimeError, "no-replace"):
+            require_no_replace_install(lambda *args, **kw: "-R: replace existing application\n")
+
     def test_recipe_death_retry_accepts_only_the_first_uncertain_install_not_a_writer(self):
         from run_selected_recipe_death_ldplayer import require_initial_install_timeout
 
