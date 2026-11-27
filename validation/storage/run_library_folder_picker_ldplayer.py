@@ -1230,8 +1230,9 @@ def read_selected_history_record(command, path, maximum):
 
 
 def move_leaf_metadata(command, path, maximum):
-    observed = re.fullmatch(r"regular file:([0-9]+):([1-9][0-9]*):(0|[1-9][0-9]{0,6}):([0-9]+):([0-9]+)\n",
-                            command("stat", "-c", "%F:%d:%i:%s:%Y:%Z", path))
+    kind = r"regular (?:empty )?file" if maximum == 0 else "regular file"
+    observed = re.fullmatch(rf"{kind}:([0-9]+):([1-9][0-9]*):(0|[1-9][0-9]{{0,6}}):([0-9]+):([0-9]+)\n",
+                             command("stat", "-c", "%F:%d:%i:%s:%Y:%Z", path))
     need(observed is not None and (1 <= int(observed[3]) <= maximum or maximum == int(observed[3]) == 0),
          "The private Move leaf is not a bounded regular file")
     return observed.groups()

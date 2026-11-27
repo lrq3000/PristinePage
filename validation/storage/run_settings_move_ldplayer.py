@@ -119,15 +119,12 @@ def preserve_spent_recipes(raw, adb, observed_grants, expected_grants):
 
 
 def exercise(run, adb, private, folder, fixtures, boot, baseline_grants, require_current, spend, *, initial_pointer=None):
-    source_name, destination_name = c.independent_fixture_children(folder)
     parent = f"/sdcard/Documents/{folder}"
-    (source_fixture, source_files), (destination_fixture, destination_files) = fixtures
+    source_files, destination_files = (entry[1] for entry in fixtures)
     documents = require_guest_documents(adb)
     c.stage_independent_fixture_pair(adb, parent, folder, fixtures,
         lambda: c.need(require_guest_documents(adb) == documents, "The guest Documents parent changed"))
     baseline = c.observe_move_folders(adb, folder, source_files, destination_files)
-    source = c.parse_move_fixture_marker(baseline["source_marker"])
-    destination = c.parse_move_fixture_marker(baseline["destination_marker"])
     require_current()
     c.require_selected_cold_process(adb, None)
     c.need(c.read_app_persisted_grants(adb) == baseline_grants, "The exact prior app grants changed before Settings")
@@ -137,6 +134,18 @@ def exercise(run, adb, private, folder, fixtures, boot, baseline_grants, require
                  c.RUNNER, timeout=240, allowed=(0, 1))
     run.path("settings-move-instrumentation.txt").write_text(output, encoding="utf8")
     c.need(c.read_results(output, (CASE,)) == ([CASE], []), "The one-shot Settings Move did not pass; do not replay it")
+    return verify_settings_publication(run, adb, private, folder, fixtures, boot, baseline_grants, baseline, require_current,
+                                       initial_pointer=initial_pointer)
+
+
+def verify_settings_publication(run, adb, private, folder, fixtures, boot, baseline_grants, baseline, require_current,
+                                *, initial_pointer=None, expected_operation=None):
+    """Read only: the original Android boot binds the receipt, not the boot used to inspect retained files."""
+    source_name, destination_name = c.independent_fixture_children(folder)
+    parent = f"/sdcard/Documents/{folder}"
+    (source_fixture, source_files), (destination_fixture, destination_files) = fixtures
+    source = c.parse_move_fixture_marker(baseline["source_marker"])
+    destination = c.parse_move_fixture_marker(baseline["destination_marker"])
     require_current()
     proves = c.read_app_persisted_grants(adb)
     source_uri, destination_uri = bound_move_grants(proves, baseline_grants, parent, source_name, destination_name)
@@ -144,6 +153,7 @@ def exercise(run, adb, private, folder, fixtures, boot, baseline_grants, require
     operations = private("ls", "-A", "-1", stage).splitlines()
     c.need(len(operations) == 1 and re.fullmatch(c.UUID_TEXT, operations[0]), "Expected one exact new Settings Move attempt")
     operation = operations[0]
+    c.need(expected_operation is None or operation == expected_operation, "The exact retained Move operation changed")
     publication = c.observe_move_folders(adb, folder, source_files, destination_files, operation=operation, baseline=baseline)
     captured = c.observe_move_private(private, folder, operation, source[2], publication["payloads"], settings_move=True)
     issuing = captured["issuing"]
@@ -167,6 +177,7 @@ def exercise(run, adb, private, folder, fixtures, boot, baseline_grants, require
     require_current()
     c.need(c.observe_move_private(private, folder, operation, source[2], publication["payloads"], settings_move=True) == captured and
            c.read_app_persisted_grants(adb) == proves, "Move evidence changed during independent readback")
+    run.save(run.path("verified-move-evidence.json"), dict(private=captured, publication=publication, grants=proves), durable=True)
     return dict(boot=boot, operation=operation, acknowledgmentSha256=ack, completionSha256=pending[0],
                 activePointerSha256=publication_digest(captured["active"]), sourcePreserved=True,
                 destinationCatalogSha256=c.sha(catalog), replayPermitted=False)
