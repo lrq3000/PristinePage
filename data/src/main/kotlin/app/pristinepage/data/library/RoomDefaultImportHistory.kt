@@ -1,6 +1,7 @@
 package app.pristinepage.data.library
 
 import androidx.sqlite.db.SupportSQLiteDatabase
+import app.pristinepage.data.library.DefaultImportHistoryBudget.Companion.MAX_ATTEMPTS
 import app.pristinepage.data.model.requireOpaqueId
 import java.io.File
 import java.io.IOException
@@ -27,6 +28,7 @@ sealed interface DefaultImportStatus {
 internal class RoomDefaultImportHistory(sql: SupportSQLiteDatabase, private val files: Path, private val root: File) {
     private val receipts = DefaultImportReceiptRead(sql)
     private data class Attempt(val observation: DefaultImportObservation, val completedAt: LibraryActivation? = null)
+    private data class Scan(val status: DefaultImportStatus, val ids: Set<String>, val budget: DefaultImportHistoryBudget)
 
     suspend fun observe(operation: String, issuedAt: LibraryActivation, requireCurrent: () -> Unit): DefaultImportObservation {
         requireOpaqueId(operation)
@@ -53,7 +55,26 @@ internal class RoomDefaultImportHistory(sql: SupportSQLiteDatabase, private val 
     fun discoverOnIo(issuedAt: LibraryActivation, requestedOperation: String? = null, verifiedOrigin: LibraryActivation? = null,
         hashCheckpoint: () -> Unit,
         requireCurrent: () -> Unit,
-    ): DefaultImportStatus {
+    ): DefaultImportStatus =
+        scanOnIo(issuedAt, requestedOperation, verifiedOrigin, hashCheckpoint, requireCurrent)?.status ?: DefaultImportStatus.Unavailable
+
+    /** Caller holds the cooperating writer lane through the later candidate-size check and the private write. */
+    fun requireNewAttemptOnIo(issuedAt: LibraryActivation, operation: String, verifiedOrigin: LibraryActivation?,
+        hashCheckpoint: () -> Unit, requireCurrent: () -> Unit,
+    ): DefaultImportHistoryBudget {
+        requireOpaqueId(operation)
+        val scan = scanOnIo(issuedAt, null, verifiedOrigin, hashCheckpoint, requireCurrent)
+        if (scan == null || !scan.status.permitsAnotherImport) throw IOException("An earlier library import needs verification")
+        requireCurrent()
+        if (operation in scan.ids || receipts.hasRetainedAttempt(operation)) throw IOException("The private library import identity was already used")
+        scan.budget.requireNextSlot()
+        requireCurrent()
+        return scan.budget
+    }
+
+    private fun scanOnIo(issuedAt: LibraryActivation, requestedOperation: String?, verifiedOrigin: LibraryActivation?,
+        hashCheckpoint: () -> Unit, requireCurrent: () -> Unit,
+    ): Scan? {
         requestedOperation?.let(::requireOpaqueId)
         require(verifiedOrigin == null || verifiedOrigin.number == 1L && verifiedOrigin.libraryId == issuedAt.libraryId && issuedAt.number > 1L)
         fun sameDefault(issued: LibraryActivation): Boolean = issued == issuedAt ||
@@ -66,20 +87,17 @@ internal class RoomDefaultImportHistory(sql: SupportSQLiteDatabase, private val 
                     if (ids.size > MAX_ATTEMPTS || ids.any(String::isEmpty) || ids.toSet().size != ids.size) unverifiable()
                     return ids.toSet()
                 }
-                fun classify(fileIds: Set<String>): DefaultImportStatus {
+                fun classify(fileIds: Set<String>): Scan {
                     val receiptIds = indexedIds()
-                    val all = (fileIds + receiptIds).sorted()
+                    val all = fileIds + receiptIds
                     if (all.size > MAX_ATTEMPTS) unverifiable()
-                    var remaining = MAX_READ_BYTES
+                    val budget = DefaultImportHistoryBudget(all.size)
                     var completed = 0
                     var confirmed: String? = null
-                    for (operation in all) {
+                    for (operation in all.sorted()) {
                         requireRoot()
                         val observed = try {
-                            observeAt(journal, operation, ::sameDefault, requireRoot, hashCheckpoint) { bytes ->
-                                if (bytes > remaining) unverifiable()
-                                remaining -= bytes
-                            }
+                            observeAt(journal, operation, ::sameDefault, requireRoot, hashCheckpoint, budget::chargeRetainedEvidence)
                         } catch (_: IOException) {
                             requireRoot()
                             Attempt(DefaultImportObservation.NeedsVerification)
@@ -92,14 +110,15 @@ internal class RoomDefaultImportHistory(sql: SupportSQLiteDatabase, private val 
                         }
                     }
                     if (indexedIds() != receiptIds) unverifiable()
-                    return if (all.isEmpty()) DefaultImportStatus.Clear else DefaultImportStatus.Retained(completed, all.size - completed, confirmed)
+                    val status = if (all.isEmpty()) DefaultImportStatus.Clear else DefaultImportStatus.Retained(completed, all.size - completed, confirmed)
+                    return Scan(status, all, budget)
                 }
                 journal?.withRetainedDefaultImportIds(MAX_ATTEMPTS, requireRoot, { path, _ -> androidPrivateLibraryNode(path) }, ::classify)
                     ?: classify(emptySet())
             }
         } catch (_: IOException) {
             requireCurrent()
-            DefaultImportStatus.Unavailable
+            null
         }
     }
 
@@ -139,9 +158,4 @@ internal class RoomDefaultImportHistory(sql: SupportSQLiteDatabase, private val 
     }
 
     private fun unverifiable(): Nothing = throw IOException("The retained Default import history could not be verified")
-
-    private companion object {
-        const val MAX_ATTEMPTS = 128
-        const val MAX_READ_BYTES = 128L * 1024 * 1024
-    }
 }
