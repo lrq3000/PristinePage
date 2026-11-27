@@ -378,6 +378,9 @@ class LibraryFolderFilesJourneyTest {
         compose.onNodeWithTag("atelier-settings").performClick()
         compose.onNodeWithTag("settings-open-library_storage").performClick()
         selectHintedSettingsFiles(instrumentation, app, owner, original.activation, source, select = true)
+        // Files return precedes the asynchronous grant check and verification of the closed source catalog.
+        compose.waitUntil(25_000) { owner.state.value.let { !it.busy && (it.review != null || it.error) } }
+        assertFalse("Settings refused the selected source before review", owner.state.value.error)
         compose.onNodeWithTag("library-storage-open").assertIsDisplayed().performClick()
         compose.waitUntil(25_000) {
             owner.state.value.let { it.location?.activation?.number == original.activation.number + 1 && !it.busy &&
@@ -390,7 +393,8 @@ class LibraryFolderFilesJourneyTest {
         assertEquals(baseline + (sourceGrant to (true to true)), grants.inventory(app))
 
         selectHintedSettingsFiles(instrumentation, app, owner, issuing, destination, select = true)
-        compose.waitUntil(25_000) { owner.state.value.review != null || owner.state.value.error }
+        compose.waitUntil(25_000) { owner.state.value.let { !it.busy && (it.review != null || it.error) } }
+        assertFalse("Settings refused the selected destination before review", owner.state.value.error)
         val destinationGrant = (grants.inventory(app).keys - baseline.keys - sourceGrant).single()
         assertTrue(Uri.parse(destinationGrant) in grants.spellings(destination))
         val review = checkNotNull(owner.state.value.review)

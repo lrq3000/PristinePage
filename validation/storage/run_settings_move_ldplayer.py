@@ -21,7 +21,9 @@ from run_selected_recipe_death_ldplayer import (
 
 
 DIAGNOSTIC_RELEASE = "1866990beb802b4c0a988e9228ae68c75db3a8a5f20c1638dad69130b18469f5"
+EARLY_OPEN_RELEASE = "c799d8e93aa0a4269c31f4b01a43505ab6f87b53015403c893c6d287f4ac5549"
 SETTINGS_MOVE_SPEND = "settings-move-and-merge-v1"
+CORRECTED_MOVE_SPEND = "settings-move-fresh-after-open-race-v1"
 CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#settingsMoveMergesOnlyAfterExplicitReviewAndPreservesTheOldTree"
 
 
@@ -46,6 +48,61 @@ def bound_move_grants(actual, baseline, parent, source, destination):
     return tuple(uris)
 
 
+def retained_pre_open_grants(actual, baseline, folder):
+    source, _ = c.independent_fixture_children(folder)
+    observed, previous = set(actual), set(baseline)
+    extra = observed - previous
+    c.need(len(observed) == len(actual) and previous <= observed and len(extra) <= 1,
+           "The first Settings witness's exact grant inventory changed")
+    for uri, persisted, provider, mode in extra:
+        c.need((persisted, provider, mode) == (True, "com.android.externalstorage", 3), "The retained grant is not an exact writable Files result")
+        c.require_bound_recipe_grant_destination(uri, f"/sdcard/Documents/{folder}/{source}")
+    return tuple(sorted(observed))
+
+
+def require_clean_working_scratch(private):
+    path = "files/library-working-scratch"
+    leaves = private("ls", "-A", "-1", "files").splitlines()
+    if "library-working-scratch" not in leaves:
+        return
+    identity = private("stat", "-c", "%F:%d:%i", path)
+    c.need(re.fullmatch(r"directory:[0-9]+:[1-9][0-9]*\n", identity) and
+           private("ls", "-A", "-1", path) == "" and private("stat", "-c", "%F:%d:%i", path) == identity,
+           "The retained Settings working scratch is not a stable empty directory")
+
+
+def record_settings_refusal(run, phase, failure):
+    run.save(run.path("settings-move-refusal.json"), dict(lastPhase=phase, failureType=type(failure).__name__,
+             cutover="unknown", preservation="unverified", replayPermitted=False), durable=True)
+
+
+def admit_early_open_failure(previous):
+    anchor = c.settings_run_anchors(previous, EARLY_OPEN_RELEASE)
+    claim, artifacts, initial, closed = (json.loads(anchor(key)) for key in ("claim.json", "artifacts.json", "initial.json", "shutdown.json"))
+    transcript = anchor("settings-move-instrumentation.txt")
+    commands = [json.loads(row) for row in anchor("commands.jsonl").splitlines()]
+    instrument = [row for row in commands if "instrument" in row["argv"]]
+    c.need(len(instrument) == 1, "Expected one spent original Settings witness")
+    launch = instrument[0]
+    folder = launch["argv"][-2]
+    c.independent_fixture_children(folder)
+    c.need(artifacts["priorRelease"] == DIAGNOSTIC_RELEASE and initial == {"noOrdinarySettings": True, "boot": 9} and
+           claim["generation"] == closed["generation"] and closed["originalProcesses"] == claim["runtime_processes"] and
+           closed["ownedShutdownVerified"] is True and
+           closed["storageDeleted"] is False and launch["stdout"] == transcript and
+           launch["argv"][:3] == [str(Path(claim["installation"]) / "adb.exe"), "-s", claim["serial"]] and
+           launch["argv"][3:] == ["shell", "am", "instrument", "-w", "-r", "-e", "class", CASE, "-e", "libraryFixtureFolder", folder, c.RUNNER] and
+           c.read_results(transcript, (CASE,)) == ([], [CASE]) and
+           "The component with TestTag = 'library-storage-open' is not displayed!" in transcript and
+           "LibraryFolderFilesJourneyTest.kt:381)" in transcript, "The spent Settings witness was not the exact pre-Open failure")
+    raw = previous.parent
+    spend = lambda key: json.loads((raw / f"settings-retry-spent-{key}.json").read_bytes())
+    c.need(spend(SETTINGS_MOVE_SPEND) == dict(generation=claim["generation"], folder=folder, boot=initial["boot"]) and
+           spend(SETTINGS_MOVE_SPEND + "-install") == dict(generation=claim["generation"], receiptSha256=artifacts["receiptSha256"]),
+           "The original Settings writer or install spend changed")
+    return claim, artifacts, folder, json.loads(anchor("retained-recipes-before.json"))
+
+
 def preserve_spent_recipes(raw, adb, observed_grants, expected_grants):
     original, new = (raw / name for name in (ORIGINAL_RUN, LATEST_RUN))
     first = c.settings_run_anchors(original, RECIPE_DEATH_RELEASE)
@@ -61,7 +118,7 @@ def preserve_spent_recipes(raw, adb, observed_grants, expected_grants):
     return {"original": old, "later": recent}
 
 
-def exercise(run, adb, private, folder, fixtures, boot, baseline_grants, require_current):
+def exercise(run, adb, private, folder, fixtures, boot, baseline_grants, require_current, spend, *, initial_pointer=None):
     source_name, destination_name = c.independent_fixture_children(folder)
     parent = f"/sdcard/Documents/{folder}"
     (source_fixture, source_files), (destination_fixture, destination_files) = fixtures
@@ -74,7 +131,8 @@ def exercise(run, adb, private, folder, fixtures, boot, baseline_grants, require
     require_current()
     c.require_selected_cold_process(adb, None)
     c.need(c.read_app_persisted_grants(adb) == baseline_grants, "The exact prior app grants changed before Settings")
-    c.spend_settings_retry(run.raw.parent, SETTINGS_MOVE_SPEND, dict(generation=run.generation, folder=folder, boot=boot))
+    run.save(run.path("settings-move-staged.json"), {"folder": folder, "baseline": baseline}, durable=True)
+    c.spend_settings_retry(run.raw.parent, spend, dict(generation=run.generation, folder=folder, boot=boot))
     output = adb("shell", "am", "instrument", "-w", "-r", "-e", "class", CASE, "-e", "libraryFixtureFolder", folder,
                  c.RUNNER, timeout=240, allowed=(0, 1))
     run.path("settings-move-instrumentation.txt").write_text(output, encoding="utf8")
@@ -89,10 +147,10 @@ def exercise(run, adb, private, folder, fixtures, boot, baseline_grants, require
     publication = c.observe_move_folders(adb, folder, source_files, destination_files, operation=operation, baseline=baseline)
     captured = c.observe_move_private(private, folder, operation, source[2], publication["payloads"], settings_move=True)
     issuing = captured["issuing"]
-    original_bytes = json.loads(run.path("initial.json").read_bytes())
-    # The native witness starts from the positively absent ordinary settings namespace.
-    # First-use bootstrap is activation 1, opening the source is 2, this Move must be precisely 3.
-    c.need(original_bytes == {"noOrdinarySettings": True, "boot": boot}, "The initial Settings admission changed")
+    # First use or the reconciled initial Default both yield activation 1; opening the source is 2, so the Move must be exactly 3.
+    origin = captured["origin"]
+    c.need(c.default_settings_pointer_id(origin, 1) and (initial_pointer is None or initial_pointer == origin),
+           "Move did not retain the issuing Default library")
     pending = c.verify_pending_move_records(**captured["records"], issuing_pointer=issuing,
         issuing_pointer_sha256=publication_digest(issuing), source_marker=publication["source_marker"],
         destination_marker=publication["destination_marker"], child_marker=publication["child_marker"],
@@ -118,17 +176,22 @@ def publication_digest(text):
     return sha256(text.encode("ascii")).hexdigest()
 
 
-def main(receipt, digest, manifest):
+def main(receipt, digest, manifest, *, corrected=False):
     raw = c.ROOT / "validation/raw/storage"
     manifest = manifest.absolute()
     previous = manifest.parent
     c.need(__debug__ and Path.cwd().resolve() == c.ROOT and not any(os.environ.get(key) for key in c.LOCAL_ADB_OVERRIDES) and
            manifest.resolve(strict=True) == manifest and previous.parent == raw and
            manifest.name == f"{previous.name}-final-manifest.json", "Require the assigned worktree and exact release")
-    anchor = c.settings_run_anchors(previous, DIAGNOSTIC_RELEASE)
-    claim, artifacts, diagnostic = (json.loads(anchor(key)) for key in ("claim.json", "artifacts.json", "outcomes.json"))
-    c.need(diagnostic["libraryRecoveryLaunched"] is False and diagnostic["scopedProcessesAbsent"] is True and
-           artifacts["priorRelease"] == READBACK_RELEASE, "The retained no-library diagnostic is not exact")
+    release = EARLY_OPEN_RELEASE if corrected else DIAGNOSTIC_RELEASE
+    spend = CORRECTED_MOVE_SPEND if corrected else SETTINGS_MOVE_SPEND
+    if corrected:
+        claim, artifacts, protected_folder, protected_recipes = admit_early_open_failure(previous)
+    else:
+        anchor = c.settings_run_anchors(previous, release)
+        claim, artifacts, diagnostic = (json.loads(anchor(key)) for key in ("claim.json", "artifacts.json", "outcomes.json"))
+        c.need(diagnostic["libraryRecoveryLaunched"] is False and diagnostic["scopedProcessesAbsent"] is True and
+               artifacts["priorRelease"] == READBACK_RELEASE, "The retained no-library diagnostic is not exact")
     baseline = c.settings_run_anchors(raw / "picker-adapter-recipe-readback-98337ebfbd8f", READBACK_RELEASE)
     expected_grants = reconciled_grant_inventory(json.loads(row) for row in baseline("commands.jsonl").splitlines())
     installed = {name: info["sha256"] for name, info in artifacts["proof"].items()}
@@ -139,7 +202,8 @@ def main(receipt, digest, manifest):
     c.need(sha256(content).hexdigest() == digest, "The exact Settings candidate receipt changed")
     pair = json.loads(content)["sha256"]
     require_build_receipt(content, source, pair)
-    c.need(set(pair) == set(installed) == {c.APP, c.TEST} and all(pair[name] != installed[name] for name in pair) and
+    c.need(set(pair) == set(installed) == {c.APP, c.TEST} and pair[c.TEST] != installed[c.TEST] and
+           (pair[c.APP] == installed[c.APP]) == corrected and
            shutil.disk_usage(c.ROOT).free >= 13 * 1024**3, "The exact application plus test successor cannot be admitted")
     files = {c.APP: c.ROOT / "app/build/outputs/apk/debug/app-debug.apk",
              c.TEST: c.ROOT / "app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"}
@@ -150,7 +214,7 @@ def main(receipt, digest, manifest):
     prefix = "picker-adapter-settings-move-" + uuid4().hex[:12]
     evidence = raw / prefix
     ns = c.load_allocator(c.ROOT, claim["name"], evidence, "pristinepage-tree-" + os.environ["OPENCODE_SESSION_ID"])
-    forbidden = tuple(raw / f"settings-retry-spent-{stem}.json" for stem in (SETTINGS_MOVE_SPEND, SETTINGS_MOVE_SPEND + "-install"))
+    forbidden = tuple(raw / f"settings-retry-spent-{stem}.json" for stem in (spend, spend + "-install"))
 
     def admit(record):
         require_released_slot(ns["COORD"])
@@ -174,7 +238,7 @@ def main(receipt, digest, manifest):
         path = evidence / f"synthetic-{name}"
         fixtures.append((path, c.make_fixture(path, with_scan=True, alternate_scan=alternate, library=str(uuid4()))))
     with (evidence / f"{prefix}-artifacts.json").open("x", encoding="utf8") as record:
-        json.dump(dict(source=source, priorRelease=DIAGNOSTIC_RELEASE, proof=proof, receiptSha256=digest,
+        json.dump(dict(source=source, priorRelease=release, proof=proof, receiptSha256=digest,
                        sourceInventory=fixtures[0][1], destinationInventory=fixtures[1][1]), record)
         record.flush()
         os.fsync(record.fileno())
@@ -199,11 +263,25 @@ def main(receipt, digest, manifest):
         beginning = boot()
         scopes = c.recipe_private_scopes(adb)
         c.require_selected_cold_process(adb, None)
-        c.need("library-settings" not in scopes and "library-selected-merge-v1" not in scopes and
-               c.read_app_persisted_grants(adb) == expected_grants, "Ordinary Settings or retained exact grants changed before admission")
-        protected = preserve_spent_recipes(raw, adb, expected_grants, expected_grants)
+        c.need("library-selected-merge-v1" not in scopes and not any(s.startswith("library-settings-move-witness-") for s in scopes),
+               "The old attempt may have started a Move")
+        require_clean_working_scratch(private)
+        initial_pointer = None
+        actual_grants = c.read_app_persisted_grants(adb)
+        if corrected:
+            initial_pointer = c.read_selected_history_record(private, "files/library-settings/active-library", 320)
+            c.require_initial_settings_pointer(initial_pointer, private("ls", "-A", "-1", "files/library-settings").splitlines())
+            actual_grants = retained_pre_open_grants(actual_grants, expected_grants, protected_folder)
+            failed_folders = c.observe_move_folders(adb, protected_folder, artifacts["sourceInventory"], artifacts["destinationInventory"])
+            run.save(run.path("prior-fixtures-before.json"), failed_folders, durable=True)
+        else:
+            c.need("library-settings" not in scopes and actual_grants == expected_grants,
+                   "Ordinary Settings or retained exact grants changed before admission")
+        protected = preserve_spent_recipes(raw, adb, actual_grants, expected_grants)
+        if corrected:
+            c.need(protected == protected_recipes, "The first Settings witness's protected recipe evidence changed")
         run.save(run.path("retained-recipes-before.json"), protected, durable=True)
-        run.save(run.path("initial.json"), {"noOrdinarySettings": True, "boot": beginning}, durable=True)
+        run.save(run.path("initial.json"), {"noOrdinarySettings": initial_pointer is None, "boot": beginning}, durable=True)
 
         def require_current():
             c.recheck_target(run, ns)
@@ -211,8 +289,8 @@ def main(receipt, digest, manifest):
 
         require_idle_installer(adb)
         require_current()
-        c.spend_settings_retry(raw, SETTINGS_MOVE_SPEND + "-install", dict(generation=run.generation, receiptSha256=digest))
-        for name in (c.APP, c.TEST):
+        c.spend_settings_retry(raw, spend + "-install", dict(generation=run.generation, receiptSha256=digest))
+        for name in ((c.TEST,) if corrected else (c.APP, c.TEST)):
             require_current()
             c.require_selected_cold_process(adb, None)
             c.need(run.installed_hash(name) == installed[name] and c.sha(retained[name]) == pair[name], "A package changed before update")
@@ -221,15 +299,36 @@ def main(receipt, digest, manifest):
                    "The exact Settings candidate installation could not be confirmed")
             c.need(run.installed_hash(name) == pair[name], "The installed Settings package differs from the checked candidate")
         c.need(adb("shell", "pm", "list", "instrumentation", c.APP).strip() == f"instrumentation:{c.RUNNER} (target={c.APP})" and
-               c.recipe_private_scopes(adb) == scopes, "The exact runner or pre-existing synthetic scopes changed")
+               c.recipe_private_scopes(adb) == scopes and run.installed_hash(c.APP) == pair[c.APP],
+               "The exact packages or pre-existing synthetic scopes changed")
+        if corrected:
+            c.need(c.read_selected_history_record(private, "files/library-settings/active-library", 320) == initial_pointer,
+                   "The original Default pointer changed during the test-only update")
+        require_clean_working_scratch(private)
         folder = "PristinePage-tree-" + uuid4().hex[:12]
-        outcome = exercise(run, adb, private, folder, fixtures, beginning, expected_grants, require_current)
-        c.need(scopes <= c.recipe_private_scopes(adb), "The earlier synthetic fixture scopes are no longer present")
-        require_current()
-        final = preserve_spent_recipes(raw, adb, c.read_app_persisted_grants(adb), expected_grants)
-        c.need(final == protected, "The prior spent recipe publications changed during the Settings Move")
-        run.save(run.path("retained-recipes-after.json"), final, durable=True)
-        run.save(run.path("outcomes.json"), outcome, durable=True)
+        phase = "instrumentation-unconfirmed"
+        try:
+            outcome = exercise(run, adb, private, folder, fixtures, beginning, actual_grants, require_current, spend,
+                               initial_pointer=initial_pointer)
+            phase = "move-readback-verified-preservation-pending"
+            c.need(scopes <= c.recipe_private_scopes(adb), "The earlier synthetic fixture scopes are no longer present")
+            require_current()
+            final = preserve_spent_recipes(raw, adb, c.read_app_persisted_grants(adb), expected_grants)
+            c.need(final == protected, "The prior spent recipe publications changed during the Settings Move")
+            if corrected:
+                after = c.observe_move_folders(adb, protected_folder, artifacts["sourceInventory"], artifacts["destinationInventory"])
+                c.need(after == failed_folders, "The fresh witness changed either previously retained folder")
+                run.save(run.path("prior-fixtures-after.json"), after, durable=True)
+            run.save(run.path("retained-recipes-after.json"), final, durable=True)
+            run.save(run.path("outcomes.json"), outcome, durable=True)
+        except Exception as failure:
+            try:
+                if phase == "instrumentation-unconfirmed" and run.path("settings-move-instrumentation.txt").is_file():
+                    phase = "instrumentation-returned"
+                record_settings_refusal(run, phase, failure)
+            except Exception as evidence_error:
+                failure.add_note(f"The Settings refusal record could not be saved: {type(evidence_error).__name__}")
+            raise
     finally:
         if run.claimed:
             c.close_owned(run)
@@ -237,6 +336,6 @@ def main(receipt, digest, manifest):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
+    if len(sys.argv) != 4 and not (len(sys.argv) == 5 and sys.argv[4] == "--after-open-race"):
         raise SystemExit("Supply the exact build receipt, its SHA-256, and the released process diagnostic manifest")
-    main(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]))
+    main(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]), corrected=len(sys.argv) == 5)

@@ -1,7 +1,8 @@
 import unittest
+from types import SimpleNamespace
 from urllib.parse import quote
 
-from run_settings_move_ldplayer import bound_move_grants
+from run_settings_move_ldplayer import bound_move_grants, record_settings_refusal, require_clean_working_scratch, retained_pre_open_grants
 
 
 class SettingsMoveRunnerTest(unittest.TestCase):
@@ -17,4 +18,44 @@ class SettingsMoveRunnerTest(unittest.TestCase):
         for actual in ((left, right), (previous, left, right[:-1] + (1,)), (previous, left, right, right),
                        (previous, left, (uri + "home%3Aother", True, provider, 3))):
             with self.subTest(actual=actual), self.assertRaises(RuntimeError):
-                bound_move_grants(actual, (previous,), parent, source, destination)
+                    bound_move_grants(actual, (previous,), parent, source, destination)
+
+    def test_pre_open_failure_retains_only_the_exact_source_grant_if_present(self):
+        prefix = "content://com.android.externalstorage.documents/tree/"
+        previous = (prefix + "home%3Aprevious", True, "com.android.externalstorage", 3)
+        folder = "PristinePage-tree-0123456789ab"
+        left = (prefix + quote(f"home:{folder}/Library-Left-0123456789ab", safe=""), *previous[1:])
+        right = (prefix + quote(f"home:{folder}/Library-Right-0123456789ab", safe=""), *previous[1:])
+        self.assertEqual((previous,), retained_pre_open_grants((previous,), (previous,), folder))
+        self.assertEqual(tuple(sorted((left, previous))), retained_pre_open_grants((previous, left), (previous,), folder))
+        for actual in ((left,), (previous, left, left), (previous, left[:-1] + (1,)), (previous, right), (previous, left, right)):
+            with self.subTest(actual=actual), self.assertRaises(RuntimeError):
+                retained_pre_open_grants(actual, (previous,), folder)
+
+    def test_only_absent_or_stable_empty_working_scratch_is_admitted(self):
+        def listing(entries, counts=()):
+            nodes = iter(counts)
+            def private(*args):
+                if args[-1] == "files":
+                    return entries
+                if args[0] == "stat":
+                    return next(nodes)
+                return ""
+            return private
+
+        require_clean_working_scratch(listing("library-settings\n"))
+        require_clean_working_scratch(listing("library-working-scratch\n", ("directory:1:2\n", "directory:1:2\n")))
+        for state in (("symbolic link:1:2\n",), ("directory:1:2\n", "directory:1:3\n")):
+            with self.assertRaises(RuntimeError):
+                require_clean_working_scratch(listing("library-working-scratch\n", state))
+        def residue(*args):
+            return ("directory:1:2\n" if args[0] == "stat" else "library-working-scratch\n" if args[-1] == "files" else "owned-uncertain\n")
+        with self.assertRaises(RuntimeError):
+            require_clean_working_scratch(residue)
+
+    def test_post_spend_failure_is_durably_unknown_and_never_replayable(self):
+        writes = []
+        run = SimpleNamespace(path=lambda name: name, save=lambda name, value, **opts: writes.append((name, value, opts)))
+        record_settings_refusal(run, "instrumentation-returned", RuntimeError("not admitted"))
+        self.assertEqual([("settings-move-refusal.json", dict(lastPhase="instrumentation-returned", failureType="RuntimeError",
+            cutover="unknown", preservation="unverified", replayPermitted=False), {"durable": True})], writes)

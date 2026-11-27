@@ -940,6 +940,8 @@ Independent review of the first Settings Move consumer found two Important gaps.
 
 The interlock regression reached the expected missing-method compilation failure and passed after the correction. The corrective strict-offline run recorded 28 focused data JVM and 12 focused app JVM cases, zero failures or skips, and compiled both the ordinary Settings stale-Open control and the issuing/adopted competing-Apply controls. The UI captures the exact rendered review and gives it its own dialog identity; the data guard prevents competing pointer changes under the writer lane. The Android controls remain unrun; no claim of native cutover, interrupted Settings recovery, retirement, or zero provider mutation calls follows from compilation.
 
+The [first ordinary Settings Move attempt](../../validation/storage/library-folder-android.md#first-ordinary-settings-move-attempt) reached the source Files result but failed the witness's early Open visibility assertion. No Move confirmation was executed, no native pass was recorded, and the released guest retains the failure. Use the named one-shot continuation only after the read-only check of the unchanged initial pointer, grants and all retained fixtures; it must use a new fixture and preserve the original spend. The correction changes the test and host verification, not app behavior.
+
 ### Current coordination: transition to `main`
 
 - [x] Operator approved the local fast-forward and `main`-based PR/handoff cadence; see [operational authority](OPERATIONAL_PLAN.md) and [queue rules](PARALLEL_EXECUTION_PLAN.md#coordination). Earlier branch/base references below describe their historical claims.
