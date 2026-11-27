@@ -11,6 +11,8 @@ import app.pristinepage.data.library.LocalLibraryDirectory
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.security.MessageDigest
 import org.junit.Assert.*
 import org.junit.Rule
@@ -65,6 +67,84 @@ class LocalDefaultImportPayloadsTest {
         assertEquals("Unknown prior evidence", unknown.readText())
         assertFalse(File(root, "library-default-import-stages").exists())
         assertFalse(stored(root, first).parentFile!!.exists())
+    }
+
+    @Test fun retainedAttemptReadbackNeedsBothExactRecordsAndMakesNoWrites() {
+        val root = temporary.newFolder().canonicalFile
+        val selected = File(root, "copy-input.sqlite").apply { writeBytes(ByteArray(4096) { 25 }) }
+        val exact = binding.copy(candidate = ObjectId(MessageDigest.getInstance("SHA-256")
+            .digest(selected.readBytes()).joinToString("") { "%02x".format(it) }, 4096))
+        val read = LocalLibraryDirectory(root, DirectorySync { error("Read-only discovery must not force or create evidence") })
+        // The Windows JVM may not expose a file key; the test can identify its own nodes by creation time.
+        fun observe() = read.observeDefaultImport(exact.operationId, nodeIdentity = { _, attrs -> attrs.fileKey() ?: attrs.creationTime() })
+        val journal = LocalLibraryDirectory(root, DirectorySync { true })
+        assertNull(observe())
+        journal.retainDefaultImportCatalog(exact.operationId, selected.toPath()) {}
+        assertThrows(IOException::class.java) { observe() }
+        val stage = File(root, "library-default-import-stages/${exact.operationId}/candidate.sqlite")
+        val intent = DefaultLibraryImportIntent(exact, "b".repeat(64), mapOf(first to original))
+        journal.beginDefaultImportIntent(exact.operationId, intent.encode()) {}
+        assertTrue(selected.delete())
+        val observed = observe()
+        assertArrayEquals(intent.encode(), checkNotNull(observed).encode())
+        val record = File(root, "library-default-import-intents/${exact.operationId}/intent")
+        val sidecar = File(stage.parentFile, "candidate.sqlite-wal").apply { writeText("retained") }
+        assertThrows(IOException::class.java) { observe() }
+        assertEquals("retained", sidecar.readText())
+        assertTrue(sidecar.delete())
+        stage.writeBytes(ByteArray(4096) { 24 })
+        assertThrows(IOException::class.java) { observe() }
+        assertArrayEquals(intent.encode(), record.readBytes())
+        assertArrayEquals(ByteArray(4096) { 24 }, stage.readBytes())
+        assertFalse(stored(root, first).parentFile!!.exists())
+    }
+
+    @Test fun aReadbackCannotAdoptAnIntentWithAnotherOperationId() {
+        val root = temporary.newFolder().canonicalFile
+        val selected = File(root, "copy-input.sqlite").apply { writeBytes(ByteArray(4096) { 31 }) }
+        val exact = binding.copy(candidate = ObjectId(MessageDigest.getInstance("SHA-256")
+            .digest(selected.readBytes()).joinToString("") { "%02x".format(it) }, 4096))
+        val journal = LocalLibraryDirectory(root, DirectorySync { true })
+        journal.retainDefaultImportCatalog(exact.operationId, selected.toPath()) {}
+        val foreign = DefaultLibraryImportIntent(exact.copy(operationId = id(7)), "b".repeat(64), emptyMap()).encode()
+        journal.beginDefaultImportIntent(exact.operationId, foreign) {}
+        assertThrows(IOException::class.java) {
+            journal.observeDefaultImport(exact.operationId, nodeIdentity = { _, attrs -> attrs.fileKey() ?: attrs.creationTime() })
+        }
+        assertArrayEquals(foreign, File(root, "library-default-import-intents/${exact.operationId}/intent").readBytes())
+    }
+
+    @Test fun readbackRefusesAByteIdenticalReplacementWhileCheckingTheFinalAuthority() {
+        val root = temporary.newFolder().canonicalFile
+        val selected = File(root, "copy-input.sqlite").apply { writeBytes(ByteArray(4096) { 19 }) }
+        val exact = binding.copy(candidate = ObjectId(MessageDigest.getInstance("SHA-256")
+            .digest(selected.readBytes()).joinToString("") { "%02x".format(it) }, 4096))
+        val journal = LocalLibraryDirectory(root, DirectorySync { true })
+        journal.retainDefaultImportCatalog(exact.operationId, selected.toPath()) {}
+        val bytes = DefaultLibraryImportIntent(exact, "b".repeat(64), emptyMap()).encode()
+        journal.beginDefaultImportIntent(exact.operationId, bytes) {}
+        val record = File(root, "library-default-import-intents/${exact.operationId}/intent").toPath()
+        val original = File(root, "test-owned-old-intent").toPath()
+        val catalog = File(root, "library-default-import-stages/${exact.operationId}/candidate.sqlite").toPath()
+        Files.createLink(original, record)
+        var catalogObservations = 0
+        var replaced = false
+        assertThrows(IOException::class.java) {
+            journal.observeDefaultImport(exact.operationId, requireCurrent = {
+                if (catalogObservations >= 2 && !replaced) {
+                    Files.delete(record)
+                    Files.write(record, bytes, CREATE_NEW)
+                    replaced = true
+                }
+            }, nodeIdentity = { path, attrs ->
+                if (path == catalog) catalogObservations++
+                if (path == record) Files.isSameFile(path, original) else attrs.fileKey() ?: attrs.creationTime()
+            })
+        }
+        assertTrue(replaced)
+        assertFalse(Files.isSameFile(record, original))
+        assertArrayEquals(bytes, Files.readAllBytes(record))
+        assertArrayEquals(bytes, Files.readAllBytes(original))
     }
 
     @Test fun aDurableIntentPrecedesOriginalCopyAndTheSameOperationNeverCopiesAgain() {
