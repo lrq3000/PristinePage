@@ -8,6 +8,22 @@ from run_settings_move_readback_ldplayer import retry_read_once
 
 
 class SettingsMoveRunnerTest(unittest.TestCase):
+    def test_exact_grant_inventory_distinguishes_reacquisition_of_the_same_uri_and_modes(self):
+        from run_library_folder_picker_ldplayer import parse_app_persisted_grants, URI_PERMISSIONS_HEADER
+
+        grant = (f"{URI_PERMISSIONS_HEADER}\n  Granted Uri Permissions:\n  * UID 10060 holds:\n"
+                 "    UriPermission{abcd content://com.android.externalstorage.documents/tree/home%3Atest [user 0] [prefix]}\n"
+                 "      targetUserId=0 sourcePkg=com.android.externalstorage targetPkg=app.pristinepage.debug\n"
+                 "      mode=0x3 owned=0x0 global=0x0 persistable=0x3 persisted=0x3 persistedCreate=1795790535190\n"
+                 "------------------\n")
+        original = parse_app_persisted_grants(grant, with_created=True)
+        recovered = parse_app_persisted_grants(grant.replace("1795790535190", "1795790535390"), with_created=True)
+        self.assertEqual(1795790535190, original[0][-1])
+        self.assertEqual(original[0][:-1], recovered[0][:-1])
+        self.assertNotEqual(original, recovered)
+        with self.assertRaises(RuntimeError):
+            parse_app_persisted_grants(grant.replace(" persistedCreate=1795790535190", ""), with_created=True)
+
     def test_grants_bind_both_exact_children_and_preserve_predecessors(self):
         parent = "/sdcard/Documents/PristinePage-tree-0123456789ab"
         source, destination = "Library-Left-0123456789ab", "Library-Right-0123456789ab"
