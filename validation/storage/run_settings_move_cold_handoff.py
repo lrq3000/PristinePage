@@ -17,10 +17,12 @@ from run_settings_move_ldplayer import publication_digest, require_clean_working
 COLD_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#coldSettingsRecoversTheExactCompletedMoveWithoutWriting"
 PICKER_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#checksTheBackupDeathPickerRouteWithoutSelection"
 RUNNER_OWNED_PICKER_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#runnerOwnedFilesCancelsWithoutSelection"
+PICKER_SELF_DEATH_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#endsProcessAfterRealFilesCancellationWithoutAWrite"
 PICKER_ADMISSION = "settings-move-fixture-provider-control-v1"
 PICKER_DIAGNOSTIC_ADMISSION = "settings-move-files-cancel-process-diagnostic-v1"
 PICKER_DIRECT_FINISH_ADMISSION = "settings-move-files-cancel-direct-finish-v1"
 PICKER_RUNNER_OWNED_ADMISSION = "settings-move-files-cancel-runner-owned-v1"
+PICKER_SELF_DEATH_ADMISSION = "settings-move-files-cancel-self-death-v1"
 WRITER_ADMISSION = "settings-move-cold-writer-v1"
 RECOVERY_ADMISSION = "settings-move-cold-recover-v1"
 COLD_SPENDS = (PICKER_ADMISSION, WRITER_ADMISSION, RECOVERY_ADMISSION)
@@ -89,6 +91,63 @@ def picker_only_command(folder, *, runner_owned=False):
     route, options = (RUNNER_OWNED_PICKER_CASE, ("-e", "runnerOwnsMoveActivity", "1")) if runner_owned else (PICKER_CASE, ())
     return ("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", route, "-e",
             "libraryFixtureFolder", folder, "-e", "libraryFixtureOriginal", c.synthetic_scan()[0], *options, c.RUNNER)
+
+
+def read_picker_self_death(output, challenge):
+    error = "Missing exact real Files cancellation and deliberate no-writer process-death evidence"
+    fields = c.read_deliberate_process_death(output, PICKER_SELF_DEATH_CASE, "76", error)
+    c.need(re.fullmatch(c.UUID_TEXT, challenge) and
+           set(fields) == {"pickerDeathChallenge", "pickerDeathPid", "pickerDeathCanceled", "pickerDeathProvider"} and
+           fields["pickerDeathChallenge"] == challenge and re.fullmatch(r"[1-9][0-9]{0,8}", fields["pickerDeathPid"]) and
+           fields["pickerDeathCanceled"] == "1" and fields["pickerDeathProvider"] == "0:0:0:0", error)
+    return fields["pickerDeathPid"]
+
+
+def qualify_picker_self_death(run, adb, require_boot, boot, initial_grants, retained, verify_retained):
+    """Exercise one real cancellation then self-death, without invoking the Move writer or recovery."""
+    folder, inventory = retained
+    c.independent_fixture_children(folder)
+    target = f"/sdcard/Documents/{folder}"
+
+    def preserve():
+        require_boot()
+        c.need(c.read_app_persisted_grants(adb, with_created=True) == initial_grants, "The exact cancellation grant inventory changed")
+        c.verify_unchanged_settings_destination(adb, target, inventory)
+        verify_retained()
+
+    def epoch():
+        value = adb("shell", "date", "+%s", timeout=10).strip()
+        c.need(re.fullmatch(r"[0-9]{1,10}", value), "No exact Android event clock")
+        return int(value)
+
+    preserve()
+    c.require_selected_cold_process(adb, None)
+    before = adb("shell", PICKER_START_EVENTS, timeout=18)
+    earliest = epoch()
+    challenge = str(uuid4())
+    require_boot()
+    c.spend_settings_retry(run.raw.parent, PICKER_SELF_DEATH_ADMISSION,
+                           dict(generation=run.generation, boot=boot, folder=folder, challenge=challenge))
+    command = ("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", PICKER_SELF_DEATH_CASE,
+               "-e", "libraryFixtureFolder", folder, "-e", "libraryPickerDeathChallenge", challenge,
+               "-e", "runnerOwnsMoveActivity", "1", c.RUNNER)
+    try:
+        output = adb(*command, timeout=105, allowed=(0, 1))
+        run.path("picker-self-death-instrumentation.txt").write_text(output, encoding="utf-8")
+        pid = read_picker_self_death(output, challenge)
+        require_boot()
+        await_writer_exit_with_evidence(run, adb, pid, require_boot, "picker-self-death-process-refusal.json")
+        cutoff = epoch() + 1
+        after = adb("shell", PICKER_START_EVENTS, timeout=18)
+        attributed, = picker_process_attribution([dict(pid=int(pid), name=c.APP)], before, after, earliest, cutoff)
+        c.need(attributed.get("attribution") == "matched-start-event",
+               "The armed PID is not uniquely attributed to the exact instrumented application")
+    finally:
+        preserve()
+    run.save(run.path("picker-self-death-outcome.json"),
+             dict(boot=boot, challenge=challenge, pid=pid, attribution=attributed, grantsUnchanged=True, fixtureUnchanged=True,
+                  allPackagesAndPidAbsent=True, providerCounts=[0, 0, 0, 0], writerLaunched=False, recoveryLaunched=False),
+             durable=True)
 
 
 def require_returned_picker_refusal(rows, folder, transcript):
