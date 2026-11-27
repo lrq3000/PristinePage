@@ -38,6 +38,8 @@ FRESH_ADOPTED_RUN = "picker-adapter-settings-move-interlock-86477c5ab64b"
 FRESH_ADOPTED_RELEASE = "d193fcaf9808936187f1e7c702843ae548a6654453af7c642280fc0991e80f17"
 LATE_GRANT_RUN = "picker-adapter-settings-move-interlock-93ec5c2382d2"
 LATE_GRANT_RELEASE = "ae43c2ca1c415f507d196d8e0fbaab95175d8e9a879753eb763ef744d7c99b2e"
+LATE_READBACK_RUN = "picker-adapter-settings-move-interlock-b5f542152ad6"
+LATE_READBACK_RELEASE = "ae4080470e16e8f760bfa5b8fec7f834154663e07d079cb4b055d4ba9a47b711"
 SCOPED_START_EVENTS = (
     "set -o pipefail; logcat -b events -d -t 150 -v brief -s am_proc_start:I | "
     r"""grep -E ',app\.pristinepage\.debug(\.test)?(:[^, ]+)?,|$^' || [ "$?" = 1 ]"""
@@ -47,6 +49,18 @@ SCOPED_START_EVENTS = (
 def frozen(value):
     """Compare native observations with the exact JSON representation retained by the previous run."""
     return json.loads(json.dumps(value))
+
+
+def failed_picker_check(observe, folder, fixtures, baseline, issuing_proof, grants):
+    """Bind the original refused picker inputs once, never the later phase's locals."""
+    source, destination = (fixture[1] for fixture in fixtures)
+
+    def verify(issuing, read_grants):
+        c.need(frozen(issuing) == [issuing_proof["publication"], issuing_proof["private"]] and
+               observe(folder, source, destination) == baseline and read_grants() == grants,
+               "The failed adopted picker, issuing publication, or prior grants changed")
+
+    return verify
 
 
 def prior_move(storage):
@@ -321,6 +335,31 @@ def retained_late_grant(storage, previous, approved, adopted_boot):
     return claim, manifest, (folder, retained_fixtures(raw, "late-grant", folder, baseline), baseline, boot, verified_adopted)
 
 
+def retained_late_readback(storage, previous, approved, grants, late_boot, skipped_folder):
+    raw = storage / LATE_READBACK_RUN
+    anchor = c.settings_run_anchors(raw, LATE_READBACK_RELEASE)
+    manifest = raw / f"{raw.name}-final-manifest.json"
+    claim, inputs, phase, shutdown = (json.loads(anchor(key)) for key in
+        ("claim.json", "artifacts.json", "late-grant-reconciled.json", "shutdown.json"))
+    trace = anchor("commands.jsonl")
+    rows = [row for line in trace.splitlines() if (row := json.loads(line))["argv"][1:3] == ["-s", claim["serial"]]]
+    boot = phase["readbackBoot"]
+    c.need(claim["name"] == previous["name"] and claim["ownership_history"][-1]["generation"] == previous["generation"] and
+           claim["generation"] == shutdown["generation"] and shutdown["originalProcesses"] == claim["runtime_processes"] and
+           shutdown["ownedShutdownVerified"] is True and shutdown["storageDeleted"] is False and boot > late_boot and phase ==
+           dict(writerBoot=late_boot, readbackBoot=boot, appLaunched=False, processDeathExercised=False, replayPermitted=False) and
+           inputs == dict(priorRelease=LATE_GRANT_RELEASE, installedSha256=approved["sha256"], phases=[], installsPermitted=False,
+                          independentReview=approved, returningAdoptedReadback=True, processDeathExercised=False,
+                          spentLateGrantReadback=True, fixtureWritesPermitted=False, appLaunchPermitted=False) and
+           all(not {"install", "instrument", "push", "mkdir", "rm", "force-stop"}.intersection(row["argv"][3:]) for row in rows) and
+           {row["stdout"] for row in rows if row["argv"][3:] == ["shell", "settings", "get", "global", "boot_count"]} == {f"{boot}\n"} and
+           any(row["argv"][3:] == ["shell", "ls", "-A", "-1", f"/sdcard/Documents/{skipped_folder}"] for row in rows) and
+           c.read_app_persisted_grants(lambda *args, **_: retained_output(trace, args), with_created=True) == grants,
+           "The released readback does not match the exact unmodified scope and late-grant proof")
+    proofs = {name: json.loads(anchor(f"{name}-verified.json")) for name in ("issuing", *SUCCESSOR_PHASES)}
+    return claim, manifest, (boot, proofs)
+
+
 def verify_phase(run, adb, private, require_current, starting_grants, phase, boot, folder, fixtures, baseline):
     originals = f"/sdcard/Documents/{folder}"
     source_name, destination_name = c.independent_fixture_children(folder)
@@ -467,7 +506,8 @@ def main():
     build_receipt = None
     continuation = None
     run_late = False
-    late_readback_only = args == ["--readback-spent-late-grant"]
+    continued_late_readback = args == ["--finish-late-grant-preservation-readback"]
+    late_readback_only = continued_late_readback or args == ["--readback-spent-late-grant"]
     if late_readback_only:
         continuation = FRESH_ADOPTED_RUN, FRESH_ADOPTED_RELEASE
         args = ["--after-adopted-readiness-timeout"]
@@ -509,6 +549,7 @@ def main():
     checked = None
     fresh_adopted = None
     spent_late_grant = None
+    prior_reads = None
     if build_receipt is not None:
         checked = check_successor(*build_receipt, pair, storage / SUCCESSOR_REVIEW)
         phases = SUCCESSOR_PHASES
@@ -529,6 +570,9 @@ def main():
         if late_readback_only:
             claim, manifest, spent_late_grant = retained_late_grant(storage, claim, approved, fresh_adopted[3])
             prior_release = LATE_GRANT_RELEASE
+        if continued_late_readback:
+            claim, manifest, prior_reads = retained_late_readback(storage, claim, approved, grants, spent_late_grant[3], refused_adopted[0])
+            prior_release = LATE_READBACK_RELEASE
     phase_spends = [storage / f"settings-retry-spent-settings-move-interlock-{phase}-v1.json" for phase in phases]
     if checked is not None:
         phase_spends.append(storage / f"settings-retry-spent-{INSTALL_ADMISSION}.json")
@@ -608,7 +652,7 @@ def main():
             c.require_selected_cold_process(adb, None)
 
         require_current()
-        original_boot = (spent_late_grant[3] if spent_late_grant else fresh_adopted[3] if fresh_adopted else
+        original_boot = (prior_reads[0] if prior_reads else spent_late_grant[3] if spent_late_grant else fresh_adopted[3] if fresh_adopted else
                          15 if prior_release in (ADOPTED_GRANT_RELEASE, ADOPTED_TRANSPORT_RELEASE)
                          else 14 if refused_adopted is not None else 13 if retained else 12)
         c.need(starting_boot > original_boot and adb("shell", "pm", "list", "instrumentation", c.APP).strip() ==
@@ -648,12 +692,11 @@ def main():
             cases.append((attempt, verified))
         if refused_adopted is not None:
             failed_folder, fixtures, preflight, failed_boot, pinned = refused_adopted
+            verify_failed_picker = failed_picker_check(lambda *args: c.observe_move_folders(adb, *args),
+                                                       failed_folder, fixtures, preflight, pinned, grants)
 
             def check_failed_adopted():
-                c.need(cases and frozen(cases[0][1]) == [pinned["publication"], pinned["private"]] and
-                       c.observe_move_folders(adb, failed_folder, fixtures[0][1], fixtures[1][1]) == preflight and
-                       c.read_app_persisted_grants(adb, with_created=True) == grants,
-                       "The failed adopted picker, issuing publication, or prior grants changed")
+                verify_failed_picker(cases[0][1], lambda: c.read_app_persisted_grants(adb, with_created=True))
 
             check_failed_adopted()
             require_current()
@@ -705,6 +748,11 @@ def main():
         check_earlier()
         if refused_adopted is not None:
             check_failed_adopted()
+        if prior_reads is not None:
+            proofs = prior_reads[1]
+            c.need(len(cases) == len(proofs) and all(frozen(result) == [proofs[name]["publication"], proofs[name]["private"]]
+                   for name, (_, result) in zip(("issuing", *SUCCESSOR_PHASES), cases, strict=True)),
+                   "The final preservation readback changed an already verified Move")
         require_current()
         c.need(c.read_app_persisted_grants(adb, with_created=True) == grants and {name: run.installed_hash(name) for name in pair} == pair,
                "The retained grant inventory or exact package pair changed")
