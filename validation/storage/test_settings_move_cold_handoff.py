@@ -15,6 +15,79 @@ DESTINATION = "b0000000-0000-4000-8000-000000000001"
 
 
 class SettingsMoveColdHandoffTest(unittest.TestCase):
+    def test_runner_owned_refusal_allows_only_the_exact_test_install_and_cancellation(self):
+        from run_settings_move_interlock_ldplayer import (
+            RUNNER_OWNED_PICKER_CASE, require_runner_owned_refusal_trace,
+        )
+        from run_settings_move_cold_handoff import picker_only_command
+
+        package, case = RUNNER_OWNED_PICKER_CASE.split("#")
+        failure = (f"INSTRUMENTATION_STATUS: class={package}\nINSTRUMENTATION_STATUS: test={case}\n"
+                   "INSTRUMENTATION_STATUS_CODE: 1\n"
+                   f"INSTRUMENTATION_STATUS: class={package}\nINSTRUMENTATION_STATUS: test={case}\n"
+                   "INSTRUMENTATION_STATUS: stack=java.lang.IllegalStateException: The exact runner-owned Activity did not report destruction\n"
+                   "INSTRUMENTATION_STATUS_CODE: -2\nINSTRUMENTATION_RESULT: stream=\n"
+                   "FAILURES!!!\nTests run: 1,  Failures: 1\nINSTRUMENTATION_CODE: -1\n")
+        apk = "exact-test.apk"
+        install = {"argv": ["install", "-r", "-t", "--no-streaming", apk], "exit": 0, "stdout": "Success\n"}
+        cancel = {"argv": list(picker_only_command(FOLDER, runner_owned=True)), "exit": 0, "stdout": failure}
+        require_runner_owned_refusal_trace([install, cancel], FOLDER, apk, failure)
+        for rows in ([cancel, install], [install, cancel, cancel], [install, cancel, {"argv": ["shell", "mkdir", "elsewhere"]}],
+                     [install, cancel, {"argv": ["shell", "am", "start", "-n", "unrelated/.Activity"]}],
+                     [install, cancel, {"argv": ["shell", "settings", "put", "global", "boot_count", "24"]}],
+                     [{**install, "argv": [*install["argv"][:-1], "wrong.apk"]}, cancel]):
+            with self.subTest(rows=rows), self.assertRaisesRegex(RuntimeError, "exact runner-owned cancellation refusal"):
+                require_runner_owned_refusal_trace(rows, FOLDER, apk, failure)
+
+    def test_cancel_diagnostic_installs_only_the_test_and_never_hands_off_to_a_writer(self):
+        from unittest.mock import Mock, patch
+        import run_settings_move_interlock_ldplayer as interlock
+
+        grants, retained, leaves = (), (FOLDER, {}), {"kept"}
+        previous = {interlock.c.APP: "prior-app", interlock.c.TEST: "prior-test"}
+        candidate = {**previous, interlock.c.TEST: "new-test"}
+        sealed, digest = object(), "receipt"
+        run, adb, current, boot_check, preserve = (Mock() for _ in range(5))
+        run.installed_hash.side_effect = candidate.__getitem__
+        private = Mock(return_value="kept\n")
+        with patch.object(interlock, "capture_retained_cancel_fixture", return_value="original") as capture, \
+                patch.object(interlock, "install_successor") as install, \
+                patch.object(interlock, "qualify_picker_self_death") as diagnostic, \
+                patch.object(interlock, "qualify_cold_settings_after_install", side_effect=AssertionError("Move launch")):
+            interlock.run_picker_self_death_after_preflight(run, adb, private, current, boot_check, 25, grants,
+                                                            retained, preserve, leaves, previous, candidate, sealed, digest)
+            capture.assert_called_once_with(adb, retained)
+            install.assert_called_once_with(run, adb, current, previous, candidate, sealed, digest, grants,
+                                            admission=interlock.INSTALL_SELF_DEATH, test_only=True)
+            args = diagnostic.call_args.args
+            self.assertEqual((run, adb, boot_check, 25, grants, retained), args[:-1])
+            args[-1]()
+            preserve.assert_called_once_with()
+            capture.return_value = "substituted-node"
+            with self.assertRaisesRegex(RuntimeError, "cancellation fixture changed"):
+                args[-1]()
+            capture.return_value = "original"
+            private.return_value = "kept\nunexpected\n"
+            with self.assertRaisesRegex(RuntimeError, "cancellation fixture changed"):
+                args[-1]()
+            with self.assertRaisesRegex(RuntimeError, "changed the active store"):
+                interlock.run_picker_self_death_after_preflight(run, adb, private, current, boot_check, 25, grants,
+                                                                retained, preserve, leaves, previous, candidate, sealed, digest)
+            self.assertEqual(diagnostic.call_count, 1)
+
+    def test_retained_cancellation_capacity_is_remeasured_after_sealing(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import run_settings_move_interlock_ldplayer as interlock
+
+        floor = 13 * 1024**3
+        with patch.object(interlock.shutil, "disk_usage", side_effect=[
+                SimpleNamespace(free=floor + 100), SimpleNamespace(free=floor + 100),
+                SimpleNamespace(free=floor), SimpleNamespace(free=floor - 1)]):
+            interlock.require_picker_self_death_capacity(("worktree", "vms"), artifact_bytes=100)
+            with self.assertRaisesRegex(RuntimeError, "capacity"):
+                interlock.require_picker_self_death_capacity(("worktree", "vms"))
+
     def test_only_fixture_free_pinned_instrumentation_can_admit_cold_move(self):
         from run_settings_move_cold_handoff import require_isolated_files_manifest
 

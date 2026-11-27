@@ -10,9 +10,10 @@ import sys
 from uuid import uuid4
 
 from run_recipe_process_diagnostic_ldplayer import READBACK_RELEASE, reconciled_grant_inventory
-from run_selected_recipe_death_ldplayer import await_writer_exit, require_build_receipt, require_idle_installer
+from run_selected_recipe_death_ldplayer import INSTALLER_PROBE, await_writer_exit, require_build_receipt, require_idle_installer
 from run_settings_move_cold_handoff import (
     COLD_SPENDS, PICKER_ADMISSION, PICKER_CASE, PICKER_DIAGNOSTIC_ADMISSION, PICKER_DIRECT_FINISH_ADMISSION, PICKER_RUNNER_OWNED_ADMISSION,
+    PICKER_SELF_DEATH_ADMISSION, RUNNER_OWNED_PICKER_CASE, qualify_picker_self_death,
     confirm_no_writer_files_cancellation, diagnose_no_writer_files_cancellation, exercise_cold_settings, normalize_picker_command_exit,
     picker_only_command, require_isolated_files_manifest, require_picker_activity_diagnosis, require_returned_picker_refusal,
 )
@@ -59,6 +60,10 @@ DIRECT_FINISH_REFUSED_RUN = "picker-adapter-settings-move-interlock-ded2420fe451
 DIRECT_FINISH_REFUSED_RELEASE = "482aa02c848f1265c6c14f93135b2f416cf0f60ff9cafd7ba45b362a9f52e1b3"
 RUNNER_OWNED_REVIEW = "settings-move-runner-owned-successor-review.json"
 INSTALL_RUNNER_OWNED = "settings-move-runner-owned-reviewed-install-v1"
+RUNNER_OWNED_REFUSED_RUN = "picker-adapter-settings-move-interlock-c8d42978aeeb"
+RUNNER_OWNED_REFUSED_RELEASE = "792f64d5f1469ec45d02b28388d5cef66d52e527cadeac9becba172307f1a4cd"
+SELF_DEATH_REVIEW = "settings-move-picker-self-death-successor-review.json"
+INSTALL_SELF_DEATH = "settings-move-picker-self-death-reviewed-install-v1"
 SCOPED_START_EVENTS = (
     "set -o pipefail; logcat -b events -d -t 150 -v brief -s am_proc_start:I | "
     r"""grep -E ',app\.pristinepage\.debug(\.test)?(:[^, ]+)?,|$^' || [ "$?" = 1 ]"""
@@ -539,6 +544,86 @@ def retained_direct_finish_refusal(storage, previous, pair, grants, retained):
     return claim, raw / f"{raw.name}-final-manifest.json", (boot, *retained[1:])
 
 
+def require_runner_owned_refusal_trace(rows, folder, test_apk, transcript):
+    """Prove an exact test-only install followed by the spent cancellation, never the Move writer."""
+    probes = {
+        tuple(INSTALLER_PROBE), ("shell", c.APP_PERSISTED_GRANTS_COMMAND), tuple(c.selected_process_absence_command(None)[0]),
+        ("get-state",), ("shell", "settings", "get", "global", "boot_count"),
+        ("shell", 'test -d /sdcard/Documents && test ! -L /sdcard/Documents && stat -c "%d:%i" /sdcard/Documents'),
+        *(("shell", "getprop", name) for name in ("sys.boot_completed", "ro.build.version.sdk", "ro.product.cpu.abilist")),
+        *(("shell", "pm", "path", name) for name in (c.APP, c.TEST, "android")),
+        ("shell", "pm", "list", "instrumentation", c.APP),
+    }
+
+    def is_readback(argv):
+        if tuple(argv) in probes:
+            return True
+        if argv[:1] == ["pull"]:
+            return len(argv) == 3 and argv[1].startswith("/sdcard/Documents/")
+        if argv[:3] == ["shell", "run-as", c.APP]:
+            argv = ["shell", *argv[3:]]
+        # Only simple file observations were recorded here, not arbitrary shell programs.
+        return (len(argv) >= 3 and argv[0] == "shell" and argv[1] in ("cat", "head", "ls", "sha256sum", "stat", "test") and
+                all(re.fullmatch(r"[A-Za-z0-9./_%:=+-]+", arg) and ".." not in arg.split("/") for arg in argv[2:]))
+
+    changes = [row for row in rows if not is_readback(row["argv"])]
+    c.need(len(changes) == 2 and changes[0]["argv"] == ["install", "-r", "-t", "--no-streaming", str(test_apk)] and
+           changes[0].get("exit") == 0 and changes[0].get("stdout", "").splitlines()[-1:] == ["Success"] and
+           changes[1]["argv"] == list(picker_only_command(folder, runner_owned=True)) and
+           changes[1].get("exit") == 0 and changes[1].get("stdout") == transcript and
+           c.read_results(transcript, (RUNNER_OWNED_PICKER_CASE,)) == ([], [RUNNER_OWNED_PICKER_CASE]) and
+           "The exact runner-owned Activity did not report destruction" in transcript,
+           "The released run is not the exact runner-owned cancellation refusal")
+    return changes
+
+
+def retained_runner_owned_refusal(storage, previous, pair, grants, retained):
+    raw = storage / RUNNER_OWNED_REFUSED_RUN
+    anchor = c.settings_run_anchors(raw, RUNNER_OWNED_REFUSED_RELEASE)
+    claim, inputs, outcome, shutdown = (json.loads(anchor(key)) for key in
+        ("claim.json", "artifacts.json", "outcomes.json", "shutdown.json"))
+    folder = retained[1]
+    boot = retained[0] + 1
+    read_spend = lambda purpose: json.loads((storage / f"settings-retry-spent-{purpose}.json").read_bytes())
+    installed = inputs["successorSha256"]
+    manifest = raw / f"{raw.name}-final-manifest.json"
+    transcript = anchor("fixture-provider-picker-instrumentation.txt")
+    trace = anchor("commands.jsonl")
+    prefix = [str(Path(claim["installation"]) / "adb.exe"), "-s", claim["serial"]]
+    serial_probe = [str(Path(claim["installation"]) / "ldconsole.exe"), "adb", "--index", str(claim["index"]), "--command", "get-serialno"]
+    rows = [json.loads(line) for line in trace.splitlines()]
+    scoped = [row for row in rows if row["argv"][:3] == prefix]
+    c.need(all(row["argv"][:3] == prefix or row["argv"] == [prefix[0], "version"]
+               for row in rows if Path(row["argv"][0]).name.lower() == "adb.exe") and
+           all(row["argv"] == serial_probe
+               for row in rows if Path(row["argv"][0]).name.lower() == "ldconsole.exe" and row["argv"][1:2] == ["adb"]),
+           "The spent runner-owned cancellation used an unexpected Android transport")
+    exact_app, exact_test = (raw / f"{name}.apk" for name in (c.APP, c.TEST))
+    c.need(boot == 24 and claim["name"] == previous["name"] and claim["ownership_history"][-1]["generation"] == previous["generation"] and
+           claim["generation"] == shutdown["generation"] and shutdown["originalProcesses"] == claim["runtime_processes"] and
+           shutdown["ownedShutdownVerified"] is True and shutdown["storageDeleted"] is False and
+           inputs["priorRelease"] == DIRECT_FINISH_REFUSED_RELEASE and inputs["installedSha256"] == pair and
+           inputs["testPackageOnly"] is True and inputs["runnerOwnedActivity"] is True and inputs["installsPermitted"] is True and
+           outcome["earlierFixturesPreserved"] is True and outcome["processDeathExercised"] is False and
+           set(installed) == {c.APP, c.TEST} and installed[c.APP] == pair[c.APP] and installed[c.TEST] != pair[c.TEST] and
+           c.sha(exact_app) == installed[c.APP] and c.sha(exact_test) == installed[c.TEST] and
+           read_spend(INSTALL_RUNNER_OWNED) == dict(generation=claim["generation"], receiptSha256=inputs["receiptSha256"]) and
+           read_spend(PICKER_RUNNER_OWNED_ADMISSION) == dict(generation=claim["generation"], boot=boot, folder=folder) and
+           exact_output(scoped, ["shell", "settings", "get", "global", "boot_count"]).strip() == str(boot) and
+           c.read_app_persisted_grants(lambda *args, **_: retained_output("\n".join(map(json.dumps, scoped)), args), with_created=True) == grants,
+           "The released run is not the exact runner-owned cancellation refusal")
+    commands = [dict(row, argv=row["argv"][3:]) for row in scoped]
+    install, cancel = require_runner_owned_refusal_trace(commands, folder, exact_test, transcript)
+    after_install = scoped[commands.index(install) + 1:commands.index(cancel)]
+    for package, digest in installed.items():
+        output = exact_output(after_install, ["shell", "pm", "path", package]).strip()
+        path = output.removeprefix("package:")
+        c.need(re.fullmatch(rf"/data/app/{re.escape(package)}-[A-Za-z0-9_=-]+/base\.apk", path) and
+               output == f"package:{path}" and exact_output(after_install, ["shell", "sha256sum", path]).split() == [digest, path],
+               "The exact package bytes were not verified before the spent cancellation")
+    return claim, manifest, installed, (boot, *retained[1:])
+
+
 def verify_phase(run, adb, private, require_current, starting_grants, phase, boot, folder, fixtures, baseline):
     originals = f"/sdcard/Documents/{folder}"
     source_name, destination_name = c.independent_fixture_children(folder)
@@ -698,6 +783,52 @@ def verify_retained_cancel_fixture(adb, retained):
     c.verify_unchanged_settings_destination(adb, f"/sdcard/Documents/{folder}", inventory)
 
 
+def capture_retained_cancel_fixture(adb, retained):
+    folder, inventory = retained
+    verify_retained_cancel_fixture(adb, retained)
+    parent = require_guest_documents(adb)
+    root = f"/sdcard/Documents/{folder}"
+    directories = [adb("shell", "stat", "-c", "%F:%d:%i", path).strip()
+                   for path in (root, *(f"{root}/{name}" for name in ("catalogs", "generations", "objects")))]
+    c.need(all(re.fullmatch(r"directory:[0-9]+:[1-9][0-9]*", identity) for identity in directories) and
+           len(set(directories)) == len(directories) and f"directory:{parent}" not in directories,
+           "The retained cancellation directories cannot be identified independently")
+    guest = lambda *args: adb("shell", *args)
+    files = {leaf: c.read_stable_move_leaf(guest, f"{root}/{leaf}", 2 * 1024 * 1024, text=False)[1] for leaf in inventory}
+    c.need(all(files[leaf]["sha256"] == expected for leaf, expected in inventory.items()) and
+           len({tuple(proof["node"][:2]) for proof in files.values()}) == len(files),
+           "The retained cancellation originals or catalog differ from their expected bytes and nodes")
+    verify_retained_cancel_fixture(adb, retained)
+    c.need(require_guest_documents(adb) == parent, "The cancellation Documents parent changed")
+    return dict(parent=parent, directories=directories, files=files)
+
+
+def require_picker_self_death_capacity(volumes, *, artifact_bytes=0):
+    c.need(min(shutil.disk_usage(path).free for path in volumes) >= 13 * 1024**3 + artifact_bytes,
+           "The isolated Files diagnostic does not have enough capacity")
+
+
+def run_picker_self_death_after_preflight(run, adb, private, require_current, require_boot, boot, grants, retained,
+                                         verify_retained, leaves, previous, pair, sealed, digest):
+    require_current()
+    initial = capture_retained_cancel_fixture(adb, retained)
+    run.save(run.path("picker-self-death-fixture-before.json"), initial, durable=True)
+    install_successor(run, adb, require_current, previous, pair, sealed, digest, grants,
+                      admission=INSTALL_SELF_DEATH, test_only=True)
+    c.need(set(private("ls", "-A", "-1", "files").splitlines()) == leaves, "The approved updates changed the active store")
+
+    def preserve():
+        verify_retained()
+        current = capture_retained_cancel_fixture(adb, retained)
+        c.need(current == initial and set(private("ls", "-A", "-1", "files").splitlines()) == leaves,
+               "The exact cancellation fixture changed, or the private file inventory differs")
+        c.need({name: run.installed_hash(name) for name in pair} == pair, "The diagnostic package pair changed")
+        require_boot()
+
+    qualify_picker_self_death(run, adb, require_boot, boot, grants, retained, preserve)
+    run.save(run.path("picker-self-death-fixture-verified.json"), initial, durable=True)
+
+
 def qualify_cold_settings_after_install(run, adb, private, require_current, require_boot, boot, grants, verify_retained,
                                        ordinary, catalog, *, retained, runner_owned):
     # The writer and Settings recovery must use the same test host whose real Files cancellation just qualified.
@@ -712,12 +843,13 @@ def main():
     continuation = None
     run_late = False
     picker_diagnostic = args == ["--diagnose-cold-files-cancel-process"]
+    self_death = len(args) == 3 and args[0] == "--qualify-files-cancel-self-death"
     installed_direct_finish = args == ["--continue-cold-settings-move-after-test-install"]
     runner_owned = len(args) == 3 and args[0] == "--qualify-cold-settings-move-runner-owned"
-    direct_finish = runner_owned or installed_direct_finish or len(args) == 3 and args[0] == "--qualify-cold-settings-move-after-picker-diagnosis"
-    cold_settings = direct_finish or len(args) == 3 and args[0] == "--qualify-cold-settings-move"
-    cold_receipt = (Path(args[1]), args[2]) if cold_settings and not installed_direct_finish else None
-    continued_late_readback = cold_settings or picker_diagnostic or args == ["--finish-late-grant-preservation-readback"]
+    direct_finish = self_death or runner_owned or installed_direct_finish or len(args) == 3 and args[0] == "--qualify-cold-settings-move-after-picker-diagnosis"
+    cold_settings = not self_death and (direct_finish or len(args) == 3 and args[0] == "--qualify-cold-settings-move")
+    cold_receipt = (Path(args[1]), args[2]) if (cold_settings or self_death) and not installed_direct_finish else None
+    continued_late_readback = cold_settings or self_death or picker_diagnostic or args == ["--finish-late-grant-preservation-readback"]
     late_readback_only = continued_late_readback or args == ["--readback-spent-late-grant"]
     if late_readback_only:
         continuation = FRESH_ADOPTED_RUN, FRESH_ADOPTED_RELEASE
@@ -775,7 +907,7 @@ def main():
         # the exact host runner and allocator still have to be committed.
         status_scope = ["--", "validation"] if picker_diagnostic or installed_direct_finish else []
         c.need(not subprocess.check_output(["git", "--no-optional-locks", "status", "--porcelain", *status_scope]) and
-               (cold_settings or picker_diagnostic or current == approved["harness"] or (late_readback_only and subprocess.run(
+               (cold_settings or self_death or picker_diagnostic or current == approved["harness"] or (late_readback_only and subprocess.run(
                    ["git", "--no-optional-locks", "diff", "--quiet", approved["harness"], current, "--", ".",
                     ":(exclude)docs", ":(exclude)validation"], check=False).returncode == 0)),
                "Require clean reviewed sources before a readback or a separately reviewed successor")
@@ -796,17 +928,21 @@ def main():
     if direct_finish:
         claim, manifest, retained_picker = retained_picker_activity_diagnosis(storage, claim, old_pair, retained_picker)
         prior_release = PICKER_ACTIVITY_RELEASE
-    if installed_direct_finish or runner_owned:
+    if installed_direct_finish or runner_owned or self_death:
         claim, manifest, pair, retained_picker = retained_direct_finish_install(storage, claim, old_pair, grants, retained_picker)
         old_pair = pair
         prior_release = DIRECT_FINISH_INSTALLED_RELEASE
-    if runner_owned:
+    if runner_owned or self_death:
         claim, manifest, retained_picker = retained_direct_finish_refusal(storage, claim, old_pair, grants, retained_picker)
         prior_release = DIRECT_FINISH_REFUSED_RELEASE
+    if self_death:
+        claim, manifest, old_pair, retained_picker = retained_runner_owned_refusal(storage, claim, old_pair, grants, retained_picker)
+        pair = old_pair
+        prior_release = RUNNER_OWNED_REFUSED_RELEASE
     cold_picker_admission = PICKER_RUNNER_OWNED_ADMISSION if runner_owned else PICKER_DIRECT_FINISH_ADMISSION if direct_finish else PICKER_ADMISSION
     cold_install_admission = INSTALL_RUNNER_OWNED if runner_owned else INSTALL_DIRECT_FINISH if direct_finish else INSTALL_COLD_ADMISSION
     if cold_receipt is not None:
-        review = RUNNER_OWNED_REVIEW if runner_owned else DIRECT_FINISH_REVIEW if direct_finish else COLD_SUCCESSOR_REVIEW
+        review = SELF_DEATH_REVIEW if self_death else RUNNER_OWNED_REVIEW if runner_owned else DIRECT_FINISH_REVIEW if direct_finish else COLD_SUCCESSOR_REVIEW
         cold_checked = check_successor(*cold_receipt, old_pair, storage / review,
             retained_app=storage / COLD_PICKER_RUN / f"{c.APP}.apk" if direct_finish else None)
         require_isolated_files_manifest(cold_checked[2][c.TEST]["manifest"])
@@ -821,6 +957,9 @@ def main():
                             (cold_initial if installed_direct_finish else (*cold_initial, cold_install_admission)))
     if picker_diagnostic:
         phase_spends.extend(storage / f"settings-retry-spent-{spend}.json" for spend in (*COLD_SPENDS[1:], PICKER_DIAGNOSTIC_ADMISSION))
+    if self_death:
+        phase_spends.extend(storage / f"settings-retry-spent-{spend}.json" for spend in
+                           (INSTALL_SELF_DEATH, PICKER_SELF_DEATH_ADMISSION, *COLD_SPENDS[1:]))
     snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
     if prior_release == ADOPTED_TRANSPORT_RELEASE:
         # This timed-out launch reached shutdown with a reserved RAM slot; the verified terminal allocator left none.
@@ -828,17 +967,24 @@ def main():
     label = "picker-adapter-settings-move-interlock-" + uuid4().hex[:12]
     raw = storage / label
     ns = c.load_allocator(c.ROOT, claim["name"], raw, "pristinepage-tree-" + os.environ["OPENCODE_SESSION_ID"])
+    volumes = c.ROOT, ns["CONSOLE"].parent / "vms"
 
     def admit(record):
         require_released_slot(ns["COORD"])
         c.verify_bound_recipe_release(claim, record, manifest, snapshot)
         require_local_transport(record)
         c.need(not any(path.exists() for path in phase_spends), "An interlock control is already spent; do not replay it")
+        if self_death:
+            require_picker_self_death_capacity(volumes)
 
     class Run(c.run_type(ns, purpose=GUEST_PURPOSE, operation="PristinePage Settings Move interlock", admit_released=admit)):
         def process(self, pid):
             return c.inspect_prior_pid(super().process, pid)
 
+    if self_death:
+        require_released_slot(ns["COORD"])
+        c.need(not any(path.exists() for path in phase_spends), "The isolated Files diagnostic is already spent")
+        require_picker_self_death_capacity(volumes, artifact_bytes=sum(path.stat().st_size for path in cold_checked[1].values()))
     raw.mkdir()
     sealed = {}
     installed_input = dict(priorRelease=prior_release, installedSha256=old_pair, phases=list(phases),
@@ -853,6 +999,9 @@ def main():
                                installedContinuation=installed_direct_finish, runnerOwnedActivity=runner_owned, reviewedInputs=approved["sha256"])
     if picker_diagnostic:
         installed_input.update(pickerProcessDiagnosticOnly=True, appLaunchPermitted=True)
+    if self_death:
+        installed_input.update(pickerSelfDeathOnly=True, appLaunchPermitted=True, testPackageOnly=True,
+                               writerPermitted=False, recoveryPermitted=False)
     if (candidate := checked or cold_checked) is not None:
         pair, files, inspection, candidate_review = candidate
         for name, path in files.items():
@@ -869,7 +1018,7 @@ def main():
     run = Run(label, None, 0)
     try:
         c.wait_for_allocator(run, lambda: run.prepare(False, None, False), before_claim=True)
-        c.recheck_target(run, ns, retry_empty_serial=installed_direct_finish or runner_owned)
+        c.recheck_target(run, ns, retry_empty_serial=installed_direct_finish or runner_owned or self_death)
         c.need(run.owned()["api"] == 28 and {name: run.installed_hash(name) for name in old_pair} == old_pair,
                "The exact installed app or test changed")
 
@@ -898,7 +1047,7 @@ def main():
         starting_boot = boot()
 
         def require_boot():
-            c.recheck_target(run, ns, retry_empty_serial=installed_direct_finish or runner_owned)
+            c.recheck_target(run, ns, retry_empty_serial=installed_direct_finish or runner_owned or self_death)
             c.need(boot() == starting_boot, "The Android boot changed in the interlock batch")
 
         def require_current():
@@ -1008,7 +1157,7 @@ def main():
                    for name, (_, result) in zip(("issuing", *SUCCESSOR_PHASES), cases, strict=True)),
                    "The final preservation readback changed an already verified Move")
         require_current()
-        retained_pair = old_pair if cold_settings else pair
+        retained_pair = old_pair if cold_settings or self_death else pair
         c.need(c.read_app_persisted_grants(adb, with_created=True) == grants and
                {name: run.installed_hash(name) for name in retained_pair} == retained_pair,
                "The retained grant inventory or exact package pair changed")
@@ -1017,7 +1166,7 @@ def main():
                  adoptedBoot=fresh_adopted[3] if fresh_adopted is not None else starting_boot,
                  earlierFixturesPreserved=True, providerCallCountProvenFor=[phase for phase in completed if phase in SUCCESSOR_PHASES],
                  processDeathExercised=False), durable=True)
-        if cold_settings or picker_diagnostic:
+        if cold_settings or picker_diagnostic or self_death:
             # Recheck the earlier data both before the isolated picker and after it, before the actual write spend.
             def verify_retained():
                 require_boot()
@@ -1034,7 +1183,10 @@ def main():
             diagnose_no_writer_files_cancellation(run, adb, observe_adb, require_current, require_boot, starting_boot, grants,
                 retained_picker[1:], verify_retained)
             c.need({name: run.installed_hash(name) for name in pair} == pair, "The diagnostic package pair changed")
-        if cold_settings:
+        if self_death:
+            run_picker_self_death_after_preflight(run, adb, private, require_current, require_boot, starting_boot,
+                                                 grants, retained_picker[1:], verify_retained, leaves, old_pair, pair, sealed, cold_receipt[1])
+        elif cold_settings:
             if direct_finish:
                 verify_retained_cancel_fixture(adb, retained_picker[1:])
                 require_current()
@@ -1064,6 +1216,8 @@ def main():
         print("Verified real same-boot Settings Move recovery on the fixture-isolated test APK.", flush=True)
     if picker_diagnostic:
         print("Recorded cancel-only Files process observations without a writer, recovery, install, or fixture mutation.", flush=True)
+    if self_death:
+        print("Verified isolated Files cancellation and same-boot app process absence; neither Move admission was used.", flush=True)
 
 
 if __name__ == "__main__":
