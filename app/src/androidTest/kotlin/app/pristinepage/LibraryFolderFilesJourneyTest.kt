@@ -1703,9 +1703,18 @@ class LibraryFolderFilesJourneyTest {
                 assertArrayEquals(binding, pointer.readBytes())
                 assertEquals(retainedBefore, retained())
                 assertEquals(published, reconnectPublication(app.contentResolver, target, operation))
-                val recovered = checkNotNull(startup.recoverSelectedMove(scratch, observed, operation))
-                assertEquals(issuing.number + 1, recovered.number)
-                assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Clear, startup.selectedMoveStatus(recovered))
+                val originalNode = Os.lstat(pointer.path)
+                LibraryProviderMutationWitness.start().use { mutations ->
+                    val recovered = checkNotNull(startup.recoverSelectedMove(scratch, observed, operation))
+                    assertEquals(issuing.number + 1, recovered.number)
+                    assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Clear, startup.selectedMoveStatus(recovered))
+                    assertEquals(listOf(0, 0, 0), mutations.counts())
+                }
+                if (afterSwitch) {
+                    val verified = Os.lstat(pointer.path)
+                    assertEquals(originalNode.st_dev to originalNode.st_ino, verified.st_dev to verified.st_ino)
+                    assertArrayEquals(binding, pointer.readBytes())
+                }
                 assertEquals(retainedBefore, retained() - "move.ack")
                 assertEquals(published, reconnectPublication(app.contentResolver, target, operation))
                 assertEquals(before + trees.associate { it.toString() to (true to true) }, LibraryIndependentRootGrants.inventory(app))
@@ -1863,14 +1872,16 @@ class LibraryFolderFilesJourneyTest {
             val grants = LibraryIndependentRootGrants
             val pointer = File(files, "library-settings/active-library")
             val stages = File(files, "library-selected-merge-v1/merge-stages")
-            runBlocking {
+            LibraryProviderMutationWitness.start().use { mutations -> runBlocking {
                 val issuing = witness.seedRecipeEditBinding(scope, scratch, source)
                 var observed: LibraryActivation? = null
                 var switched: ByteArray? = null
+                var beforeLoss: List<Int>? = null
                 val result = runCatching {
                     witness.observeSelectedMovePointer(scope, scratch, issuing, destination) { exactAdopted ->
                         observed = exactAdopted
                         switched = pointer.readBytes()
+                        beforeLoss = mutations.counts().also { counts -> assertTrue(counts.all { it > 0 }) }
                         app.contentResolver.releasePersistableUriPermission(destination, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
                         assertEquals(before + (source.toString() to (true to true)) + (destination.toString() to (true to false)),
                             grants.inventory(app))
@@ -1879,6 +1890,8 @@ class LibraryFolderFilesJourneyTest {
                 val failure = result.exceptionOrNull() as? RepositoryFailure ?: error("Move did not report permission loss")
                 assertEquals(OperationErrorCode.PERMISSION_LOST, failure.error.code)
                 assertEquals("library_reconnect_required", failure.error.safeMessageKey)
+                val counts = checkNotNull(beforeLoss)
+                assertEquals("Live Move tried a provider mutation after losing write access", counts, mutations.counts())
                 val adopted = checkNotNull(observed)
                 assertEquals(issuing.number + 1, adopted.number)
                 assertEquals(adopted, startup.location().activation)
@@ -1890,15 +1903,13 @@ class LibraryFolderFilesJourneyTest {
                 assertFalse(File(attempt, "move.ack").exists())
                 assertEquals(3, checkNotNull(attempt.list()).count { it.matches(Regex("[a-f0-9]{64}\\.spent")) })
                 val retained = reconnectPublication(app.contentResolver, destination, operation)
-                LibraryProviderMutationWitness.start().use { mutations ->
-                    val recovery = runCatching { startup.recoverSelectedMove(scratch, adopted, operation) }.exceptionOrNull() as? RepositoryFailure
-                    assertEquals(OperationErrorCode.PERMISSION_LOST, recovery?.error?.code)
-                    assertEquals(listOf(0, 0, 0), mutations.counts())
-                }
+                val recovery = runCatching { startup.recoverSelectedMove(scratch, adopted, operation) }.exceptionOrNull() as? RepositoryFailure
+                assertEquals(OperationErrorCode.PERMISSION_LOST, recovery?.error?.code)
+                assertEquals("Recovery tried a provider mutation without the retained write grant", counts, mutations.counts())
                 assertArrayEquals(checkNotNull(switched), pointer.readBytes())
                 assertFalse(File(attempt, "move.ack").exists())
                 assertEquals(retained, reconnectPublication(app.contentResolver, destination, operation))
-            }
+            } }
         }
     }
 
