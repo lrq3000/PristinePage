@@ -59,8 +59,10 @@ import app.pristinepage.data.library.AndroidLibraryTreeRead
 import app.pristinepage.data.library.LibraryDescriptorAncestryWitness
 import app.pristinepage.data.library.AndroidLibraryStartup
 import app.pristinepage.data.library.AndroidLibraryWritableFolder
+import app.pristinepage.data.library.DefaultImportStatus
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryProviderMutationWitness
+import app.pristinepage.data.repository.SourceInput
 import app.pristinepage.data.library.LibraryBackupCapacityWitness
 import app.pristinepage.data.library.LibraryFolderExportState
 import app.pristinepage.data.model.DocumentId
@@ -141,21 +143,23 @@ class LibraryFolderFilesJourneyTest {
     private val ownedMain = AndroidComposeTestRule(RunnerOwnedLibraryActivity(MainActivity::class.java)) { it.activity }
     private val ownedPicker = AndroidComposeTestRule(RunnerOwnedLibraryActivity(LibraryInterruptionPickerActivity::class.java)) { it.activity }
     private fun runnerOwnsMoveActivity() = InstrumentationRegistry.getArguments().getString("runnerOwnsMoveActivity") == "1"
+    private val defaultReadback = "settingsShowsTheRetainedDefaultImportWithoutReplayingIt"
     private val coldMoveMutations = TestRule { next, description ->
-        if (description.methodName != "coldSettingsRecoversTheExactCompletedMoveWithoutWriting") next else
+        if (description.methodName !in setOf("coldSettingsRecoversTheExactCompletedMoveWithoutWriting", defaultReadback)) next else
             object : Statement() {
                 override fun evaluate() {
                     LibraryProviderMutationWitness.start().use { witness ->
                         next.evaluate()
-                        assertEquals("Cold Move reopened the verified child but must make no provider mutation calls",
+                        assertEquals("Recovery must make no provider mutation calls",
                             listOf(0, 0, 0), witness.counts())
+                        if (description.methodName == defaultReadback) assertEquals(0, witness.readAttemptCount())
                     }
                 }
             }
     }
     private val noColdRecoveryPicker = TestRule { next, description ->
         if (description.methodName !in setOf("coldSettingsRecoversTheExactCompletedBackupWithoutWriting",
-                "coldSettingsRecoversTheExactCompletedMoveWithoutWriting")) next else
+                "coldSettingsRecoversTheExactCompletedMoveWithoutWriting", defaultReadback)) next else
             object : Statement() {
                 override fun evaluate() {
                     val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -493,6 +497,74 @@ class LibraryFolderFilesJourneyTest {
             assertEquals(grants, witness.inventory(app))
             assertEquals(listOf(0, 0, 0), mutations.counts())
         }
+    }
+
+    /** Read the exact previous Default import via the ordinary Settings page without launching another picker or writer. */
+    @Test fun settingsShowsTheRetainedDefaultImportWithoutReplayingIt() {
+        val instrument = InstrumentationRegistry.getInstrumentation()
+        val app = instrument.targetContext.applicationContext as PristinePageApplication
+        val args = InstrumentationRegistry.getArguments()
+        val operation = requireNotNull(args.getString("libraryRetainedDefaultOperation"))
+        assertEquals(operation, UUID.fromString(operation).toString())
+        val expectedIntent = requireNotNull(args.getString("libraryRetainedDefaultIntent"))
+        val expectedCatalog = requireNotNull(args.getString("libraryRetainedDefaultCatalog"))
+        val originalDigest = requireNotNull(args.getString("libraryRetainedDefaultOriginal"))
+        val originalBytes = requireNotNull(args.getString("libraryRetainedDefaultOriginalBytes")?.toLongOrNull())
+        val graph = runBlocking { app.services.imports() }
+        assertEquals(1L, graph.activation.number)
+        // The real Settings journey has a normal graph. Separately, an uninitialized composition must not touch its app files or provider just to check status.
+        val lockedContext = object : ContextWrapper(app) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = error("Import status cannot initialize an unopened graph")
+        }
+        val unopened = ApplicationServices(lockedContext, graph.budget, object : SourceInput {
+            override fun open(boundReference: String) = error("Import status cannot open an original")
+        })
+        assertEquals(DefaultImportStatus.Unavailable, runBlocking { unopened.defaultImportStatus(graph.activation, operation) })
+        val files = app.filesDir.canonicalFile
+        val intent = File(files, "store/library-default-import-intents/$operation/intent")
+        val candidate = File(files, "store/library-default-import-stages/$operation/candidate.sqlite")
+        val pointer = File(files, "library-settings/active-library")
+        val db = app.getDatabasePath("pristinepage.db")
+        fun identity(file: File) = Os.stat(file.path).let { it.st_dev to it.st_ino }
+        val pointerBefore = pointer.readBytes()
+        val identities = listOf(intent, candidate, pointer, db).map(::identity)
+        fun requireEvidence() {
+            assertEquals(expectedIntent, sha256(intent.readBytes()))
+            assertEquals(expectedCatalog, sha256(candidate.readBytes()))
+            assertEquals(identities, listOf(intent, candidate, pointer, db).map(::identity))
+            assertArrayEquals(pointerBefore, pointer.readBytes())
+        }
+        requireEvidence()
+        val grants = LibraryIndependentRootGrants.inventory(app)
+        val imported = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000001")
+        val before = runBlocking { graph.store.catalog.load(imported) }
+        assertEquals(2L, before.pages.single().recipeRevision)
+        val sourceId = before.pages.single().sourceId
+        val original = runBlocking { graph.store.committedSources.load(sourceId) }
+        val originalNode = identity(original.file)
+        fun requireOriginal() {
+            val retained = runBlocking { graph.store.committedSources.load(sourceId) }
+            assertEquals(original.file, retained.file)
+            assertEquals(originalNode, identity(retained.file))
+            assertEquals(originalDigest, retained.sourceByteHash)
+            assertEquals(originalBytes, retained.file.length())
+            assertEquals(originalDigest, sha256(retained.file.readBytes()))
+        }
+        requireOriginal()
+        val owner = compose.runOnUiThread { ViewModelProvider(compose.activity)[LibraryStorageViewModel::class.java] }
+        compose.onNodeWithTag("atelier-settings").performClick()
+        compose.onNodeWithTag("settings-open-library_storage").performClick()
+        compose.waitUntil(40_000) { owner.state.value.defaultImportStatus == DefaultImportStatus.Retained(1, 0) }
+        compose.onNodeWithTag("library-storage-import-completed").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("library-storage-import").assertIsEnabled()
+        assertEquals(graph.activation, owner.state.value.location?.activation)
+        assertEquals(null, owner.state.value.picker)
+        assertEquals(null, owner.state.value.review)
+        assertEquals(grants, LibraryIndependentRootGrants.inventory(app))
+        assertEquals(before, runBlocking { graph.store.catalog.load(imported) })
+        requireOriginal()
+        requireEvidence()
     }
 
     /** Only a new, independently admitted emulator may seed an ordinary editable Default album for this witness. */
