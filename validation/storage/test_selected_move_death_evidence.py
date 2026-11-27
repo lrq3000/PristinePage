@@ -159,7 +159,7 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
             self.assertFalse((base / "invalid").exists())
 
     def test_move_receipt_and_both_pointers_bind_exact_independent_evidence(self):
-        from run_library_folder_picker_ldplayer import verify_move_recovery_records, verify_pending_move_private, verify_pending_move_records
+        from run_library_folder_picker_ldplayer import verify_move_acknowledgment, verify_move_recovery_records, verify_pending_move_private, verify_pending_move_records
 
         def checked(body):
             return body + sha256(body.encode("ascii")).hexdigest() + "\n"
@@ -199,6 +199,27 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             verify_pending_move_private(observed | {"pending": prior}, **fixture)
         self.assertEqual(digest, verify_move_recovery_records(pending, adopted_pointer=adopted, observed_completion_sha256=digest))
+        acknowledgment = f"pristinepage-selected-move-adopted-v1\n{digest}\n3\n{target_binding}\n"
+        self.assertEqual(sha256(acknowledgment.encode("ascii")).hexdigest(),
+                         verify_move_acknowledgment(pending, adopted, completion, acknowledgment))
+        for pointer, record, ack in (
+            (prior, completion, acknowledgment), (adopted, completion + "\n", acknowledgment),
+            (adopted, completion, acknowledgment.replace("\n3\n", "\n2\n")),
+            (adopted, completion, acknowledgment.replace(target_binding, source_binding)),
+            (adopted, completion, acknowledgment.rstrip("\n")), (adopted, completion, acknowledgment + "\n"),
+        ):
+            with self.subTest(pointer=pointer, record=record, ack=ack), self.assertRaises(RuntimeError):
+                verify_move_acknowledgment(pending, pointer, record, ack)
+        live_move = checked(move_body.replace(f"{OPERATION}\n2\n", f"{OPERATION}\n16\n"))
+        live_completion = "pristinepage-selected-move-complete-v1\n" + merge + live_move
+        live_prior = checked(f"pristinepage-active-library-v2\n{SOURCE}\n16\n{source_grant}\n{source_generation}\n{source_binding}\n")
+        live_adopted = checked(f"pristinepage-active-library-v2\n{TARGET}\n17\n{target_grant}\n{OPERATION}\n{target_binding}\n")
+        live_evidence = evidence | dict(move=live_move, completion=live_completion, issuing_pointer=live_prior,
+                                       issuing_pointer_sha256=sha256(live_prior.encode("ascii")).hexdigest())
+        self.assertEqual((sha256(live_completion.encode("ascii")).hexdigest(), live_adopted),
+                         verify_pending_move_records(**live_evidence, issuing_activation=16))
+        with self.assertRaises(RuntimeError):
+            verify_pending_move_records(**live_evidence, issuing_activation=15)
         changed_right = checked(right.rsplit("\n", 2)[0].replace(target_grant, source_generation) + "\n")
         changed_move = checked(move_body.replace(right, changed_right))
         changed_completion = "pristinepage-selected-move-complete-v1\n" + merge + changed_move
