@@ -10,6 +10,7 @@ import app.pristinepage.data.library.LocalLibraryMergeJournal
 import app.pristinepage.data.library.LocalSelectedLibraryAuthority
 import app.pristinepage.data.library.LocalSelectedMergeAttempts
 import app.pristinepage.data.library.SelectedLibraryMoveIntent
+import app.pristinepage.data.library.requireSelectedMoveAcknowledgment
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -275,6 +276,67 @@ class LocalSelectedMergeAttemptsTest {
         assertFalse(authorized)
         assertFalse(Files.exists(live.stage.resolve("move.ack")))
         assertEquals(receipt, attempts.discoverMove(adopted))
+    }
+
+    @Test fun aChangedPhysicalMoveRootAfterCutoverCannotBeAcknowledged() {
+        for (changed in listOf("source", "destination", "boot")) {
+            val physical = temporary.newFolder().toPath()
+            val roots = listOf("source", "destination").associateWith { Files.createDirectory(physical.resolve(it)) }
+            val held = roots.toMutableMap()
+            var boot = 9
+            var armed = false
+            var substituted = false
+            val (_, attempts) = fixture(DirectorySync { parent ->
+                if (armed && !substituted && parent.name == id(1) && parent.list()?.any { it.endsWith(".part") } == true) {
+                    if (changed == "boot") boot++ else {
+                        val path = roots.getValue(changed)
+                        held[changed] = Files.move(path, physical.resolve("$changed-retained"))
+                        Files.createDirectory(path)
+                    }
+                    substituted = true
+                }
+                true
+            })
+            val merge = intent(1)
+            val move = move(merge).copy(bootCount = 9)
+            val live = attempts.allocate(id(1))
+            live.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+            live.journal.startSelected(merge, move = move).recordCompletion(merge.candidate)
+            val adopted = selected(3, move.destinationGrant, merge.candidate)
+            val receipt = checkNotNull(attempts.discoverMove(adopted))
+            armed = true
+
+            assertThrows(IOException::class.java) {
+                attempts.acknowledgeMove(receipt, adopted) {
+                    requireSelectedMoveAcknowledgment(move.bootCount, { boot }, {}) {
+                        if (roots.any { (side, path) -> !Files.isSameFile(path, held.getValue(side)) }) {
+                            throw IOException("The exact physical root changed")
+                        }
+                    }
+                }
+            }
+            assertTrue(substituted)
+            assertFalse(Files.exists(live.stage.resolve("move.ack")))
+            assertEquals(receipt, attempts.discoverMove(adopted))
+            assertThrows(IOException::class.java) { attempts.allocate(id(1)) }
+        }
+    }
+
+    @Test fun moveAcknowledgmentRechecksBootAndSelectionAfterThePhysicalObservation() {
+        for (changeBoot in listOf(true, false)) {
+            var boot = 9
+            var writableSelection = true
+            var observed = false
+            assertThrows(IOException::class.java) {
+                requireSelectedMoveAcknowledgment(9, { boot }, {
+                    if (!writableSelection) throw IOException("The exact writable selection changed")
+                }) {
+                    observed = true
+                    if (changeBoot) boot++ else writableSelection = false
+                }
+            }
+            assertTrue(observed)
+        }
     }
 
     @Test fun aSameLengthChangeToTheOwnedAcknowledgmentCannotBeLinked() {

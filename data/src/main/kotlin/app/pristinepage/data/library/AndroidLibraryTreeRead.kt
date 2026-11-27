@@ -223,6 +223,51 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         }
     }
 
+    /** The catalog verifier has closed. Hold freshly rebound, read-only physical descriptors through the private acknowledgment link. */
+    internal suspend fun <T> withSelectedMoveAcknowledgmentRoots(move: SelectedLibraryMoveIntent, requireAuthority: () -> Unit,
+        acknowledge: (() -> Unit) -> T,
+    ): T = withContext(Dispatchers.IO) {
+        LibraryProviderAttempt.runOwned { owner ->
+            val checkpoint = owner::requireCurrent
+            requireAuthority()
+            val source = Uri.parse(move.sourceGrant.exactUri)
+            val target = Uri.parse(move.destinationGrant.exactUri)
+            val left = localTreeDocumentId(source) ?: throw LibraryTreeUnavailable("The Move source is unavailable")
+            val right = localTreeDocumentId(target) ?: throw LibraryTreeUnavailable("The Move destination is unavailable")
+            val hints = LibraryTreeAncestryHint.parentHops(left, right)
+            val scratch = canonicalLibraryDirectory(scratchDirectory, app.filesDir.toPath().toRealPath())
+            val outcome = withLibraryProviderSignal { signal ->
+                val first = Backend(app, source, left, scratch, signal, checkpoint)
+                val second = Backend(app, target, right, scratch, signal, checkpoint)
+                first.openRootDirectory().use { heldSource ->
+                    second.openRootDirectory().use { heldTarget ->
+                        val sourceRoot = AndroidLibraryDescriptorAncestry.observe(heldSource)
+                        val targetRoot = AndroidLibraryDescriptorAncestry.observe(heldTarget)
+                        if (selectedMergeRootKey(source, sourceRoot) != move.sourceRootKey ||
+                            selectedMergeRootKey(target, targetRoot) != move.destinationRootKey
+                        ) throw LibraryTreeUnavailable("The confirmed Move roots changed before acknowledgment")
+                        AndroidLibraryDescriptorAncestry.withDerivedAnchor(heldSource, heldTarget, hints, checkpoint) { requireAncestry ->
+                            fun requireRoots() {
+                                checkpoint()
+                                first.requireWritableAccess()
+                                second.requireWritableAccess()
+                                first.rebindRoot(sourceRoot)
+                                second.rebindRoot(targetRoot)
+                                requireAncestry()
+                                checkpoint()
+                            }
+                            requireRoots()
+                            acknowledge(::requireRoots).also { requireRoots() }
+                        }
+                    }
+                }
+            }
+            checkpoint()
+            requireAuthority()
+            outcome
+        }
+    }
+
     internal data class SelectedAppend(val generation: LibraryGeneration, val completion: LocalLibraryMergeJournal.SelectedCompletion)
 
     internal sealed interface SelectedRecipeEdit {
