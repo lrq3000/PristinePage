@@ -136,6 +136,29 @@ internal class LocalSelectedLibraryAuthority(root: File, sync: DirectorySync = P
         readAdvancedFolderGeneration(expected, successor) ?: throw failure
     }
 
+    /** Switch libraries after the caller verifies the destination under its live lease. The source records are not retired. */
+    fun switchVerifiedFolder(
+        source: Selected.Folder, grant: LibraryFolderGrantRecord, generation: LibraryGeneration,
+        beforePointerReplace: () -> Unit = {}, requireCurrent: () -> Unit,
+    ): Selected.Folder {
+        if (grant.returnedModes != 3 || grant.grantId == source.grant.grantId || grant.exactUri == source.grant.exactUri ||
+            source.selection.identity.activation == Long.MAX_VALUE || read() != source
+        ) throw IOException("The confirmed folder switch is no longer admissible")
+        val next = Selection(Location.Folder(grant.grantId, generation.id), Identity(generation.libraryId, source.selection.identity.activation + 1))
+        val bound = Selected.Folder(boundSelection(next, grant, generation), grant, generation)
+        try {
+            chooseFolder(source.selection, bound.selection, grant, generation, beforePointerReplace) {
+                if (read() != source) throw IOException("The source selection changed during cutover")
+                requireCurrent()
+            }
+        } catch (failure: IOException) {
+            // If the atomic switch ran before acknowledgment failed, read back only; do not reenter publication.
+            if (read() != bound) throw failure
+        }
+        if (read() != bound) throw IOException("The destination selection could not be acknowledged")
+        return bound
+    }
+
     private fun advancedFolderSelection(expected: Selected.Folder, successor: LibraryGeneration): Selection? {
         val previous = expected.expectedGeneration
         val identity = expected.selection.identity

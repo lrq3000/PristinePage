@@ -20,6 +20,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.DirectoryIteratorException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -182,6 +183,74 @@ class AndroidLibraryStartup(context: Context) {
             }
             requireLane()
             if (authority.read() != next) reconnect()
+            next.activation()
+        }
+    }
+
+    internal class SelectedMovePreview internal constructor(
+        val operation: String, val issuing: LocalSelectedLibraryAuthority.Selected.Folder,
+        val destination: AndroidLibraryTreeRead.PairInput, val source: AndroidLibraryTreeRead.PairInput,
+    ) {
+        private val available = AtomicBoolean(true)
+        fun claim(): Boolean = available.compareAndSet(true, false)
+    }
+
+    /** A distinct confirmation over two verified roots. Preparing it writes neither folder. */
+    internal suspend fun prepareSelectedMove(scratchDirectory: File, target: ExistingFolderPreview): SelectedMovePreview {
+        val (authority, before) = readSelection(allowBootstrap = false) ?: folderNotSelected()
+        if (before.activation() != target.issuing) activationChanged()
+        val source = before as? LocalSelectedLibraryAuthority.Selected.Folder ?: folderNotSelected()
+        if (source.grant.returnedModes != 3 || !canUseRecordedGrant(source.grant)) reconnect()
+        if (source.activation().number == Long.MAX_VALUE || source.grant.exactUri == target.tree.toString()) {
+            throw IOException("The confirmed folders cannot be used for Move")
+        }
+        val reader = AndroidLibraryTreeRead(app, scratchDirectory)
+        val operation = UUID.randomUUID().toString()
+        val preview = RoomLibraryTreeMergePreflight(app, scratchDirectory).verify(operation, reader.confirmedWritableInput(target.verified),
+            AndroidLibraryTreeRead.PairInput(Uri.parse(source.grant.exactUri), source.expectedGeneration)) {
+            if (authority.read() != source) activationChanged()
+        }
+        return SelectedMovePreview(operation, source, preview.plan.destination, preview.plan.incoming)
+    }
+
+    /** Live Move kernel only. No Settings entry, cold adoption of an unselected child, grant release, or source retirement. */
+    internal suspend fun moveToSelectedFolder(
+        scratchDirectory: File, preview: SelectedMovePreview, beforePointerReplace: () -> Unit = {},
+    ): LibraryActivation = withContext(Dispatchers.IO) {
+        val (authority, before) = readSelection(allowBootstrap = false) ?: folderNotSelected()
+        if (before != preview.issuing) activationChanged()
+        val source = preview.issuing
+        val generation = checkNotNull(preview.destination.expected)
+        source.requireExact(preview.source.tree.toString(), checkNotNull(preview.source.expected))
+        if (source.grant.returnedModes != 3 || source.grant.exactUri == preview.destination.tree.toString() ||
+            preview.source.root == null || preview.destination.root == null || source.activation().number == Long.MAX_VALUE
+        ) throw IOException("Move requires an exact, distinct source and destination")
+        val destinationGrant = LibraryFolderGrantRecord(UUID.randomUUID().toString(), preview.destination.tree.toString(), 3)
+        fun requireSelection(expected: LocalSelectedLibraryAuthority.Selected.Folder) {
+            coroutineContext.ensureActive()
+            if (authority.read() != expected) activationChanged()
+            // The merge calls this again under its lease immediately before private attempt allocation.
+            if (!canUseRecordedGrant(source.grant) || !canUseRecordedGrant(destinationGrant)) reconnect()
+        }
+        val requireSource = { requireSelection(source) }
+        val reader = AndroidLibraryTreeRead(app, scratchDirectory)
+        RoomSelectedLibraryMerge(app, scratchDirectory).appendAndAdopt(preview.operation, preview.destination, preview.source, requireSource,
+            prepare = { lease ->
+                if (!preview.claim()) throw IOException("The Move confirmation was already used")
+                reader.requireCurrentRecipeSettlement(source, authority, lease, requireSource)
+            }) { published, requireLane ->
+            if (published.id != preview.operation || published.libraryId != generation.libraryId || published.predecessorId != generation.id ||
+                published.catalogSchema != generation.catalogSchema
+            ) {
+                throw IOException("The Move publication did not extend the confirmed destination")
+            }
+            var adopted: LocalSelectedLibraryAuthority.Selected.Folder? = null
+            val requireCutover = { requireLane(); requireSelection(adopted ?: source) }
+            val next = reader.reopenSelectedMove(preview.destination.copy(expected = published), generation, preview.source, requireCutover) { verified, checkRoots ->
+                authority.switchVerifiedFolder(source, destinationGrant, verified, beforePointerReplace, checkRoots).also { adopted = it }
+            }
+            // A late write-grant refusal withholds delivery; it must not restore the old pointer or replay the merge.
+            requireCutover()
             next.activation()
         }
     }
