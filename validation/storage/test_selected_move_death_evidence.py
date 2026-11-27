@@ -1,8 +1,10 @@
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 
 SOURCE = "c1000000-0000-4000-8000-000000000001"
@@ -44,6 +46,83 @@ def private_transport(root, read=lambda path, content: content):
 
 
 class SelectedMoveDeathEvidenceTest(unittest.TestCase):
+    def test_armed_move_without_positive_writer_exit_never_launches_recovery(self):
+        from run_selected_recipe_death_ldplayer import exercise_move
+        from run_library_folder_picker_ldplayer import MOVE_DEATH_CASE
+
+        folder = "PristinePage-tree-0123456789ab"
+        calls = []
+
+        def adb(*args, **options):
+            calls.append(args)
+            if args == ("shell", "settings", "get", "global", "boot_count"):
+                return "42\n"
+            if args[:2] == ("shell", "pidof"):
+                return ""
+            if args[:4] == ("shell", "run-as", "app.pristinepage.debug", "ls"):
+                return "library-recipe-death-protected\n"
+            if args[1:3] == ("am", "instrument"):
+                self.assertIn(MOVE_DEATH_CASE, args)
+                return START + BOUNDARY.replace(GRANTS, sha256(b"").hexdigest()) + CRASH
+            if args[0] == "shell" and "ps -A" in args[1]:
+                return "selected-processes-refused:writer-pid-present\n"
+            self.fail(f"Unexpected device command: {args}")
+
+        with (TemporaryDirectory(prefix="pristinepage-move-runner-") as temporary,
+              patch("run_selected_recipe_death_ldplayer.time.monotonic", side_effect=(0, 0, 12)),
+              patch("run_selected_recipe_death_ldplayer.require_guest_documents", return_value="1:2"),
+              patch("run_library_folder_picker_ldplayer.stage_independent_fixture_pair"),
+              patch("run_library_folder_picker_ldplayer.read_app_persisted_grants", return_value=()),
+              patch("run_library_folder_picker_ldplayer.observe_move_folders", return_value={
+                  "source_marker": f"pristinepage-library-v1\n{SOURCE}\n{SOURCE}\n-\n8\n512\n{'a' * 64}\n",
+                  "destination_marker": f"pristinepage-library-v1\n{TARGET}\n{TARGET}\n-\n8\n512\n{'b' * 64}\n",
+              })):
+            class Run:
+                raw = Path(temporary) / "run"
+                generation = "39254b9e-5687-4fdc-b4ab-1ec6080104bd"
+
+                def path(self, name):
+                    return self.raw / name
+
+                def save(self, path, record, *, durable):
+                    path.write_text(json.dumps(record), encoding="ascii")
+
+            run = Run()
+            run.raw.mkdir()
+            with self.assertRaisesRegex(RuntimeError, "writer-pid-present"):
+                exercise_move(run, adb, folder, [(Path("left"), {}), (Path("right"), {})], require_target=lambda: None)
+            self.assertTrue((run.raw.parent / "settings-retry-spent-move-writer-death-v1.json").is_file())
+            self.assertTrue(run.path("move-death-instrumentation.txt").is_file())
+            self.assertFalse(run.path("move-death-pre-cold.json").exists())
+            refusal = json.loads(run.path("move-death-refusal.json").read_text("ascii"))
+            self.assertEqual("armed-crash-observed", refusal["lastPhase"])
+            self.assertEqual("unknown", refusal["checks"]["processAbsence"])
+            self.assertFalse(refusal["replayPermitted"])
+            after_refusal = tuple(calls)
+            with self.assertRaisesRegex(RuntimeError, "already spent"):
+                exercise_move(run, adb, folder, [(Path("left"), {}), (Path("right"), {})], require_target=lambda: None)
+            self.assertEqual(after_refusal, tuple(calls))
+        self.assertEqual(1, sum("instrument" in call for call in calls))
+        self.assertFalse(any("force-stop" in call for call in calls))
+
+    def test_fresh_admission_is_bound_to_reviewed_released_inventory_and_batch(self):
+        from run_selected_recipe_death_ldplayer import require_fresh_admission
+
+        rows = [["2", "retained", "0", "0", "0", "-1", "-1"]]
+        scope = dict(source="a" * 40, guest="agent-pristinepage-tree-0123456789ab", include_move=True)
+        receipt = dict(decision="no-compatible-released-guest", source=scope["source"], guest=scope["guest"], includeMove=True,
+                       releasedGeneration=OPERATION, inventorySha256=sha256(json.dumps(rows, separators=(",", ":")).encode("ascii")).hexdigest())
+        slot = dict(state="released", generation=OPERATION)
+        self.assertIsNone(require_fresh_admission(receipt, slot, **scope, rows=rows))
+        for changed_slot, changed_rows, changed_scope in (
+            (slot | {"generation": SOURCE}, rows, scope),
+            (slot | {"state": "released-with-unresolved-shutdown"}, rows, scope),
+            (slot, [], scope),
+            (slot, rows, scope | {"include_move": False}),
+        ):
+            with self.subTest(changed_slot=changed_slot, changed_rows=changed_rows, changed_scope=changed_scope), self.assertRaises(RuntimeError):
+                require_fresh_admission(receipt, changed_slot, **changed_scope, rows=changed_rows)
+
     def test_only_an_exact_armed_move_can_nominate_cold_process_readback(self):
         from run_library_folder_picker_ldplayer import read_move_writer_death
 
