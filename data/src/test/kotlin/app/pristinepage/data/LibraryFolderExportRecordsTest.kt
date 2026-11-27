@@ -38,11 +38,40 @@ class LibraryFolderExportRecordsTest {
         }
     }
 
+    @Test fun aSelectedBackupRecordBindsTheIssuingFolderSeparatelyFromItsDestination() {
+        val default = fixture()
+        val recordedSource = LibraryFolderExportRecords.SelectedSource(
+            "10000000-0000-4000-8000-000000000005", "10000000-0000-4000-8000-000000000006",
+            "d".repeat(64), "e".repeat(64),
+        )
+        val selected = default.copy(selectedSource = recordedSource)
+        assertEquals(selected, LibraryFolderExportRecords.readIntent(selected.encode().inputStream(), operation))
+        assertEquals(null, LibraryFolderExportRecords.readIntent(default.encode().inputStream(), operation).selectedSource)
+        assertFailsWith<IOException> { default.requireCompletion(selected.completion().inputStream()) }
+        assertFailsWith<IOException> { selected.requireAcknowledgment(default.acknowledgment().inputStream()) }
+        for (changed in listOf(recordedSource.copy(generationId = generation),
+            recordedSource.copy(verificationSha256 = "f".repeat(64)), recordedSource.copy(rootKey = "1".repeat(64)),
+        )) {
+            val other = selected.copy(selectedSource = changed)
+            assertFailsWith<IOException> { other.requireCompletion(selected.completion().inputStream()) }
+            assertFailsWith<IOException> { other.requireAcknowledgment(selected.acknowledgment().inputStream()) }
+        }
+        assertFailsWith<IllegalArgumentException> { selected.copy(selectedSource = recordedSource.copy(grantId = operation)) }
+    }
+
     @Test fun aMaximumLengthExactFolderLocatorDoesNotOverflowThePrivateRecord() {
         val intent = fixture()
         val longest = tree + "x".repeat(4_096 - tree.length)
         val maximal = intent.copy(destination = intent.destination.copy(exactUri = longest))
         assertEquals(longest, LibraryFolderExportRecords.readIntent(maximal.encode().inputStream(), operation).destination.exactUri)
+        val selected = maximal.copy(issuedAt = LibraryActivation(source, Long.MAX_VALUE), parentDevice = Long.MAX_VALUE,
+            generation = maximal.generation.copy(catalogSchema = Int.MAX_VALUE, catalog = ObjectId("a".repeat(64), 32L * 1024 * 1024)),
+            parentInode = Long.MAX_VALUE, selectedSource = LibraryFolderExportRecords.SelectedSource(
+                "10000000-0000-4000-8000-000000000005", "10000000-0000-4000-8000-000000000006", "0".repeat(64), "1".repeat(64),
+            ),
+        )
+        assertEquals(4_866, selected.encode().size)
+        assertEquals(selected, LibraryFolderExportRecords.readIntent(selected.encode().inputStream(), operation))
     }
 
     @Test fun completionAndAcknowledgmentCannotBeTransferredToAnotherActivationOrReusedAsEachOther() {
