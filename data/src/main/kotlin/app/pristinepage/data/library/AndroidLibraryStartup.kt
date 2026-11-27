@@ -51,6 +51,9 @@ class AndroidLibraryStartup(context: Context) {
     suspend fun recordedDefaultActivation(): LibraryActivation? =
         (readSelection(allowBootstrap = false)?.selected as? LocalSelectedLibraryAuthority.Selected.Default)?.activation()
 
+    /** The recorded activation is a presentation fence, not a statement of present provider access. */
+    suspend fun recordedActivation(): LibraryActivation? = readSelection(allowBootstrap = false)?.selected?.activation()
+
     /** For a synchronous byte handoff already running on IO. Never bootstrap or open Room. */
     fun recordedDefaultActivationOnIo(): LibraryActivation? =
         (readSelectionOnIo(allowBootstrap = false)?.selected as? LocalSelectedLibraryAuthority.Selected.Default)?.activation()
@@ -104,6 +107,50 @@ class AndroidLibraryStartup(context: Context) {
             }
         }
     }
+
+    /** Write a fresh backup of the exact selected generation; never advance the source pointer or retain the destination grant. */
+    suspend fun exportSelectedBackup(scratchDirectory: File, request: LibraryFolderExportRequest): LibraryFolderExportReceipt =
+        withContext(Dispatchers.IO) {
+            if (request.access != AndroidLibraryWritableFolder.Access.LIVE_FILES_RESULT) {
+                throw IOException("Selected backup requires the live Files result")
+            }
+            val (authority, observed) = readSelectionOnIo(allowBootstrap = false) ?: folderNotSelected()
+            val selected = when (observed) {
+                is LocalSelectedLibraryAuthority.Selected.Folder -> observed
+                is LocalSelectedLibraryAuthority.Selected.Reconnect -> reconnect()
+                is LocalSelectedLibraryAuthority.Selected.Default -> folderNotSelected()
+            }
+            if (selected.activation() != request.issuedAt) activationChanged()
+            val from = Uri.parse(selected.grant.exactUri)
+            val destination = Uri.parse(request.selected.exactUri)
+            AndroidLibraryTreeRead.selectedBackupSeparationHint(from, destination)
+            val files = app.filesDir.toPath().toRealPath()
+            val location = selected.selection.location as? ActiveLibraryFence.Location.Folder ?: reconnect()
+            val verification = location.verificationSha256 ?: reconnect()
+            val reader = AndroidLibraryTreeRead(app, scratchDirectory)
+            withSelectedLibraryWriteLane(files) { lease ->
+                AndroidLibraryBackupHistory(app).withLane { backupFiles ->
+                    if (backupFiles != files) throw IOException("The private backup owner changed")
+                    val checkpoint = { coroutineContext.ensureActive(); lease.requireCurrent(files) }
+                    fun requireCurrent() {
+                        checkpoint()
+                        if (authority.read() != selected) activationChanged()
+                        if (!canUseRecordedGrant(selected.grant)) reconnect()
+                    }
+                    requireCurrent()
+                    RoomSelectedLibraryMerge.requireNoUnsettledMove(files, selected, ::requireCurrent)
+                    val attempt = RoomLibraryFolderBackupAttempt(files, request, checkpoint, ::requireCurrent)
+                    val available = AndroidLibraryWritableFolder(app).availableFromFilesResult(destination)
+                    reader.useSelectedBackupSource(from, selected.expectedGeneration, destination, ::requireCurrent) { snapshot, root, publish ->
+                        val source = LibraryFolderExportRecords.SelectedSource(selected.grant.grantId, selected.expectedGeneration.id,
+                            verification, selectedMergeRootKey(from, root))
+                        attempt.write(available, selectedSource = source, prepare = { closed ->
+                            RoomLibraryExportInput.prepareSelected(app, snapshot, closed, checkpoint)
+                        }) { publication, _ -> publish(publication) }
+                    }
+                }
+            }
+        }
 
     /** An opaque preview is tied to the issuing activation and a physical, fully verified writable Files tree. */
     class ExistingFolderPreview internal constructor(

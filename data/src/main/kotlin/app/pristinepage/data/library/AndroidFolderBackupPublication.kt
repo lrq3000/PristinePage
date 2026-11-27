@@ -3,6 +3,7 @@ package app.pristinepage.data.library
 import app.pristinepage.data.library.AndroidLibraryWritableFolder.WritableTree
 import app.pristinepage.data.library.LibraryObjectTransfer.Requirement
 import app.pristinepage.data.library.RoomLibraryCatalogReader.Companion.MAX_PORTABLE_BYTES
+import java.io.IOException
 import java.nio.file.Path
 
 /** Publish one closed private catalog and its admitted original inventory without lending a destination descriptor. */
@@ -14,11 +15,16 @@ internal class AndroidFolderBackupPublication(
     fun write(provider: WritableTree, requirements: List<Requirement>, checkpoint: () -> Unit, requireOwner: () -> Unit,
         expectedParent: AndroidLibraryDescriptorAncestry.Observation? = null, verifySource: () -> Unit = requireOwner,
     ) {
+        if (expectedParent != null) {
+            input.requireOriginalInventory(requirements)
+            if (requirements.any { it.openIncoming == null }) throw IOException("The selected backup original has no active read loan")
+        }
         val generation = input.generation
         val folder = "PristinePage-backup-${generation.id}"
         val spend = LocalLibraryMoveAuthorization(attempt.toFile())
         AndroidNewLibraryBackup.create(provider, folder, required, privateIdentities, spend, recordIntent = recordIntent,
             requireOwner = requireOwner, expectedParent = expectedParent,
+            beforeFirstMutation = if (expectedParent != null) verifySource else ({}),
         ) { target, capacity ->
             val transfer = LibraryObjectTransfer(target, checkpoint)
             transfer.prepare(requirements, input.metadataBytes(scratchCopies = 1), capacity).copyAndVerify()

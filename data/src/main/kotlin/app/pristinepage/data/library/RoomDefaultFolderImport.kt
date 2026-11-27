@@ -51,7 +51,7 @@ internal class RoomDefaultFolderImport(context: Context, private val database: P
         current()
         val operation = UUID.randomUUID().toString()
         val baseline = RoomLibrarySavedCatalog(database).capture()
-        val sourcePreview = reader.useDefaultImportSource(AndroidLibraryTreeRead.PairInput(source), ::current) { input, incoming, open ->
+        val sourcePreview = reader.usePortableSource(AndroidLibraryTreeRead.PairInput(source), ::current) { input, incoming, open ->
             val plan = LibraryCatalogMerge.plan(operation, baseline, incoming, checkpoint)
             DefaultFolderImportPreview(issuedAt, baseline.albums.isNotEmpty(), operation, input, baseline, plan).also {
                 compareMatches(it, incoming, ::current, checkpoint, open)
@@ -98,7 +98,7 @@ internal class RoomDefaultFolderImport(context: Context, private val database: P
                 capacity.requireCandidate(binding.candidate.byteCount)
                 rooms.requireFreshFileAdmission(binding, preview.baseline, preview.candidate, stage, preview.ocrReview, requireStage)
                 val originals = validateOriginals(preview, binding.candidate.byteCount, requireStage)
-                val compared = reader.useDefaultImportSource(preview.incoming, requireStage) { source, incoming, open ->
+                val compared = reader.usePortableSource(preview.incoming, requireStage) { source, incoming, open ->
                     if (Files.notExists(root.toPath(), NOFOLLOW_LINKS)) {
                         requireStage()
                         if (root.toPath().parent != files) throw IOException("Unavailable Default storage")
@@ -117,7 +117,7 @@ internal class RoomDefaultFolderImport(context: Context, private val database: P
                 // Provider scope closes before Room writes. A refused close or lost source grant withholds the commit.
                 fun requireCommitAuthority() {
                     requireStage()
-                    if (!reader.hasReadGrantForImport(preview.incoming.tree)) throw IOException("The source library read grant changed")
+                    if (!reader.hasPortableSourceReadAccess(preview.incoming.tree)) throw IOException("The source library read grant changed")
                 }
                 if (!rooms.commit(binding, preview.baseline, preview.candidate, stage, compared, preview.ocrReview, ::requireCommitAuthority)) {
                     throw IOException("The private library import was already completed")
