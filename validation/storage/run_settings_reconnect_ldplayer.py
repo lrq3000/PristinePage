@@ -271,7 +271,7 @@ def verify_settings_import(runner, adb, private, folder, synthetic, inventory, s
 
 
 def verify_selected_edits(runner, adb, private, folder, operations, synthetic, inventory, *, refused=None, retained=None,
-                          foreground_inventory=None):
+                          foreground_inventory=None, cold_recipe_writer=False):
     c = checks
     foreground = foreground_inventory is not None
     root = f"/sdcard/Documents/{folder}"
@@ -279,7 +279,8 @@ def verify_selected_edits(runner, adb, private, folder, operations, synthetic, i
         left, right, scope = root, None, "files"
     else:
         left, right = [f"{root}/{name}" for name in c.independent_fixture_children(folder)]
-        scope = f"files/library-selected-editor-{operations[0]}"
+        witness_scope = "library-recipe-death" if cold_recipe_writer else "library-selected-editor"
+        scope = f"files/{witness_scope}-{operations[0]}"
     settings = f"{scope}/library-settings"
     read = c.read_selected_history_record
     final = read(private, f"files/library-settings-apply-pointer-{folder}" if foreground else f"{settings}/active-library", 320)
@@ -306,7 +307,7 @@ def verify_selected_edits(runner, adb, private, folder, operations, synthetic, i
                sorted(c.independent_fixture_children(folder)), "The synthetic sibling inventory changed")
     if not foreground and refused is None:
         c.need(not active_inventory and set(private("ls", "-A", "-1", history).splitlines()) == set(operations),
-               "Both attempts must have left the active inventory exactly once")
+               "The expected attempts must have left the active inventory exactly once")
     elif refused is not None:
         c.need(active_inventory == list(operations) and len(operations) == 1 and refused not in operations and
                history.rsplit("/", 1)[-1] not in private("ls", "-A", "-1", scope).splitlines(),
@@ -333,7 +334,7 @@ def verify_selected_edits(runner, adb, private, folder, operations, synthetic, i
         body = f"pristinepage-active-library-v2\n{fields[1]}\n{issuing + 1}\n{grant_id}\n{operation}\n{bound_sha}\n"
         pointer = body + sha256(body.encode("ascii")).hexdigest() + "\n"
         if index == len(operations) - 1:
-            c.need(final == pointer, "The final pointer is not the verified second child")
+            c.need(final == pointer, "The final pointer is not the verified last child")
         _, receipt = c.verify_bound_recipe_receipt(intent, completed, previous, child, pointer, grant, advanced=True, issuing=issuing)
         c.need(read(private, f"{settings}/folder-verifications/{grant_id}-{prior[2]}", 256) == previous
                and read(private, f"{settings}/folder-verifications/{grant_id}-{operation}", 256) == child

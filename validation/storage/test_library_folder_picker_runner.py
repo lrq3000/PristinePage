@@ -22,6 +22,139 @@ from run_local_ocr_guest import read_boot_serial
 
 
 class LibraryFolderPickerRunnerTest(unittest.TestCase):
+    def test_recipe_death_admits_only_the_exact_armed_writer_and_its_cold_bindings(self):
+        from run_library_folder_picker_ldplayer import read_recipe_writer_death
+
+        operation = "ab4f3c96-1172-4232-a8a7-15c137d4301c"
+        pointer, grants = "a" * 64, "b" * 64
+        start = ("INSTRUMENTATION_STATUS: class=app.pristinepage.LibraryFolderFilesJourneyTest\n"
+                 "INSTRUMENTATION_STATUS: test=endsProcessAfterSelectedRecipeCompletionBeforeAdoption\n"
+                 "INSTRUMENTATION_STATUS_CODE: 1\n")
+        checkpoint = (f"INSTRUMENTATION_STATUS: recipeDeathOperation={operation}\n"
+                      f"INSTRUMENTATION_STATUS: recipeDeathPointer={pointer}\n"
+                      f"INSTRUMENTATION_STATUS: recipeDeathGrantInventory={grants}\n"
+                      "INSTRUMENTATION_STATUS: recipeDeathPid=2441\n"
+                      "INSTRUMENTATION_STATUS_CODE: 73\n")
+        crash = "INSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0\n"
+        self.assertEqual(("2441", pointer, grants), read_recipe_writer_death(start + checkpoint + crash, operation))
+        for output in (
+            start + crash,
+            start + checkpoint.replace("2441", "0") + crash,
+            start + checkpoint.replace(pointer, "abc") + crash,
+            start + checkpoint.replace(operation, "5058bf7a-6cc4-489e-9ee4-29c2915a098f") + crash,
+            start + checkpoint.replace("CODE: 73", "CODE: 72") + crash,
+            start + checkpoint + checkpoint + crash,
+            start + checkpoint + crash.replace("Process crashed.", "Assertion failed."),
+        ):
+            with self.subTest(output=output), self.assertRaises(RuntimeError):
+                read_recipe_writer_death(output, operation)
+
+    def test_recipe_death_refuses_cold_launch_when_writer_pid_is_still_present(self):
+        from run_selected_recipe_death_ldplayer import exercise
+        from run_library_folder_picker_ldplayer import RECIPE_DEATH_CASE
+
+        op, folder = "ab4f3c96-1172-4232-a8a7-15c137d4301c", "PristinePage-tree-123456abc123"
+        commands = []
+        def adb(*args, **kwargs):
+            commands.append(args)
+            if args[:4] == ("shell", "stat", "-c", "%d:%i:%s:%Y:%Z"):
+                return "7:12:28:100:101\n"
+            if args[:2] == ("shell", "pidof") or args[:4] == ("shell", "run-as", "app.pristinepage.debug", "ls"):
+                return ""
+            if args[1:3] == ("am", "instrument"):
+                self.assertIn(RECIPE_DEATH_CASE, args)
+                return ("INSTRUMENTATION_STATUS: class=app.pristinepage.LibraryFolderFilesJourneyTest\n"
+                        "INSTRUMENTATION_STATUS: test=endsProcessAfterSelectedRecipeCompletionBeforeAdoption\n"
+                        "INSTRUMENTATION_STATUS_CODE: 1\n"
+                        f"INSTRUMENTATION_STATUS: recipeDeathOperation={op}\n"
+                        f"INSTRUMENTATION_STATUS: recipeDeathPointer={'a' * 64}\n"
+                        "INSTRUMENTATION_STATUS: recipeDeathGrantInventory=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n"
+                        "INSTRUMENTATION_STATUS: recipeDeathPid=2441\n"
+                        "INSTRUMENTATION_STATUS_CODE: 73\n"
+                        "INSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0\n")
+            if args[0] == "shell" and "ps -A" in args[1]:
+                return "selected-processes-refused:writer-pid-present\n"
+            self.fail(f"Unexpected Android action: {args}")
+
+        with (TemporaryDirectory(prefix="pristinepage-recipe-death-test-") as tmp,
+              patch("run_selected_recipe_death_ldplayer.time.monotonic", side_effect=(0, 0, 12)),
+              patch("run_selected_recipe_death_ldplayer.require_guest_documents", return_value="1:2"),
+              patch("run_library_folder_picker_ldplayer.stage_independent_fixture_pair"),
+              patch("run_library_folder_picker_ldplayer.recheck_target"),
+              patch("run_library_folder_picker_ldplayer.read_app_persisted_grants", return_value=())):
+            class Run:
+                raw = Path(tmp) / "run"
+                generation = "39254b9e-5687-4fdc-b4ab-1ec6080104bd"
+
+                def path(self, name):
+                    return self.raw / name
+
+                def save(self, path, record, *, durable):
+                    path.write_text(json.dumps(record), encoding="utf8")
+
+            run = Run()
+            run.raw.mkdir()
+            fixture = Path(tmp) / "fixture"
+            (fixture / "generations").mkdir(parents=True)
+            leaf = f"generations/{op}.complete"
+            (fixture / leaf).write_text("synthetic preexisting marker", encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, "writer-pid-present"):
+                exercise(run, None, fixture, {leaf: "b" * 64}, folder, op, adb)
+            self.assertTrue((run.raw.parent / "settings-retry-spent-recipe-writer-death-v1.json").is_file())
+            self.assertTrue(run.path("recipe-death-instrumentation.txt").is_file())
+        self.assertEqual(1, sum("instrument" in call for call in commands))
+        self.assertFalse(any("force-stop" in call for call in commands))
+
+    def test_recipe_death_rechecks_only_the_known_teardown_race(self):
+        from run_selected_recipe_death_ldplayer import await_writer_exit
+
+        for first, expected in (("package-present", 2), ("header", 1)):
+            with self.subTest(first=first):
+                responses = iter((f"selected-processes-refused:{first}\n", "selected-processes-absent:2441\n"))
+                calls = []
+
+                def adb(verb, script, *, allowed, timeout):
+                    self.assertEqual("shell", verb)
+                    self.assertIn("ps -A", script)
+                    self.assertIn("2441", script)
+                    self.assertEqual((0, 71), allowed)
+                    self.assertLessEqual(timeout, 3)
+                    calls.append(script)
+                    return next(responses)
+
+                with (patch("run_selected_recipe_death_ldplayer.time.monotonic", return_value=0),
+                      patch("run_selected_recipe_death_ldplayer.time.sleep")):
+                    if expected == 1:
+                        with self.assertRaisesRegex(RuntimeError, "header"):
+                            await_writer_exit(adb, "2441")
+                    else:
+                        await_writer_exit(adb, "2441")
+                self.assertEqual(expected, len(calls))
+
+    def test_recipe_death_admission_binds_both_build_artifacts_and_release_state(self):
+        from run_selected_recipe_death_ldplayer import require_build_receipt, require_released_slot
+
+        source = "a" * 40
+        pair = {"app.pristinepage.debug": "b" * 64, "app.pristinepage.debug.test": "c" * 64}
+        exact = json.dumps({"source": source, "sha256": pair}).encode("ascii")
+        require_build_receipt(exact, source, pair)
+        for payload, commit in ((exact, "f" * 40), (exact.replace(b"c" * 64, b"d" * 64), source)):
+            with self.assertRaisesRegex(RuntimeError, "source and APK pair"):
+                require_build_receipt(payload, commit, pair)
+        with TemporaryDirectory(prefix="pristinepage-recipe-admission-test-") as temporary:
+            history = Path(temporary)
+            slot = history / "allocation-owner.json"
+            slot.write_text('{"state":"released-with-unresolved-shutdown"}', encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, "not released"):
+                require_released_slot(history)
+            slot.write_text('{"state":"released"}', encoding="ascii")
+            blocker = history / "unrelated-guest.json"
+            blocker.write_text('{"state":"shutdown_failed"}', encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, "unresolved shared claim"):
+                require_released_slot(history)
+            blocker.write_text('{"state":"stopped-released"}', encoding="ascii")
+            require_released_slot(history)
+
     def test_main_settings_open_admits_only_a_standalone_fresh_graph(self):
         from run_library_folder_picker_ldplayer import MAIN_SETTINGS_OPEN_CASE, select_main_settings_open
         exact = Namespace(settings_open=True, fresh=True, previous=None, settings_backup=False, probe_write=False)

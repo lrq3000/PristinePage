@@ -192,6 +192,21 @@ def read_selected_delivery_death(output, operation):
     return checkpoint["selectedAppendDeathPid"], checkpoint["selectedAppendDeathGrantInventory"]
 
 
+RECIPE_DEATH_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#endsProcessAfterSelectedRecipeCompletionBeforeAdoption"
+RECIPE_COLD_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#coldProcessReconnectsTheCompletedRecipeWithoutRepublishing"
+
+
+def read_recipe_writer_death(output, operation):
+    """Admit only this recipe writer's armed boundary, not an unrelated crash or selected append."""
+    error = "Missing exact selected recipe checkpoint and ensuing Android process crash"
+    fields = read_deliberate_process_death(output, RECIPE_DEATH_CASE, "73", error)
+    need(re.fullmatch(UUID_TEXT, operation) and
+         set(fields) == {"recipeDeathOperation", "recipeDeathPid", "recipeDeathPointer", "recipeDeathGrantInventory"} and
+         fields["recipeDeathOperation"] == operation and re.fullmatch(r"[1-9][0-9]{0,8}", fields["recipeDeathPid"]) and
+         all(re.fullmatch(r"[a-f0-9]{64}", fields[key]) for key in ("recipeDeathPointer", "recipeDeathGrantInventory")), error)
+    return fields["recipeDeathPid"], fields["recipeDeathPointer"], fields["recipeDeathGrantInventory"]
+
+
 def read_deliberate_process_death(output, case, status, error):
     target, method = case.split("#")
     lines = output.rstrip(" \r\n").splitlines()

@@ -153,10 +153,12 @@ class LibraryFolderFilesJourneyTest {
             }
     }
     private val chooseHost = TestRule { next, description ->
+        if (description.methodName == "coldProcessReconnectsTheCompletedRecipeWithoutRepublishing") return@TestRule next
         val rule = if (description.methodName in setOf("endsProcessAfterPayloadBeforeTheCompletionMarker", "persistsIndependentFilesRootsAndAnchor",
                  "separatesIndependentlySelectedRootsWithoutAParentGrant", "selectedFilesMergeAppendsOnlyTheMissingOriginalAndKeepsItsPredecessor",
                  "selectedFilesMergeCanAppendTwiceWithoutReusingAnOlderStage", "endsProcessAfterSelectedAppendCompletionBeforeDelivery",
-                 "oneFilesSelectionPublishesOnlyAClosedEditedCatalog", "selectedRecipeReceiptBindsTheExactIssuingActivation",
+                  "oneFilesSelectionPublishesOnlyAClosedEditedCatalog", "selectedRecipeReceiptBindsTheExactIssuingActivation",
+                  "endsProcessAfterSelectedRecipeCompletionBeforeAdoption",
                    "selectedRecipeAdvancesOnlyTheVerifiedDirectSuccessor", "selectedRecipeSettlesTwoEditsWithoutRetainingCatalogStages",
                    "selectedRecipeDoesNotReclaimOrWriteAgainAfterLosingWriteAuthority",
                    "opensSelectedAlbumGridAndVerifiedOriginalWhileBrowsing",
@@ -1429,6 +1431,110 @@ class LibraryFolderFilesJourneyTest {
                 }
             }
         }
+    }
+
+    @Test fun endsProcessAfterSelectedRecipeCompletionBeforeAdoption() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val operation = requireNotNull(InstrumentationRegistry.getArguments().getString("librarySelectedAppendOperation"))
+        require(UUID.fromString(operation).toString() == operation)
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, singleDestination = true) { app, _, selections, before ->
+            val tree = selections.single()
+            val files = File(app.filesDir.canonicalFile, "library-recipe-death-$operation").apply { check(mkdir()) }
+            val scope = isolatedRecipeDeathContext(app, files)
+            val scratch = File(files, "scratch").apply { check(mkdir()) }
+            val witness = LibraryDescriptorAncestryWitness
+            val startup = AndroidLibraryStartup(scope)
+            val album = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000001")
+            runBlocking {
+                val issuing = witness.seedRecipeEditBinding(scope, scratch, tree)
+                val page = startup.useSelectedCatalog(scratch) { _, catalog -> catalog.load(album).pages.single() }
+                val pointer = File(files, "library-settings/active-library")
+                val predecessor = pointer.readBytes()
+                assertEquals(2L, page.recipeRevision)
+                val receipt = witness.publishBoundRecipeEdit(scope, scratch, issuing, operation, album, page.pageId, 2L, 2)
+                assertEquals(operation, receipt.generationId)
+                assertEquals(3L, receipt.revision)
+                assertEquals(page.pageId, receipt.page)
+                assertEquals(operation, witness.observeInterruptedRecipeSuccessor(scope, scratch, issuing))
+                assertArrayEquals(predecessor, pointer.readBytes())
+                assertEquals(before + (tree.toString() to (true to true)), LibraryIndependentRootGrants.inventory(app))
+                // Keep just this fixture's exact writable grant for cold Reconnect; do not run any cleanup or pointer adoption before terminating.
+                suspendCancellableCoroutine<Nothing> {
+                    instrumentation.sendStatus(73, Bundle().apply {
+                        putString("recipeDeathOperation", operation)
+                        putInt("recipeDeathPid", Process.myPid())
+                        putString("recipeDeathPointer", sha256(predecessor))
+                        putString("recipeDeathGrantInventory", LibraryAncestryGrantWitness.fingerprint(before))
+                    })
+                    Process.killProcess(Process.myPid())
+                }
+            }
+            error("The recipe writer process survived its armed death boundary")
+        }
+    }
+
+    @Test fun coldProcessReconnectsTheCompletedRecipeWithoutRepublishing() {
+        val args = InstrumentationRegistry.getArguments()
+        val operation = requireNotNull(args.getString("librarySelectedAppendOperation"))
+        val oldPid = requireNotNull(args.getString("libraryRecipeDeathPreviousPid")?.toIntOrNull())
+        val predecessor = requireNotNull(args.getString("libraryRecipeDeathPointer"))
+        val startingFingerprint = requireNotNull(args.getString("libraryRecipeDeathGrantInventory"))
+        require(UUID.fromString(operation).toString() == operation)
+        require(oldPid > 0 && Process.myPid() != oldPid)
+        require(listOf(predecessor, startingFingerprint).all { it.matches(Regex("[a-f0-9]{64}")) })
+
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext
+        val grants = LibraryIndependentRootGrants
+        val folder = requireNotNull(args.getString("libraryFixtureFolder"))
+        val exactTrees = grants.spellings(grants.paths(folder).first()).map(Uri::toString)
+        val inventory = grants.inventory(app)
+        val exactTree = exactTrees.single { inventory[it] == (true to true) }
+        val baseline = inventory - exactTree
+        assertEquals(startingFingerprint, LibraryAncestryGrantWitness.fingerprint(baseline))
+        val tree = Uri.parse(exactTree)
+        val files = File(app.filesDir.canonicalFile, "library-recipe-death-$operation")
+        check(files.isDirectory && files.canonicalFile == files)
+        val scratch = File(files, "scratch")
+        check(scratch.isDirectory && scratch.canonicalFile == scratch)
+        val pointer = File(files, "library-settings/active-library")
+        assertEquals(predecessor, sha256(pointer.readBytes()))
+        val liveAttempt = File(files, "catalog-recipe-attempts-v1/$operation")
+        assertTrue(File(liveAttempt, "recipe-edit.complete").isFile)
+        val settled = File(files, "catalog-recipe-acknowledged-v1/$operation")
+        assertFalse(settled.exists())
+
+        val published = reconnectPublication(app.contentResolver, tree, operation)
+        val startup = AndroidLibraryStartup(isolatedRecipeDeathContext(app, files))
+        val album = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000001")
+        runBlocking {
+            val issuing = startup.location().activation
+            assertEquals(2L, issuing.number)
+            val adopted = startup.reconnectSelectedFolder(scratch, issuing, tree)
+            assertEquals(issuing.copy(number = 3L), adopted)
+            val page = startup.useSelectedCatalog(scratch) { observed, catalog ->
+                assertEquals(adopted, observed)
+                catalog.load(album).pages.single()
+            }
+            val editable = startup.loadSelectedEditablePage(scratch, adopted, album, page.pageId)
+            assertEquals(3L, editable.recipeRevision)
+            assertEquals(2, editable.recipe.geometry.outputQuarterTurns)
+            assertEquals(adopted, startup.reconnectSelectedFolder(scratch, adopted, tree))
+        }
+        assertEquals(published, reconnectPublication(app.contentResolver, tree, operation))
+        assertFalse(liveAttempt.exists())
+        assertFalse(File(settled, "catalog.sqlite").exists())
+        assertFalse(File(settled, "recipe-edit.catalog-owner").exists())
+        assertTrue(File(settled, "recipe-edit.complete").isFile)
+        assertTrue(File(files, "catalog-revision-spends/$operation.spent").isFile)
+        assertEquals(inventory, grants.inventory(app))
+        // Remove only the modes proven absent before the writer acquired this synthetic grant.
+        app.contentResolver.releasePersistableUriPermission(tree, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        grants.releaseReadDelta(app, listOf(tree)) { assertEquals(baseline, grants.inventory(app)) }
+    }
+
+    private fun isolatedRecipeDeathContext(app: Context, files: File): Context = object : ContextWrapper(app) {
+        override fun getApplicationContext(): Context = this
+        override fun getFilesDir(): File = files
     }
 
     @Test fun selectedRecipeAdvancesOnlyTheVerifiedDirectSuccessor() {
