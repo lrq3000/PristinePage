@@ -135,10 +135,12 @@ internal class AndroidNewLibraryBackup private constructor(
             requireEmptyRoot: (HeldLibraryDirectory) -> Unit = {},
             requireOwner: () -> Unit = {},
             expectedParent: AndroidLibraryDescriptorAncestry.Observation? = null,
+            beforeFirstMutation: () -> Unit = {},
             block: (AndroidNewLibraryBackup, Long) -> T,
         ): T {
             val seenIdentities = privateIdentities.toMutableSet()
             var device: Long? = null
+            var firstMutation = true
             fun <R> directory(id: String, body: (HeldLibraryDirectory) -> R): R = provider.openDirectory(id).use {
                 val identity = provider.directoryIdentity(it)
                 if ((device != null && device != identity.first) || !seenIdentities.add(identity)) {
@@ -152,7 +154,20 @@ internal class AndroidNewLibraryBackup private constructor(
                 if (exactChild(provider, parent.id, leaf, true, limit) != null) throw IOException("The backup folder name already exists")
                 requireOwner()
                 if (expectedParent != null) AndroidLibraryDescriptorAncestry.requireVacantName(parent.descriptor, leaf)
-                val created = provider.create(parent.id, Document.MIME_TYPE_DIR, leaf)
+                val created = provider.create(parent.id, Document.MIME_TYPE_DIR, leaf) {
+                    if (firstMutation) {
+                        beforeFirstMutation()
+                        if (expectedParent != null) {
+                            provider.requireDirectory(parent.id, parent.descriptor)
+                            if (exactChild(provider, parent.id, leaf, true, limit) != null) {
+                                throw IOException("The backup folder name already exists")
+                            }
+                            provider.requireExactAccess()
+                            AndroidLibraryDescriptorAncestry.requireVacantName(parent.descriptor, leaf)
+                        }
+                        firstMutation = false
+                    }
+                }
                 if (exactChild(provider, parent.id, leaf, true, limit) != created) throw IOException("The new backup directory could not be verified")
                 Os.fsync(parent.descriptor.fileDescriptor)
                 provider.requireExactAccess()
