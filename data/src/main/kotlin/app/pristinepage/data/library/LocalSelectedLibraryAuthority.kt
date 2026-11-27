@@ -62,6 +62,29 @@ internal class LocalSelectedLibraryAuthority(root: File, sync: DirectorySync = P
         return origin?.identity?.let { LibraryActivation(it.libraryId, it.activation) }
     }
 
+    /** Private receipt authority, not an Android grant check or a way to recreate a once-active pointer. */
+    fun admitsSelectedBackupIssuer(current: Selected, intent: LibraryFolderExportRecords.Intent): Boolean {
+        if (read() != current) throw IOException("The active library changed during backup history admission")
+        val source = intent.selectedSource ?: return false
+        val present = current.selection.identity
+        val issued = intent.issuedAt
+        if (issued.number < 2L || issued.number > present.activation) return false
+        val admitted = if (issued.number == present.activation) {
+            val folder = current as? Selected.Folder ?: return false
+            val location = folder.selection.location as Location.Folder
+            issued.libraryId == present.libraryId && folder.grant.grantId == source.grantId &&
+                folder.expectedGeneration.id == source.generationId && location.verificationSha256 == source.verificationSha256
+        } else {
+            val grant = grants.readVerified(source.grantId) ?: return false
+            val location = Location.Folder(source.grantId, source.generationId)
+            val generation = readVerifiedGeneration(location) ?: return false
+            generation.libraryId == issued.libraryId && digest(grant, generation) == source.verificationSha256 &&
+                grants.readVerified(source.grantId) == grant
+        }
+        if (read() != current) throw IOException("The active library changed during backup history admission")
+        return admitted
+    }
+
     /** Explicit return only. A missing or inconsistent private origin can never mint a new default library. */
     fun returnToDefault(expected: Selection, requireCurrent: () -> Unit): Selected.Default {
         if (expected.location !is Location.Folder || read()?.selection != expected) throw IOException("The folder is no longer selected")

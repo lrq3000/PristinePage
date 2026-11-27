@@ -219,6 +219,24 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
     fun createExportRecord(record: ExportRecord, bytes: ByteArray, beforeLink: () -> Unit) =
         create(record.nameOnDisk, beforeLink = beforeLink) { it.write(bytes) }
 
+    /** A positively refused ACK has not linked. Retire only its exact forced scratch in the same attempt. */
+    fun createGuardedExportAcknowledgment(bytes: ByteArray, identity: (Path, BasicFileAttributes) -> Any, beforeLink: () -> Unit) {
+        fun node(path: Path): MergeNode {
+            val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+            if (attrs.isDirectory) return MergeNode(identity(path, attrs), 0)
+            if (!attrs.isRegularFile || attrs.size() != bytes.size.toLong()) {
+                throw IOException("The private backup acknowledgment changed")
+            }
+            return MergeNode(identity(path, attrs), attrs.size())
+        }
+        create(ExportRecord.ACKNOWLEDGED.nameOnDisk, recordIdentity = ::node, verifyRecordLink = { stage ->
+            val expected = node(stage)
+            beforeLink()
+            requireExactStageBytes(stage, bytes)
+            if (node(stage) != expected) throw IOException("The forced backup acknowledgment node changed")
+        }, discardDefiniteRefusal = true, verifyRefusedStage = { requireExactStageBytes(it, bytes) }) { it.write(bytes) }
+    }
+
     fun requireAndForceExportStage(generation: LibraryGeneration, checkpoint: () -> Unit) =
         requireAndForceClosedCatalog(generation, checkpoint)
 
@@ -734,7 +752,7 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
     private fun create(relativePath: String, privateSupport: Boolean = false, beforeLink: () -> Unit = {},
         beforeStage: () -> Unit = {}, recordIdentity: ((Path) -> Any)? = null,
         verifyRecordLink: ((Path) -> Unit)? = null, onVerifiedLink: (Any) -> Unit = {},
-        discardDefiniteRefusal: Boolean = false, write: (OutputStream) -> Unit,
+        discardDefiniteRefusal: Boolean = false, verifyRefusedStage: ((Path) -> Unit)? = null, write: (OutputStream) -> Unit,
     ) {
         val file = paths.beneath(relativePath)
         val destination = file.toPath()
@@ -743,7 +761,8 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         paths.createDirectories(parent, ::forceDirectory)
         if (privateSupport) admitPrivateSupportStage(parent.toPath())
         forceDirectory(parent)
-        val prelinkOwner = if (discardDefiniteRefusal) recordIdentity?.invoke(parent.toPath()) else null
+        val parentPath = parent.toPath()
+        val prelinkOwner = if (discardDefiniteRefusal) recordIdentity?.invoke(parentPath) else null
         beforeStage()
         val stage = Files.createTempFile(parent.toPath(), ".pristinepage-", ".part")
         FileChannel.open(stage, WRITE, NOFOLLOW_LINKS).use { channel ->
@@ -755,15 +774,22 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         try {
             beforeLink()
             verifyRecordLink?.invoke(stage)
+            if (verifyRefusedStage != null && recordIdentity?.invoke(parentPath) != prelinkOwner) {
+                throw IOException("The private publication directory changed before linking")
+            }
         } catch (refused: Exception) {
-            if (prelinkOwner != null && forced != null && recordIdentity != null) {
+            if (prelinkOwner != null && forced != null) {
                 try {
                     // The publisher has not called createLink. Only discard the exact temporary record inside its original private directory.
-                    if (recordIdentity(parent.toPath()) == prelinkOwner && Files.notExists(destination, NOFOLLOW_LINKS) &&
+                    if (recordIdentity(parentPath) == prelinkOwner && Files.notExists(destination, NOFOLLOW_LINKS) &&
                         recordIdentity(stage) == forced) {
-                        Files.delete(stage)
-                        forceDirectory(parent)
-                        if (!Files.notExists(stage, NOFOLLOW_LINKS)) throw IOException("The refused private stage remains")
+                        verifyRefusedStage?.invoke(stage)
+                        if (verifyRefusedStage == null || (recordIdentity(parentPath) == prelinkOwner &&
+                                recordIdentity(stage) == forced && Files.notExists(destination, NOFOLLOW_LINKS))) {
+                            Files.delete(stage)
+                            forceDirectory(parent)
+                            if (!Files.notExists(stage, NOFOLLOW_LINKS)) throw IOException("The refused private stage remains")
+                        }
                     }
                 } catch (cleanup: Exception) { if (cleanup !== refused) refused.addSuppressed(cleanup) }
             }
@@ -775,11 +801,21 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         Files.createLink(destination, stage)
         forceDirectory(parent)
         if (recordIdentity != null &&
-            (recordIdentity(stage) != forced || recordIdentity(destination) != forced || !Files.isSameFile(stage, destination))
+            (verifyRefusedStage != null && recordIdentity(parentPath) != prelinkOwner ||
+                recordIdentity(stage) != forced || recordIdentity(destination) != forced || !Files.isSameFile(stage, destination))
         ) throw IOException("The durable private record no longer names its forced inode")
         forced?.let(onVerifiedLink)
         // A failed write, close or sync keeps its exact stage as recovery evidence. Once durable, unlink only this attempt's temporary name; never remove the final name.
         try { Files.deleteIfExists(stage) } catch (_: IOException) { /* The verified object remains usable. */ }
+    }
+
+    private fun requireExactStageBytes(stage: Path, bytes: ByteArray) {
+        Files.newInputStream(stage, READ, NOFOLLOW_LINKS).buffered(bytes.size + 1).use { input ->
+            for (byte in bytes) {
+                if (input.read() != (byte.toInt() and 255)) throw IOException("The forced private acknowledgment bytes changed")
+            }
+            if (input.read() != -1) throw IOException("The forced private acknowledgment bytes changed")
+        }
     }
 
     private fun admitPrivateSupportStage(directory: Path) {
