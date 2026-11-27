@@ -421,10 +421,17 @@ class LibraryFolderFilesJourneyTest {
         witness.refuseParentAccess(app, folder)
         val graph = runBlocking { app.services.imports() }
         val issued = graph.activation
+        when (arguments.getString("libraryDefaultImportFreshSeed")) {
+            null -> Unit
+            "1" -> seedDefaultImportFixture(app, graph)
+            else -> error("Unknown Default Import fixture")
+        }
         val local = runBlocking { graph.store.catalog.list(null, 2) }.single()
         assertEquals("Synthetic Settings backup", local.title)
         val beforeAlbum = runBlocking { graph.store.catalog.load(local.documentId) }
         val localPage = beforeAlbum.pages.single()
+        val localRecipe = runBlocking { graph.store.editablePages.load(local.documentId, localPage.pageId) }
+        val localRecipeBytes = RecipeCodec.encode(localRecipe.recipe)
         val existingSource = runBlocking { graph.store.committedSources.load(localPage.sourceId) }
         val originalBytes = existingSource.file.readBytes()
         val pointer = File(app.filesDir.canonicalFile, "library-settings/active-library")
@@ -453,17 +460,28 @@ class LibraryFolderFilesJourneyTest {
             compose.onNodeWithText(app.getString(R.string.library_copy_confirm, app.getString(R.string.library_default_location), review.picked))
                 .assertIsDisplayed()
             compose.onNodeWithTag("library-storage-open").assertTextEquals(app.getString(R.string.library_copy_and_merge)).performClick()
-            compose.waitUntil(50_000) { !owner.state.value.busy && (owner.state.value.error || runBlocking {
-                graph.store.catalog.list(null, 3).any { it.documentId == incoming }
-            }) }
-            assertFalse(owner.state.value.error)
+            compose.waitUntil(50_000) { owner.state.value.let { state ->
+                !state.busy && (state.error || state.defaultImportUnconfirmed ||
+                    runBlocking { graph.store.catalog.list(null, 3).any { it.documentId == incoming } })
+            } }
+            assertFalse("The ordinary success witness cannot count an unconfirmed delivery", owner.state.value.defaultImportUnconfirmed)
+            assertFalse("The ordinary success witness must not show a storage refusal", owner.state.value.error)
             assertEquals(issued, runBlocking { app.services.storageLocation() }.activation)
             assertEquals(null, runBlocking { app.services.storageLocation() }.folderLabel)
             assertEquals(pointerIdentity, identity(pointer))
             assertEquals(databaseIdentity, identity(database))
             assertArrayEquals(pointerBytes, pointer.readBytes())
             assertArrayEquals(originalBytes, existingSource.file.readBytes())
-            assertEquals(beforeAlbum.document, runBlocking { graph.store.catalog.load(local.documentId) }.document)
+            assertEquals(setOf(local.documentId, incoming), runBlocking { graph.store.catalog.list(null, 3).map { it.documentId }.toSet() })
+            assertEquals(beforeAlbum, runBlocking { graph.store.catalog.load(local.documentId) })
+            val reopenedRecipe = runBlocking { graph.store.editablePages.load(local.documentId, localPage.pageId) }
+            assertEquals(localRecipe.recipeRevision, reopenedRecipe.recipeRevision)
+            assertEquals(localRecipe.sourceId, reopenedRecipe.sourceId)
+            assertArrayEquals(localRecipeBytes, RecipeCodec.encode(reopenedRecipe.recipe))
+            val retainedSource = runBlocking { graph.store.committedSources.load(reopenedRecipe.sourceId) }
+            assertEquals(existingSource.inspection, retainedSource.inspection)
+            assertEquals(existingSource.sourceByteHash, retainedSource.sourceByteHash)
+            assertArrayEquals(originalBytes, retainedSource.file.readBytes())
             val imported = runBlocking { graph.store.catalog.load(incoming) }.pages.single()
             assertEquals(0, imported.ordinal)
             assertEquals(2L, imported.recipeRevision)
@@ -474,6 +492,41 @@ class LibraryFolderFilesJourneyTest {
             assertEquals(incomingDigest, sha256(copied.file.readBytes()))
             assertEquals(grants, witness.inventory(app))
             assertEquals(listOf(0, 0, 0), mutations.counts())
+        }
+    }
+
+    /** Only a new, independently admitted emulator may seed an ordinary editable Default album for this witness. */
+    private fun seedDefaultImportFixture(app: PristinePageApplication, graph: ApplicationImports) {
+        assertEquals(1L, graph.activation.number)
+        assertTrue(LibraryIndependentRootGrants.inventory(app).isEmpty())
+        assertTrue(runBlocking { graph.store.catalog.list(null, 1) }.isEmpty())
+        val files = app.filesDir.canonicalFile
+        val spent = File(files, "library-default-import-native-seed-spent")
+        val cacheRoot = File(app.cacheDir.canonicalFile, "editor-journey-fixtures")
+        check(cacheRoot.isDirectory || cacheRoot.mkdir())
+        check(cacheRoot.canonicalFile == cacheRoot && cacheRoot.isDirectory)
+        val png = LibraryDefaultFolderExportProbe.originalPng()
+        val fixture = File(cacheRoot, "${UUID.randomUUID()}.png")
+        check(spent.createNewFile()) { "This exact Default test seed is already spent" }
+        check(fixture.createNewFile())
+        val original = Os.stat(fixture.path).let { it.st_dev to it.st_ino }
+        try {
+            fixture.writeBytes(png)
+            runBlocking {
+                val album = graph.store.documents.createDocument("Synthetic Settings backup")
+                val batch = graph.store.imports.beginImport(album, 1, null)
+                val uri = "content://${app.packageName}.editor-fixtures/${fixture.nameWithoutExtension}"
+                val saved = graph.photoImports.importProviderReferences(listOf(uri), batch.parentId).single() as IngestResult.Committed
+                val decoded = graph.store.committedSources.load(saved.sourceId)
+                assertArrayEquals(png, decoded.file.readBytes())
+                val current = graph.store.editablePages.load(album, saved.pageId)
+                val turn = current.recipe.copy(geometry = (current.recipe.geometry as GeometryRecipe.None).copy(outputQuarterTurns = 1))
+                val edited = graph.store.documents.saveRecipe(saved.pageId, 1, turn) as SaveRecipeResult.Saved
+                assertEquals(2L, edited.recipeRevision)
+            }
+        } finally {
+            // Scope teardown to the claimed cache inode; preserve every other fixture and the committed original.
+            check(Os.stat(fixture.path).let { it.st_dev to it.st_ino } == original && fixture.delete() && !fixture.exists())
         }
     }
 

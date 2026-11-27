@@ -964,6 +964,8 @@ Cold Move test continuation: only the three opt-in witnesses use a runner-owned 
 
 The [boot-24 runner-owned Activity control](../../validation/storage/library-folder-android.md#runner-owned-activity-teardown-refused-on-boot-24) returned from the Files body, but Android did not report destruction of the exact host during teardown. This differs from boot 23's ActivityScenario failure; it does not establish the platform cause or package absence. The verified release retained its disk, and neither writer nor recovery is spent. Park this exact cancellation path pending a materially different diagnostic that captures both Android lifecycle and process start/absence evidence; do not repeat the install or add a longer wait. Continue the independent populated Default Import witness.
 
+The populated Default witness now verifies the retained album's ordered pages, accepted recipe, original bytes and source binding through the same Room graph, and rejects an unconfirmed delivery even if imported rows are already visible. A separately admitted fresh synthetic guest, if needed after reuse checks, can seed one ordinary private scan without resetting data. The host runner verifies the exact source files and inode identities independently before and after the confirmed copy, and checks that the persisted grant inventory returns to its original baseline. Host runner tests and app-test assembly do not substitute for the native Settings witness.
+
 ### Current coordination: transition to `main`
 
 - [x] Operator approved the local fast-forward and `main`-based PR/handoff cadence; see [operational authority](OPERATIONAL_PLAN.md) and [queue rules](PARALLEL_EXECUTION_PLAN.md#coordination). Earlier branch/base references below describe their historical claims.

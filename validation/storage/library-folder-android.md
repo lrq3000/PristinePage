@@ -324,7 +324,8 @@ The independently reviewed test-only update installed successfully on the same d
 ### Direct finish refused on boot 23
 
 The no-install continuation preserved the earlier fixture evidence and reached its one real Files cancellation. The cancellation body reached teardown; the in-process ActivityScenario recorded `STARTED` rather than the required `DESTROYED` during the direct Activity finish. The instrumentation result is a failure, not positive process absence. No cold destination was staged and no writer or recovery ran. Both emulator processes exited and the allocator released the guest (fingerprint retained locally). The corrected test installation and this cancellation are spent. A different test host must avoid ActivityScenario rather than increasing the teardown delay or using force-stop. The production recovery and its positive process checks are unchanged.
-## Runner-owned Activity teardown refused on boot 24
+
+### Runner-owned Activity teardown refused on boot 24
 
 On API 28, `cd17d023d735f53b6ecadfced50022ee98d17bf6` retained the installed development app (fingerprint retained locally) and replaced only the test APK with the independently reviewed provider-free successor (fingerprint retained locally). Host readback authenticated the prior fixtures and grants before the new cancellation control. The real Files test returned from its body but failed in the custom Activity rule’s teardown: the exact owned Activity did not report destruction. This observation does not show why destruction was missing, whether both Android packages would have exited without the failing rule, or that Settings recovery works.
 
