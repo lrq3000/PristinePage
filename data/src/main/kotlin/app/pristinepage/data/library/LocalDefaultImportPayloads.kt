@@ -1,7 +1,6 @@
 package app.pristinepage.data.library
 
 import app.pristinepage.core.io.transferExactBytes
-import app.pristinepage.core.pipeline.requireSha256
 import app.pristinepage.data.files.DirectorySync
 import app.pristinepage.data.files.PlatformDirectorySync
 import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
@@ -17,19 +16,15 @@ internal class LocalDefaultImportPayloads(root: File, sync: DirectorySync = Plat
     fun copy(binding: DefaultLibraryImportBinding, sourceRootKey: String, originals: Map<String, ObjectId>,
         requireCurrent: () -> Unit, openSource: (ObjectId) -> InputStream, beforeIntent: () -> Unit = {},
     ) {
-        requireSha256(sourceRootKey)
-        val ordered = originals.toSortedMap()
+        val intent = DefaultLibraryImportIntent(binding, sourceRootKey, originals)
+        val ordered = intent.originals
         checkCapacityAndVacancy(ordered, binding.candidate.byteCount, requireCurrent)
         val byObject = ordered.entries.groupBy({ it.value }, { it.key })
-        val intent = buildString {
-            append("pristinepage-default-import-intent-v1\n")
-            append(sourceRootKey).append('\n')
-            append(ordered.size).append('\n')
-            for ((blob, id) in ordered) append(blob).append('\n').append(id.byteCount).append('\n').append(id.sha256).append('\n')
-        }.toByteArray(Charsets.US_ASCII) + binding.receipt()
+        requireCurrent()
+        files.requireUnusedDefaultImport(binding.operationId)
         requireCurrent()
         beforeIntent()
-        files.beginDefaultImportIntent(binding.operationId, intent, requireCurrent)
+        files.beginDefaultImportIntent(binding.operationId, intent.encode(), requireCurrent)
         for ((objectId, blobs) in byObject) {
             val primary = blobs.first()
             files.createImportedPrivateOriginal(primary, requireCurrent) { output ->
@@ -56,7 +51,7 @@ internal class LocalDefaultImportPayloads(root: File, sync: DirectorySync = Plat
 
     companion object {
         fun requiredSpace(originals: Map<String, ObjectId>, candidateBytes: Long, checkpoint: () -> Unit): Long {
-            if (originals.size > 4096) throw IOException("Too many private original locators")
+            if (originals.size > DefaultLibraryImportIntent.MAX_ORIGINALS) throw IOException("Too many private original locators")
             require(candidateBytes in 512..RoomLibraryCatalogReader.MAX_PORTABLE_BYTES)
             originals.keys.forEach(::requireOpaqueId)
             val admitted = LibraryBackupRead.admitOriginals(originals.values, AndroidLibraryTreeRead.MAX_TREE_ORIGINAL_BYTES, checkpoint)

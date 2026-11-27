@@ -2,6 +2,7 @@ package app.pristinepage.data
 
 import app.pristinepage.data.files.DirectorySync
 import app.pristinepage.data.library.DefaultLibraryImportBinding
+import app.pristinepage.data.library.DefaultLibraryImportIntent
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryGeneration
 import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
@@ -10,6 +11,7 @@ import app.pristinepage.data.library.LocalLibraryDirectory
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.security.MessageDigest
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -25,6 +27,45 @@ class LocalDefaultImportPayloadsTest {
         LibraryGeneration(id(3), id(4), null, 8, catalog), catalog)
     private val first = id(5)
     private val second = id(6)
+
+    @Test fun onlyExactCanonicalIntentsCanIdentifyAnInterruptedDefaultCopy() {
+        val root = temporary.newFolder().canonicalFile
+        val payloads = LocalDefaultImportPayloads(root, DirectorySync { true })
+        payloads.copy(binding, "b".repeat(64), mapOf(second to original, first to original), {}, { bytes.inputStream() })
+        val raw = File(root, "library-default-import-intents/${binding.operationId}/intent").readBytes()
+        val text = raw.toString(Charsets.US_ASCII)
+        // Independent 671-byte v1 fixture, using the original writer's field order and final LF.
+        assertEquals("0e79550840fe4e9d3c336efa6de4f4d94f19aabd5f62cf6e8be901ce0beffdc0",
+            MessageDigest.getInstance("SHA-256").digest(raw).joinToString("") { "%02x".format(it) })
+        val expected = DefaultLibraryImportIntent.read(raw)
+        assertEquals(binding, expected.binding)
+        assertEquals("b".repeat(64), expected.sourceRootKey)
+        assertEquals(listOf(first, second), expected.originals.keys.toList())
+        assertEquals(original, expected.originals[first])
+        assertArrayEquals(raw, expected.encode())
+        for (bad in listOf(text.dropLast(1), text + "\n", text.replace("\n2\n", "\n02\n"),
+                text.replace(first, second), text.replace(original.sha256, original.sha256.uppercase()),
+                text.replace("\n3\n", "\n104857601\n"), text.replace("\n8\n4096\n", "\n8\n513\n"))) {
+            assertThrows(IOException::class.java) { DefaultLibraryImportIntent.read(bad.toByteArray(Charsets.US_ASCII)) }
+        }
+    }
+
+    @Test fun aSpentOperationCannotAddAnAnchorEvenWithAnOtherwiseVacantOriginal() {
+        val root = temporary.newFolder().canonicalFile
+        val attempt = File(root, "library-default-import-intents/${binding.operationId}")
+        check(attempt.mkdirs())
+        val unknown = File(attempt, "intent").apply { writeText("Unknown prior evidence") }
+        val imports = LocalDefaultImportPayloads(root, DirectorySync { true })
+        var hookRan = false
+        assertThrows(IOException::class.java) {
+            imports.copy(binding, "b".repeat(64), mapOf(first to original), {},
+                { error("A spent operation cannot open a different original") }, beforeIntent = { hookRan = true })
+        }
+        assertFalse(hookRan)
+        assertEquals("Unknown prior evidence", unknown.readText())
+        assertFalse(File(root, "library-default-import-stages").exists())
+        assertFalse(stored(root, first).parentFile!!.exists())
+    }
 
     @Test fun aDurableIntentPrecedesOriginalCopyAndTheSameOperationNeverCopiesAgain() {
         val root = temporary.newFolder().canonicalFile
