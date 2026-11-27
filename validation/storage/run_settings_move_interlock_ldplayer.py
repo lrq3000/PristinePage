@@ -10,11 +10,13 @@ from uuid import uuid4
 
 from run_recipe_process_diagnostic_ldplayer import READBACK_RELEASE, reconciled_grant_inventory
 from run_selected_recipe_death_ldplayer import await_writer_exit, require_build_receipt, require_idle_installer
+from run_settings_move_cold_handoff import COLD_SPENDS, confirm_no_writer_files_cancellation, exercise_cold_settings
 from run_settings_move_ldplayer import (
     GUEST_PURPOSE, admit_early_open_failure, c, preserve_spent_recipes, publication_digest, require_guest_documents, require_local_transport,
     require_released_slot, verify_closed_move_catalog,
 )
 from run_settings_move_readback_ldplayer import MOVE_RUN, retained_move, retry_read_once
+from settings_move_fixture_provider import fixture_provider_disabled
 
 
 CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#competingSelectedApplyCannotStrandAnInterruptedMove"
@@ -505,7 +507,8 @@ def main():
     build_receipt = None
     continuation = None
     run_late = False
-    continued_late_readback = args == ["--finish-late-grant-preservation-readback"]
+    cold_settings = args == ["--qualify-cold-settings-move"]
+    continued_late_readback = cold_settings or args == ["--finish-late-grant-preservation-readback"]
     late_readback_only = continued_late_readback or args == ["--readback-spent-late-grant"]
     if late_readback_only:
         continuation = FRESH_ADOPTED_RUN, FRESH_ADOPTED_RELEASE
@@ -577,6 +580,8 @@ def main():
         phase_spends.append(storage / f"settings-retry-spent-{INSTALL_ADMISSION}.json")
     if fresh_adopted is not None and not run_late and not late_readback_only:
         phase_spends.append(storage / f"settings-retry-spent-settings-move-interlock-{SUCCESSOR_PHASES[1]}-v1.json")
+    if cold_settings:
+        phase_spends.extend(storage / f"settings-retry-spent-{spend}.json" for spend in COLD_SPENDS)
     snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
     if prior_release == ADOPTED_TRANSPORT_RELEASE:
         # This timed-out launch reached shutdown with a reserved RAM slot; the verified terminal allocator left none.
@@ -601,7 +606,9 @@ def main():
     if continuation is not None:
         installed_input.update(independentReview=approved, returningAdoptedReadback=True, processDeathExercised=False)
     if late_readback_only:
-        installed_input.update(spentLateGrantReadback=True, fixtureWritesPermitted=False, appLaunchPermitted=False)
+        installed_input.update(spentLateGrantReadback=True, fixtureWritesPermitted=cold_settings, appLaunchPermitted=cold_settings)
+    if cold_settings:
+        installed_input.update(coldSettingsMove=True, coldAdmissions=list(COLD_SPENDS), reviewedInputs=approved["sha256"])
     if checked is not None:
         pair, files, inspection, approved = checked
         for name, path in files.items():
@@ -645,9 +652,12 @@ def main():
 
         starting_boot = boot()
 
-        def require_current():
+        def require_boot():
             c.recheck_target(run, ns)
             c.need(boot() == starting_boot, "The Android boot changed in the interlock batch")
+
+        def require_current():
+            require_boot()
             c.require_selected_cold_process(adb, None)
 
         require_current()
@@ -676,9 +686,9 @@ def main():
 
         first_build, first_folder, first_baseline, recipes, original_grants = earlier
 
-        def check_earlier():
+        def check_earlier(current_grants=grants):
             c.need(frozen(c.observe_move_folders(adb, first_folder, first_build["sourceInventory"], first_build["destinationInventory"])) ==
-                   first_baseline and preserve_spent_recipes(storage, adb, tuple(grant[:-1] for grant in grants), original_grants) == recipes,
+                   first_baseline and preserve_spent_recipes(storage, adb, tuple(grant[:-1] for grant in current_grants), original_grants) == recipes,
                    "An earlier retained fixture or spent recipe changed")
 
         check_ordinary()
@@ -760,10 +770,42 @@ def main():
                  adoptedBoot=fresh_adopted[3] if fresh_adopted is not None else starting_boot,
                  earlierFixturesPreserved=True, providerCallCountProvenFor=[phase for phase in completed if phase in SUCCESSOR_PHASES],
                  processDeathExercised=False), durable=True)
+        if cold_settings:
+            # Recheck the earlier data both before the isolated picker and after it, before the actual write spend.
+            def verify_retained():
+                require_current()
+                check_ordinary()
+                check_earlier()
+                check_failed_adopted()
+                c.need(all(observe_isolated(attempt, adb, private) == result for attempt, result in cases),
+                       "The no-writer Files isolation changed a prior interlock outcome")
+
+            help_text = adb("shell", "cmd", "package", "help", timeout=15, allowed=(0, 255))
+            c.need(all(f"  {verb} [--user USER_ID] PACKAGE_OR_COMPONENT" in help_text.splitlines()
+                       for verb in ("disable", "default-state")), "The approved Android test component cannot be restored on this guest")
+
+            def checkpoint(state):
+                run.save(run.path(f"fixture-provider-{state}.json"), dict(state=state, boot=starting_boot), durable=True)
+
+            with fixture_provider_disabled(adb, require_boot, require_current, checkpoint):
+                confirm_no_writer_files_cancellation(run, adb, require_current, starting_boot, grants, verify_retained)
+                catalog = storage / PRIOR / f"{PRIOR}-settings-move-catalog.sqlite"
+                result = exercise_cold_settings(run, adb, private, require_boot, starting_boot, grants, ordinary, catalog)
+                run.save(run.path("cold-settings-verified-before-component-restore.json"), result, durable=True)
+            require_current()
+            c.need(c.read_app_persisted_grants(adb, with_created=True) == result["grants"] and
+                   {name: run.installed_hash(name) for name in pair} == pair and
+                   all(observe_isolated(attempt, adb, private) == proof for attempt, proof in cases),
+                   "The cold Settings postflight changed existing artifacts or grants")
+            check_earlier(result["grants"])
+            verify_failed_picker(cases[0][1], lambda: tuple(grant for grant in result["grants"] if grant in grants))
+            run.save(run.path("cold-settings-outcome.json"), dict(result, fixtureProviderRestored=True), durable=True)
     finally:
         if run.claimed:
             c.close_owned(run)
     print(f"Verified these Move controls without replay: {', '.join(completed)}.", flush=True)
+    if cold_settings:
+        print("Verified real same-boot Settings Move recovery, unchanged provider publication and restored test component.", flush=True)
 
 
 if __name__ == "__main__":
