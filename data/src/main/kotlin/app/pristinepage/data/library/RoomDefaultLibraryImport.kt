@@ -1,6 +1,7 @@
 package app.pristinepage.data.library
 
 import android.content.Context
+import android.database.sqlite.SQLiteException
 import androidx.sqlite.db.SupportSQLiteDatabase
 import app.pristinepage.data.db.FileTransactionRow
 import app.pristinepage.data.db.PristineDatabase
@@ -9,6 +10,7 @@ import app.pristinepage.data.model.requireOpaqueId
 import app.pristinepage.data.repository.RoomMetadataAccess
 import java.io.File
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -37,16 +39,6 @@ internal class RoomDefaultLibraryImport(context: Context, private val database: 
     private val metadata = RoomMetadataAccess(database)
     private val catalog = RoomLibrarySavedCatalog(database)
     private val reader = RoomLibraryCatalogReader(context.applicationContext, RoomLibraryCatalogReader.MAX_PORTABLE_BYTES)
-
-    /** Read-only reconciliation after uncertain delivery. Absence never grants permission to call [commit]. */
-    suspend fun observeReceipt(binding: DefaultLibraryImportBinding, requireCurrent: () -> Unit): Boolean = withContext(Dispatchers.IO) {
-        coroutineContext.ensureActive()
-        requireCurrent()
-        hasReceipt(database.openHelper.readableDatabase, binding, binding.receipt()).also {
-            requireCurrent()
-            coroutineContext.ensureActive()
-        }
-    }
 
     /** Checks live metadata before the caller may begin a new private file intent. No mutation is admitted on an existing receipt. */
     suspend fun requireFreshFileAdmission(binding: DefaultLibraryImportBinding, baseline: Snapshot,
@@ -181,20 +173,66 @@ internal class RoomDefaultLibraryImport(context: Context, private val database: 
         }
     }
 
-    private fun hasReceipt(sql: SupportSQLiteDatabase, binding: DefaultLibraryImportBinding, receipt: ByteArray): Boolean =
-        sql.query("""SELECT kind=? AND ownerId=? AND state='COMMITTED' AND attempt=1
-                AND stagingPath IS NULL AND finalPath IS NULL AND sealSha256 IS NULL
-                AND expectedByteSha256 IS NULL AND expectedByteCount IS NULL AND errorCode IS NULL
-                AND typeof(payload)='blob' AND payload=?
-                FROM FileTransaction WHERE transactionId=?""",
-            arrayOf<Any>(KIND, binding.operationId, receipt, binding.operationId)).use {
-            if (!it.moveToFirst()) false
-            else if (it.getInt(0) == 1) true
-            else throw IOException("The library import operation was already used for another exact binding")
-        }
-
     private companion object {
-        const val KIND = "LIBRARY_IMPORT"
         private const val PRIVATE_ID_OCCUPANCY = "SELECT 1 FROM \$table WHERE \$key IN (\$parameters) LIMIT 1"
     }
 }
+
+/** This reader cannot obtain a new connection. Its owner holds the exact open Default graph across the call. */
+internal class DefaultImportReceiptRead(private val sql: SupportSQLiteDatabase) {
+    fun completed(binding: DefaultLibraryImportBinding): Boolean = query { hasReceipt(sql, binding, binding.receipt()) }
+
+    /** A key collision is retained evidence even if it is not an import receipt. */
+    fun hasRetainedAttempt(operation: String): Boolean = query {
+        requireOpaqueId(operation)
+        sql.query("SELECT 1 FROM FileTransaction WHERE transactionId=?", arrayOf<Any>(operation)).use { it.moveToFirst() }
+    }
+
+    /** Only an indexed ID list, with malformed rows distinguishable from absence. */
+    fun retainedReceiptIds(limit: Int, checkpoint: () -> Unit): List<String> {
+        require(limit in 1..129)
+        return query {
+            sql.query(RETAINED_RECEIPT_IDS, arrayOf<Any>(KIND, limit)).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) {
+                        checkpoint()
+                        add(cursor.getString(0))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun <T> query(read: () -> T): T {
+        fun closed() = IOException("The exact Default library is not open")
+        if (!sql.isOpen) throw closed()
+        return try { read() }
+        catch (_: SQLiteException) { throw IOException("The private library import receipt could not be verified") }
+        catch (canceled: CancellationException) { throw canceled }
+        catch (failure: IllegalStateException) {
+            if (!sql.isOpen) throw closed()
+            throw failure
+        }
+    }
+}
+
+private const val KIND = "LIBRARY_IMPORT"
+private const val RETAINED_RECEIPT_IDS = """SELECT CASE WHEN
+    typeof(transactionId)='text' AND length(CAST(transactionId AS BLOB))=36
+    AND length(transactionId)=36 AND transactionId GLOB '????????-????-????-????-????????????'
+    AND length(replace(transactionId,'-',''))=32 AND transactionId NOT GLOB '*[^0-9a-f-]*'
+    AND ownerId IS transactionId AND attempt=1 AND state='COMMITTED'
+    THEN transactionId ELSE '' END AS transactionId
+    FROM FileTransaction WHERE kind=? ORDER BY ownerId,attempt LIMIT ?"""
+
+private fun hasReceipt(sql: SupportSQLiteDatabase, binding: DefaultLibraryImportBinding, receipt: ByteArray): Boolean =
+    sql.query("""SELECT kind=? AND ownerId=? AND state='COMMITTED' AND attempt=1
+            AND stagingPath IS NULL AND finalPath IS NULL AND sealSha256 IS NULL
+            AND expectedByteSha256 IS NULL AND expectedByteCount IS NULL AND errorCode IS NULL
+            AND typeof(payload)='blob' AND payload=?
+            FROM FileTransaction WHERE transactionId=?""",
+        arrayOf<Any>(KIND, binding.operationId, receipt, binding.operationId)).use {
+        if (!it.moveToFirst()) false
+        else if (it.getInt(0) == 1) true
+        else throw IOException("The library import operation was already used for another exact binding")
+    }
