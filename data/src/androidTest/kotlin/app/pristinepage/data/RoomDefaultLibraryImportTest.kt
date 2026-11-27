@@ -466,7 +466,13 @@ class RoomDefaultLibraryImportTest {
         exerciseMatchedOcr(wrongPredecessor = true)
     }
 
-    private suspend fun exerciseMatchedOcr(receiptChange: String? = null, wrongPredecessor: Boolean = false) {
+    @Test fun aPreparedOcrReplacementRefusesAnExactPointerChangeAtBothWriterBoundaries() = runBlocking {
+        exerciseMatchedOcr(pointerDrift = true)
+    }
+
+    private suspend fun exerciseMatchedOcr(receiptChange: String? = null, wrongPredecessor: Boolean = false,
+        pointerDrift: Boolean = false,
+    ) {
         val context = InstrumentationRegistry.getInstrumentation().context
         val root = Files.createTempDirectory(context.filesDir.canonicalFile.toPath(), "default-library-ocr-update-test-").toFile()
         try {
@@ -504,6 +510,23 @@ class RoomDefaultLibraryImportTest {
                     assertEquals(pending.value, oldWork.job.jobId)
                     assertEquals(localProducer, oldWork.resultJobId)
                     val sql = local.database.openHelper.readableDatabase
+                    fun swapCurrent(expected: RoomOcrCurrentWork.Current, next: RoomOcrCurrentWork.Current) {
+                        assertEquals(1, local.database.ocrPageWork().replaceCurrent(retained.pageId.value,
+                            expected.job.jobId, expected.intent.generation, expected.intent.digest, expected.job.input.size,
+                            next.job.jobId, next.intent.generation, next.intent.digest, next.job.input.size))
+                    }
+                    val later = if (pointerDrift) {
+                        // Seed both legitimate pending rows and pins before taking the baseline; the actual stimulus changes only the pointer.
+                        val queued = RoomOcrQueue(local.database).enqueue(current, config, rerun = true)
+                        localAccess.transaction {
+                            val nextWork = checkNotNull(live.readInTransaction(retained.pageId))
+                            assertEquals(queued.value, nextWork.job.jobId)
+                            assertEquals(13L, nextWork.intent.generation)
+                            assertEquals(localProducer, nextWork.resultJobId)
+                            swapCurrent(nextWork, oldWork)
+                            nextWork
+                        }
+                    } else null
                     val oldOwners = ownerKeys(sql, retained.sourceId.value)
                     val baseline = RoomLibrarySavedCatalog(local.database).capture()
                     val source = RoomLibrarySavedCatalog(incoming.database).capture()
@@ -538,6 +561,26 @@ class RoomDefaultLibraryImportTest {
                             openDefault = { local.files.finalFile(it).inputStream() },
                             openIncoming = { incoming.files.finalFile(source.originals.single().sourceBlobId).inputStream() })
                         writer.requireFreshFileAdmission(binding, baseline, candidate, stage, review, guard)
+                        if (later != null) {
+                            localAccess.transaction { swapCurrent(oldWork, later) }
+                            val drifted = RoomLibrarySavedCatalog(local.database).capture()
+                            assertEquals(baseline.sources, drifted.sources)
+                            assertEquals(baseline.originals, drifted.originals)
+                            assertEquals(oldOwners, ownerKeys(sql, retained.sourceId.value))
+                            suspend fun requireRefusal(block: suspend () -> Unit) {
+                                val failure = runCatching { block() }.exceptionOrNull()
+                                assertTrue(failure is IOException && failure.message == "The current private OCR work changed")
+                            }
+                            requireRefusal { writer.requireFreshFileAdmission(binding, baseline, candidate, stage, review, guard) }
+                            requireRefusal { writer.commit(binding, baseline, candidate, stage, exact, review, guard) }
+                            assertEquals(0L, receiptCount(sql, binding.operationId))
+                            assertNull(local.database.jobLeases().job(intended.producerId.value))
+                            val unchanged = localAccess.transaction { checkNotNull(live.readInTransaction(retained.pageId)) }
+                            assertEquals(later.job.jobId, unchanged.job.jobId)
+                            assertEquals(later.intent, unchanged.intent)
+                            assertEquals(localProducer, unchanged.resultJobId)
+                            return@withPreparedStage
+                        }
                         if (receiptChange != null) {
                             val changesPin = receiptChange.startsWith("UPDATE SourceReference")
                             val id = if (changesPin) pending.value else retained.pageId.value
@@ -562,7 +605,8 @@ class RoomDefaultLibraryImportTest {
                         assertTrue(DefaultImportReceiptRead(sql).completed(binding))
                     }
                     val captured = checkNotNull(RoomLibrarySavedCatalog(local.database).capture().albums.single().pages.single().savedOcr)
-                    assertEquals(if (receiptChange == null) resultText else "old token", captured.text.value)
+                    val committed = receiptChange == null && !pointerDrift
+                    assertEquals(if (committed) resultText else "old token", captured.text.value)
                     val old = checkNotNull(local.database.jobLeases().job(pending.value))
                     assertArrayEquals(oldWork.job.input, old.input)
                     assertEquals(oldWork.job, old.copy(input = oldWork.job.input))
@@ -572,8 +616,8 @@ class RoomDefaultLibraryImportTest {
                         check(it.moveToFirst())
                         it.getInt(0)
                     }
-                    assertEquals(if (receiptChange == null) 1 else 0, hits("incoming"))
-                    assertEquals(if (receiptChange == null) 0 else 1, hits("old"))
+                    assertEquals(if (committed) 1 else 0, hits("incoming"))
+                    assertEquals(if (committed) 0 else 1, hits("old"))
                     local.assertForeignKeys()
                 }
             }
