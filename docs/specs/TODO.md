@@ -904,6 +904,8 @@ The strict-offline `:app:assembleDebug :app:assembleDebugAndroidTest` build and 
 
 The first continuation refused at a read-only installer probe, before any APK or fixture mutation. The retained dump showed a single system-owned CoreService session with non-ADB flags and a 12,698,527-byte payload; the verification originally required a globally empty installer. Bind the exact two release manifests and permit only that observed unrelated activity or a positively empty installer, with explicit Android 9 no-replace support and exact package readback. The host suite passed 328 checks, including a refusal for a shell-owned session, uncertain installer output or app-sized pending payload. This allows one bounded continuation on the same guest, not another provisioning or writer replay.
 
+The next exact probe verified that no ADB installer session remained and printed the API 28 package help documenting `-R`. Its exit 255 stopped the runner before any install. Retain that read-only refusal and all three verified releases. Accept the observed help exit only for its exact no-replace capability output; install and other commands retain their own stricter outcomes. All 329 host storage checks pass, and both writer admissions remain unspent.
+
 ### Current coordination: transition to `main`
 
 - [x] Operator approved the local fast-forward and `main`-based PR/handoff cadence; see [operational authority](OPERATIONAL_PLAN.md) and [queue rules](PARALLEL_EXECUTION_PLAN.md#coordination). Earlier branch/base references below describe their historical claims.
