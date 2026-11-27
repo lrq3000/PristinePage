@@ -49,17 +49,20 @@ internal class LocalSelectedMergeAttempts(private val root: Path, private val op
                     if (++retained >= MAX_RETAINED) throw IOException("Retained selected merge attempts need attention")
                     val id = entry.fileName.toString()
                     try { requireOpaqueId(id) } catch (_: IllegalArgumentException) { throw unknownEvidence() }
-                    if (id == operation || !directoryPresent(entry) || journal.inspectSelected(id, checkpoint)?.completed != true) {
+                    val state = if (id != operation && directoryPresent(entry)) journal.inspectSelected(id, checkpoint) else null
+                    if (state?.completed != true) {
                         throw IOException("An earlier selected merge is unresolved")
                     }
-                    requireSettledInventory(entry, checkpoint)
+                    requireSettledInventory(entry, state.move != null, checkpoint)
                 }
             }
         } catch (_: DirectoryIteratorException) { throw unknownEvidence() }
         return Fresh(journal, createFresh(stage))
     }
 
-    private fun requireSettledInventory(attempt: Path, checkpoint: () -> Unit) {
+    private fun requireSettledInventory(attempt: Path, isMove: Boolean, checkpoint: () -> Unit) {
+        val journalRecords = if (isMove) JOURNAL_RECORDS + "move.intent" else JOURNAL_RECORDS
+        val records = journalRecords + "catalog.sqlite"
         val knownRecords = HashSet<String>()
         val linkedRecords = HashSet<String>()
         var spends = 0
@@ -70,13 +73,13 @@ internal class LocalSelectedMergeAttempts(private val root: Path, private val op
                 if (!attrs.isRegularFile) throw unknownEvidence()
                 val name = entry.fileName.toString()
                 when {
-                    name in RECORDS -> if (!knownRecords.add(name)) throw unknownEvidence()
+                    name in records -> if (!knownRecords.add(name)) throw unknownEvidence()
                     SPEND.matches(name) -> if (++spends > RoomLibrarySavedCatalog.MAX_PAGES + 2 || attrs.size() !in 1..512) {
                         throw unknownEvidence()
                     }
                     name.startsWith(".pristinepage-") && name.endsWith(".part") -> {
                         // A previous force may have reached the final hard link without removing its own temporary name.
-                        val matched = JOURNAL_RECORDS.singleOrNull { leaf ->
+                        val matched = journalRecords.singleOrNull { leaf ->
                             val final = attempt.resolve(leaf)
                             Files.isRegularFile(final, NOFOLLOW_LINKS) && Files.isSameFile(entry, final)
                         }
@@ -86,7 +89,7 @@ internal class LocalSelectedMergeAttempts(private val root: Path, private val op
                 }
             }
         }
-        if (knownRecords != RECORDS) throw unknownEvidence()
+        if (knownRecords != records) throw unknownEvidence()
     }
 
     private fun requireKnownNamespace() {
@@ -112,7 +115,6 @@ internal class LocalSelectedMergeAttempts(private val root: Path, private val op
     private companion object {
         const val MAX_RETAINED = 4
         val JOURNAL_RECORDS = setOf("merge.intent", "selected-merge.complete")
-        val RECORDS = JOURNAL_RECORDS + "catalog.sqlite"
         val SPEND = Regex("[a-f0-9]{64}\\.spent")
     }
 }

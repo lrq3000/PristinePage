@@ -43,16 +43,21 @@ internal data class SelectedLibraryMoveIntent(
     /** Nominate only a readback of one completed child; no observation from this classifier can renew a grant or retry a writer. */
     fun recovery(merge: LocalLibraryMergeJournal.SelectedState?, current: Selected?): Recovery? {
         if (merge == null || !merge.completed) return null
-        val intent = merge.intent
-        if (intent.candidate.id != operation || intent.destinationRootKey != destinationRootKey ||
-            intent.incomingRootKey != sourceRootKey || intent.destination != destination || intent.incoming != source
-        ) throw IOException("The completed merge does not match this Move intent")
-        val child = intent.candidate
+        if (merge.move == null) return null
+        if (merge.move != this) throw IOException("The completed merge has a different Move intent")
+        requireExactMerge(merge.intent)
+        val child = merge.intent.candidate
         return when (current) {
             folder(issuingActivation, sourceGrant, source) -> Recovery.AdoptVerifiedChild(child)
             folder(issuingActivation + 1, destinationGrant, child) -> Recovery.VerifyAdoptedChild(child)
             else -> throw IOException("The active selection does not match this Move intent")
         }
+    }
+
+    fun requireExactMerge(intent: LibraryMergeIntent) {
+        if (intent.candidate.id != operation || intent.destinationRootKey != destinationRootKey ||
+            intent.incomingRootKey != sourceRootKey || intent.destination != destination || intent.incoming != source
+        ) throw IOException("The selected merge does not match this Move intent")
     }
 
     private fun folder(activation: Long, grant: LibraryFolderGrantRecord, generation: LibraryGeneration): Selected.Folder {
