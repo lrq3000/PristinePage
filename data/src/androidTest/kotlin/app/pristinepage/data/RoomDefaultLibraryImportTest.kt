@@ -1,0 +1,215 @@
+package app.pristinepage.data
+
+import android.system.Os
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import app.pristinepage.core.pipeline.OutputSpec
+import app.pristinepage.core.pipeline.PixelSize
+import app.pristinepage.core.pipeline.RenderPurpose
+import app.pristinepage.data.library.DefaultLibraryImportBinding
+import app.pristinepage.data.library.LibraryActivation
+import app.pristinepage.data.library.LibraryCatalogMerge
+import app.pristinepage.data.library.LibraryGeneration
+import app.pristinepage.data.library.RoomDefaultLibraryImport
+import app.pristinepage.data.library.RoomLibraryCatalogStage
+import app.pristinepage.data.library.RoomLibrarySavedCatalog
+import app.pristinepage.data.library.fingerprintClosedLibraryCatalog
+import app.pristinepage.data.model.DocumentMutationResult
+import app.pristinepage.data.model.ExportFormat
+import app.pristinepage.data.model.ExportSnapshotId
+import app.pristinepage.data.model.ExportSettings
+import app.pristinepage.data.model.IngestResult
+import app.pristinepage.data.model.PageOutputSettings
+import app.pristinepage.data.repository.ExportAdmission
+import app.pristinepage.data.repository.FileExportSourceProof
+import app.pristinepage.data.repository.RecipeAdmission
+import app.pristinepage.data.repository.RoomDocumentRepository
+import app.pristinepage.data.repository.RoomExportSnapshots
+import app.pristinepage.data.repository.RoomMetadataAccess
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.util.UUID
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class RoomDefaultLibraryImportTest {
+    @Test fun importsIntoTheSameRoomStoreAndRecognizesItsReceiptWithoutRepeatingTheDelta() = runBlocking {
+        withPreparedImport { local, baseline, candidate, binding, imported, staged ->
+            val database = local.database
+            val sql = database.openHelper.readableDatabase
+            val node = Os.stat(sql.path).let { it.st_dev to it.st_ino }
+            val localAlbum = baseline.albums.single()
+            val localPage = localAlbum.pages.single()
+            val localPins = database.catalog().countSourceReferences(localPage.row.sourceId)
+            val ownersBefore = ownerKeys(sql, localPage.row.sourceId)
+            assertTrue(ownersBefore.any { it.first == "EXPORT_PAGE" })
+            assertTrue(ownersBefore.any { it.first == "JOB" })
+            val snapshotId = ExportSnapshotId(frozenId(sql))
+            val existingExport = exportSnapshots(local).load(snapshotId)
+            val existingUndo = localAlbum.undo.single()
+            val writer = RoomDefaultLibraryImport(InstrumentationRegistry.getInstrumentation().context, database)
+
+            val requireCurrent = { check(Os.stat(sql.path).let { it.st_dev to it.st_ino } == node) }
+            assertFalse(writer.observeReceipt(binding, requireCurrent))
+            assertTrue(writer.commit(binding, baseline, candidate, staged, requireCurrent))
+            assertTrue(writer.observeReceipt(binding, requireCurrent))
+            assertFalse(writer.commit(binding, baseline, candidate, File(staged.parentFile, "not-retained.sqlite"), requireCurrent))
+            val foreign = runCatching { writer.observeReceipt(binding.copy(issuedAt = binding.issuedAt.copy(number = 2)),
+                requireCurrent) }.exceptionOrNull()
+            assertTrue(foreign is IOException && foreign.message.orEmpty().contains("another exact binding"))
+
+            val catalog = database.catalog()
+            assertEquals(node, Os.stat(sql.path).let { it.st_dev to it.st_ino })
+            assertEquals(localAlbum.row, catalog.document(local.document.value))
+            assertEquals(localPage.row, catalog.page(localPage.row.pageId))
+            assertEquals(localPins, catalog.countSourceReferences(localPage.row.sourceId))
+            assertEquals(ownersBefore, ownerKeys(sql, localPage.row.sourceId))
+            val exportAfter = exportSnapshots(local).load(snapshotId)
+            assertEquals(existingExport.snapshotHash, exportAfter.snapshotHash)
+            assertEquals(existingExport.pages.map { it.pageId to it.recipeRevision }, exportAfter.pages.map { it.pageId to it.recipeRevision })
+            val after = RoomLibrarySavedCatalog(database).capture()
+            assertEquals(2, after.albums.size)
+            assertTrue(after.albums.single { it.row.documentId == local.document.value }.undo.single().sameRecord(existingUndo))
+            assertEquals(listOf(imported.pageId.value), catalog.activePages(imported.documentId.value).map { it.pageId })
+            val importedSource = catalog.source(imported.sourceId.value) ?: error("The new source was not written")
+            assertEquals(listOf("PAGE" to imported.pageId.value, "RECIPE_HISTORY" to "recipe-v1/${imported.pageId.value}/1"),
+                ownerKeys(sql, imported.sourceId.value))
+            assertEquals(2L, importedSource.refCount)
+            assertEquals(1L, catalog.sourceBlob(importedSource.sourceBlobId)?.sourceCount)
+            assertEquals(1L, receiptCount(sql, binding.operationId))
+            // A second confirmed import under the same activation must not collide with the first receipt's index.
+            val second = RoomSourceIngestIntegrationTest.Fixture(bytes = byteArrayOf(11, 12), ownedRoot = staged.parentFile!!.childDirectory("second"))
+            val secondBinding = second.use { fixture ->
+                val next = fixture.store.ingest(fixture.reference, fixture.reserve().single()) as IngestResult.Committed
+                val repository = RoomDocumentRepository(RoomMetadataAccess(fixture.database), RecipeAdmission { _, _ -> null })
+                assertTrue(repository.renameDocument(fixture.document, next.documentRevision, "Second synthetic import") is DocumentMutationResult.Applied)
+                assertTrue(repository.rotatePage(next.pageId, 1, 1) is DocumentMutationResult.Applied)
+                withPreparedStage(local, fixture, binding.issuedAt, staged.parentFile!!.childDirectory("second-stage")) { candidate2, binding2, stage2 ->
+                    assertTrue(writer.commit(binding2, after, candidate2, stage2, requireCurrent))
+                    assertEquals(1L, receiptCount(sql, binding2.operationId))
+                    val entries = ownerKeys(sql, next.sourceId.value)
+                    assertEquals(listOf("PAGE", "RECIPE_HISTORY", "RECIPE_HISTORY", "UNDO"), entries.map { it.first })
+                    assertEquals(4L, catalog.source(next.sourceId.value)?.refCount)
+                    binding2
+                }
+            }
+            local.assertForeignKeys()
+            local.reopen()
+            val reopened = local.database.openHelper.readableDatabase
+            assertEquals(node, Os.stat(reopened.path).let { it.st_dev to it.st_ino })
+            val reader = RoomDefaultLibraryImport(InstrumentationRegistry.getInstrumentation().context, local.database)
+            for (receipt in listOf(binding, secondBinding)) assertTrue(reader.observeReceipt(receipt) { check(reopened.isOpen) })
+            assertEquals(existingExport.snapshotHash, exportSnapshots(local).load(snapshotId).snapshotHash)
+        }
+    }
+
+    @Test fun losingTheRoomReceiptRollsBackNewCatalogRowsAndLeavesOwnedPayloadIntact() = runBlocking {
+        withPreparedImport { local, baseline, candidate, binding, imported, staged ->
+            val sql = local.database.openHelper.writableDatabase
+            sql.execSQL("""CREATE TRIGGER alter_test_import_receipt AFTER INSERT ON FileTransaction
+                WHEN NEW.transactionId='${binding.operationId}' BEGIN UPDATE FileTransaction SET payload=X'00' WHERE transactionId=NEW.transactionId; END""")
+            val failure = runCatching { RoomDefaultLibraryImport(InstrumentationRegistry.getInstrumentation().context, local.database)
+                .commit(binding, baseline, candidate, staged, requireCurrent = { check(sql.isOpen) }) }.exceptionOrNull()
+            assertTrue(failure is IOException && failure.message.orEmpty().contains("another exact binding"))
+            val newBlob = candidate.catalog.originals.single { it.sourceBlobId in candidate.incomingBlobByCandidate }
+            assertNull(local.database.catalog().document(imported.documentId.value))
+            assertNull(local.database.catalog().page(imported.pageId.value))
+            assertNull(local.database.catalog().sourceBlob(newBlob.sourceBlobId))
+            assertEquals(0L, receiptCount(sql, binding.operationId))
+            assertArrayEquals(byteArrayOf(8, 9, 10), local.files.finalFile(newBlob.sourceBlobId).readBytes())
+            assertEquals(1, local.database.exportSnapshots().exportPages(frozenId(sql)).size)
+            local.assertForeignKeys()
+        }
+    }
+
+    @Test fun aMismatchedClosedStageCannotCommitAnOtherwiseAdmittedDelta() = runBlocking {
+        withPreparedImport { local, baseline, candidate, binding, imported, staged ->
+            val different = binding.copy(candidate = binding.candidate.copy(sha256 = "a".repeat(64)))
+            val writer = RoomDefaultLibraryImport(InstrumentationRegistry.getInstrumentation().context, local.database)
+            val refused = runCatching { writer.commit(different, baseline, candidate, staged,
+                requireCurrent = { check(local.database.isOpen) }) }.exceptionOrNull()
+            assertTrue(refused is IOException && refused.message.orEmpty().contains("stage changed"))
+            assertNull(local.database.catalog().page(imported.pageId.value))
+            assertEquals(0L, receiptCount(local.database.openHelper.readableDatabase, binding.operationId))
+        }
+    }
+
+    private suspend fun withPreparedImport(
+        exercise: suspend (RoomSourceIngestIntegrationTest.Fixture, RoomLibrarySavedCatalog.Snapshot,
+            LibraryCatalogMerge.Candidate, DefaultLibraryImportBinding, IngestResult.Committed, File) -> Unit,
+    ) {
+        val context = InstrumentationRegistry.getInstrumentation().context
+        val root = Files.createTempDirectory(context.filesDir.canonicalFile.toPath(), "default-library-import-test-").toFile()
+        try {
+            RoomSourceIngestIntegrationTest.Fixture(ownedRoot = root.childDirectory("local")).use { local ->
+                RoomSourceIngestIntegrationTest.Fixture(bytes = byteArrayOf(8, 9, 10), ownedRoot = root.childDirectory("incoming")).use { incoming ->
+                    assertTrue(File(checkNotNull(local.database.openHelper.readableDatabase.path)).canonicalFile.toPath().startsWith(root.toPath()))
+                    assertTrue(File(checkNotNull(incoming.database.openHelper.readableDatabase.path)).canonicalFile.toPath().startsWith(root.toPath()))
+                    val saved = local.store.ingest(local.reference, local.reserve().single()) as IngestResult.Committed
+                    val new = incoming.store.ingest(incoming.reference, incoming.reserve().single()) as IngestResult.Committed
+                    val localRepo = RoomDocumentRepository(RoomMetadataAccess(local.database), RecipeAdmission { _, _ -> null }, snapshots = exportSnapshots(local))
+                    val incomingRepo = RoomDocumentRepository(RoomMetadataAccess(incoming.database), RecipeAdmission { _, _ -> null })
+                    assertTrue(localRepo.rotatePage(saved.pageId, 1, 1) is DocumentMutationResult.Applied)
+                    assertTrue(incomingRepo.renameDocument(incoming.document, new.documentRevision, "Imported synthetic album") is DocumentMutationResult.Applied)
+                    val baseline = RoomLibrarySavedCatalog(local.database).capture()
+                    localRepo.freezeExport(local.document, baseline.albums.single().row.documentRevision, ExportSettings(ExportFormat.PNG,
+                        listOf(PageOutputSettings(saved.pageId, OutputSpec(PixelSize(2, 3), RenderPurpose.EXPORT))), null, null, emptyList()))
+                    withPreparedStage(local, incoming, LibraryActivation(UUID.randomUUID().toString(), 1), root) { plan, binding, candidate ->
+                        exercise(local, RoomLibrarySavedCatalog(local.database).capture(), plan, binding, new, candidate)
+                    }
+                }
+            }
+        } finally {
+            check(root.deleteRecursively() && !root.exists()) { "Owned Default Import test scratch was not retired" }
+        }
+    }
+
+    private suspend fun <T> withPreparedStage(local: RoomSourceIngestIntegrationTest.Fixture, incoming: RoomSourceIngestIntegrationTest.Fixture,
+        activation: LibraryActivation, stageRoot: File,
+        exercise: suspend (LibraryCatalogMerge.Candidate, DefaultLibraryImportBinding, File) -> T,
+    ): T {
+        val received = RoomLibrarySavedCatalog(incoming.database).capture()
+        val operation = UUID.randomUUID().toString()
+        val plan = LibraryCatalogMerge.plan(operation, RoomLibrarySavedCatalog(local.database).capture(), received)
+        val stage = RoomLibraryCatalogStage(InstrumentationRegistry.getInstrumentation().context)
+        val sourceCatalog = File(stageRoot, "incoming.sqlite")
+        val schema = stage.write(received, sourceCatalog)
+        val generation = LibraryGeneration(UUID.randomUUID().toString(), UUID.randomUUID().toString(), null, schema,
+            fingerprintClosedLibraryCatalog(sourceCatalog) {})
+        val candidateCatalog = File(stageRoot, "candidate.sqlite")
+        stage.write(plan.catalog, candidateCatalog)
+        val binding = DefaultLibraryImportBinding(operation, activation, generation, fingerprintClosedLibraryCatalog(candidateCatalog) {})
+        val (target, input) = plan.incomingBlobByCandidate.entries.single()
+        // Supply the exclusive pre-copied payload to the metadata boundary, not an open provider stream or a path from the imported catalog.
+        val targetFile = local.files.finalFile(target)
+        assertTrue(targetFile.parentFile!!.mkdir())
+        Files.copy(incoming.files.finalFile(input).toPath(), targetFile.toPath())
+        return exercise(plan, binding, candidateCatalog)
+    }
+
+    private fun File.childDirectory(name: String): File = File(this, name).apply { check(mkdir()) }
+
+    private fun exportSnapshots(fixture: RoomSourceIngestIntegrationTest.Fixture) =
+        RoomExportSnapshots(fixture.database, FileExportSourceProof(fixture.files), ExportAdmission { null },
+            "fixture-renderer-v1", "rgb8-v1", "fixture-reference", "binary64")
+
+    private fun ownerKeys(sql: androidx.sqlite.db.SupportSQLiteDatabase, sourceId: String): List<Pair<String, String>> =
+        sql.query("SELECT ownerType,ownerId FROM SourceReference WHERE sourceId=? ORDER BY ownerType,ownerId", arrayOf(sourceId))
+            .use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0) to rows.getString(1)) } }
+
+    private fun frozenId(sql: androidx.sqlite.db.SupportSQLiteDatabase): String =
+        sql.query("SELECT snapshotId FROM ExportSnapshot").use {
+            check(it.moveToFirst())
+            it.getString(0).also { _ -> check(!it.moveToNext()) }
+        }
+
+    private fun receiptCount(sql: androidx.sqlite.db.SupportSQLiteDatabase, operationId: String): Long =
+        sql.query("SELECT count(*) FROM FileTransaction WHERE transactionId=?", arrayOf(operationId)).use {
+            check(it.moveToFirst())
+            it.getLong(0)
+        }
+}

@@ -180,22 +180,30 @@ internal fun RoomLibraryCatalogReader.verifyStagedProjection(
         // The portable reader validates rebuilt counters against actual rows. The live snapshot may also pin jobs outside this projection.
         if (actual.originals.toSet() != expected.originals.map { it.copy(sourceCount = 0) }.toSet() ||
             actual.sources.toSet() != expected.sources.map { it.copy(refCount = 0) }.toSet() ||
-            actual.days.toSet() != expected.days.toSet() || actual.albums.map { it.row } != expected.albums.map { it.row }
+            actual.days.toSet() != expected.days.toSet()
         ) throw IOException("Staged library metadata changed")
-        for ((album, other) in actual.albums.zip(expected.albums)) {
-            if (album.undo.size != other.undo.size || album.undo.zip(other.undo).any { (a, b) ->
-                    checkpoint()
-                    !a.sameRecord(b)
-                }) throw IOException("Staged library Undo history changed")
-            if (album.pages.size != other.pages.size) throw IOException("Staged library page count changed")
-            for ((page, prior) in album.pages.zip(other.pages)) {
+        requireExactLibraryAlbums(actual.albums, expected.albums, checkpoint)
+    }
+}
+
+/** Bounded saved metadata comparison; never compare ByteArray fields by object identity. */
+internal fun requireExactLibraryAlbums(actual: List<RoomLibrarySavedCatalog.Album>,
+    expected: List<RoomLibrarySavedCatalog.Album>, checkpoint: () -> Unit,
+) {
+    if (actual.map { it.row } != expected.map { it.row }) throw IOException("Staged library metadata changed")
+    for ((album, other) in actual.zip(expected)) {
+        if (album.undo.size != other.undo.size || album.undo.zip(other.undo).any { (a, b) ->
                 checkpoint()
-                if (page.row != prior.row || page.filename != prior.filename || page.revisionCount != prior.revisionCount ||
-                    page.revisions.zip(prior.revisions).any { (a, b) ->
-                        a.copy(canonicalRecipe = b.canonicalRecipe) != b || !a.canonicalRecipe.contentEquals(b.canonicalRecipe)
-                    } || !sameOcr(page.savedOcr, prior.savedOcr)
-                ) throw IOException("Staged library page history changed")
-            }
+                !a.sameRecord(b)
+            }) throw IOException("Staged library Undo history changed")
+        if (album.pages.size != other.pages.size) throw IOException("Staged library page count changed")
+        for ((page, prior) in album.pages.zip(other.pages)) {
+            checkpoint()
+            if (page.row != prior.row || page.filename != prior.filename || page.revisionCount != prior.revisionCount ||
+                page.revisions.zip(prior.revisions).any { (a, b) ->
+                    a.copy(canonicalRecipe = b.canonicalRecipe) != b || !a.canonicalRecipe.contentEquals(b.canonicalRecipe)
+                } || !sameOcr(page.savedOcr, prior.savedOcr)
+            ) throw IOException("Staged library page history changed")
         }
     }
 }

@@ -1,6 +1,7 @@
 package app.pristinepage.data
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.net.Uri
 import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -261,10 +262,14 @@ class RoomSourceIngestIntegrationTest {
     internal class Fixture(private val enableRetry: Boolean = false, directorySync: DirectorySync? = null,
         private val captureDate: SourceCaptureDate? = null,
         val bytes: ByteArray = byteArrayOf(1, 2, 3, 4),
+        ownedRoot: File? = null,
     ) : AutoCloseable {
-        private val context: Context = InstrumentationRegistry.getInstrumentation().context
+        private val app = InstrumentationRegistry.getInstrumentation().context
+        private val context: Context = if (ownedRoot == null) app else object : ContextWrapper(app) {
+            override fun getDatabasePath(name: String): File = File(ownedRoot, name)
+        }
         private val name = "t03-ingest-${UUID.randomUUID()}.db"
-        val root = File(context.filesDir, "t03-ingest-${UUID.randomUUID()}")
+        val root = File(ownedRoot ?: context.filesDir, "t03-ingest-${UUID.randomUUID()}")
         val files = if (directorySync == null) SourceFiles(root) else SourceFiles(root, directorySync)
         private val fixtureSha = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
             .joinToString("") { "%02x".format(it.toInt() and 255) }
