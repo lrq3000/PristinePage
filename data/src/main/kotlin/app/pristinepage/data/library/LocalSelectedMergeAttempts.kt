@@ -62,6 +62,12 @@ internal class LocalSelectedMergeAttempts(private val root: Path, private val op
         return matching
     }
 
+    /** An active selection must remain at its issuing or adopted binding until its retained Move can settle. */
+    fun requireNoUnsettledMove(current: LocalSelectedLibraryAuthority.Selected.Folder, checkpoint: () -> Unit = {}) {
+        if (discoverMove(current, checkpoint) != null) throw IOException("An earlier Move needs attention before changing the library")
+        checkpoint()
+    }
+
     /** This read-only admission does not allocate an attempt, consume a grant, or nominate a new writer. */
     fun inspectCompletedMove(operation: String, checkpoint: () -> Unit = {}): LocalLibraryMergeJournal.SelectedState? {
         requireOpaqueId(operation)

@@ -33,6 +33,7 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
     /** An active merge consumes the one live result under the exact lane. No cold inspection can enter this continuation. */
     suspend fun <T> appendAndAdopt(operationId: String, destination: AndroidLibraryTreeRead.PairInput, incoming: AndroidLibraryTreeRead.PairInput,
         requireAuthority: () -> Unit, prepare: suspend (SelectedLibraryWriteLease) -> Unit = {}, move: SelectedLibraryMoveIntent? = null,
+        beforeFirstMutation: () -> Unit = {},
         adopt: suspend (LibraryGeneration, () -> Unit) -> T,
     ): T = withContext(Dispatchers.IO) {
         requireOpaqueId(operationId)
@@ -50,7 +51,7 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
             requireLane()
             prepare(lane)
             requireLane()
-            val published = appendOwned(operationId, destination, incoming, files, checkpoint, ::requireLane, move)
+            val published = appendOwned(operationId, destination, incoming, files, checkpoint, ::requireLane, move, beforeFirstMutation)
             requireLane()
             adopt(published) { checkpoint(); lane.requireCurrent(files) }
         }
@@ -58,6 +59,7 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
 
     private suspend fun appendOwned(operationId: String, destination: AndroidLibraryTreeRead.PairInput, incoming: AndroidLibraryTreeRead.PairInput,
         files: Path, checkpoint: () -> Unit, requireAuthority: () -> Unit, move: SelectedLibraryMoveIntent?,
+        beforeFirstMutation: () -> Unit,
     ): LibraryGeneration {
         val storage = files.resolve(STORAGE)
         val attempts = LocalSelectedMergeAttempts(storage) { journal(it, files) }
@@ -90,7 +92,8 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
         if (fingerprintClosedLibraryCatalog(file, ::requireOwner) != proof) throw IOException("The private selected library catalog changed")
         val baseline = checkNotNull(plan.destination.expected)
         val child = LibraryGeneration(baseline.libraryId, operationId, baseline.id, schema, proof)
-        val published = reader.appendMerge(plan, child, attempt, journal, LocalLibraryMoveAuthorization(attempt.toFile()), ::requireOwner, move) {
+        val published = reader.appendMerge(plan, child, attempt, journal, LocalLibraryMoveAuthorization(attempt.toFile()), ::requireOwner,
+            move, beforeFirstMutation) {
             verifier.verifyStagedProjection(it, plan.candidate.catalog, ::requireOwner)
         }
         // The paired reader, writer, and scratch owners have all unwound. A late I/O failure or canceled result before this boundary leaves only intent.
@@ -117,6 +120,14 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
             checkpoint: () -> Unit,
         ): LocalLibraryMergeJournal.SelectedState? =
             LocalSelectedMergeAttempts(files.resolve(STORAGE)) { journal(it, files) }.discoverMove(current, checkpoint)
+
+        fun requireNoUnsettledMove(files: Path, current: LocalSelectedLibraryAuthority.Selected.Folder, checkpoint: () -> Unit) =
+            LocalSelectedMergeAttempts(files.resolve(STORAGE)) { journal(it, files) }.requireNoUnsettledMove(current, checkpoint)
+
+        fun acknowledgeMove(files: Path, receipt: LocalLibraryMergeJournal.SelectedState,
+            adopted: LocalSelectedLibraryAuthority.Selected.Folder, checkpoint: () -> Unit, requireCurrent: () -> Unit,
+        ) = LocalSelectedMergeAttempts(files.resolve(STORAGE)) { journal(it, files) }
+            .acknowledgeMove(receipt, adopted, checkpoint, requireCurrent)
 
         /** Inspect one retained private attempt. A completion is historical, not proof the external folder is still accessible. */
         suspend fun inspect(context: Context, operationId: String): LocalLibraryMergeJournal.SelectedState? = withContext(Dispatchers.IO) {

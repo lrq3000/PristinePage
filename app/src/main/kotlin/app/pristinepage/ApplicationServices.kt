@@ -156,6 +156,18 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     internal suspend fun selectedMoveStatus(activation: LibraryActivation): AndroidLibraryStartup.SelectedMoveStatus =
         withSelectedLibraryLane { libraryStartup.selectedMoveStatus(activation) }
 
+    internal suspend fun inspectSelectedMove(target: AndroidLibraryStartup.ExistingFolderPreview): AndroidLibraryStartup.SelectedMovePreview =
+        withSelectedLibraryLane { libraryStartup.prepareSelectedMove(selectedLibraryScratch(), target) }
+
+    internal suspend fun confirmSelectedMove(preview: AndroidLibraryStartup.SelectedMovePreview,
+        retainDestination: () -> Unit,
+    ): LibraryActivation = withSelectedLibraryLane {
+        libraryStartup.confirmSelectedMove(selectedLibraryScratch(), preview, retainDestination)
+    }
+
+    internal suspend fun recoverSelectedMove(activation: LibraryActivation, operation: String): LibraryActivation? =
+        withSelectedLibraryLane { libraryStartup.recoverSelectedMove(selectedLibraryScratch(), activation, operation) }
+
     internal suspend fun reconnectLibrary(activation: LibraryActivation, tree: Uri, beforePointerReplace: () -> Unit): LibraryActivation =
         withSelectedLibraryLane { libraryStartup.reconnectSelectedFolder(selectedLibraryScratch(), activation, tree, beforePointerReplace) }
 

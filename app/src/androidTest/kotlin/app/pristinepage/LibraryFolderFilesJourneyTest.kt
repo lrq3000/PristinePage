@@ -36,6 +36,7 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.assertIsDisplayed
@@ -160,7 +161,8 @@ class LibraryFolderFilesJourneyTest {
                  "selectedFilesMergeCanAppendTwiceWithoutReusingAnOlderStage", "endsProcessAfterSelectedAppendCompletionBeforeDelivery",
                   "oneFilesSelectionPublishesOnlyAClosedEditedCatalog", "selectedRecipeReceiptBindsTheExactIssuingActivation",
                    "endsProcessAfterSelectedRecipeCompletionBeforeAdoption",
-                   "endsProcessAfterSelectedMoveCompletionBeforePointerReplacement",
+                    "endsProcessAfterSelectedMoveCompletionBeforePointerReplacement",
+                    "competingSelectedApplyCannotStrandAnInterruptedMove",
                    "selectedRecipeAdvancesOnlyTheVerifiedDirectSuccessor", "selectedRecipeSettlesTwoEditsWithoutRetainingCatalogStages",
                    "selectedRecipeDoesNotReclaimOrWriteAgainAfterLosingWriteAuthority",
                    "opensSelectedAlbumGridAndVerifiedOriginalWhileBrowsing",
@@ -353,6 +355,76 @@ class LibraryFolderFilesJourneyTest {
         }
         assertEquals(baseline, witness.inventory(app))
         witness.refuseParentAccess(app, parent)
+    }
+
+    @Test fun settingsMoveMergesOnlyAfterExplicitReviewAndPreservesTheOldTree() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        val folder = settingsFixtureFolder()
+        val (source, destination) = LibraryIndependentRootGrants.paths(folder)
+        val grants = LibraryIndependentRootGrants
+        val baseline = grants.inventory(app)
+        grants.refuseEffectiveWrite(app, grants.spellings(source) + grants.spellings(destination))
+        grants.refuseParentAccess(app, folder)
+        val original = runBlocking { app.services.storageLocation() }
+        check(original.folderLabel == null && !original.needsReconnect)
+        val owner = compose.runOnUiThread { ViewModelProvider(compose.activity)[LibraryStorageViewModel::class.java] }
+        val pointer = File(app.filesDir.canonicalFile, "library-settings/active-library")
+        val attempts = File(app.filesDir.canonicalFile, "library-selected-merge-v1/merge-stages")
+        val previousAttempts = attempts.list()?.toSet().orEmpty()
+        val spent = File(app.filesDir.canonicalFile, "library-settings-move-witness-$folder")
+        check(!spent.exists())
+
+        compose.onNodeWithTag("atelier-settings").performClick()
+        compose.onNodeWithTag("settings-open-library_storage").performClick()
+        selectHintedSettingsFiles(instrumentation, app, owner, original.activation, source, select = true)
+        compose.onNodeWithTag("library-storage-open").assertIsDisplayed().performClick()
+        compose.waitUntil(25_000) {
+            owner.state.value.let { it.location?.activation?.number == original.activation.number + 1 && !it.busy &&
+                it.moveStatus == AndroidLibraryStartup.SelectedMoveStatus.Clear }
+        }
+        val issuing = checkNotNull(owner.state.value.location).activation
+        val before = pointer.readBytes()
+        val sourceGrant = (grants.inventory(app).keys - baseline.keys).single()
+        assertTrue(Uri.parse(sourceGrant) in grants.spellings(source))
+        assertEquals(baseline + (sourceGrant to (true to true)), grants.inventory(app))
+
+        selectHintedSettingsFiles(instrumentation, app, owner, issuing, destination, select = true)
+        compose.waitUntil(25_000) { owner.state.value.review != null || owner.state.value.error }
+        val destinationGrant = (grants.inventory(app).keys - baseline.keys - sourceGrant).single()
+        assertTrue(Uri.parse(destinationGrant) in grants.spellings(destination))
+        val review = checkNotNull(owner.state.value.review)
+        val staleOpen = checkNotNull(compose.onNodeWithTag("library-storage-open").fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        compose.onNodeWithTag("library-storage-move-review").assertIsEnabled().performClick()
+        compose.waitUntil(25_000) { compose.onAllNodes(hasTestTag("library-storage-move-confirm") and isEnabled()).fetchSemanticsNodes().size == 1 }
+        val moveReview = checkNotNull(owner.state.value.review)
+        compose.runOnUiThread { staleOpen() }
+        assertTrue("A previous Open callback must not consume the Move review", owner.state.value.review === moveReview)
+        compose.onNodeWithText("Move and merge the library in ${checkNotNull(review.active)} into ${review.picked}? PristinePage will keep the source folder and its files.").assertIsDisplayed()
+        assertArrayEquals(before, pointer.readBytes())
+        assertEquals(previousAttempts, attempts.list()?.toSet().orEmpty())
+        assertEquals(issuing, runBlocking { app.services.storageLocation().activation })
+
+        Files.write(spent.toPath(), before, CREATE_NEW)
+        compose.onNodeWithTag("library-storage-move-confirm").performClick()
+        compose.waitUntil(60_000) {
+            owner.state.value.let { !it.busy && (it.error || it.location?.activation?.number == issuing.number + 1) }
+        }
+        assertFalse(owner.state.value.error)
+        val adopted = checkNotNull(owner.state.value.location).activation
+        assertEquals(issuing.number + 1, adopted.number)
+        assertTrue(issuing.libraryId != adopted.libraryId)
+        val operation = (attempts.list()?.toSet().orEmpty() - previousAttempts).single()
+        val committed = File(attempts, operation)
+        assertTrue(File(committed, "move.intent").isFile)
+        assertTrue(File(committed, "selected-merge.complete").isFile)
+        assertTrue(File(committed, "move.ack").isFile)
+        assertEquals(3, checkNotNull(committed.list()).count { it.matches(Regex("[a-f0-9]{64}\\.spent")) })
+        val album = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000001")
+        assertEquals(listOf(0, 1), runBlocking { app.services.loadLibraryAlbum(adopted, album) }.pages.map { it.ordinal })
+        assertEquals(baseline + (sourceGrant to (true to true)) + (destinationGrant to (true to true)), grants.inventory(app))
+        grants.refuseParentAccess(app, folder)
+        // Independent host readback still has to verify the untouched source, exact closed child, both grants and spends.
     }
 
     @Test fun mainSettingsReconnectsAnInterruptedEditWithoutRepublishingIt() =
@@ -1555,6 +1627,66 @@ class LibraryFolderFilesJourneyTest {
     private fun isolatedFolderDeathContext(app: Context, files: File): Context = object : ContextWrapper(app) {
         override fun getApplicationContext(): Context = this
         override fun getFilesDir(): File = files
+    }
+
+    @Test fun competingSelectedApplyCannotStrandAnInterruptedMove() {
+        val phase = InstrumentationRegistry.getArguments().getString("libraryMoveInterruption")
+        check(phase == "issuing" || phase == "adopted")
+        val afterSwitch = phase == "adopted"
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, bothWritable = true) { app, folder, trees, before ->
+            val (source, target) = trees
+            val files = File(app.filesDir.canonicalFile, "library-move-interlock-$folder").apply { check(mkdir()) }
+            val scope = isolatedFolderDeathContext(app, files)
+            val scratch = File(files, "scratch").apply { check(mkdir()) }
+            val pointer = File(files, "library-settings/active-library")
+            val moveStages = File(files, "library-selected-merge-v1/merge-stages")
+            val witness = LibraryDescriptorAncestryWitness
+            val startup = AndroidLibraryStartup(scope)
+            val album = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000001")
+            runBlocking {
+                val issuing = witness.seedRecipeEditBinding(scope, scratch, source)
+                val stop = java.io.IOException("Interrupt this exact synthetic Move without replay")
+                val interrupted = runCatching {
+                    witness.interruptSelectedMove(scope, scratch, issuing, target, afterSwitch) { throw stop }
+                }
+                assertTrue(interrupted.exceptionOrNull() === stop)
+                val operation = checkNotNull(moveStages.list()).single()
+                val attempt = File(moveStages, operation)
+                fun retained() = checkNotNull(attempt.listFiles()).associate { it.name to sha256(it.readBytes()) }
+                val retainedBefore = retained()
+                assertTrue("selected-merge.complete" in retainedBefore)
+                assertFalse("move.ack" in retainedBefore)
+                val observed = startup.location().activation
+                assertEquals(issuing.number + if (afterSwitch) 1 else 0, observed.number)
+                assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Recoverable(operation), startup.selectedMoveStatus(observed))
+                val binding = pointer.readBytes()
+                val published = reconnectPublication(app.contentResolver, target, operation)
+                val page = startup.useSelectedCatalog(scratch) { _, catalog -> catalog.load(album).pages.first() }
+                val edit = UUID.randomUUID().toString()
+                var invoked = false
+                val refused = runCatching {
+                    startup.advanceSelectedRecipeEdit(scratch, observed, edit, album, page.pageId, 2,
+                        RecipeAdmission { _, _ -> null }, onPublicationStarted = { invoked = true }) {
+                        invoked = true
+                        it.copy(geometry = it.geometry.withOutputQuarterTurns(3))
+                    }
+                }
+                val message = "An earlier Move needs attention before changing the library"
+                assertEquals(message, refused.exceptionOrNull()?.message)
+                assertFalse("The competing Save reached its edit or writer", invoked)
+                assertFalse(File(files, "catalog-recipe-attempts-v1/$edit").exists())
+                assertEquals(message, runCatching { startup.returnToDefault(observed) }.exceptionOrNull()?.message)
+                assertArrayEquals(binding, pointer.readBytes())
+                assertEquals(retainedBefore, retained())
+                assertEquals(published, reconnectPublication(app.contentResolver, target, operation))
+                val recovered = checkNotNull(startup.recoverSelectedMove(scratch, observed, operation))
+                assertEquals(issuing.number + 1, recovered.number)
+                assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Clear, startup.selectedMoveStatus(recovered))
+                assertEquals(retainedBefore, retained() - "move.ack")
+                assertEquals(published, reconnectPublication(app.contentResolver, target, operation))
+                assertEquals(before + trees.associate { it.toString() to (true to true) }, LibraryIndependentRootGrants.inventory(app))
+            }
+        }
     }
 
     @Test fun endsProcessAfterSelectedMoveCompletionBeforePointerReplacement() {

@@ -97,10 +97,13 @@ class AndroidLibraryWritableFolder(context: Context) {
         fun children(parent: String, limit: Int): List<LibraryTreeReadSource.Entry> =
             query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent), limit)
 
-        fun create(parent: String, mime: String, name: String): String {
+        fun create(parent: String, mime: String, name: String, beforeMutation: () -> Unit = {}): String {
             requireExactAccess()
             val expected = "$parent/$name"
-            val returned = resolverCall { DocumentsContract.createDocument(resolver, document(parent), mime, name) }
+            val location = document(parent)
+            // Retain a provisional grant only when the next step can actually mutate the provider.
+            beforeMutation()
+            val returned = resolverCall { DocumentsContract.createDocument(resolver, location, mime, name) }
             requireExactAccess()
             if (returned != document(expected)) throw IOException("The provider did not create the exact requested library name")
             return expected

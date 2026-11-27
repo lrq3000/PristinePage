@@ -142,6 +142,17 @@ object LibraryDescriptorAncestryWitness {
     suspend fun recoverSelectedMove(context: Context, scratch: File, operation: String): LibraryActivation? =
         AndroidLibraryStartup(context).recoverSelectedMove(scratch, operation)
 
+    suspend fun interruptSelectedMove(context: Context, scratch: File, issuing: LibraryActivation, destination: Uri,
+        afterSwitch: Boolean, interrupt: () -> Nothing,
+    ): LibraryActivation {
+        val startup = AndroidLibraryStartup(context)
+        val target = startup.prepareOpenExistingFolder(scratch, issuing, destination)
+        val move = startup.prepareSelectedMove(scratch, target)
+        return startup.moveToSelectedFolder(scratch, move, acknowledge = true,
+            onPointerVerified = { if (afterSwitch) interrupt() },
+            beforePointerReplace = { if (!afterSwitch) interrupt() })
+    }
+
     suspend fun saveAndAdvanceSelectedRecipe(
         context: Context, scratch: File, issuedAt: LibraryActivation, operation: String, document: DocumentId, page: PageId,
         expectedRevision: Long, turns: Int, requireSettled: Boolean = false,

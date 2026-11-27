@@ -25,6 +25,7 @@ internal class AndroidSelectedLibraryDestination private constructor(
     private val spend: LocalLibraryMoveAuthorization,
     private val requireRoots: () -> Unit,
     private val successor: LibraryGeneration,
+    private val beforeFirstMutation: () -> Unit,
 ) : LibraryMergePublication.Destination {
     private val rootObservation = AndroidLibraryDescriptorAncestry.observe(root.descriptor)
     private val stagingName = LibrarySelectedAppendAdmission.stagingName(successor.id)
@@ -142,7 +143,7 @@ internal class AndroidSelectedLibraryDestination private constructor(
         val prior = retainedStages ?: throw IOException("The selected staging namespace was not admitted")
         val stageId = staged?.id ?: run {
             AndroidLibraryDescriptorAncestry.requireVacantName(root.descriptor, stagingName)
-            provider.create(root.id, Document.MIME_TYPE_DIR, stagingName)
+            provider.create(root.id, Document.MIME_TYPE_DIR, stagingName, beforeFirstMutation)
         }.also {
             if (find(root, stagingName, isDirectory = true)?.id != it) throw IOException("The selected library stage was not created exactly")
             sync(root)
@@ -222,7 +223,7 @@ internal class AndroidSelectedLibraryDestination private constructor(
 
     companion object {
         fun <T> use(provider: WritableTree, expectedRoot: Observation, scratch: Path, spend: LocalLibraryMoveAuthorization, successor: LibraryGeneration,
-            requireRoots: () -> Unit, block: (AndroidSelectedLibraryDestination) -> T,
+            requireRoots: () -> Unit, beforeFirstMutation: () -> Unit = {}, block: (AndroidSelectedLibraryDestination) -> T,
         ): T {
             val seen = HashSet<Pair<Long, Long>>()
             fun <R> directory(id: String, body: (HeldLibraryDirectory) -> R): R = provider.openDirectory(id).use {
@@ -242,7 +243,7 @@ internal class AndroidSelectedLibraryDestination private constructor(
                     directory(required("catalogs")) { catalogs ->
                         directory(required("generations")) { generations ->
                             val destination = AndroidSelectedLibraryDestination(provider, root, objects, catalogs, generations,
-                                scratch, spend, requireRoots, successor)
+                                scratch, spend, requireRoots, successor, beforeFirstMutation)
                             for (namespace in listOf(objects, catalogs, generations)) destination.requireBound(namespace)
                             block(destination)
                         }
