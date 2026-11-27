@@ -1,5 +1,7 @@
 package app.pristinepage.data
 
+import android.content.Context
+import android.content.ContextWrapper
 import android.system.Os
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -8,6 +10,9 @@ import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.RenderPurpose
 import app.pristinepage.data.library.DefaultLibraryImportBinding
 import app.pristinepage.data.library.DefaultLibraryImportIntent
+import app.pristinepage.data.library.AndroidLibraryStartup
+import app.pristinepage.data.library.AndroidLibraryTreeRead
+import app.pristinepage.data.library.DefaultFolderImportPreview
 import app.pristinepage.data.library.DefaultImportObservation
 import app.pristinepage.data.library.DefaultImportReceiptRead
 import app.pristinepage.data.library.DefaultImportStatus
@@ -17,6 +22,7 @@ import app.pristinepage.data.library.LibraryGeneration
 import app.pristinepage.data.library.LibraryObjectTransfer
 import app.pristinepage.data.library.LocalLibraryDirectory
 import app.pristinepage.data.library.RoomDefaultImportHistory
+import app.pristinepage.data.library.RoomDefaultFolderImport
 import app.pristinepage.data.library.RoomDefaultLibraryImport
 import app.pristinepage.data.library.RoomLibraryCatalogStage
 import app.pristinepage.data.library.RoomLibrarySavedCatalog
@@ -130,6 +136,40 @@ class RoomDefaultLibraryImportTest {
             } finally {
                 handle.execSQL("ALTER TABLE TestHiddenFileTransaction RENAME TO FileTransaction")
             }
+        }
+    }
+
+    @Test fun aRetainedEarlierCopyRefusesAnAlreadyPreparedDifferentConfirmationBeforeItsStage() = runBlocking {
+        withPreparedImport(copyPayload = false) { local, baseline, candidate, prior, _, staged ->
+            val files = checkNotNull(local.root.parentFile).canonicalFile
+            val test = InstrumentationRegistry.getInstrumentation().context
+            val sandbox = object : ContextWrapper(test) {
+                override fun getFilesDir() = files
+                override fun getApplicationContext(): Context = this
+            }
+            val active = AndroidLibraryStartup(sandbox).requireDefaultActivation()
+            val sql = local.database.openHelper.readableDatabase
+            val history = RoomDefaultImportHistory(sql, files.toPath(), local.root)
+            val scratch = File(files, "unused-stage-root")
+            val input = AndroidLibraryTreeRead.PairInput(local.reference, expected = prior.source)
+            fun review() = DefaultFolderImportPreview(active, true, UUID.randomUUID().toString(), input, baseline, candidate)
+            val writer = RoomDefaultFolderImport(sandbox, local.database, local.root, scratch, history = history)
+            val laterReview = review()
+            val journal = LocalLibraryDirectory(local.root)
+            var callbacks = 0
+            val clean = runCatching { writer.confirm(review()) { callbacks++ } }.exceptionOrNull()
+            assertTrue(clean is IOException)
+            assertEquals("Library location is not a canonical app-private directory", clean?.message)
+            // This evidence appears after the second review. Neither a missing intent nor a missing Room receipt makes it absent.
+            journal.retainDefaultImportCatalog(prior.operationId, staged.toPath()) {}
+            val blocked = runCatching { writer.confirm(laterReview) { callbacks++ } }.exceptionOrNull()
+            assertTrue(blocked is IOException)
+            assertEquals("An earlier library import needs verification", blocked?.message)
+            assertEquals(0, callbacks)
+            assertFalse(scratch.exists())
+            assertEquals(0L, receiptCount(sql, laterReview.operation))
+            assertTrue(Files.isSameFile(staged.toPath(),
+                File(local.root, "library-default-import-stages/${prior.operationId}/candidate.sqlite").toPath()))
         }
     }
 
