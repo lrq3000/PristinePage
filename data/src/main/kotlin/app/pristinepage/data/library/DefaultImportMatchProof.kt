@@ -17,6 +17,10 @@ internal class DefaultImportMatchProof private constructor(private val verified:
             compareBytes: Long, checkpoint: () -> Unit, openDefault: (String) -> InputStream, openIncoming: (ObjectId) -> InputStream,
         ): DefaultImportMatchProof {
             require(compareBytes >= 0)
+            if (candidate.requiredMatches.isEmpty()) {
+                checkpoint()
+                return DefaultImportMatchProof(candidate)
+            }
             val localRows = local.associateBy(SourceBlobRow::sourceBlobId)
             val incomingRows = received.associateBy(SourceBlobRow::sourceBlobId)
             if (localRows.size != local.size || incomingRows.size != received.size) mismatch()

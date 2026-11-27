@@ -8,6 +8,7 @@ import app.pristinepage.data.files.SourceFiles
 import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -31,7 +32,7 @@ class DefaultFolderImportPreview internal constructor(
     internal fun claim() = available.compareAndSet(true, false)
 }
 
-/** Copies into the current private store without choosing, closing or replacing that store. Only disjoint album additions are admitted by this first transaction. */
+/** Copies into the current private store without choosing, closing or replacing that store. The live writer proves every reused original again. */
 internal class RoomDefaultFolderImport(context: Context, private val database: PristineDatabase, private val root: File,
     private val scratch: File, private val history: RoomDefaultImportHistory,
 ) {
@@ -49,9 +50,11 @@ internal class RoomDefaultFolderImport(context: Context, private val database: P
         current()
         val operation = UUID.randomUUID().toString()
         val baseline = RoomLibrarySavedCatalog(database).capture()
-        val preview = reader.useDefaultImportSource(AndroidLibraryTreeRead.PairInput(source), ::current) { input, incoming, _ ->
+        val preview = reader.useDefaultImportSource(AndroidLibraryTreeRead.PairInput(source), ::current) { input, incoming, open ->
             val plan = LibraryCatalogMerge.plan(operation, baseline, incoming, checkpoint)
-            DefaultFolderImportPreview(issuedAt, baseline.albums.isNotEmpty(), operation, input, baseline, plan)
+            DefaultFolderImportPreview(issuedAt, baseline.albums.isNotEmpty(), operation, input, baseline, plan).also {
+                compareMatches(it, incoming, ::current, checkpoint, open)
+            }
         }
         withStage(preview, ::current) { file, binding, requireStage ->
             rooms.requireFreshFileAdmission(binding, baseline, preview.candidate, file, requireStage)
@@ -89,7 +92,7 @@ internal class RoomDefaultFolderImport(context: Context, private val database: P
                 capacity.requireCandidate(binding.candidate.byteCount)
                 rooms.requireFreshFileAdmission(binding, preview.baseline, preview.candidate, stage, requireStage)
                 val originals = validateOriginals(preview, binding.candidate.byteCount, requireStage)
-                reader.useDefaultImportSource(preview.incoming, requireStage) { source, _, open ->
+                val compared = reader.useDefaultImportSource(preview.incoming, requireStage) { source, incoming, open ->
                     if (Files.notExists(root.toPath(), NOFOLLOW_LINKS)) {
                         requireStage()
                         if (root.toPath().parent != files) throw IOException("Unavailable Default storage")
@@ -97,18 +100,20 @@ internal class RoomDefaultFolderImport(context: Context, private val database: P
                         if (!PlatformDirectorySync.sync(files.toFile())) throw IOException("Default storage durability is unavailable")
                     }
                     privateKey = localLibraryRootKey(canonicalLibraryDirectory(root, files))
+                    val proof = compareMatches(preview, incoming, requireStage, checkpoint, open)
                     val sourceKey = selectedMergeRootKey(source.tree, checkNotNull(source.root))
                     LocalDefaultImportPayloads(root).copy(binding, sourceKey, originals, requireStage, open, beforeIntent = {
                         beforeIntent()
                         LocalLibraryDirectory(root).retainDefaultImportCatalog(binding.operationId, stage.toPath(), requireStage)
                     })
+                    proof
                 }
                 // Provider scope closes before Room writes. A refused close or lost source grant withholds the commit.
                 fun requireCommitAuthority() {
                     requireStage()
                     if (!reader.hasReadGrantForImport(preview.incoming.tree)) throw IOException("The source library read grant changed")
                 }
-                if (!rooms.commit(binding, preview.baseline, preview.candidate, stage, ::requireCommitAuthority)) {
+                if (!rooms.commit(binding, preview.baseline, preview.candidate, stage, compared, ::requireCommitAuthority)) {
                     throw IOException("The private library import was already completed")
                 }
             }
@@ -117,6 +122,33 @@ internal class RoomDefaultFolderImport(context: Context, private val database: P
 
     private fun requireDefault(issuedAt: LibraryActivation) {
         if (startup.recordedDefaultActivationOnIo() != issuedAt) throw IOException("The active library changed")
+    }
+
+    private fun compareMatches(preview: DefaultFolderImportPreview, incoming: RoomLibrarySavedCatalog.Snapshot,
+        requireCurrent: () -> Unit, checkpoint: () -> Unit, openIncoming: (ObjectId) -> InputStream,
+    ): DefaultImportMatchProof {
+        val plan = preview.candidate
+        val max = AndroidLibraryTreeRead.MAX_TREE_ORIGINAL_BYTES
+        val needsMatches = plan.requiredMatches.isNotEmpty()
+        // The Files loan also supplies missing originals. Pre-admit both workloads together before the first paired read.
+        val copyBytes = if (!needsMatches) 0L else LibraryBackupRead.admitOriginals(
+            plan.catalog.originals.filter { it.sourceBlobId in plan.incomingBlobByCandidate }
+                .map { ObjectId(it.byteSha256, it.byteCount) }, max, checkpoint,
+        ).sumOf { it.byteCount }
+        requireCurrent()
+        val directory = if (needsMatches) LocalLibraryDirectory(root) else null
+        val key = directory?.let { localLibraryRootKey(it.rootPath) }
+        fun requireRoot() {
+            requireCurrent()
+            if (directory != null && localLibraryRootKey(directory.rootPath) != key) throw IOException("The matched private library root changed")
+        }
+        return DefaultImportMatchProof.verify(plan, preview.baseline.originals, incoming.originals, max - copyBytes, checkpoint,
+            openDefault = { locator ->
+                requireRoot()
+                directory?.openPrivateOriginal(locator) ?: throw IOException("A matched private original is missing")
+            },
+            openIncoming = openIncoming,
+        ).also { requireRoot() }
     }
 
     private fun validateOriginals(preview: DefaultFolderImportPreview, candidateBytes: Long, checkpoint: () -> Unit): Map<String, ObjectId> {
