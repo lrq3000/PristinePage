@@ -313,6 +313,34 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
                 observe_move_private(private_transport(root), folder, OPERATION, SOURCE, payloads, settings_move=True)
             self.assertEqual(b"preserve", (ordinary_attempt / "alien.part").read_bytes())
 
+            interlock = ordinary / f"library-move-interlock-{folder}"
+            for path, content in paths.items():
+                if path.name.endswith(".pending"):
+                    continue
+                new = interlock / path.relative_to(scope)
+                new.parent.mkdir(parents=True, exist_ok=True)
+                new.write_bytes(b"new pointer\n" if new.name == "active-library" else content)
+            (interlock / "scratch").mkdir()
+            interlock_ack = interlock / attempt.relative_to(scope) / "move.ack"
+            interlock_ack.write_bytes(b"acknowledged\n")
+
+            def observe_interlock():
+                return observe_move_private(private_transport(root), folder, OPERATION, SOURCE, payloads, interlock=True)
+
+            recovered = observe_interlock()
+            self.assertEqual("new pointer\n", recovered["active"])
+            self.assertEqual("acknowledged\n", recovered["acknowledgment"])
+            self.assertNotIn("issuing", recovered)
+            self.assertNotIn("pending", recovered)
+            extra = interlock / "scratch" / "unexplained"
+            extra.mkdir()
+            with self.assertRaisesRegex(RuntimeError, "left private scratch"):
+                observe_interlock()
+            extra.rmdir()
+            interlock_ack.rename(interlock / "orphan.ack")
+            with self.assertRaises((RuntimeError, FileNotFoundError)):
+                observe_interlock()
+
             def observe():
                 return observe_move_private(private_transport(root), folder, OPERATION, SOURCE, payloads)
 

@@ -1,0 +1,222 @@
+"""Run the two existing Move interlock controls in fresh isolated scopes, with no APK replacement."""
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from uuid import uuid4
+
+from run_recipe_process_diagnostic_ldplayer import READBACK_RELEASE, reconciled_grant_inventory
+from run_settings_move_ldplayer import (
+    GUEST_PURPOSE, admit_early_open_failure, c, preserve_spent_recipes, publication_digest, require_guest_documents, require_local_transport,
+    require_released_slot, verify_closed_move_catalog,
+)
+from run_settings_move_readback_ldplayer import MOVE_RUN, retained_move, retry_read_once
+
+
+CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#competingSelectedApplyCannotStrandAnInterruptedMove"
+PRIOR = "picker-adapter-settings-move-readback-009b942964fb"
+RELEASE = "ef5bc91fe4c8c1480cd370c98b622e3464f5eb505feec720767f638921212f6b"
+PHASES = ("issuing", "adopted")
+
+
+def frozen(value):
+    """Compare native observations with the exact JSON representation retained by the previous run."""
+    return json.loads(json.dumps(value))
+
+
+def prior_move(storage):
+    prior = storage / PRIOR
+    anchor = c.settings_run_anchors(prior, RELEASE)
+    claim, artifacts, outcome, evidence = (json.loads(anchor(key)) for key in
+        ("claim.json", "artifacts.json", "outcomes.json", "verified-move-evidence.json"))
+    writer = storage / MOVE_RUN
+    writer_anchor, writer_claim, build, folder, operation, _, baseline, _, _ = retained_move(writer)
+    pair = {name: proof["sha256"] for name, proof in build["proof"].items()}
+    c.need(claim["name"] == writer_claim["name"] and artifacts["readOnly"] is True and
+           artifacts["operation"] == outcome["operation"] == operation and artifacts["installedSha256"] == pair and
+           set(pair) == {c.APP, c.TEST} and outcome["boot"] == 10 and outcome["readbackBoot"] == 12 and
+           outcome["earlierFixturesPreserved"] is True and outcome["sourcePreserved"] is True and
+           all(outcome[key] is False for key in ("replayPermitted", "appLaunched", "providerWriterLaunched")) and
+           outcome["activePointerSha256"] == publication_digest(evidence["private"]["active"]),
+           "The prior ordinary Settings Move is not the exact completed release")
+    first = storage / "picker-adapter-settings-move-fc33076ded48"
+    _, first_build, first_folder, recipes = admit_early_open_failure(first)
+    old = c.settings_run_anchors(storage / "picker-adapter-recipe-readback-350016b88cba", READBACK_RELEASE)
+    original_grants = reconciled_grant_inventory(json.loads(row) for row in old("commands.jsonl").splitlines())
+    manifest = prior / f"{PRIOR}-final-manifest.json"
+    return claim, manifest, pair, (build, folder, operation, baseline, evidence), (
+        first_build, first_folder, json.loads(writer_anchor("prior-fixtures-before.json")), recipes, original_grants,
+    )
+
+
+def exercise_phase(run, adb, private, require_current, starting_grants, starting_leaves, phase, boot, folder, fixtures):
+    originals = f"/sdcard/Documents/{folder}"
+    source_name, destination_name = c.independent_fixture_children(folder)
+    scope = f"library-move-interlock-{folder}"
+    require_current()
+    c.need(scope not in starting_leaves and c.read_app_persisted_grants(adb) == starting_grants,
+           "Interlock test requires a new private scope and unchanged grants")
+    parent = require_guest_documents(adb)
+    c.stage_independent_fixture_pair(adb, originals, folder, fixtures,
+        lambda: c.need(require_guest_documents(adb) == parent, "The guest Documents parent changed"))
+    (source_fixture, source_files), (destination_fixture, destination_files) = fixtures
+    baseline = c.observe_move_folders(adb, folder, source_files, destination_files)
+    source = c.parse_move_fixture_marker(baseline["source_marker"])[2]
+    dest = c.parse_move_fixture_marker(baseline["destination_marker"])[2]
+    require_current()
+    c.need(set(private("ls", "-A", "-1", "files").splitlines()) == starting_leaves and
+           c.read_app_persisted_grants(adb) == starting_grants, "Staging changed the app scope or exact grants")
+    run.save(run.path(f"{phase}-baseline.json"), dict(folder=folder, baseline=baseline, boot=boot), durable=True)
+    c.spend_settings_retry(run.raw.parent, f"settings-move-interlock-{phase}-v1",
+                           dict(generation=run.generation, phase=phase, boot=boot, folder=folder))
+    step = "instrumentation-unconfirmed"
+    try:
+        output = adb("shell", "am", "instrument", "-w", "-r", "-e", "class", CASE, "-e", "libraryFixtureFolder", folder,
+                     "-e", "libraryMoveInterruption", phase, c.RUNNER, timeout=240, allowed=(0, 1))
+        run.path(f"{phase}-instrumentation.txt").write_text(output, encoding="utf8")
+        step = "instrumentation-returned"
+        c.need(c.read_results(output, (CASE,)) == ([CASE], []), f"The {phase} interlock did not pass; do not replay it")
+        require_current()
+        c.need(set(private("ls", "-A", "-1", "files").splitlines()) == starting_leaves | {scope} and
+               c.read_app_persisted_grants(adb) == starting_grants, "The test changed ordinary private leaves or left extra grants")
+        entries = private("ls", "-A", "-1", f"files/{scope}/library-selected-merge-v1/merge-stages").splitlines()
+        c.need(len(entries) == 1 and re.fullmatch(c.UUID_TEXT, entries[0]), "Expected one fresh isolated Move")
+        operation = entries[0]
+        published = c.observe_move_folders(adb, folder, source_files, destination_files, operation=operation, baseline=baseline)
+        captured = c.observe_move_private(private, folder, operation, source, published["payloads"], interlock=True)
+        c.need(c.default_settings_pointer_id(captured["origin"], 1), "The isolated origin is not the exact Default form")
+        records = captured["records"]
+        source_uri, destination_uri = [records[name].splitlines()[3] for name in ("source_grant", "destination_grant")]
+        for uri, name in ((source_uri, source_name), (destination_uri, destination_name)):
+            c.require_bound_recipe_grant_destination(uri, f"{originals}/{name}")
+        # No issuing pointer file is produced by these returning controls. Native assertions prove the
+        # pre-recovery activation; this reconstruction only verifies the exact durable adopted result.
+        issuing = c.move_pointer(published["source_marker"], 2, records["source_grant"])
+        pending = c.verify_pending_move_records(**records, source_marker=published["source_marker"],
+            destination_marker=published["destination_marker"], child_marker=published["child_marker"], source_uri=source_uri,
+            destination_uri=destination_uri, boot=boot, operation=operation, issuing_pointer=issuing,
+            issuing_pointer_sha256=publication_digest(issuing))
+        ack = c.verify_move_acknowledgment(pending, captured["active"], records["completion"], captured["acknowledgment"])
+        catalog = verify_closed_move_catalog(adb, run.path(f"{phase}-catalog.sqlite"), f"{originals}/{destination_name}",
+            operation, published["payloads"], source_fixture / f"catalogs/{source}.sqlite",
+            destination_fixture / f"catalogs/{dest}.sqlite")
+        require_current()
+        c.need(c.read_app_persisted_grants(adb) == starting_grants, "The exact grant inventory changed after interlock recovery")
+        run.save(run.path(f"{phase}-verified.json"), dict(operation=operation, private=captured, publication=published,
+                 acknowledgmentSha256=ack, destinationCatalogSha256=catalog), durable=True)
+        return scope
+    except Exception as failure:
+        run.save(run.path(f"{phase}-refusal.json"), dict(lastPhase=step, failureType=type(failure).__name__,
+                 preservation="unverified", replayPermitted=False), durable=True)
+        raise
+
+
+def main():
+    c.need(__debug__ and len(sys.argv) == 1 and Path.cwd().resolve() == c.ROOT and
+           not any(os.environ.get(key) for key in c.LOCAL_ADB_OVERRIDES), "Require the exact worktree and local ADB")
+    storage = c.ROOT / "validation/raw/storage"
+    claim, manifest, pair, ordinary, earlier = prior_move(storage)
+    build, ordinary_folder, operation, baseline, evidence = ordinary
+    phase_spends = tuple(storage / f"settings-retry-spent-settings-move-interlock-{phase}-v1.json" for phase in PHASES)
+    snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
+    label = "picker-adapter-settings-move-interlock-" + uuid4().hex[:12]
+    raw = storage / label
+    ns = c.load_allocator(c.ROOT, claim["name"], raw, "pristinepage-tree-" + os.environ["OPENCODE_SESSION_ID"])
+
+    def admit(record):
+        require_released_slot(ns["COORD"])
+        c.verify_bound_recipe_release(claim, record, manifest, snapshot)
+        require_local_transport(record)
+        c.need(not any(path.exists() for path in phase_spends), "An interlock control is already spent; do not replay it")
+
+    class Run(c.run_type(ns, purpose=GUEST_PURPOSE, operation="PristinePage Settings Move interlock", admit_released=admit)):
+        def process(self, pid):
+            return c.inspect_prior_pid(super().process, pid)
+
+    raw.mkdir()
+    with (raw / f"{label}-artifacts.json").open("x", encoding="ascii") as inputs:
+        json.dump(dict(priorRelease=RELEASE, installedSha256=pair, phases=list(PHASES), installsPermitted=False), inputs)
+        inputs.flush()
+        os.fsync(inputs.fileno())
+    run = Run(label, None, 0)
+    try:
+        c.wait_for_allocator(run, lambda: run.prepare(False, None, False), before_claim=True)
+        c.recheck_target(run, ns)
+        c.need(run.owned()["api"] == 28 and {name: run.installed_hash(name) for name in pair} == pair,
+               "The exact installed app or test changed")
+
+        def raw_adb(*args, **options):
+            return run.command([ns["ADB"], "-s", run.serial, *args], **options)
+
+        retry_available = True
+
+        def rebind_read():
+            nonlocal retry_available
+            c.need(retry_available, "The bounded readback transport retry is already used")
+            retry_available = False
+            require_current()
+
+        def adb(*args, **options):
+            return retry_read_once(raw_adb, rebind_read, *args, **options)
+
+        def private(*args):
+            return adb("shell", "run-as", c.APP, *args)
+
+        def boot():
+            text = adb("shell", "settings", "get", "global", "boot_count").strip()
+            c.need(re.fullmatch(r"[1-9][0-9]{0,9}", text) and int(text) <= 2**31 - 1, "Android boot identity is unavailable")
+            return int(text)
+
+        starting_boot = boot()
+
+        def require_current():
+            c.recheck_target(run, ns)
+            c.need(boot() == starting_boot, "The Android boot changed in the interlock batch")
+            c.require_selected_cold_process(adb, None)
+
+        require_current()
+        c.need(starting_boot > 12 and adb("shell", "pm", "list", "instrumentation", c.APP).strip() ==
+               f"instrumentation:{c.RUNNER} (target={c.APP})", "The interlock entry is not the exact released Android test")
+        grants = tuple(tuple(row) for row in evidence["grants"])
+        c.need(len(grants) == 4 and c.read_app_persisted_grants(adb) == grants, "The retained four exact grants changed")
+        leaves = set(private("ls", "-A", "-1", "files").splitlines())
+        c.need(not any(x.startswith("library-move-interlock-") for x in leaves), "An unexplained interlock scope already exists")
+
+        def check_ordinary():
+            retained = evidence["publication"]
+            current = c.observe_move_folders(adb, ordinary_folder, build["sourceInventory"], build["destinationInventory"],
+                                             operation=operation, baseline=baseline)
+            source = c.parse_move_fixture_marker(current["source_marker"])[2]
+            captured = c.observe_move_private(private, ordinary_folder, operation, source, current["payloads"], settings_move=True)
+            c.need(frozen(current) == retained and frozen(captured) == evidence["private"] and
+                   c.read_app_persisted_grants(adb) == grants, "The completed ordinary Move or its grants changed")
+
+        check_ordinary()
+        for phase in PHASES:
+            name = "PristinePage-tree-" + uuid4().hex[:12]
+            fixtures = []
+            for role, alternate in (("source", True), ("destination", False)):
+                target = raw / f"{phase}-{role}"
+                fixtures.append((target, c.make_fixture(target, with_scan=True, alternate_scan=alternate, library=str(uuid4()))))
+            leaves.add(exercise_phase(run, adb, private, require_current, grants, leaves, phase, starting_boot, name, fixtures))
+            c.need(c.read_selected_history_record(private, "files/library-settings/active-library", 320) ==
+                   evidence["private"]["active"], "A competing control changed the ordinary Settings pointer")
+        check_ordinary()
+        first_build, first_folder, first_baseline, recipes, original_grants = earlier
+        c.need(frozen(c.observe_move_folders(adb, first_folder, first_build["sourceInventory"], first_build["destinationInventory"])) ==
+               first_baseline and preserve_spent_recipes(storage, adb, grants, original_grants) == recipes,
+               "An earlier retained fixture or spent recipe changed")
+        require_current()
+        c.need(c.read_app_persisted_grants(adb) == grants and {name: run.installed_hash(name) for name in pair} == pair,
+               "The retained grant inventory or exact package pair changed")
+        run.save(run.path("outcomes.json"), dict(phases=list(PHASES), boot=starting_boot, earlierFixturesPreserved=True,
+                 providerCallCountProven=False, processDeathExercised=False), durable=True)
+    finally:
+        if run.claimed:
+            c.close_owned(run)
+    print("Verified both issuing and adopted Move interlocks on one owned LDPlayer boot.", flush=True)
+
+
+if __name__ == "__main__":
+    main()
