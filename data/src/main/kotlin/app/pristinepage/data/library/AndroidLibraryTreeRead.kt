@@ -1090,6 +1090,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         block: (Backend, LibraryBackupRead, () -> Unit) -> T,
     ): T = withContext(Dispatchers.IO) {
         val checkpoint = { coroutineContext.ensureActive() }
+        LibraryProviderMutationObservation.readAttempt()
         LibraryProviderAttempt.run {
             withLibraryProviderSignal { signal ->
                 val root = localTreeDocumentId(tree) ?: throw LibraryTreeUnavailable("This folder provider is not supported")
