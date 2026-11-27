@@ -29,7 +29,7 @@ import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 
 class LocalLibraryFolderExportJournalTest {
-    @get:Rule val temporary = TemporaryFolder()
+    @get:Rule val temporary = TemporaryFolder.builder().assureDeletion().build()
 
     @Test fun definiteCapacityRefusalsDoNotFillOutstandingSlotsOrAuthorizeUnlinkingUncertainEvidence() {
         val (first, intent) = staged()
@@ -147,6 +147,100 @@ class LocalLibraryFolderExportJournalTest {
         assertFailsWith<IOException> {
             attempts.discoverActive(current, verifiedOrigin = origin.copy(libraryId = future.generation.libraryId))
         }
+    }
+
+    @Test fun aSelectedBackupCannotBeDiscoveredOrArchivedAsDefaultEvenWithMatchingActivation() {
+        val (root, baseline) = staged(issuedNumber = 2)
+        val intent = baseline.copy(selectedSource = LibraryFolderExportRecords.SelectedSource(
+            "10000000-0000-4000-8000-000000000005", "10000000-0000-4000-8000-000000000006", "a".repeat(64), "b".repeat(64),
+        ))
+        val files = checkNotNull(root.parentFile).toPath()
+        val journal = LocalLibraryFolderExportJournal(root, DirectorySync { true })
+        journal.start(intent).recordCompletion()
+        journal.acknowledge(intent)
+        val attempts = LocalLibraryBackupAttempts(files, DirectorySync { true })
+        for ((current, origin) in listOf(intent.issuedAt to null, intent.issuedAt.copy(number = 3) to intent.issuedAt.copy(number = 1))) {
+            val found = attempts.discoverActive(current, origin)
+            assertTrue(found.receipts.isEmpty())
+            assertEquals(0, found.unresolvedCount)
+            assertFailsWith<IOException> { attempts.archiveAcknowledged(intent.operationId, current, origin) }
+        }
+        assertTrue(root.resolve("catalog.sqlite").isFile)
+        assertEquals(intent, journal.reopen(intent.operationId)?.intent)
+        assertFailsWith<IOException> { attempts.requireNew(intent.operationId) }
+    }
+
+    @Test fun discoveryCannotSubstituteACompleteIntentWithTheSameIssuingActivation() {
+        val (root, intent) = staged()
+        val files = checkNotNull(root.parentFile).toPath()
+        LocalLibraryFolderExportJournal(root, DirectorySync { true }).start(intent).recordCompletion()
+        Files.createDirectory(files.resolve("library-backup-acknowledged"))
+        val substitute = intent.copy(parentInode = intent.parentInode + 1)
+        var changed = false
+        val attempts = LocalLibraryBackupAttempts(files, DirectorySync { directory ->
+            if (!changed && directory.toPath() == files) {
+                changed = true
+                root.resolve("export.intent").writeBytes(substitute.encode())
+                root.resolve("export.complete").writeBytes(substitute.completion())
+            }
+            true
+        })
+        val found = attempts.discoverActive(intent.issuedAt)
+        assertTrue(changed)
+        assertTrue(found.receipts.isEmpty())
+        assertEquals(1, found.unresolvedCount)
+    }
+
+    @Test fun archiveCannotReclaimTheCatalogOfAReplacementAcknowledgment() {
+        val (root, intent) = staged()
+        val files = checkNotNull(root.parentFile).toPath()
+        val journal = LocalLibraryFolderExportJournal(root, DirectorySync { true })
+        journal.start(intent).recordCompletion()
+        journal.acknowledge(intent)
+        val substitute = intent.copy(parentInode = intent.parentInode + 1)
+        var changed = false
+        var parentBarriers = 0
+        val attempts = LocalLibraryBackupAttempts(files, DirectorySync { directory ->
+            // Skip the initial authenticated reopen. Replace the record during the archive namespace barrier.
+            if (directory.toPath() == files && ++parentBarriers == 2) {
+                changed = true
+                root.resolve("export.intent").writeBytes(substitute.encode())
+                root.resolve("export.complete").writeBytes(substitute.completion())
+                root.resolve("export.ack").writeBytes(substitute.acknowledgment())
+            }
+            true
+        })
+        assertFailsWith<IOException> { attempts.archiveAcknowledged(intent.operationId, intent.issuedAt) }
+        assertTrue(changed)
+        assertTrue(root.resolve("catalog.sqlite").isFile)
+        assertTrue(root.resolve("export.catalog.owner").isFile)
+        assertEquals(substitute, journal.reopen(intent.operationId)?.intent)
+        assertFalse(files.resolve("library-backup-acknowledged").resolve(root.name).toFile().exists())
+    }
+
+    @Test fun unexplainedBytesAppearingDuringTheFinalArchiveReopenStayAtTheActivePath() {
+        val (root, intent) = staged()
+        val files = checkNotNull(root.parentFile).toPath()
+        val journal = LocalLibraryFolderExportJournal(root, DirectorySync { true })
+        journal.start(intent).recordCompletion()
+        journal.acknowledge(intent)
+        val catalog = root.resolve("catalog.sqlite")
+        val unknown = root.resolve("unexplained.bin")
+        val payload = byteArrayOf(4, 2)
+        var closedBarriers = 0
+        val attempts = LocalLibraryBackupAttempts(files, DirectorySync { directory ->
+            // Reclaim's unlink barrier and readback run first. The third barrier is the final pre-move reopen.
+            if (directory == root && !catalog.exists() && ++closedBarriers == 3) {
+                check(unknown.createNewFile())
+                unknown.writeBytes(payload)
+            }
+            true
+        })
+        assertFailsWith<IOException> { attempts.archiveAcknowledged(intent.operationId, intent.issuedAt) }
+        assertTrue(closedBarriers >= 3)
+        assertTrue(root.isDirectory)
+        assertContentEquals(payload, unknown.readBytes())
+        assertFalse(files.resolve("library-backup-acknowledged").resolve(root.name).toFile().exists())
     }
 
     @Test fun coldDiscoveryKeepsAVerifiedReceiptVisibleBesideAnUnreadableAttemptAndRemovesArchivedRowsFromTheInbox() {
