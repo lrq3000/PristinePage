@@ -1,0 +1,147 @@
+"""Host-only controls for verifying a real Selected Settings export receipt independently."""
+from hashlib import sha256
+from pathlib import Path
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+
+from make_library_folder_picker_fixture import GENERATION, make_fixture, synthetic_scan
+from selected_settings_export_readback import (
+    CASE, exercise_selected_settings_export, selected_settings_export_command, verify_saved_projection, verify_selected_receipt,
+)
+
+
+def digest(text):
+    return sha256(text.encode("ascii")).hexdigest()
+
+
+def record(*fields):
+    return "\n".join(fields) + "\n"
+
+
+def sealed(*fields):
+    body = record(*fields)
+    return body + record(digest(body))
+
+
+class SelectedSettingsExportReadbackTest(unittest.TestCase):
+    def setUp(self):
+        self.source, self.destination = "PristinePage-tree-123456789abc", "PristinePage-tree-23456789abcd"
+        self.source_id, self.source_generation, self.source_grant, self.operation, self.backup_id, self.generation = (
+            f"aaaaaaaa-aaaa-4aaa-8aaa-{i:012d}" for i in range(1, 7)
+        )
+        prefix = "content://com.android.externalstorage.documents/tree/home%3A"
+        source_marker = record("pristinepage-library-v1", self.source_id, self.source_generation, "-", "8", "4096", "a" * 64)
+        grant = sealed("pristinepage-library-grant-v1", self.source_grant, "3", prefix + self.source)
+        verification = digest(grant + source_marker)
+        pointer = sealed("pristinepage-active-library-v2", self.source_id, "4", self.source_grant, self.source_generation, verification)
+        target = sealed("pristinepage-library-grant-v1", self.operation, "3", prefix + self.destination)
+        backup_marker = record("pristinepage-library-v1", self.backup_id, self.generation, "-", "8", "8192", "b" * 64)
+        intent = sealed("pristinepage-selected-library-export-intent-v1", self.operation, self.source_id, "4", "8", "22",
+                        *target.splitlines(), *backup_marker.splitlines(), self.source_grant, self.source_generation, verification, "c" * 64)
+        self.input = dict(source=self.source, destination=self.destination, operation=self.operation,
+                          pointer=pointer, source_grant=grant, source_marker=source_marker,
+                          intent=intent, completion=record("pristinepage-selected-library-export-complete-v1", self.operation, digest(intent)))
+
+    def test_exact_selected_envelope_yields_only_the_new_generation(self):
+        observed = verify_selected_receipt(**self.input)
+        self.assertEqual((self.backup_id, self.generation, 8192, "b" * 64), observed)
+
+    def test_independently_resealed_wrong_source_or_destination_does_not_admit(self):
+        for field, invalid in ((4, "-1"), (9, "content://com.android.externalstorage.documents/tree/home%3A" + self.source),
+                               (18, self.operation), (19, self.generation), (20, "f" * 64)):
+            with self.subTest(field=field), self.assertRaises((ValueError, RuntimeError)):
+                fields = self.input["intent"].splitlines()[:-1]
+                fields[field] = invalid
+                if field == 9:
+                    fields[10] = digest(record(*fields[6:10]))
+                intent = sealed(*fields)
+                completion = record("pristinepage-selected-library-export-complete-v1", self.operation, digest(intent))
+                verify_selected_receipt(**(self.input | dict(intent=intent, completion=completion)))
+
+    def test_default_or_changed_completion_cannot_admit_the_typed_intent(self):
+        for final in (self.input["completion"].replace("selected-library-export-complete-v1", "library-export-complete-v2"),
+                      self.input["completion"].replace(self.operation, self.source_grant), ""):
+            with self.subTest(final=final), self.assertRaises((ValueError, RuntimeError)):
+                verify_selected_receipt(**(self.input | dict(completion=final)))
+
+    def test_native_command_only_targets_the_exact_writer_and_disjoint_synthetic_inputs(self):
+        command = selected_settings_export_command(self.source, self.destination)
+        self.assertEqual(("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", CASE,
+                          "-e", "libraryFixtureFolder", self.destination,
+                          "-e", "librarySelectedBackupSourceFolder", self.source), command[:-1])
+        for destination in (self.source, self.source + "/child", "../Documents", self.destination + "\n"):
+            with self.subTest(destination=destination), self.assertRaises(RuntimeError):
+                selected_settings_export_command(self.source, destination)
+
+    def test_nonempty_destination_cannot_spend_or_launch_the_selected_writer(self):
+        source = f"/sdcard/Documents/{self.source}"
+        target = f"/sdcard/Documents/{self.destination}"
+        inventory = {
+            f"catalogs/{self.source_generation}.sqlite": "a" * 64,
+            f"generations/{self.source_generation}.complete": "b" * 64,
+            f"objects/{'c' * 64}": "c" * 64,
+        }
+        checked = []
+
+        def adb(*args, **_options):
+            checked.append(args)
+            if args[0] != "shell" or args[1:3] == ("am", "instrument"):
+                self.fail("An inadmissible witness reached a guest mutation")
+            if len(args) == 2:
+                if "ps -A -o PID,NAME" in args[1]:
+                    return "selected-processes-absent:package\n"
+                if "dumpsys " in args[1]:
+                    return "ACTIVITY MANAGER URI PERMISSIONS (dumpsys activity permissions)\n  (nothing)\n----------------\n"
+            if args[1:4] == ("ls", "-A", "-1"):
+                leaf = args[4]
+                if leaf == source:
+                    return "catalogs\ngenerations\nobjects\n"
+                if leaf == target:
+                    return "existing-file\n"
+                ns = leaf.rsplit("/", 1)[-1]
+                return "".join(key.split("/")[1] + "\n" for key in inventory if key.startswith(ns + "/"))
+            if args[1:3] == ("stat", "-c"):
+                leaf = args[4]
+                if args[3] == "%F:%d:%i":
+                    return f"directory:8:{33 if leaf == target else 22}\n"
+                return "regular file:8:44:512:1:1\n"
+            if args[1] == "sha256sum":
+                leaf = args[2]
+                return f"{inventory[leaf.removeprefix(source + '/')]}  {leaf}\n"
+            self.fail(f"Unexpected observation {args!r}")
+
+        class NoSpend:
+            def path(self, _):
+                raise AssertionError("Ineligible witness should not leave run outputs")
+
+        with self.assertRaisesRegex(RuntimeError, "fresh empty non-aliased"):
+            exercise_selected_settings_export(NoSpend(), adb, lambda: None, None, None, inventory, self.source, self.destination)
+        self.assertIn(("shell", "ls", "-A", "-1", target), checked)
+
+    @unittest.skipUnless(shutil.which("sqlite3"), "Existing FTS4-capable CLI is unavailable")
+    def test_exact_saved_projection_detects_an_independently_changed_title_and_original_inventory(self):
+        with tempfile.TemporaryDirectory(prefix="selected-backup-projection-") as temporary:
+            root = Path(temporary)
+            make_fixture(root / "source", with_scan=True)
+            make_fixture(root / "changed", with_scan=True, title="Synthetic changed catalog")
+            before = root / "source" / "catalogs" / f"{GENERATION}.sqlite"
+            catalog = root / "changed" / "catalogs" / f"{GENERATION}.sqlite"
+            name, original, _ = synthetic_scan()
+            verify_saved_projection(before, before, {name: len(original)})
+            with self.assertRaisesRegex(RuntimeError, "lost or changed saved catalog rows"):
+                verify_saved_projection(before, catalog, {name: len(original)})
+            with self.assertRaisesRegex(RuntimeError, "independently verified originals"):
+                verify_saved_projection(before, before, {name: len(original) + 1})
+            cloned = root / "bounded.sqlite"
+            shutil.copyfile(before, cloned)
+            with closing(sqlite3.connect(cloned)) as db:
+                db.execute("UPDATE SourceBlob SET sourceCount=99")
+                db.commit()
+            verify_saved_projection(before, cloned, {name: len(original)})
+
+
+if __name__ == "__main__":
+    unittest.main()

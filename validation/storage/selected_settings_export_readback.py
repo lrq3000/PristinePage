@@ -1,0 +1,240 @@
+"""Read-only evidence helpers; an admitted LDPlayer runner must supply all guest access."""
+from contextlib import closing
+from hashlib import sha256
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+
+import run_library_folder_picker_ldplayer as checks
+
+FOLDER = r"PristinePage-tree-[a-f0-9]{12}"
+HEX = r"[a-f0-9]{64}"
+CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#settingsExportsTheSelectedLibraryWithoutChangingItsSourceOrGrants"
+
+
+def lines(*fields):
+    return "\n".join(fields) + "\n"
+
+
+def digest(value):
+    return sha256(value.encode("ascii")).hexdigest()
+
+
+def sealed_fields(value, count, maximum):
+    error = "The Selected backup journal record is not canonical"
+    checks.need(isinstance(value, str) and 0 < len(value) <= maximum and re.fullmatch(r"(?:[ -~]+\n)+", value), error)
+    fields = value.splitlines()
+    checks.need(len(fields) == count and digest(lines(*fields[:-1])) == fields[-1], error)
+    return fields
+
+
+def verify_selected_receipt(*, source, destination, operation, pointer, source_grant, source_marker, intent, completion):
+    """Join the exact retained source binding to the independent private terminal envelope."""
+    error = "The backup receipt does not bind the confirmed Selected source and destination"
+    checks.need(source != destination and all(re.fullmatch(FOLDER, folder) for folder in (source, destination))
+                and re.fullmatch(checks.UUID_TEXT, operation), error)
+    issuing = sealed_fields(pointer, 7, 320)
+    grant = sealed_fields(source_grant, 5, 4352)
+    source_tip = checks.parse_move_fixture_marker(source_marker)
+    checks.need(issuing[0] == "pristinepage-active-library-v2" and issuing[1] == source_tip[1] and
+                re.fullmatch(r"[1-9][0-9]{0,18}", issuing[2]) and 2 <= int(issuing[2]) < 2**63 and
+                re.fullmatch(checks.UUID_TEXT, issuing[3]) and issuing[4] == source_tip[2] and
+                issuing[5] == digest(source_grant + source_marker) and
+                grant[:2] == ["pristinepage-library-grant-v1", issuing[3]] and grant[2] in ("1", "3"), error)
+    checks.require_bound_recipe_grant_destination(grant[3], f"/sdcard/Documents/{source}")
+    fields = sealed_fields(intent, 23, 5000)
+    checks.need(fields[:4] == ["pristinepage-selected-library-export-intent-v1", operation, *issuing[1:3]] and
+                operation != issuing[3] and
+                re.fullmatch(r"0|[1-9][0-9]{0,18}", fields[4]) and int(fields[4]) < 2**63 and
+                re.fullmatch(r"[1-9][0-9]{0,18}", fields[5]) and int(fields[5]) < 2**63 and
+                fields[18:21] == issuing[3:6] and re.fullmatch(HEX, fields[21]), error)
+    target = sealed_fields(lines(*fields[6:11]), 5, 4352)
+    checks.need(target[:3] == ["pristinepage-library-grant-v1", operation, "3"], error)
+    checks.require_bound_recipe_grant_destination(target[3], f"/sdcard/Documents/{destination}")
+    backup = checks.parse_move_fixture_marker(lines(*fields[11:18]))
+    checks.need(backup[1] != source_tip[1] and backup[2] != source_tip[2] and backup[3] == "-" and
+                completion == lines("pristinepage-selected-library-export-complete-v1", operation, digest(intent)), error)
+    return backup[1], backup[2], int(backup[4]), backup[5]
+
+
+def selected_settings_export_command(source, destination):
+    checks.need(source != destination and all(re.fullmatch(FOLDER, folder) for folder in (source, destination)),
+                "A Selected export requires two separate synthetic folders")
+    return ("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", CASE,
+            "-e", "libraryFixtureFolder", destination, "-e", "librarySelectedBackupSourceFolder", source, checks.RUNNER)
+
+
+def observe_backup_child(adb, destination, receipt):
+    """Verify one newly published child, its closed marker/catalog and every projected original in the admitted guest."""
+    library, generation, extent, catalog_hash = receipt
+    checks.need(re.fullmatch(FOLDER, destination) and all(re.fullmatch(checks.UUID_TEXT, value) for value in (library, generation))
+                and type(extent) is int and 512 <= extent <= 2 * 1024 * 1024 and extent % 512 == 0
+                and re.fullmatch(HEX, catalog_hash), "Invalid exact Selected backup destination proof")
+    parent = f"/sdcard/Documents/{destination}"
+    folder = f"PristinePage-backup-{generation}"
+    root = f"{parent}/{folder}"
+    catalog_path = f"{root}/catalogs/{generation}.sqlite"
+    expected_marker = lines("pristinepage-library-v1", library, generation, "-", "8", str(extent), catalog_hash)
+
+    def shell(*args):
+        return adb("shell", *args)
+
+    def require_listing(path, expected):
+        observed = shell("ls", "-A", "-1", path).splitlines()
+        checks.need(sorted(observed) == sorted(expected), "Unexpected Selected backup children")
+
+    require_listing(parent, [folder])
+    require_listing(root, ["catalogs", "generations", "objects", "staging"])
+    require_listing(f"{root}/catalogs", [f"{generation}.sqlite"])
+    require_listing(f"{root}/generations", [f"{generation}.complete"])
+    require_listing(f"{root}/staging", [])
+    marker, marker_proof = checks.read_stable_move_leaf(shell, f"{root}/generations/{generation}.complete", 256)
+    _, catalog_proof = checks.read_stable_move_leaf(shell, catalog_path, 2 * 1024 * 1024, text=False)
+    checks.need(marker == expected_marker and catalog_proof["sha256"] == catalog_hash and
+                int(catalog_proof["node"][2]) == extent, "The closed Selected backup differs from its private receipt")
+    names = shell("ls", "-A", "-1", f"{root}/objects").splitlines()
+    checks.need(0 < len(names) <= 16 and len(set(names)) == len(names) and all(re.fullmatch(HEX, name) for name in names),
+                "The synthetic Selected backup did not contain its bounded distinct originals")
+    originals = {}
+    for name in names:
+        _, proof = checks.read_stable_move_leaf(shell, f"{root}/objects/{name}", 2 * 1024 * 1024, text=False)
+        checks.need(proof["sha256"] == name, "The Selected backup object bytes do not match their name")
+        originals[name] = int(proof["node"][2])
+    require_listing(f"{root}/objects", names)
+    require_listing(parent, [folder])
+    return dict(folder=root, catalogPath=catalog_path, marker=marker_proof, catalog=catalog_proof, originals=originals)
+
+
+def verify_saved_projection(source, exported, originals):
+    """Compare the closed SQLite rows of two bounded synthetic catalogs without using the app's projection code."""
+    cli = shutil.which("sqlite3")
+    checks.need(cli is not None, "The existing FTS4-capable SQLite CLI is required")
+    # Compare complete authoritative rows, omitting only the reusable counters and private job/transaction tables.
+    queries = {
+        "Document": "* ORDER BY documentId",
+        "Page": "* ORDER BY documentId, ordinal, pageId",
+        "LibraryScanName": "* ORDER BY pageId",
+        "RecipeRevision": "* ORDER BY pageId, recipeRevision",
+        "UndoEntry": "* ORDER BY undoId",
+        "SourceCaptureDay": "* ORDER BY sourceBlobId",
+        "OcrResult": "* ORDER BY pageId",
+        "SourceBlob": "sourceBlobId,byteSha256,byteCount,mime,encodedWidth,encodedHeight,relativePath,state,ingestTransactionId,createdAt ORDER BY sourceBlobId",
+        "Source": "sourceId,sourceBlobId,pixelSha256,width,height,exifOrientation,conversionFingerprint,profileSha256,state,createdAt ORDER BY sourceId",
+    }
+
+    def read(path):
+        path = Path(path).resolve(strict=True)
+        checks.need(0 < path.stat().st_size <= 2 * 1024 * 1024 and
+                    not any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")),
+                    "The Selected export witness needs closed, bounded SQLite catalogs")
+        integrity = subprocess.run([cli, "-batch", "-bail", "-readonly", str(path),
+                                    "PRAGMA integrity_check; PRAGMA foreign_key_check;"],
+                                   capture_output=True, text=True, timeout=15, check=True)
+        checks.need(integrity.stdout.splitlines() == ["ok"], "The Selected export witness catalog failed integrity")
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            rows = {}
+            for table, query in queries.items():
+                projection, order = query.split(" ORDER BY ", 1)
+                rows[table] = db.execute(f"SELECT {projection} FROM {table} ORDER BY {order} LIMIT 129").fetchall()
+            entries = db.execute("SELECT byteSha256,byteCount FROM SourceBlob LIMIT 129").fetchall()
+            checks.need(all(len(items) <= 128 for items in rows.values()) and 0 < len(entries) <= 128 and
+                        dict(entries) == originals and all(originals.get(name) == size for name, size in entries),
+                        "The selected catalog did not project the independently verified originals")
+            return rows
+
+    expected, actual = read(source), read(exported)
+    checks.need(expected["Document"] and expected["Page"] and expected["RecipeRevision"] and expected == actual,
+                "The Selected backup lost or changed saved catalog rows")
+
+
+def exercise_selected_settings_export(run, adb, refresh_target, storage, fixture, inventory, source, destination):
+    """One real writer on the caller's exact admitted app/test pair. The caller owns install, boot and verified release."""
+    command = selected_settings_export_command(source, destination)
+    source_path, destination_path = (f"/sdcard/Documents/{folder}" for folder in (source, destination))
+    checks.need(0 < len(inventory) <= 20, "Require the independently authored populated source fixture")
+    marker_leaf, = (leaf for leaf in inventory if leaf.startswith("generations/"))
+    catalog_leaf, = (leaf for leaf in inventory if leaf.startswith("catalogs/"))
+
+    def shell(*args):
+        return adb("shell", *args)
+
+    def private(*args):
+        return adb("shell", "run-as", checks.APP, *args)
+
+    def read_private(path, limit):
+        return checks.read_stable_move_leaf(private, path, limit)[0]
+
+    def source_nodes():
+        proofs = {}
+        checks.verify_unchanged_settings_destination(adb, source_path, inventory)
+        for relative in (".", "catalogs", "generations", "objects"):
+            value = shell("stat", "-c", "%F:%d:%i", f"{source_path}/{relative}").strip()
+            checks.need(re.fullmatch(r"directory:[0-9]+:[1-9][0-9]*", value), "Selected source directory identity is unavailable")
+            proofs[relative] = value
+        for relative, expected in sorted(inventory.items()):
+            _, proof = checks.read_stable_move_leaf(shell, f"{source_path}/{relative}", 2 * 1024 * 1024, text=False)
+            checks.need(proof["sha256"] == expected, "The independent source inventory changed")
+            proofs[relative] = proof
+        return proofs
+
+    refresh_target()
+    checks.require_selected_cold_process(adb, None)
+    prior_grants = checks.read_app_persisted_grants(adb, with_created=True)
+    baseline = source_nodes()
+    destination_node = shell("stat", "-c", "%F:%d:%i", destination_path).strip()
+    checks.need(re.fullmatch(r"directory:[0-9]+:[1-9][0-9]*", destination_node) and
+                destination_node != baseline["."] and not shell("ls", "-A", "-1", destination_path).strip(),
+                "Require one fresh empty non-aliased Selected Export parent")
+    run.save(run.path("selected-export-before.json"), dict(source=baseline, destinationNode=destination_node, grants=prior_grants), durable=True)
+    checks.spend_settings_retry(storage, "selected-settings-export-v1",
+                                dict(generation=run.generation, source=source, destination=destination))
+    try:
+        transcript = adb(*command, timeout=165, allowed=(0, 1))
+        run.path("selected-export-instrumentation.txt").write_text(transcript, encoding="utf-8")
+    finally:
+        refresh_target()
+        after = source_nodes()
+        run.save(run.path("selected-export-source-after.json"), after, durable=True)
+        checks.need(after == baseline and shell("stat", "-c", "%F:%d:%i", destination_path).strip() == destination_node,
+                    "The source or exact destination parent changed; do not repeat the test")
+    checks.need(checks.read_results(transcript, (CASE,)) == ([CASE], []), "The one-shot Settings export witness did not pass")
+    witness_path = f"files/library-settings-selected-backup-evidence-{destination}"
+    witness = read_private(witness_path, 1024).splitlines()
+    checks.need(len(witness) == 10 and witness[:2] == [source, destination] and
+                all(re.fullmatch(checks.UUID_TEXT, value) for value in witness[2:5]) and
+                witness[5] == f"PristinePage-backup-{witness[4]}" and re.fullmatch(HEX, witness[6]) and
+                all(re.fullmatch(r"[1-9][0-9]{0,6}", value) for value in witness[7:]),
+                "The native witness did not bind one exact Selected publication")
+    operation = witness[2]
+    private_settings = "files/library-settings"
+    pointer = read_private(f"{private_settings}/active-library", 320)
+    checks.need(digest(pointer) == witness[6], "The exact Selected source pointer changed")
+    source_id = sealed_fields(pointer, 7, 320)[3]
+    checks.need(re.fullmatch(checks.UUID_TEXT, source_id), "Unexpected private Selected source identifier")
+    grant = read_private(f"{private_settings}/folder-grants/{source_id}", 4352)
+    source_marker = checks.read_stable_move_leaf(shell, f"{source_path}/{marker_leaf}", 256)[0]
+    attempt = f"files/library-out-{operation}"
+    receipt = verify_selected_receipt(source=source, destination=destination, operation=operation, pointer=pointer,
+                                     source_grant=grant, source_marker=source_marker,
+                                     intent=read_private(f"{attempt}/export.intent", 5000),
+                                     completion=read_private(f"{attempt}/export.complete", 256))
+    checks.need(list(receipt[:2]) == witness[3:5], "The live Selected witness and private journal differ")
+    child = observe_backup_child(adb, destination, receipt)
+    copied = run.path("selected-export-catalog.sqlite")
+    adb("pull", child["catalogPath"], copied, timeout=25)
+    original = fixture / catalog_leaf
+    checks.need(copied.stat().st_size == receipt[2] and checks.sha(copied) == receipt[3] and
+                checks.sha(original) == inventory[catalog_leaf], "The selected catalog changed across the host readback")
+    verify_saved_projection(original, copied, child["originals"])
+    grants = checks.read_app_persisted_grants(adb, with_created=True)
+    new_grant = set(grants) - set(prior_grants)
+    wanted_uri = grant.splitlines()[3]
+    checks.need(set(prior_grants).issubset(grants) and len(new_grant) == 1 and
+                next(iter(new_grant))[:4] == (wanted_uri, True, "com.android.externalstorage.documents", 3),
+                "The exact source grant was not retained or destination access was persisted")
+    checks.need(source_nodes() == baseline and observe_backup_child(adb, destination, receipt) == child,
+                "The independently verified source or backup changed during final readback")
+    run.save(run.path("selected-export-outcome.json"),
+             dict(operation=operation, receipt=receipt, child=child, grants=grants, replayPermitted=False), durable=True)
