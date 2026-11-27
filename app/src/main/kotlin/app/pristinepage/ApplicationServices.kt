@@ -180,6 +180,30 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     internal suspend fun importIntoSelected(preview: AndroidLibraryStartup.SelectedImportPreview): LibraryActivation =
         withSelectedLibraryLane { libraryStartup.importIntoSelected(selectedLibraryScratch(), preview) }
 
+    internal suspend fun inspectDefaultFolderImport(activation: LibraryActivation, source: Uri): app.pristinepage.data.library.DefaultFolderImportPreview =
+        withSelectedLibraryLane {
+            withDefaultLibrary(activation) { graph -> graph.store.inspectDefaultFolderImport(activation, source, selectedLibraryScratch()) }
+                ?: activationChanged()
+        }
+
+    internal suspend fun importIntoDefaultFolder(preview: app.pristinepage.data.library.DefaultFolderImportPreview,
+        beforeIntent: () -> Unit,
+    ): LibraryActivation =
+        withSelectedLibraryLane {
+            val activation = preview.issuedAt
+            val scratch = selectedLibraryScratch()
+            initialization.withLock {
+                requireSameDefault(activation)
+                requireDefaultGraphReady()
+                val graph = initialized ?: openDefault(activation)
+                checkNotNull(defaultOperations).exclusiveCutover(activation) {
+                    graph.store.importIntoDefaultFolder(preview, scratch, beforeIntent)
+                    requireSameDefault(activation)
+                    activation
+                } ?: throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "library_busy", null))
+            }
+        }
+
     internal suspend fun selectLibraryFolder(activation: LibraryActivation, preview: AndroidLibraryStartup.FolderPreview,
         beforePointerReplace: () -> Unit,
     ): LibraryActivation =

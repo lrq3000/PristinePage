@@ -15,28 +15,20 @@ internal class LocalDefaultImportPayloads(root: File, sync: DirectorySync = Plat
     private val files = LocalLibraryDirectory(root, sync)
 
     fun copy(binding: DefaultLibraryImportBinding, sourceRootKey: String, originals: Map<String, ObjectId>,
-        requireCurrent: () -> Unit, openSource: (ObjectId) -> InputStream,
+        requireCurrent: () -> Unit, openSource: (ObjectId) -> InputStream, beforeIntent: () -> Unit = {},
     ) {
         requireSha256(sourceRootKey)
-        if (originals.size > 4096) throw IOException("Too many private original locators")
         val ordered = originals.toSortedMap()
+        checkCapacityAndVacancy(ordered, binding.candidate.byteCount, requireCurrent)
         val byObject = ordered.entries.groupBy({ it.value }, { it.key })
-        val admitted = LibraryBackupRead.admitOriginals(byObject.keys, AndroidLibraryTreeRead.MAX_TREE_ORIGINAL_BYTES, requireCurrent)
-        for (blob in ordered.keys) {
-            requireOpaqueId(blob)
-            requireCurrent()
-            files.requireAbsentPrivateOriginal(blob)
-        }
-        val reservedBytes = 2 * binding.candidate.byteCount + 16L * 1024 * (ordered.size + 8L)
-        if (files.rootPath.toFile().usableSpace < admitted.sumOf { it.byteCount } + reservedBytes) {
-            throw IOException("Not enough private space for the library import")
-        }
         val intent = buildString {
             append("pristinepage-default-import-intent-v1\n")
             append(sourceRootKey).append('\n')
             append(ordered.size).append('\n')
             for ((blob, id) in ordered) append(blob).append('\n').append(id.byteCount).append('\n').append(id.sha256).append('\n')
         }.toByteArray(Charsets.US_ASCII) + binding.receipt()
+        requireCurrent()
+        beforeIntent()
         files.beginDefaultImportIntent(binding.operationId, intent, requireCurrent)
         for ((objectId, blobs) in byObject) {
             val primary = blobs.first()
@@ -51,5 +43,24 @@ internal class LocalDefaultImportPayloads(root: File, sync: DirectorySync = Plat
             }
         }
         requireCurrent()
+    }
+
+    fun checkCapacityAndVacancy(originals: Map<String, ObjectId>, candidateBytes: Long, requireCurrent: () -> Unit) {
+        val required = requiredSpace(originals, candidateBytes, requireCurrent)
+        for (blob in originals.keys) {
+            requireCurrent()
+            files.requireAbsentPrivateOriginal(blob)
+        }
+        if (files.rootPath.toFile().usableSpace < required) throw IOException("Not enough private space for the library import")
+    }
+
+    companion object {
+        fun requiredSpace(originals: Map<String, ObjectId>, candidateBytes: Long, checkpoint: () -> Unit): Long {
+            if (originals.size > 4096) throw IOException("Too many private original locators")
+            require(candidateBytes in 512..RoomLibraryCatalogReader.MAX_PORTABLE_BYTES)
+            originals.keys.forEach(::requireOpaqueId)
+            val admitted = LibraryBackupRead.admitOriginals(originals.values, AndroidLibraryTreeRead.MAX_TREE_ORIGINAL_BYTES, checkpoint)
+            return admitted.sumOf { it.byteCount } + 2 * candidateBytes + 16L * 1024 * (originals.size + 8L)
+        }
     }
 }

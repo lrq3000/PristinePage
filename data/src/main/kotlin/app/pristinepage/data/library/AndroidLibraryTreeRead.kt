@@ -150,6 +150,43 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     internal data class PairMember(val tree: Uri, val generation: LibraryGeneration, val snapshot: RoomLibrarySavedCatalog.Snapshot)
     internal data class MergePlan(val destination: PairInput, val incoming: PairInput, val candidate: LibraryCatalogMerge.Candidate)
 
+    internal fun hasReadGrantForImport(tree: Uri): Boolean =
+        hasTrustedLocalProvider(app) && hasExactReadGrant(app, tree)
+
+    /** Read-only loan for Default Import. The snapshot and expected root may outlive the borrow; streams and their opener may not. */
+    internal suspend fun <T : Any> useDefaultImportSource(input: PairInput, requireAuthority: () -> Unit,
+        consume: (PairInput, RoomLibrarySavedCatalog.Snapshot, (ObjectId) -> InputStream) -> T,
+    ): T = withReadBackend(input.tree, scratchDirectory, requireOwner = requireAuthority, bindAcrossChecks = true) { backend, read, checkpoint ->
+        backend.openRootDirectory().use { held ->
+            val root = AndroidLibraryDescriptorAncestry.observe(held)
+            if (input.root != null && input.root != root) throw LibraryTreeUnavailable("The confirmed import folder changed")
+            fun rebind() {
+                requireAuthority()
+                checkpoint()
+                backend.rebindRoot(root)
+            }
+            rebind()
+            val verified = readCatalog(read, input.expected, checkpoint) { _, catalog -> catalog }
+            val inventory = verified.value.originals.mapTo(HashSet()) { ObjectId(it.byteSha256, it.byteCount) }
+            var allowedBytes = MAX_TREE_ORIGINAL_BYTES
+            var live = true
+            try {
+                consume(PairInput(input.tree, verified.generation, root), verified.value) { id ->
+                    if (!live || id !in inventory || id.byteCount > allowedBytes) throw IOException("The import original is outside its read loan")
+                    allowedBytes -= id.byteCount
+                    checkpoint()
+                    read.openAdmittedImportOriginal(id)
+                }.also {
+                    rebind()
+                    read.requireCurrent(verified.generation)
+                    rebind()
+                }
+            } finally {
+                live = false
+            }
+        }
+    }
+
     internal fun confirmedWritableInput(verified: Verified): PairInput {
         val candidate = requireVerifiedTree(verified)
         val root = candidate.editRoot ?: throw IOException("Expected a confirmed writable folder")

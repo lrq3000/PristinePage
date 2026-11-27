@@ -466,6 +466,26 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         requireCurrent()
     }
 
+    /** Keep a same-inode catalog anchor before publishing an intent naming its bytes. A partial attempt is retained, never replaced. */
+    fun retainDefaultImportCatalog(operation: String, stage: Path, requireCurrent: () -> Unit) {
+        requireOpaqueId(operation)
+        val directory = paths.beneath("library-default-import-stages")
+        val exactAttempt = readPath("library-default-import-stages/$operation")
+        val catalog = exactAttempt.resolve("candidate.sqlite")
+        requireCurrent()
+        paths.createDirectories(directory, ::forceDirectory)
+        admitPrivateSupportStage(directory.toPath())
+        requireCurrent()
+        Files.createDirectory(exactAttempt)
+        forceDirectory(directory)
+        FileChannel.open(stage, WRITE, NOFOLLOW_LINKS).use { it.force(true) }
+        requireCurrent()
+        Files.createLink(catalog, stage)
+        forceDirectory(exactAttempt.toFile())
+        if (!presentRegularFile(catalog) || !Files.isSameFile(catalog, stage)) throw IOException("The retained import catalog changed")
+        requireCurrent()
+    }
+
     fun publishRestoreReceipt(expected: ByteArray) {
         val path = "catalog.ready"
         create(path) { it.write(expected) }

@@ -6,6 +6,7 @@ import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryGeneration
 import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
 import app.pristinepage.data.library.LocalDefaultImportPayloads
+import app.pristinepage.data.library.LocalLibraryDirectory
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -28,10 +29,15 @@ class LocalDefaultImportPayloadsTest {
     @Test fun aDurableIntentPrecedesOriginalCopyAndTheSameOperationNeverCopiesAgain() {
         val root = temporary.newFolder().canonicalFile
         val imports = LocalDefaultImportPayloads(root, DirectorySync { true })
+        val closedStage = File(root, "closed-stage.sqlite").apply { writeBytes(ByteArray(4096) { 19 }) }
+        val retainedStage = File(root, "library-default-import-stages/${binding.operationId}/candidate.sqlite")
         fun copy() = imports.copy(binding, "b".repeat(64), mapOf(first to original, second to original), {}, {
             assertTrue(File(root, "library-default-import-intents/${binding.operationId}/intent").isFile)
+            assertTrue(java.nio.file.Files.isSameFile(retainedStage.toPath(), closedStage.toPath()))
             assertEquals(original, it)
             bytes.inputStream()
+        }, beforeIntent = {
+            LocalLibraryDirectory(root, DirectorySync { true }).retainDefaultImportCatalog(binding.operationId, closedStage.toPath()) {}
         })
         copy()
         val path = stored(root, first)
@@ -45,6 +51,8 @@ class LocalDefaultImportPayloadsTest {
         assertThrows(IOException::class.java) { copy() }
         assertTrue(java.nio.file.Files.isSameFile(path.toPath(), alias.toPath()))
         assertArrayEquals(retained, intent.readBytes())
+        assertTrue(closedStage.delete())
+        assertArrayEquals(ByteArray(4096) { 19 }, retainedStage.readBytes())
     }
 
     @Test fun failedIntentDurabilityCannotOpenAnOriginalOrMakeTheSameOperationFresh() {
@@ -71,6 +79,19 @@ class LocalDefaultImportPayloadsTest {
         }
         assertFalse(File(root, "library-default-import-intents/${binding.operationId}").exists())
         assertArrayEquals(bytes, occupied.readBytes())
+    }
+
+    @Test fun publicationNoticeIsNotSentWhenNoPrivateIntentCanStart() {
+        val root = temporary.newFolder().canonicalFile
+        val occupied = stored(root, first)
+        assertTrue(occupied.parentFile!!.mkdirs())
+        val imports = LocalDefaultImportPayloads(root, DirectorySync { true })
+        var mayHaveWritten = false
+        assertThrows(IOException::class.java) {
+            imports.copy(binding, "b".repeat(64), mapOf(first to original), {},
+                { error("An occupied blob must never open its source") }, beforeIntent = { mayHaveWritten = true })
+        }
+        assertFalse(mayHaveWritten)
     }
 
     @Test fun anUncertainCopyOwnsItsBlobDirectoryEvenWithoutAnOriginalLeaf() {

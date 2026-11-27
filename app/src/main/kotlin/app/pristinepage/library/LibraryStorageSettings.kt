@@ -30,6 +30,7 @@ import app.pristinepage.ApplicationServices
 import app.pristinepage.R
 import app.pristinepage.data.library.AndroidLibraryStartup
 import app.pristinepage.data.library.AndroidLibraryStartup.SelectedMoveStatus
+import app.pristinepage.data.library.DefaultFolderImportPreview
 import app.pristinepage.data.library.LibraryActivation
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -52,6 +53,7 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
     sealed interface Prepared {
         data class ChangeFolder(val preview: AndroidLibraryStartup.FolderPreview) : Prepared
         data class ImportFolder(val preview: AndroidLibraryStartup.SelectedImportPreview) : Prepared
+        data class DefaultImportFolder(val preview: DefaultFolderImportPreview) : Prepared
         data class MoveFolder(val preview: AndroidLibraryStartup.SelectedMovePreview) : Prepared
     }
     class Review(val issuing: LibraryActivation, val active: String?, val picked: String, val prepared: Prepared,
@@ -66,7 +68,8 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
     data class Change(val old: LibraryActivation, val current: LibraryActivation?)
     data class State(val location: AndroidLibraryStartup.Location? = null, val picker: Picker? = null,
         val review: Review? = null, val returnReview: Boolean = false, val busy: Boolean = false, val error: Boolean = false,
-        val change: Change? = null, val moveStatus: SelectedMoveStatus = SelectedMoveStatus.Unavailable)
+        val change: Change? = null, val moveStatus: SelectedMoveStatus = SelectedMoveStatus.Unavailable,
+        val defaultImportUnconfirmed: Boolean = false)
     private val current = MutableStateFlow(State())
     val state = current.asStateFlow()
 
@@ -80,8 +83,9 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
         if (state.busy || state.review != null || state.picker != null) return
         if (action != Action.RECONNECT && location.folderLabel != null && state.moveStatus != SelectedMoveStatus.Clear) return
         val gate = LibraryBackupConfirmation()
-        if (action == Action.IMPORT && (location.folderLabel == null || location.needsReconnect)) return
-        current.value = state.copy(picker = Picker(gate, checkNotNull(gate.confirm(location.activation)), action), error = false)
+        if (action == Action.IMPORT && location.needsReconnect) return
+        current.value = state.copy(picker = Picker(gate, checkNotNull(gate.confirm(location.activation)), action), error = false,
+            defaultImportUnconfirmed = false)
     }
 
     fun pickerUnavailable(picker: Picker) {
@@ -133,7 +137,9 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
                         moveStatus = SelectedMoveStatus.Unavailable)
                 } else {
                     val preview = when (picker.action) {
-                        Action.IMPORT -> Prepared.ImportFolder(services.inspectSelectedImport(location.activation, acquired.tree))
+                        Action.IMPORT -> if (location.folderLabel == null) {
+                            Prepared.DefaultImportFolder(services.inspectDefaultFolderImport(location.activation, acquired.tree))
+                        } else Prepared.ImportFolder(services.inspectSelectedImport(location.activation, acquired.tree))
                         else -> Prepared.ChangeFolder(services.inspectLibraryFolder(location.activation, acquired.tree))
                     }
                     current.value = current.value.copy(review = Review(location.activation, location.folderLabel, destination, preview, acquired))
@@ -167,6 +173,11 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
             moveStatus = SelectedMoveStatus.Unavailable)
     }
 
+    private fun reportUnconfirmedDefaultImport(issuing: LibraryActivation) {
+        // No switch was requested. Refresh this same library instead of reporting that a different root may be active.
+        current.value = current.value.copy(error = false, defaultImportUnconfirmed = true, change = Change(issuing, current = issuing))
+    }
+
     fun cancelReview(rendered: Review? = current.value.review) {
         val review = rendered?.takeIf { current.value.review === it } ?: return
         current.value = current.value.copy(review = null, busy = true)
@@ -183,29 +194,37 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
         current.value = current.value.copy(review = null, busy = true, error = false)
         viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             val moveMayHaveWritten = AtomicBoolean()
+            val importMayHaveWritten = AtomicBoolean()
+            val defaultImport = review.prepared is Prepared.DefaultImportFolder
             try {
                 val next = when (val prepared = review.prepared) {
                     // A simple folder switch retains its grant at pointer replacement; a Move retains it before its first provider mutation.
                     is Prepared.ChangeFolder -> services.selectLibraryFolder(review.issuing, prepared.preview, review::retainGrant)
                     is Prepared.ImportFolder -> services.importIntoSelected(prepared.preview)
+                    is Prepared.DefaultImportFolder -> services.importIntoDefaultFolder(prepared.preview) { importMayHaveWritten.set(true) }
                     is Prepared.MoveFolder -> services.confirmSelectedMove(prepared.preview) {
                         review.retainGrant()
                         moveMayHaveWritten.set(true)
                     }
                 }
                 val observed = services.storageLocation()
-                if (moveMayHaveWritten.get() && (observed.activation != next || observed.needsReconnect)) {
-                    throw IOException("The moved library could not be confirmed for this presentation")
+                if ((moveMayHaveWritten.get() || defaultImport) && (observed.activation != next || observed.needsReconnect)) {
+                    throw IOException("The changed library could not be confirmed for this presentation")
                 }
                 current.value = current.value.copy(location = observed, change = Change(review.issuing, next),
                     moveStatus = SelectedMoveStatus.Unavailable)
             } catch (canceled: CancellationException) {
                 if (moveMayHaveWritten.get()) reportUnconfirmedCutover(review.issuing)
+                else if (importMayHaveWritten.get()) reportUnconfirmedDefaultImport(review.issuing)
                 throw canceled
             }
             catch (_: Exception) {
                 if (moveMayHaveWritten.get()) {
                     reportUnconfirmedCutover(review.issuing)
+                    return@launch
+                }
+                if (importMayHaveWritten.get()) {
+                    reportUnconfirmedDefaultImport(review.issuing)
                     return@launch
                 }
                 val observed = try { services.storageLocation() } catch (canceled: CancellationException) { throw canceled }
@@ -387,11 +406,11 @@ internal fun AndroidLibraryStartup.Location.requiresLibraryReconnect(refusedActi
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("library-storage-folder")) {
             Text(stringResource(if (reconnect) R.string.library_reconnect else R.string.library_change_folder))
         }
+        Button(onClick = { owner.pick(LibraryStorageViewModel.Action.IMPORT) }, enabled = selectable && !reconnect && clearForNewAction,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("library-storage-import")) {
+            Text(stringResource(R.string.library_import))
+        }
         if (location?.folderLabel != null) {
-            Button(onClick = { owner.pick(LibraryStorageViewModel.Action.IMPORT) }, enabled = selectable && !reconnect && clearForNewAction,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("library-storage-import")) {
-                Text(stringResource(R.string.library_import))
-            }
             TextButton(onClick = owner::reviewDefault, enabled = selectable && clearForNewAction,
                 modifier = Modifier.heightIn(min = 48.dp).testTag("library-storage-use-default")) {
                 Text(stringResource(R.string.library_use_default))
@@ -409,6 +428,7 @@ internal fun AndroidLibraryStartup.Location.requiresLibraryReconnect(refusedActi
             }
         }
         if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (state.defaultImportUnconfirmed) Text(stringResource(R.string.library_default_import_unconfirmed))
         if (state.error) Text(stringResource(R.string.library_folder_unavailable))
         LibraryBackupSettings(backup, allowExport = location?.activation == active && !reconnect &&
             !state.busy && state.picker == null && state.review == null && !state.returnReview)
@@ -426,13 +446,17 @@ internal fun AndroidLibraryStartup.Location.requiresLibraryReconnect(refusedActi
     )
     val review = state.review
     if (review != null) {
-        val isImport = review.prepared is LibraryStorageViewModel.Prepared.ImportFolder
+        val importIntoPopulated = when (val prepared = review.prepared) {
+            is LibraryStorageViewModel.Prepared.ImportFolder -> prepared.preview.hasAlbums
+            is LibraryStorageViewModel.Prepared.DefaultImportFolder -> prepared.preview.hasAlbums
+            else -> null
+        }
+        val isImport = importIntoPopulated != null
         val isMove = review.prepared is LibraryStorageViewModel.Prepared.MoveFolder
         val existing = (review.prepared as? LibraryStorageViewModel.Prepared.ChangeFolder)?.preview is AndroidLibraryStartup.FolderPreview.Existing
-        val import = review.prepared as? LibraryStorageViewModel.Prepared.ImportFolder
         val action = when {
             isMove -> R.string.library_move_and_merge
-            import?.preview?.hasAlbums == true -> R.string.library_copy_and_merge
+            importIntoPopulated == true -> R.string.library_copy_and_merge
             isImport -> R.string.library_copy
             existing -> R.string.library_open_folder
             else -> R.string.library_empty_start
