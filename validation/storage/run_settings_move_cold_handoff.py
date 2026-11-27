@@ -21,6 +21,24 @@ RECOVERY_ADMISSION = "settings-move-cold-recover-v1"
 COLD_SPENDS = (PICKER_ADMISSION, WRITER_ADMISSION, RECOVERY_ADMISSION)
 
 
+def require_isolated_files_manifest(manifest):
+    error = "The exact cold Settings test APK has a provider or lacks the one reviewed instrumentation element"
+    lines = manifest.splitlines()
+    elements = [(i, elem[1], elem[2]) for i, line in enumerate(lines)
+                if (elem := re.fullmatch(r"( +)E: ([\w.-]+)(?: \(line=[0-9]+\))?", line))]
+    runners = [(i, indent) for i, indent, kind in elements if kind == "instrumentation"]
+    c.need(len(runners) == 1 and not any(kind == "provider" for _, _, kind in elements) and
+           not any(value in manifest for value in ("SyntheticDocumentsProvider", f"{c.TEST}.documents",
+                                                   "android.content.action.DOCUMENTS_PROVIDER")), error)
+    index, indent = runners[0]
+    end = next((i for i, depth, kind in elements if i > index and len(depth) <= len(indent)), len(lines))
+    direct = [line for line in lines[index + 1:end] if line.startswith(indent + "  A: ")]
+    for name, value in (("name", "androidx.test.runner.AndroidJUnitRunner"), ("targetPackage", c.APP)):
+        needle = rf"{indent}  A: (?:http://schemas\.android\.com/apk/res/)?android:{name}(?:\(0x[0-9a-fA-F]+\))?="
+        matching = [line for line in direct if re.match(needle, line)]
+        c.need(len(matching) == 1 and re.fullmatch(needle + rf'"{re.escape(value)}"(?: \(Raw: "{re.escape(value)}"\))?', matching[0]), error)
+
+
 def bound_cold_destination(previous, observed, path):
     old, current = set(previous), set(observed)
     new = current - old
@@ -51,7 +69,7 @@ def cold_settings_command(folder, issuing, activation, *, initial_grants=None, r
         specific = ("-e", "libraryMoveDeathOperation", operation, "-e", "libraryMoveDeathPreviousPid", pid,
                     "-e", "libraryMoveDeathDestination", destination, "-e", "settingsMoveAdoptedPointer", adopted,
                     "-e", "settingsMoveBoot", str(boot))
-    return ("shell", "am", "instrument", "-w", "-r", "-e", "class", case, *common, *specific, c.RUNNER)
+    return ("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", case, *common, *specific, c.RUNNER)
 
 
 def confirm_no_writer_files_cancellation(run, adb, require_current, boot, grants, verify_retained):
@@ -67,7 +85,7 @@ def confirm_no_writer_files_cancellation(run, adb, require_current, boot, grants
     verify_retained()
     require_current()
     c.spend_settings_retry(run.raw.parent, PICKER_ADMISSION, dict(generation=run.generation, boot=boot, folder=folder))
-    output = adb("shell", "am", "instrument", "-w", "-r", "-e", "class", PICKER_CASE, "-e", "libraryFixtureFolder", folder,
+    output = adb("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", PICKER_CASE, "-e", "libraryFixtureFolder", folder,
                  "-e", "libraryFixtureOriginal", c.synthetic_scan()[0], c.RUNNER, timeout=105, allowed=(0, 1))
     run.path("fixture-provider-picker-instrumentation.txt").write_text(output, encoding="utf8")
     c.need(c.read_results(output, (PICKER_CASE,)) == ([PICKER_CASE], []), "The real no-writer Files control did not cancel")

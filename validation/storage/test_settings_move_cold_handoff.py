@@ -12,6 +12,28 @@ DESTINATION = "b0000000-0000-4000-8000-000000000001"
 
 
 class SettingsMoveColdHandoffTest(unittest.TestCase):
+    def test_only_fixture_free_pinned_instrumentation_can_admit_cold_move(self):
+        from run_settings_move_cold_handoff import require_isolated_files_manifest
+
+        base = ("E: manifest\n  E: application\n  E: instrumentation\n"
+                '    A: android:name="androidx.test.runner.AndroidJUnitRunner"\n'
+                f'    A: android:targetPackage="{c.APP}"\n')
+        require_isolated_files_manifest(base)
+        for extra in ('  E: provider\n    A: android:name="app.pristinepage.testing.SyntheticDocumentsProvider"\n',
+                      '  E: application\n    E: provider\n      A: android:name="other.Provider"\n',
+                      '    A: android:authorities="app.pristinepage.debug.test.documents"\n',
+                      '    A: action="android.content.action.DOCUMENTS_PROVIDER"\n'):
+            with self.subTest(extra=extra), self.assertRaises(RuntimeError):
+                require_isolated_files_manifest(base + extra)
+        with self.assertRaises(RuntimeError):
+            require_isolated_files_manifest(base.replace(c.APP, c.TEST))
+        wrong_runner = base.replace('android:name="androidx.test.runner.AndroidJUnitRunner"', 'android:name="other.Runner"')
+        with self.assertRaises(RuntimeError):
+            require_isolated_files_manifest(wrong_runner.replace("  E: application\n",
+                '  E: application\n    A: android:label="androidx.test.runner.AndroidJUnitRunner"\n'))
+        with self.assertRaises(RuntimeError):
+            require_isolated_files_manifest(wrong_runner + '  E: instrumentation\n    A: android:name="androidx.test.runner.AndroidJUnitRunner"\n')
+
     def test_only_one_exact_writable_grant_can_extend_all_preserved_grants(self):
         prefix = "content://com.android.externalstorage.documents/tree/"
         old = (prefix + "home%3Aalready", True, "com.android.externalstorage", 3, 100)
@@ -25,7 +47,7 @@ class SettingsMoveColdHandoffTest(unittest.TestCase):
                     bound_cold_destination((old,), inventory, PATH)
 
     def test_writer_and_actual_settings_recovery_use_distinct_exact_launch_arguments(self):
-        prefix = ("shell", "am", "instrument", "-w", "-r", "-e", "class")
+        prefix = ("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class")
         shared = ("-e", "libraryFixtureFolder", FOLDER, "-e", "settingsMoveIssuingPointer", BEFORE,
                   "-e", "settingsMoveIssuingActivation", "3")
         self.assertEqual((*prefix, c.SETTINGS_MOVE_DEATH_CASE, *shared,

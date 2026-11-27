@@ -11,13 +11,12 @@ from uuid import uuid4
 
 from run_recipe_process_diagnostic_ldplayer import READBACK_RELEASE, reconciled_grant_inventory
 from run_selected_recipe_death_ldplayer import await_writer_exit, require_build_receipt, require_idle_installer
-from run_settings_move_cold_handoff import COLD_SPENDS, confirm_no_writer_files_cancellation, exercise_cold_settings
+from run_settings_move_cold_handoff import COLD_SPENDS, confirm_no_writer_files_cancellation, exercise_cold_settings, require_isolated_files_manifest
 from run_settings_move_ldplayer import (
     GUEST_PURPOSE, admit_early_open_failure, c, preserve_spent_recipes, publication_digest, require_guest_documents, require_local_transport,
     require_released_slot, verify_closed_move_catalog,
 )
 from run_settings_move_readback_ldplayer import MOVE_RUN, retained_move, retry_read_once
-from settings_move_fixture_provider import fixture_provider_disabled
 
 
 CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#competingSelectedApplyCannotStrandAnInterruptedMove"
@@ -34,6 +33,8 @@ ADOPTED_GRANT_RELEASE = "12bea93c4a93e478e12c6c53b544a8f5836fd37a9ca8bdf9ec90175
 ADOPTED_TRANSPORT_RUN = "picker-adapter-settings-move-interlock-a3fad9c06ca0"
 ADOPTED_TRANSPORT_RELEASE = "9282a6db31cf132a466ae08c12ee91d1ab6aca6cedd8266fe7b769c624da49b3"
 SUCCESSOR_REVIEW = "settings-move-interlock-successor-review.json"
+COLD_SUCCESSOR_REVIEW = "settings-move-cold-successor-review.json"
+INSTALL_COLD_ADMISSION = "settings-move-cold-reviewed-install-v1"
 SUCCESSOR_PHASES = ("adopted-fresh", "late-grant")
 INSTALL_ADMISSION = "settings-move-interlock-reviewed-install-v1"
 FRESH_ADOPTED_RUN = "picker-adapter-settings-move-interlock-86477c5ab64b"
@@ -485,10 +486,10 @@ def check_successor(receipt, digest, installed, review_path):
     return pair, files, inspection, approved
 
 
-def install_successor(run, adb, require_current, previous, pair, retained, digest, grants):
+def install_successor(run, adb, require_current, previous, pair, retained, digest, grants, *, admission=INSTALL_ADMISSION):
     require_current()
     require_idle_installer(adb)
-    c.spend_settings_retry(run.raw.parent, INSTALL_ADMISSION,
+    c.spend_settings_retry(run.raw.parent, admission,
                            dict(generation=run.generation, receiptSha256=digest))
     for name in (c.APP, c.TEST):
         require_current()
@@ -508,7 +509,8 @@ def main():
     build_receipt = None
     continuation = None
     run_late = False
-    cold_settings = args == ["--qualify-cold-settings-move"]
+    cold_settings = len(args) == 3 and args[0] == "--qualify-cold-settings-move"
+    cold_receipt = (Path(args[1]), args[2]) if cold_settings else None
     continued_late_readback = cold_settings or args == ["--finish-late-grant-preservation-readback"]
     late_readback_only = continued_late_readback or args == ["--readback-spent-late-grant"]
     if late_readback_only:
@@ -553,6 +555,7 @@ def main():
     fresh_adopted = None
     spent_late_grant = None
     prior_reads = None
+    cold_checked = None
     if build_receipt is not None:
         checked = check_successor(*build_receipt, pair, storage / SUCCESSOR_REVIEW)
         phases = SUCCESSOR_PHASES
@@ -562,10 +565,10 @@ def main():
         approved = json.loads(review_path.read_bytes())
         current = subprocess.check_output(["git", "--no-optional-locks", "rev-parse", "HEAD"], text=True).strip()
         c.need(not subprocess.check_output(["git", "--no-optional-locks", "status", "--porcelain"]) and
-               (current == approved["harness"] or (late_readback_only and subprocess.run(
+               (cold_settings or current == approved["harness"] or (late_readback_only and subprocess.run(
                    ["git", "--no-optional-locks", "diff", "--quiet", approved["harness"], current, "--", ".",
                     ":(exclude)docs", ":(exclude)validation"], check=False).returncode == 0)),
-               "Require unchanged APK inputs and a clean, approved harness for any native admission")
+               "Require clean reviewed sources before a readback or a separately reviewed successor")
         claim, manifest, fresh_adopted = retained_fresh_adopted(storage, *continuation, claim, old_pair, approved)
         pair = old_pair = approved["sha256"]
         prior_release = continuation[1]
@@ -576,13 +579,16 @@ def main():
         if continued_late_readback:
             claim, manifest, prior_reads = retained_late_readback(storage, claim, approved, grants, spent_late_grant[3], refused_adopted[0])
             prior_release = LATE_READBACK_RELEASE
+    if cold_settings:
+        cold_checked = check_successor(*cold_receipt, old_pair, storage / COLD_SUCCESSOR_REVIEW)
+        require_isolated_files_manifest(cold_checked[2][c.TEST]["manifest"])
     phase_spends = [storage / f"settings-retry-spent-settings-move-interlock-{phase}-v1.json" for phase in phases]
     if checked is not None:
         phase_spends.append(storage / f"settings-retry-spent-{INSTALL_ADMISSION}.json")
     if fresh_adopted is not None and not run_late and not late_readback_only:
         phase_spends.append(storage / f"settings-retry-spent-settings-move-interlock-{SUCCESSOR_PHASES[1]}-v1.json")
     if cold_settings:
-        phase_spends.extend(storage / f"settings-retry-spent-{spend}.json" for spend in COLD_SPENDS)
+        phase_spends.extend(storage / f"settings-retry-spent-{spend}.json" for spend in (*COLD_SPENDS, INSTALL_COLD_ADMISSION))
     snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
     if prior_release == ADOPTED_TRANSPORT_RELEASE:
         # This timed-out launch reached shutdown with a reserved RAM slot; the verified terminal allocator left none.
@@ -603,21 +609,23 @@ def main():
 
     raw.mkdir()
     sealed = {}
-    installed_input = dict(priorRelease=prior_release, installedSha256=old_pair, phases=list(phases), installsPermitted=checked is not None)
+    installed_input = dict(priorRelease=prior_release, installedSha256=old_pair, phases=list(phases),
+                           installsPermitted=checked is not None or cold_checked is not None)
     if continuation is not None:
         installed_input.update(independentReview=approved, returningAdoptedReadback=True, processDeathExercised=False)
     if late_readback_only:
         installed_input.update(spentLateGrantReadback=True, fixtureWritesPermitted=cold_settings, appLaunchPermitted=cold_settings)
     if cold_settings:
         installed_input.update(coldSettingsMove=True, coldAdmissions=list(COLD_SPENDS), reviewedInputs=approved["sha256"])
-    if checked is not None:
-        pair, files, inspection, approved = checked
+    if (candidate := checked or cold_checked) is not None:
+        pair, files, inspection, candidate_review = candidate
         for name, path in files.items():
             sealed[name] = raw / f"{name}.apk"
             with path.open("rb") as source, sealed[name].open("xb") as result:
                 shutil.copyfileobj(source, result)
             c.need(c.sha(sealed[name]) == pair[name], "The retained interlock candidate changed")
-        installed_input.update(successorSha256=pair, proof=inspection, receiptSha256=build_receipt[1], independentReview=approved)
+        installed_input.update(successorSha256=pair, proof=inspection, receiptSha256=(build_receipt or cold_receipt)[1],
+                               independentReview=candidate_review)
     with (raw / f"{label}-artifacts.json").open("x", encoding="ascii") as inputs:
         json.dump(installed_input, inputs)
         inputs.flush()
@@ -764,7 +772,9 @@ def main():
                    for name, (_, result) in zip(("issuing", *SUCCESSOR_PHASES), cases, strict=True)),
                    "The final preservation readback changed an already verified Move")
         require_current()
-        c.need(c.read_app_persisted_grants(adb, with_created=True) == grants and {name: run.installed_hash(name) for name in pair} == pair,
+        retained_pair = old_pair if cold_settings else pair
+        c.need(c.read_app_persisted_grants(adb, with_created=True) == grants and
+               {name: run.installed_hash(name) for name in retained_pair} == retained_pair,
                "The retained grant inventory or exact package pair changed")
         run.save(run.path("outcomes.json"), dict(phases=completed,
                  issuingBoot=retained[3] if retained else starting_boot,
@@ -781,18 +791,13 @@ def main():
                 c.need(all(observe_isolated(attempt, adb, private) == result for attempt, result in cases),
                        "The no-writer Files isolation changed a prior interlock outcome")
 
-            help_text = adb("shell", "cmd", "package", "help", timeout=15, allowed=(0, 255))
-            c.need(all(f"  {verb} [--user USER_ID] PACKAGE_OR_COMPONENT" in help_text.splitlines()
-                       for verb in ("disable", "default-state")), "The approved Android test component cannot be restored on this guest")
-
-            def checkpoint(state):
-                run.save(run.path(f"fixture-provider-{state}.json"), dict(state=state, boot=starting_boot), durable=True)
-
-            with fixture_provider_disabled(adb, require_boot, require_current, checkpoint):
-                confirm_no_writer_files_cancellation(run, adb, require_current, starting_boot, grants, verify_retained)
-                catalog = storage / PRIOR / f"{PRIOR}-settings-move-catalog.sqlite"
-                result = exercise_cold_settings(run, adb, private, require_boot, starting_boot, grants, ordinary, catalog)
-                run.save(run.path("cold-settings-verified-before-component-restore.json"), result, durable=True)
+            install_successor(run, adb, require_current, old_pair, pair, sealed, cold_receipt[1], grants,
+                              admission=INSTALL_COLD_ADMISSION)
+            c.need(set(private("ls", "-A", "-1", "files").splitlines()) == leaves, "The approved updates changed the active store")
+            confirm_no_writer_files_cancellation(run, adb, require_current, starting_boot, grants, verify_retained)
+            catalog = storage / PRIOR / f"{PRIOR}-settings-move-catalog.sqlite"
+            result = exercise_cold_settings(run, adb, private, require_boot, starting_boot, grants, ordinary, catalog)
+            run.save(run.path("cold-settings-verified-before-postflight.json"), result, durable=True)
             require_current()
             c.need(c.read_app_persisted_grants(adb, with_created=True) == result["grants"] and
                    {name: run.installed_hash(name) for name in pair} == pair and
@@ -800,13 +805,13 @@ def main():
                    "The cold Settings postflight changed existing artifacts or grants")
             check_earlier(result["grants"])
             verify_failed_picker(cases[0][1], lambda: tuple(grant for grant in result["grants"] if grant in grants))
-            run.save(run.path("cold-settings-outcome.json"), dict(result, fixtureProviderRestored=True), durable=True)
+            run.save(run.path("cold-settings-outcome.json"), dict(result, isolatedFixtureProviderAbsent=True), durable=True)
     finally:
         if run.claimed:
             c.close_owned(run)
     print(f"Verified these Move controls without replay: {', '.join(completed)}.", flush=True)
     if cold_settings:
-        print("Verified real same-boot Settings Move recovery, unchanged provider publication and restored test component.", flush=True)
+        print("Verified real same-boot Settings Move recovery on the fixture-isolated test APK.", flush=True)
 
 
 if __name__ == "__main__":
