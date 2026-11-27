@@ -185,9 +185,30 @@ class LibraryFolderFilesJourneyTest {
                  "startEmptyRefusesANestedStageOfTheCurrentFilesLibrary", "unconfirmedDefaultGraphCloseFencesBothSuccessorAndReturn",
                  "selectedEditorDisplaysActualOriginalAndFrameWithoutWrite"))
             interruptionCompose else compose
-        rule.apply(next, description)
+        val finishOwnedHost = description.methodName in setOf("checksTheBackupDeathPickerRouteWithoutSelection",
+            "coldSettingsRecoversTheExactCompletedMoveWithoutWriting")
+        if (!finishOwnedHost) return@TestRule rule.apply(next, description)
+        rule.apply(object : Statement() {
+            override fun evaluate() {
+                try {
+                    next.evaluate()
+                } finally {
+                    finishColdWitnessActivity(rule.activityRule.scenario)
+                }
+            }
+        }, description)
     }
     @get:Rule val rules: RuleChain = RuleChain.outerRule(coldMoveMutations).around(noColdRecoveryPicker).around(chooseHost)
+
+    private fun finishColdWitnessActivity(scenario: androidx.test.core.app.ActivityScenario<out Activity>) {
+        if (scenario.state == Lifecycle.State.DESTROYED) return
+        // ActivityScenario.close() on a live host starts AndroidX Test's EmptyActivity in the other package.
+        // Finish only the exact Activity owned by this witness. Let the rule unregister its observer after DESTROYED.
+        scenario.onActivity { it.finish() }
+        val deadline = SystemClock.uptimeMillis() + 8_000
+        while (scenario.state != Lifecycle.State.DESTROYED && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(25)
+        assertEquals(Lifecycle.State.DESTROYED, scenario.state)
+    }
 
     @Test fun actualFilesGrantReopensAfterActivityRecreationAndRevocationFailsClosed() = verifyJourney()
 
@@ -1827,7 +1848,7 @@ class LibraryFolderFilesJourneyTest {
             assertEquals(before + (target.toString() to (true to true)), grants.inventory(app))
             assertEquals(expectedGrants, LibraryAncestryGrantWitness.fingerprint(before))
             // End the picker Activity before interrupting the writer; do not start ordinary MainActivity on this process.
-            interruptionCompose.activityRule.scenario.close()
+            finishColdWitnessActivity(interruptionCompose.activityRule.scenario)
             LibraryProviderMutationWitness.start().use { mutations ->
                 runBlocking {
                     val startup = AndroidLibraryStartup(app)
