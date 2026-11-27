@@ -1,3 +1,4 @@
+import subprocess
 import unittest
 from urllib.parse import quote
 
@@ -63,3 +64,82 @@ class SettingsMoveColdHandoffTest(unittest.TestCase):
                         {"recovery": (OPERATION, "5013", DESTINATION, AFTER, 20), "initial_grants": GRANTS}):
             with self.subTest(options=options), self.assertRaises(RuntimeError):
                 cold_settings_command(FOLDER, BEFORE, 3, **options)
+
+    def test_cancellation_process_diagnosis_identifies_each_package_without_inventing_a_writer_pid(self):
+        observed = (f"selected-process:413:{c.APP}\nselected-process:419:{c.TEST}:fixture\n"
+                    "selected-process-observed:package:absent\n")
+        proof = c.observe_selected_writer_processes(lambda *args, **options: observed, None)
+        self.assertEqual({"writerPid": None, "writerPresent": False,
+                          "packageProcesses": [{"pid": 413, "name": c.APP}, {"pid": 419, "name": f"{c.TEST}:fixture"}]}, proof)
+        for text in (observed.replace("package:absent", "package:present"), observed.replace("419", "413"),
+                     observed.replace(f"{c.TEST}:fixture", "another.app"), observed.replace("package:", "413:")):
+            with self.subTest(text=text), self.assertRaises(RuntimeError):
+                c.observe_selected_writer_processes(lambda *args, **options: text, None)
+
+    def test_picker_refusal_admission_rejects_other_mutations_after_the_one_picker(self):
+        from run_settings_move_cold_handoff import PICKER_CASE, picker_only_command, require_returned_picker_refusal
+
+        fields = (f"INSTRUMENTATION_STATUS: class={PICKER_CASE.split('#')[0]}\n"
+                  f"INSTRUMENTATION_STATUS: test={PICKER_CASE.split('#')[1]}\n")
+        transcript = (fields + "INSTRUMENTATION_STATUS_CODE: 1\n" + fields + "INSTRUMENTATION_STATUS_CODE: 0\n"
+                      "INSTRUMENTATION_RESULT: stream=\nOK (1 test)\nINSTRUMENTATION_CODE: -1\n")
+        absence, _ = c.selected_process_absence_command(None)
+        picker = dict(argv=list(picker_only_command(FOLDER)), exit=0, stdout=transcript)
+        denied = dict(argv=list(absence), exit=71, stdout="selected-processes-refused:package-present\n")
+        require_returned_picker_refusal([picker, denied], FOLDER, transcript)
+        for row in (picker, dict(argv=["shell", "am", "force-stop", c.APP], exit=0),
+                    dict(argv=["shell", "mkdir", PATH], exit=0), dict(argv=list(absence), exit=0,
+                         stdout="selected-processes-absent:package\n")):
+            with self.subTest(row=row), self.assertRaises(RuntimeError):
+                require_returned_picker_refusal([picker, denied, row], FOLDER, transcript)
+
+    def test_start_reason_requires_new_unique_user_zero_event_for_the_exact_process(self):
+        from run_settings_move_cold_handoff import picker_process_attribution
+
+        def event(pid, name=c.APP, user=0, seconds=12345, reason="activity"):
+            return f"{seconds}.062  1598  1598 I am_proc_start: [{user},{pid},10060,{name},{reason},app/Fixture]\n"
+
+        process = {"pid": 413, "name": c.APP}
+        no_match = [dict(process, attribution="unattributed")]
+        found = [dict(process, attribution="matched-start-event", reason="activity", component="app/Fixture")]
+        match = event(413)
+        self.assertEqual(found, picker_process_attribution([process], "", match, 12345, 12346))
+        for before, after in ((match, match), ("", match + event(413, reason="service")), ("", event(413, user=1)),
+                              ("", event(413, c.TEST)), ("", event(144)), ("", event(413, seconds=12340)),
+                              ("", event(413, seconds=12346)),
+                              (None, match), ("", None)):
+            with self.subTest(before=before, after=after):
+                self.assertEqual(no_match, picker_process_attribution([process], before, after, 12345, 12346))
+
+    def test_lost_probe_is_unknown_and_does_not_discard_independent_observations(self):
+        from run_settings_move_cold_handoff import normalize_picker_command_exit, record_picker_probe
+
+        class Recorder:
+            def __init__(self):
+                self.proofs = {}
+
+            def path(self, name):
+                return name
+
+            def save(self, path, proof, *, durable):
+                assert durable and path not in self.proofs
+                self.proofs[path] = proof
+
+        def timed_out():
+            raise subprocess.TimeoutExpired(["adb", "<scoped>"], 1)
+
+        def command_failure(argv, **_):
+            raise AssertionError(dict(argv=list(map(str, argv)), exit=72, stdout="", stderr=""))
+
+        run = Recorder()
+        self.assertEqual([413], record_picker_probe(run, lambda: None, "immediate", lambda: [413]))
+        self.assertIsNone(record_picker_probe(run, lambda: None, "absence", timed_out))
+        self.assertIsNone(record_picker_probe(run, lambda: None, "logcat",
+            lambda: normalize_picker_command_exit(command_failure, ["adb", "shell", "logcat"])))
+        self.assertEqual("later", record_picker_probe(run, lambda: None, "events", lambda: "later"))
+        self.assertEqual({"picker-diagnostic-immediate.json": {"status": "observed", "value": [413]},
+                          "picker-diagnostic-absence.json": {"status": "unknown", "failureType": "TimeoutExpired"},
+                          "picker-diagnostic-logcat.json": {"status": "unknown", "failureType": "CalledProcessError"},
+                          "picker-diagnostic-events.json": {"status": "observed", "value": "later"}}, run.proofs)
+        with self.assertRaises(AssertionError):
+            normalize_picker_command_exit(lambda *_: command_failure(["not-exact"]), ["adb", "shell", "logcat"])

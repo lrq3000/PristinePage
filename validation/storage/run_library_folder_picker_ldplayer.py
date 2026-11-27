@@ -2395,27 +2395,28 @@ def require_selected_cold_process(adb, writer_pid):
 
 
 def observe_selected_writer_processes(adb, writer_pid):
-    """Diagnostic only: record the armed PID's presence and scoped package rows without relaxing cold admission."""
-    error = "Could not classify the scoped processes after the writer crash"
-    need(re.fullmatch(r"[1-9][0-9]{0,8}", writer_pid), error)
+    """Diagnostic only: classify scoped package rows and, when provided, the exact armed PID."""
+    error = "Could not classify the scoped PristinePage processes"
+    need(writer_pid is None or re.fullmatch(r"[1-9][0-9]{0,8}", writer_pid), error)
+    subject = writer_pid or "package"
     script = (
         'refuse() { printf "selected-process-observation-refused\\n"; exit 71; }; '
         'rows=$(ps -A -o PID,NAME 2>&1) || refuse; '
         'printf "%s\\n" "$rows" | (read -r first second && [ "$first $second" = "PID NAME" ] || refuse; '
         'observer=0; writer=absent; scoped=0; while read -r pid name; do '
         'case "$pid" in ""|*[!0-9]*) refuse ;; esac; [ -n "$name" ] || refuse; '
-        '[ "$pid" != "$$" ] || observer=1; '
-        f'[ "$pid" != "{writer_pid}" ] || writer=present; '
+        '[ "$pid" != "$$" ] || observer=1; ' +
+        (f'[ "$pid" != "{writer_pid}" ] || writer=present; ' if writer_pid else "") +
         f'case "$name" in {APP}|{APP}:*|{TEST}|{TEST}:*) '
         'scoped=$((scoped+1)); [ "$scoped" -le 8 ] || refuse; '
         'printf "selected-process:%s:%s\\n" "$pid" "$name" ;; esac; done; '
-        f'[ "$observer" = 1 ] || refuse; printf "selected-process-observed:{writer_pid}:%s\\n" "$writer")'
+        f'[ "$observer" = 1 ] || refuse; printf "selected-process-observed:{subject}:%s\\n" "$writer")'
     )
     observed = adb("shell", script, allowed=(0, 71))
     lines = observed.splitlines()
     need(len(observed) <= 2048 and observed.endswith("\n") and 1 <= len(lines) <= 9, error)
-    summary = re.fullmatch(rf"selected-process-observed:{writer_pid}:(absent|present)", lines[-1])
-    need(summary is not None, error)
+    summary = re.fullmatch(rf"selected-process-observed:{subject}:(absent|present)", lines[-1])
+    need(summary is not None and (writer_pid is not None or summary[1] == "absent"), error)
     package_pattern = rf"(?:{re.escape(APP)}|{re.escape(TEST)})(?::[a-zA-Z0-9_\.]{{1,128}})?"
     package_processes = []
     seen = set()
@@ -2425,7 +2426,7 @@ def observe_selected_writer_processes(adb, writer_pid):
         need(process[1] != writer_pid or summary[1] == "present", error)
         seen.add(process[1])
         package_processes.append(dict(pid=int(process[1]), name=process[2]))
-    return dict(writerPid=int(writer_pid), writerPresent=summary[1] == "present", packageProcesses=package_processes)
+    return dict(writerPid=int(writer_pid) if writer_pid else None, writerPresent=summary[1] == "present", packageProcesses=package_processes)
 
 
 def finish_pre_marker_outcome(outcome, preservation_checks, record, *, label="Pre-marker backup"):

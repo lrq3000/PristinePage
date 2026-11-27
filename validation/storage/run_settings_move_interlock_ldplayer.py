@@ -10,7 +10,10 @@ from uuid import uuid4
 
 from run_recipe_process_diagnostic_ldplayer import READBACK_RELEASE, reconciled_grant_inventory
 from run_selected_recipe_death_ldplayer import await_writer_exit, require_build_receipt, require_idle_installer
-from run_settings_move_cold_handoff import COLD_SPENDS, confirm_no_writer_files_cancellation, exercise_cold_settings, require_isolated_files_manifest
+from run_settings_move_cold_handoff import (
+    COLD_SPENDS, PICKER_ADMISSION, PICKER_DIAGNOSTIC_ADMISSION, confirm_no_writer_files_cancellation, diagnose_no_writer_files_cancellation,
+    exercise_cold_settings, normalize_picker_command_exit, require_isolated_files_manifest, require_returned_picker_refusal,
+)
 from run_settings_move_ldplayer import (
     GUEST_PURPOSE, admit_early_open_failure, c, preserve_spent_recipes, publication_digest, require_guest_documents, require_local_transport,
     require_released_slot, verify_closed_move_catalog,
@@ -42,6 +45,8 @@ LATE_GRANT_RUN = "picker-adapter-settings-move-interlock-bb24babe62ce"
 LATE_GRANT_RELEASE = "ae3e249bf653ee738e90326725522598d359e9f8980e27dfa4f504fc59cc85f1"
 LATE_READBACK_RUN = "picker-adapter-settings-move-interlock-2d4905b36941"
 LATE_READBACK_RELEASE = "0688d26b2fdffc5ac1aac3ed2dfaa1c071ac2d1e9873d7acc33638fd50f498fb"
+COLD_PICKER_RUN = "picker-adapter-settings-move-interlock-dc8a2b5a56a6"
+COLD_PICKER_RELEASE = "66531a89012e656f06eb42ada4c9a0e975f89fd1ccdc08b5ecb1cf22b02535cd"
 SCOPED_START_EVENTS = (
     "set -o pipefail; logcat -b events -d -t 150 -v brief -s am_proc_start:I | "
     r"""grep -E ',app\.pristinepage\.debug(\.test)?(:[^, ]+)?,|$^' || [ "$?" = 1 ]"""
@@ -362,6 +367,48 @@ def retained_late_readback(storage, previous, approved, grants, late_boot, skipp
     return claim, manifest, (boot, proofs)
 
 
+def retained_cold_picker_refusal(storage, previous, preceding_pair, grants):
+    raw = storage / COLD_PICKER_RUN
+    anchor = c.settings_run_anchors(raw, COLD_PICKER_RELEASE)
+    claim, inputs, outcome, shutdown = (json.loads(anchor(key)) for key in
+        ("claim.json", "artifacts.json", "outcomes.json", "shutdown.json"))
+    trace = anchor("commands.jsonl")
+    prefix = [str(Path(claim["installation"]) / "adb.exe"), "-s", claim["serial"]]
+    rows = [dict(row, argv=row["argv"][3:]) for line in trace.splitlines()
+            if (row := json.loads(line))["argv"][:3] == prefix]
+    spend = json.loads((storage / f"settings-retry-spent-{PICKER_ADMISSION}.json").read_bytes())
+    install = json.loads((storage / f"settings-retry-spent-{INSTALL_COLD_ADMISSION}.json").read_bytes())
+    boot, folder = spend["boot"], spend["folder"]
+    review = json.loads((storage / COLD_SUCCESSOR_REVIEW).read_bytes())
+    pair = inputs["successorSha256"]
+    c.need(type(boot) is int and boot == 20 and
+           claim["name"] == previous["name"] and claim["ownership_history"][-1]["generation"] == previous["generation"] and
+           shutdown["ownedShutdownVerified"] is True and shutdown["storageDeleted"] is False and
+           claim["generation"] == shutdown["generation"] and shutdown["originalProcesses"] == claim["runtime_processes"] and
+           spend == dict(generation=claim["generation"], boot=boot, folder=folder) and
+           install == dict(generation=claim["generation"], receiptSha256=review["receiptSha256"]) and
+           inputs["priorRelease"] == LATE_READBACK_RELEASE and inputs["installedSha256"] == preceding_pair and
+           inputs["coldSettingsMove"] is True and inputs["independentReview"] == review and pair == review["sha256"] and
+           outcome.get("earlierFixturesPreserved") is True and
+           c.read_app_persisted_grants(lambda *args, **_: retained_output(trace, args), with_created=True) == grants,
+           "The cancelled Files run does not bind the exact release, package pair and grants")
+    require_isolated_files_manifest(inputs["proof"][c.TEST]["manifest"])
+    require_returned_picker_refusal(rows, folder, anchor("fixture-provider-picker-instrumentation.txt"))
+    fixture = raw / "component-control-fixture"
+    push_root = f"/sdcard/Documents/{folder}/"
+    pushes = {row["argv"][2].removeprefix(push_root): Path(row["argv"][1]) for row in rows
+              if len(row["argv"]) == 3 and row["argv"][0] == "push" and row["argv"][2].startswith(push_root) and row.get("exit") == 0}
+    c.need(len(pushes) == 4 and all(re.fullmatch(rf"catalogs/{c.UUID_TEXT}\.sqlite|generations/{c.UUID_TEXT}\.complete|objects/[a-f0-9]{{64}}", leaf)
+                                   and path == fixture / leaf for leaf, path in pushes.items()),
+           "The retained cancel-only fixture does not match its original staged paths")
+    inventory = {leaf: c.sha(path) for leaf, path in pushes.items()}
+    for leaf, digest in inventory.items():
+        target = push_root + leaf
+        c.need(any(row["argv"] == ["shell", "sha256sum", target] and row.get("exit") == 0 and
+                   row["stdout"].split() == [digest, target] for row in rows), "The retained fixture bytes changed")
+    return claim, raw / f"{raw.name}-final-manifest.json", pair, (boot, folder, inventory)
+
+
 def verify_phase(run, adb, private, require_current, starting_grants, phase, boot, folder, fixtures, baseline):
     originals = f"/sdcard/Documents/{folder}"
     source_name, destination_name = c.independent_fixture_children(folder)
@@ -508,9 +555,10 @@ def main():
     build_receipt = None
     continuation = None
     run_late = False
+    picker_diagnostic = args == ["--diagnose-cold-files-cancel-process"]
     cold_settings = len(args) == 3 and args[0] == "--qualify-cold-settings-move"
     cold_receipt = (Path(args[1]), args[2]) if cold_settings else None
-    continued_late_readback = cold_settings or args == ["--finish-late-grant-preservation-readback"]
+    continued_late_readback = cold_settings or picker_diagnostic or args == ["--finish-late-grant-preservation-readback"]
     late_readback_only = continued_late_readback or args == ["--readback-spent-late-grant"]
     if late_readback_only:
         continuation = FRESH_ADOPTED_RUN, FRESH_ADOPTED_RELEASE
@@ -555,6 +603,7 @@ def main():
     spent_late_grant = None
     prior_reads = None
     cold_checked = None
+    retained_picker = None
     if build_receipt is not None:
         checked = check_successor(*build_receipt, pair, storage / SUCCESSOR_REVIEW)
         phases = SUCCESSOR_PHASES
@@ -563,8 +612,11 @@ def main():
         c.need(review_path.is_file() and 0 < review_path.stat().st_size <= 4096, "The independently reviewed successor is not sealed")
         approved = json.loads(review_path.read_bytes())
         current = subprocess.check_output(["git", "--no-optional-locks", "rev-parse", "HEAD"], text=True).strip()
-        c.need(not subprocess.check_output(["git", "--no-optional-locks", "status", "--porcelain"]) and
-               (cold_settings or current == approved["harness"] or (late_readback_only and subprocess.run(
+        # Diagnostics use only the reviewed, already installed APKs. Require a clean committed runner and allocator;
+        # preserve an independent in-progress Android source change that cannot affect this no-install run.
+        status_scope = ["--", "validation"] if picker_diagnostic else []
+        c.need(not subprocess.check_output(["git", "--no-optional-locks", "status", "--porcelain", *status_scope]) and
+               (cold_settings or picker_diagnostic or current == approved["harness"] or (late_readback_only and subprocess.run(
                    ["git", "--no-optional-locks", "diff", "--quiet", approved["harness"], current, "--", ".",
                     ":(exclude)docs", ":(exclude)validation"], check=False).returncode == 0)),
                "Require clean reviewed sources before a readback or a separately reviewed successor")
@@ -578,6 +630,10 @@ def main():
         if continued_late_readback:
             claim, manifest, prior_reads = retained_late_readback(storage, claim, approved, grants, spent_late_grant[3], refused_adopted[0])
             prior_release = LATE_READBACK_RELEASE
+    if picker_diagnostic:
+        claim, manifest, pair, retained_picker = retained_cold_picker_refusal(storage, claim, old_pair, grants)
+        old_pair = pair
+        prior_release = COLD_PICKER_RELEASE
     if cold_settings:
         cold_checked = check_successor(*cold_receipt, old_pair, storage / COLD_SUCCESSOR_REVIEW)
         require_isolated_files_manifest(cold_checked[2][c.TEST]["manifest"])
@@ -588,6 +644,8 @@ def main():
         phase_spends.append(storage / f"settings-retry-spent-settings-move-interlock-{SUCCESSOR_PHASES[1]}-v1.json")
     if cold_settings:
         phase_spends.extend(storage / f"settings-retry-spent-{spend}.json" for spend in (*COLD_SPENDS, INSTALL_COLD_ADMISSION))
+    if picker_diagnostic:
+        phase_spends.extend(storage / f"settings-retry-spent-{spend}.json" for spend in (*COLD_SPENDS[1:], PICKER_DIAGNOSTIC_ADMISSION))
     snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
     if prior_release == ADOPTED_TRANSPORT_RELEASE:
         # This timed-out launch reached shutdown with a reserved RAM slot; the verified terminal allocator left none.
@@ -616,6 +674,8 @@ def main():
         installed_input.update(spentLateGrantReadback=True, fixtureWritesPermitted=cold_settings, appLaunchPermitted=cold_settings)
     if cold_settings:
         installed_input.update(coldSettingsMove=True, coldAdmissions=list(COLD_SPENDS), reviewedInputs=approved["sha256"])
+    if picker_diagnostic:
+        installed_input.update(pickerProcessDiagnosticOnly=True, appLaunchPermitted=True)
     if (candidate := checked or cold_checked) is not None:
         pair, files, inspection, candidate_review = candidate
         for name, path in files.items():
@@ -669,7 +729,7 @@ def main():
             c.require_selected_cold_process(adb, None)
 
         require_current()
-        original_boot = (prior_reads[0] if prior_reads else spent_late_grant[3] if spent_late_grant else fresh_adopted[3] if fresh_adopted else
+        original_boot = (retained_picker[0] if retained_picker else prior_reads[0] if prior_reads else spent_late_grant[3] if spent_late_grant else fresh_adopted[3] if fresh_adopted else
                          15 if prior_release in (ADOPTED_GRANT_RELEASE, ADOPTED_TRANSPORT_RELEASE)
                          else 14 if refused_adopted is not None else 13 if retained else 12)
         c.need(starting_boot > original_boot and adb("shell", "pm", "list", "instrumentation", c.APP).strip() ==
@@ -780,16 +840,24 @@ def main():
                  adoptedBoot=fresh_adopted[3] if fresh_adopted is not None else starting_boot,
                  earlierFixturesPreserved=True, providerCallCountProvenFor=[phase for phase in completed if phase in SUCCESSOR_PHASES],
                  processDeathExercised=False), durable=True)
-        if cold_settings:
+        if cold_settings or picker_diagnostic:
             # Recheck the earlier data both before the isolated picker and after it, before the actual write spend.
             def verify_retained():
-                require_current()
+                require_boot()
                 check_ordinary()
                 check_earlier()
                 check_failed_adopted()
                 c.need(all(observe_isolated(attempt, adb, private) == result for attempt, result in cases),
                        "The no-writer Files isolation changed a prior interlock outcome")
 
+        if picker_diagnostic:
+            def observe_adb(*args, **options):
+                return normalize_picker_command_exit(run.command, [ns["ADB"], "-s", run.serial, *args], **options)
+
+            diagnose_no_writer_files_cancellation(run, adb, observe_adb, require_current, require_boot, starting_boot, grants,
+                retained_picker[1:], verify_retained)
+            c.need({name: run.installed_hash(name) for name in pair} == pair, "The diagnostic package pair changed")
+        if cold_settings:
             install_successor(run, adb, require_current, old_pair, pair, sealed, cold_receipt[1], grants,
                               admission=INSTALL_COLD_ADMISSION)
             c.need(set(private("ls", "-A", "-1", "files").splitlines()) == leaves, "The approved updates changed the active store")
@@ -811,6 +879,8 @@ def main():
     print(f"Verified these Move controls without replay: {', '.join(completed)}.", flush=True)
     if cold_settings:
         print("Verified real same-boot Settings Move recovery on the fixture-isolated test APK.", flush=True)
+    if picker_diagnostic:
+        print("Recorded cancel-only Files process observations without a writer, recovery, install, or fixture mutation.", flush=True)
 
 
 if __name__ == "__main__":
