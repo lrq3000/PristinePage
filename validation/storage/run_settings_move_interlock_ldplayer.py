@@ -21,6 +21,8 @@ RELEASE = "ef5bc91fe4c8c1480cd370c98b622e3464f5eb505feec720767f638921212f6b"
 PHASES = ("issuing", "adopted")
 ISSUING_RUN = "picker-adapter-settings-move-interlock-6290636ceba9"
 ISSUING_RELEASE = "3a70ffcab86cfc1b38fd8b5072b73e920d731871666c26f86d82b3393a6ff0a8"
+ADOPTED_REFUSAL_RUN = "picker-adapter-settings-move-interlock-2ab92c45a1ef"
+ADOPTED_REFUSAL_RELEASE = "c973cfb0ab208d9dcf7a38039e77f48c3e8dfb6dc83cc05122bacdaabf3783c0"
 
 
 def frozen(value):
@@ -82,6 +84,22 @@ def phase_command(folder, phase):
             "-e", "libraryMoveInterruption", phase, c.RUNNER)
 
 
+def retained_fixtures(raw, phase, folder, baseline):
+    fixtures = []
+    for role, name in zip(("source", "destination"), c.independent_fixture_children(folder), strict=True):
+        root = raw / f"{phase}-{role}"
+        endpoint = f"/sdcard/Documents/{folder}/{name}/"
+        inventory = {path.removeprefix(endpoint): proof["sha256"] for path, proof in baseline["nodes"].items() if path.startswith(endpoint)}
+        c.need(len(inventory) == 4 and
+               all(re.fullmatch(rf"catalogs/{c.UUID_TEXT}\.sqlite|generations/{c.UUID_TEXT}\.complete|objects/[a-f0-9]{{64}}", leaf) and
+                   root.joinpath(leaf).is_file() and c.sha(root / leaf) == value for leaf, value in inventory.items()),
+               "A retained interlock fixture changed")
+        fixtures.append((root, inventory))
+    for item in baseline["nodes"].values():
+        item["node"] = tuple(item["node"])
+    return fixtures
+
+
 def retained_issuing(storage, pair, old_claim):
     raw = storage / ISSUING_RUN
     anchor = c.settings_run_anchors(raw, ISSUING_RELEASE)
@@ -108,18 +126,35 @@ def retained_issuing(storage, pair, old_claim):
            bool(post) and all(len(row["argv"]) == 5 and row["argv"][3] == "shell" and "ps -A -o PID,NAME" in row["argv"][4]
                               and row["exit"] == 71 and row["stdout"] == "selected-processes-refused:package-present\n" for row in post),
            "The retained issuing result is not the exact passed transcript and subsequent process refusal")
-    fixtures = []
-    for role in ("source", "destination"):
-        root = raw / f"issuing-{role}"
-        name = c.independent_fixture_children(folder)[0 if role == "source" else 1]
-        endpoint = f"/sdcard/Documents/{folder}/{name}/"
-        inventory = {path.removeprefix(endpoint): proof["sha256"] for path, proof in baseline["nodes"].items() if path.startswith(endpoint)}
-        c.need(len(inventory) == 4 and all(root.joinpath(leaf).is_file() and c.sha(root / leaf) == value for leaf, value in inventory.items()),
-               "A retained issuing fixture changed")
-        fixtures.append((root, inventory))
-    for item in baseline["nodes"].values():
-        item["node"] = tuple(item["node"])
+    fixtures = retained_fixtures(raw, "issuing", folder, baseline)
     return claim, raw / f"{raw.name}-final-manifest.json", (folder, fixtures, baseline, boot)
+
+
+def retained_adopted_refusal(storage, pair, old_claim):
+    raw = storage / ADOPTED_REFUSAL_RUN
+    anchor = c.settings_run_anchors(raw, ADOPTED_REFUSAL_RELEASE)
+    claim, inputs, staged, refusal, shutdown, verified = (json.loads(anchor(key)) for key in
+        ("claim.json", "artifacts.json", "adopted-baseline.json", "adopted-refusal.json", "shutdown.json", "issuing-verified.json"))
+    folder, baseline, boot = (staged[key] for key in ("folder", "baseline", "boot"))
+    c.independent_fixture_children(folder)
+    spent = json.loads((storage / "settings-retry-spent-settings-move-interlock-adopted-v1.json").read_bytes())
+    trace = [json.loads(line) for line in anchor("commands.jsonl").splitlines()]
+    launches = [row for row in trace if "instrument" in row["argv"]]
+    native = anchor("adopted-instrumentation.txt")
+    c.need(claim["name"] == old_claim["name"] and claim["ownership_history"][-1]["generation"] == old_claim["generation"] and
+           claim["generation"] == shutdown["generation"] and shutdown["originalProcesses"] == claim["runtime_processes"] and
+           shutdown["ownedShutdownVerified"] is True and shutdown["storageDeleted"] is False and
+           inputs == dict(priorRelease=ISSUING_RELEASE, installedSha256=pair, phases=["adopted"], installsPermitted=False) and
+           boot == 14 and verified["writerBoot"] == 13 and spent == dict(generation=claim["generation"], phase="adopted", boot=boot, folder=folder) and
+           refusal == dict(lastPhase="instrumentation-returned", failureType="RuntimeError", preservation="unverified", replayPermitted=False) and
+           len(launches) == 1 and launches[0]["argv"][:3] == [str(Path(claim["installation"]) / "adb.exe"), "-s", claim["serial"]] and
+           launches[0]["argv"][3:] == list(phase_command(folder, "adopted")) and launches[0]["stdout"] == native and
+           c.read_results(native, (CASE,)) == ([], [CASE]) and
+           "INSTRUMENTATION_STATUS: stack=java.lang.IllegalStateException: Files did not return after the one exact selection\n" in native and
+           "LibraryFolderFilesJourneyTest.withIndependentFilesSelections(LibraryFolderFilesJourneyTest.kt:2243)" in native,
+           "The retained adopted result is not the exact Files-return refusal")
+    fixtures = retained_fixtures(raw, "adopted", folder, baseline)
+    return claim, raw / f"{raw.name}-final-manifest.json", (folder, fixtures, baseline, boot, verified)
 
 
 def verify_phase(run, adb, private, require_current, starting_grants, phase, boot, folder, fixtures, baseline):
@@ -201,18 +236,24 @@ def exercise_phase(run, adb, private, require_current, starting_grants, starting
 
 
 def main():
-    c.need(__debug__ and sys.argv[1:] in ([], ["--after-issuing-process-refusal"]) and Path.cwd().resolve() == c.ROOT and
+    args = sys.argv[1:]
+    c.need(__debug__ and args in ([], ["--after-issuing-process-refusal"], ["--reconcile-adopted-picker"]) and Path.cwd().resolve() == c.ROOT and
            not any(os.environ.get(key) for key in c.LOCAL_ADB_OVERRIDES), "Require the exact worktree and local ADB")
     storage = c.ROOT / "validation/raw/storage"
     claim, manifest, pair, grants, ordinary, earlier = prior_move(storage)
     build, ordinary_folder, operation, baseline, evidence = ordinary
     retained = None
+    refused_adopted = None
     phases = PHASES
     prior_release = RELEASE
-    if sys.argv[1:]:
+    if args:
         claim, manifest, retained = retained_issuing(storage, pair, claim)
         phases = ("adopted",)
         prior_release = ISSUING_RELEASE
+    if args == ["--reconcile-adopted-picker"]:
+        claim, manifest, refused_adopted = retained_adopted_refusal(storage, pair, claim)
+        phases = ()
+        prior_release = ADOPTED_REFUSAL_RELEASE
     phase_spends = tuple(storage / f"settings-retry-spent-settings-move-interlock-{phase}-v1.json" for phase in phases)
     snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
     label = "picker-adapter-settings-move-interlock-" + uuid4().hex[:12]
@@ -271,7 +312,8 @@ def main():
             c.require_selected_cold_process(adb, None)
 
         require_current()
-        c.need(starting_boot > (13 if retained is not None else 12) and adb("shell", "pm", "list", "instrumentation", c.APP).strip() ==
+        original_boot = 14 if refused_adopted is not None else 13 if retained is not None else 12
+        c.need(starting_boot > original_boot and adb("shell", "pm", "list", "instrumentation", c.APP).strip() ==
                f"instrumentation:{c.RUNNER} (target={c.APP})", "The interlock entry is not the exact released Android test")
         c.need(c.read_app_persisted_grants(adb, with_created=True) == grants, "The retained four exact grants changed")
         leaves = set(private("ls", "-A", "-1", "files").splitlines())
@@ -302,6 +344,18 @@ def main():
             _, attempt, verified = verify_phase(run, adb, private, require_current, grants, "issuing", writer_boot,
                                                  old_folder, old_fixtures, old_baseline)
             first_case = attempt, verified
+        if refused_adopted is not None:
+            failed_folder, fixtures, preflight, failed_boot, pinned = refused_adopted
+            c.need(first_case is not None and frozen(first_case[1]) == [pinned["publication"], pinned["private"]] and
+                   c.observe_move_folders(adb, failed_folder, fixtures[0][1], fixtures[1][1]) == preflight and
+                   c.read_app_persisted_grants(adb, with_created=True) == grants,
+                   "The failed adopted picker, issuing publication, or prior grants changed")
+            require_current()
+            c.need({name: run.installed_hash(name) for name in pair} == pair, "The exact installed pair changed during readback")
+            run.save(run.path("outcomes.json"), dict(issuingVerified=True, failedAdoptedPickerBoot=failed_boot, readbackBoot=starting_boot,
+                unchangedFailedFixture=True, adoptedInterlockVerified=False, appLaunched=False, installsPermitted=False, replayPermitted=False), durable=True)
+            print("Verified the retained adopted picker fixture and issuing outcome without opening either package.", flush=True)
+            return
         for phase in phases:
             name = "PristinePage-tree-" + uuid4().hex[:12]
             fixtures = []
