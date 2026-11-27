@@ -77,12 +77,7 @@ class AndroidLibraryStartup(context: Context) {
             val current = observed as? LocalSelectedLibraryAuthority.Selected.Folder ?: activationChanged()
             if (current.activation() != issuedAt) activationChanged()
             val retained = RoomSelectedLibraryMerge.discoverMove(files, current, ::checkpoint)
-            val status = when {
-                retained == null -> SelectedMoveStatus.Clear
-                !retained.completed || retained.move?.bootCount == null -> SelectedMoveStatus.Incomplete
-                // Recovery independently checks the current boot, both grants and both roots.
-                else -> SelectedMoveStatus.Recoverable(retained.intent.candidate.id)
-            }
+            val status = selectedMoveStatusFor(retained, ::selectedMoveBootCount)
             checkpoint()
             if (authority.read() != current) activationChanged()
             checkpoint()
@@ -601,4 +596,16 @@ class AndroidLibraryStartup(context: Context) {
     private fun folderNotSelected(): Nothing = fail(OperationErrorCode.SOURCE_UNAVAILABLE, "library_folder_not_selected")
     private fun reconnect(): Nothing = fail(OperationErrorCode.PERMISSION_LOST, "library_reconnect_required")
     private fun fail(code: OperationErrorCode, key: String): Nothing = throw RepositoryFailure(OperationError(code, true, key, null))
+}
+
+/** A blocked Move must stay visible, but a reboot cannot offer an action that requires the original boot. */
+internal fun selectedMoveStatusFor(retained: LocalLibraryMergeJournal.SelectedState?, observedBoot: () -> Int?):
+    AndroidLibraryStartup.SelectedMoveStatus {
+    if (retained == null) return AndroidLibraryStartup.SelectedMoveStatus.Clear
+    val writtenBoot = retained.move?.bootCount
+    if (!retained.completed || writtenBoot == null || observedBoot() != writtenBoot) {
+        return AndroidLibraryStartup.SelectedMoveStatus.Incomplete
+    }
+    // The action independently rechecks the boot, both grants and both physical roots.
+    return AndroidLibraryStartup.SelectedMoveStatus.Recoverable(retained.intent.candidate.id)
 }
