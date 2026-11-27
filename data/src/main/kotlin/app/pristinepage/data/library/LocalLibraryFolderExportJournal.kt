@@ -93,10 +93,14 @@ internal class LocalLibraryFolderExportJournal(
     }
 
     /** Only the catalog copy is reclaimable here; terminal records and every spend still fence repeat publication. */
-    fun reclaimAcknowledgedCatalog(operationId: String): Boolean {
+    fun reclaimAcknowledgedCatalog(operationId: String, expected: Observation? = null): Boolean {
         val observed = reopen(operationId) ?: return false
+        if (expected != null && observed != expected) throw IOException("The authorized backup acknowledgment changed")
         if (observed.phase != Phase.ACKNOWLEDGED) return false
-        directory.reclaimExportStage(observed.intent.generation, checkpoint)
+        // The archive-parent and catalog barriers do not authorize reclaiming a different completed intent for the same ID.
+        directory.reclaimExportStage(observed.intent.generation, checkpoint) {
+            if (observe(operationId) != observed) throw IOException("The authorized backup acknowledgment changed")
+        }
         if (reopen(operationId) != observed) throw IOException("The acknowledged backup record changed")
         return true
     }
@@ -110,11 +114,11 @@ internal class LocalLibraryFolderExportJournal(
         return observed
     }
 
-    /** An observed intent may rule out a foreign owner; only full reopen can admit a receipt. */
-    fun observeIntentOwner(operationId: String): LibraryActivation? {
+    /** An observed typed intent may rule out a foreign owner; only full reopen can admit an exact receipt. */
+    fun observeIntent(operationId: String): Intent? {
         requireAttempt(operationId)
         checkpoint()
-        return readIntent(operationId)?.issuedAt
+        return readIntent(operationId)
     }
 
     private fun publish(record: ExportRecord, intent: Intent, bytes: ByteArray, phase: Phase) {

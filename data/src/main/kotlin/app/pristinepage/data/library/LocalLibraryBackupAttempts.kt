@@ -67,11 +67,11 @@ internal class LocalLibraryBackupAttempts(
                     val root = files.resolve(leaf)
                     if (!directoryPresent(root)) throw IOException("The active backup attempt could not be confirmed")
                     val journal = LocalLibraryFolderExportJournal(root.toFile(), sync, checkpoint)
-                    val owner = journal.observeIntentOwner(id)
-                    if (owner != null && !admits(owner)) continue
+                    val expected = journal.observeIntent(id)
+                    if (expected != null && !admits(expected)) continue
                     if (find(id) != root) throw IOException("The active backup attempt could not be confirmed")
                     val observed = journal.reopen(id)
-                    if (observed?.intent?.issuedAt != owner) throw IOException("The backup intent changed during discovery")
+                    if (observed?.intent != expected) throw IOException("The backup intent changed during discovery")
                     observed.backupState()
                 } catch (_: IOException) { LibraryFolderExportState.NeedsVerification }
                 if (condition is LibraryFolderExportState.Confirmed) add(condition) else ++unresolved
@@ -86,7 +86,7 @@ internal class LocalLibraryBackupAttempts(
         val current = find(id) ?: return false
         val journal = LocalLibraryFolderExportJournal(current.toFile(), sync, checkpoint)
         val observed = journal.reopen(id) ?: return false
-        if (!admits(observed.intent.issuedAt)) throw IOException("The backup belongs to another activation")
+        if (!admits(observed.intent)) throw IOException("The backup belongs to another library or activation")
         if (observed.phase != LocalLibraryFolderExportJournal.Phase.ACKNOWLEDGED) return false
         if (current.parent == archive) {
             requireArchiveInventory(current, beforeReclamation = false)
@@ -97,10 +97,13 @@ internal class LocalLibraryBackupAttempts(
         requireRoot()
         if (!directoryPresent(archive) || atLimit(archive, "*", MAX_ACKNOWLEDGED)) throw IOException("The retained backup history needs attention")
         forceParents()
-        if (!journal.reclaimAcknowledgedCatalog(id)) throw IOException("The backup acknowledgment is no longer available")
-        requireArchiveInventory(current, beforeReclamation = false)
+        if (!journal.reclaimAcknowledgedCatalog(id, observed)) throw IOException("The backup acknowledgment is no longer available")
         val target = archive.resolve(name(id))
         checkpoint()
+        if (journal.reopen(id) != observed) throw IOException("The private backup attempt changed before archival")
+        // Recheck both inventories after the final reopen's durability barrier.
+        requireArchiveInventory(current, beforeReclamation = false)
+        if (!directoryPresent(archive) || atLimit(archive, "*", MAX_ACKNOWLEDGED)) throw IOException("The retained backup history needs attention")
         // The lane owns and rechecks both namespaces. Never copy/delete to simulate a move or overwrite a prior terminal fence.
         if (directoryPresent(target) || !directoryPresent(current)) throw IOException("The private backup attempt changed before archival")
         Files.move(current, target, ATOMIC_MOVE)
@@ -171,12 +174,13 @@ internal class LocalLibraryBackupAttempts(
 }
 
 /** This policy is for private history only; no write path accepts a historical issuing activation. */
-internal fun backupReceiptOwner(current: LibraryActivation, verifiedOrigin: LibraryActivation?): (LibraryActivation) -> Boolean {
+internal fun backupReceiptOwner(current: LibraryActivation, verifiedOrigin: LibraryActivation?): (LibraryFolderExportRecords.Intent) -> Boolean {
     if (verifiedOrigin != null && (verifiedOrigin.number != 1L || verifiedOrigin.libraryId != current.libraryId || current.number <= 1L)) {
         throw IOException("The default library history is not bound to its verified origin")
     }
-    return { owner ->
-        owner == current || (verifiedOrigin != null && owner.libraryId == verifiedOrigin.libraryId &&
-            owner.number in verifiedOrigin.number until current.number)
+    return { intent ->
+        val owner = intent.issuedAt
+        intent.selectedSource == null && (owner == current || (verifiedOrigin != null && owner.libraryId == verifiedOrigin.libraryId &&
+            owner.number in verifiedOrigin.number until current.number))
     }
 }

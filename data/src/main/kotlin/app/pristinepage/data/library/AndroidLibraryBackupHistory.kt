@@ -29,7 +29,9 @@ class AndroidLibraryBackupHistory(context: Context) {
         }
         val journal = openJournal(files, attempt) { coroutineContext.ensureActive() }
         val observed = journal.reopen(operationId)
-        if (observed != null && observed.intent.issuedAt != issuedAt) throw IOException("The backup belongs to another activation")
+        if (observed != null && !backupReceiptOwner(issuedAt, null)(observed.intent)) {
+            throw IOException("The backup belongs to another library or activation")
+        }
         requireSelection(files, issuedAt)
         observed.backupState()
     }
@@ -48,7 +50,7 @@ class AndroidLibraryBackupHistory(context: Context) {
             ?: throw IOException("This backup has no retained receipt")
         val journal = openJournal(files, attempt) { coroutineContext.ensureActive() }
         val observed = journal.reopen(receipt.operationId) ?: throw IOException("This backup has no retained receipt")
-        if (!backupReceiptOwner(issuedAt, origin)(observed.intent.issuedAt) || observed.intent.backupReceipt() != receipt) {
+        if (!backupReceiptOwner(issuedAt, origin)(observed.intent) || observed.intent.backupReceipt() != receipt) {
             throw IOException("The observed backup receipt does not match the requested acknowledgment")
         }
         if (historyOrigin(files, issuedAt) != origin) throw IOException("The default library backup history changed")
