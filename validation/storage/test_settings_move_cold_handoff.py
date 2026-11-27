@@ -2,6 +2,7 @@ import subprocess
 import unittest
 from pathlib import Path
 from urllib.parse import quote
+from unittest.mock import patch
 
 from run_settings_move_cold_handoff import bound_cold_destination, cold_settings_command, c
 
@@ -65,6 +66,46 @@ class SettingsMoveColdHandoffTest(unittest.TestCase):
                         {"recovery": (OPERATION, "5013", DESTINATION, AFTER, 20), "initial_grants": GRANTS}):
             with self.subTest(options=options), self.assertRaises(RuntimeError):
                 cold_settings_command(FOLDER, BEFORE, 3, **options)
+
+    def test_runner_owned_witness_selects_the_new_cancel_case_and_exact_move_host(self):
+        from run_settings_move_cold_handoff import picker_only_command
+
+        picker = picker_only_command(FOLDER, runner_owned=True)
+        self.assertIn("app.pristinepage.LibraryFolderFilesJourneyTest#runnerOwnedFilesCancelsWithoutSelection", picker)
+        self.assertEqual(("runnerOwnsMoveActivity", "1", c.RUNNER), picker[-3:])
+        writer = cold_settings_command(FOLDER, BEFORE, 3, initial_grants=GRANTS, runner_owned=True)
+        recover = cold_settings_command(FOLDER, BEFORE, 3, recovery=(OPERATION, "5013", DESTINATION, AFTER, 20), runner_owned=True)
+        self.assertIn(c.SETTINGS_MOVE_DEATH_CASE, writer)
+        for argv in (writer, recover):
+            self.assertEqual(("-e", "runnerOwnsMoveActivity", "1", c.RUNNER), argv[-4:])
+
+    def test_runner_owned_batch_forwards_its_host_and_never_writes_after_cancel_refusal(self):
+        import run_settings_move_interlock_ldplayer as interlock
+
+        inputs = ("run", "adb", "private", "current", "same boot", 24, "grants", "preserve", "old Move", Path("catalog.sqlite"))
+        retained = (FOLDER, {})
+        with patch.object(interlock, "confirm_no_writer_files_cancellation") as cancel, \
+                patch.object(interlock, "exercise_cold_settings", return_value="verified") as exercise:
+            cancel.side_effect = RuntimeError("Files did not exit")
+            with self.assertRaisesRegex(RuntimeError, "Files did not exit"):
+                interlock.qualify_cold_settings_after_install(*inputs, retained=retained, runner_owned=True)
+            exercise.assert_not_called()
+            cancel.side_effect = None
+            self.assertEqual("verified", interlock.qualify_cold_settings_after_install(*inputs, retained=retained, runner_owned=True))
+            cancel.assert_called_with("run", "adb", "current", 24, "grants", "preserve",
+                                      retained=retained, require_boot="same boot", runner_owned=True)
+            exercise.assert_called_once_with("run", "adb", "private", "same boot", 24, "grants", "old Move", Path("catalog.sqlite"),
+                                             runner_owned=True)
+
+    def test_runner_owned_postflight_checks_cancel_fixture_even_after_move_recovery(self):
+        import run_settings_move_interlock_ldplayer as interlock
+
+        retained = (FOLDER, {"objects/" + "a" * 64: "a" * 64})
+        with patch.object(c, "verify_unchanged_settings_destination",
+                          side_effect=RuntimeError("retained cancellation fixture changed")) as verify:
+            with self.assertRaisesRegex(RuntimeError, "retained cancellation fixture changed"):
+                interlock.verify_retained_cancel_fixture("adb", retained)
+            verify.assert_called_once_with("adb", f"/sdcard/Documents/{FOLDER}", retained[1])
 
     def test_cancellation_process_diagnosis_identifies_each_package_without_inventing_a_writer_pid(self):
         observed = (f"selected-process:413:{c.APP}\nselected-process:419:{c.TEST}:fixture\n"

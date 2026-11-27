@@ -16,9 +16,11 @@ from run_settings_move_ldplayer import publication_digest, require_clean_working
 
 COLD_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#coldSettingsRecoversTheExactCompletedMoveWithoutWriting"
 PICKER_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#checksTheBackupDeathPickerRouteWithoutSelection"
+RUNNER_OWNED_PICKER_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#runnerOwnedFilesCancelsWithoutSelection"
 PICKER_ADMISSION = "settings-move-fixture-provider-control-v1"
 PICKER_DIAGNOSTIC_ADMISSION = "settings-move-files-cancel-process-diagnostic-v1"
 PICKER_DIRECT_FINISH_ADMISSION = "settings-move-files-cancel-direct-finish-v1"
+PICKER_RUNNER_OWNED_ADMISSION = "settings-move-files-cancel-runner-owned-v1"
 WRITER_ADMISSION = "settings-move-cold-writer-v1"
 RECOVERY_ADMISSION = "settings-move-cold-recover-v1"
 COLD_SPENDS = (PICKER_ADMISSION, WRITER_ADMISSION, RECOVERY_ADMISSION)
@@ -60,7 +62,7 @@ def bound_cold_destination(previous, observed, path):
     return uri
 
 
-def cold_settings_command(folder, issuing, activation, *, initial_grants=None, recovery=None):
+def cold_settings_command(folder, issuing, activation, *, initial_grants=None, recovery=None, runner_owned=False):
     c.independent_fixture_children(folder)
     c.need(re.fullmatch(r"[a-f0-9]{64}", issuing) and type(activation) is int and 2 <= activation < 2**63 - 1 and
            (recovery is None) != (initial_grants is None), "The Settings Move witness command has ambiguous authority")
@@ -78,13 +80,15 @@ def cold_settings_command(folder, issuing, activation, *, initial_grants=None, r
         specific = ("-e", "libraryMoveDeathOperation", operation, "-e", "libraryMoveDeathPreviousPid", pid,
                     "-e", "libraryMoveDeathDestination", destination, "-e", "settingsMoveAdoptedPointer", adopted,
                     "-e", "settingsMoveBoot", str(boot))
-    return ("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", case, *common, *specific, c.RUNNER)
+    host = ("-e", "runnerOwnsMoveActivity", "1") if runner_owned else ()
+    return ("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", case, *common, *specific, *host, c.RUNNER)
 
 
-def picker_only_command(folder):
+def picker_only_command(folder, *, runner_owned=False):
     c.independent_fixture_children(folder)
-    return ("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", PICKER_CASE, "-e",
-            "libraryFixtureFolder", folder, "-e", "libraryFixtureOriginal", c.synthetic_scan()[0], c.RUNNER)
+    route, options = (RUNNER_OWNED_PICKER_CASE, ("-e", "runnerOwnsMoveActivity", "1")) if runner_owned else (PICKER_CASE, ())
+    return ("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", route, "-e",
+            "libraryFixtureFolder", folder, "-e", "libraryFixtureOriginal", c.synthetic_scan()[0], *options, c.RUNNER)
 
 
 def require_returned_picker_refusal(rows, folder, transcript):
@@ -101,7 +105,8 @@ def require_returned_picker_refusal(rows, folder, transcript):
            "The released cancellation was not a bounded process-presence refusal")
 
 
-def confirm_no_writer_files_cancellation(run, adb, require_current, boot, grants, verify_retained, *, retained=None, require_boot=None):
+def confirm_no_writer_files_cancellation(run, adb, require_current, boot, grants, verify_retained, *, retained=None, require_boot=None,
+                                        runner_owned=False):
     """Qualify actual Files and package exit without spending the writer or adding a URI grant."""
     require_current()
     doc = require_guest_documents(adb)
@@ -119,13 +124,14 @@ def confirm_no_writer_files_cancellation(run, adb, require_current, boot, grants
         c.independent_fixture_children(folder)
         target = f"/sdcard/Documents/{folder}"
         c.verify_unchanged_settings_destination(adb, target, inventory)
-        admission = PICKER_DIRECT_FINISH_ADMISSION
+        admission = PICKER_RUNNER_OWNED_ADMISSION if runner_owned else PICKER_DIRECT_FINISH_ADMISSION
     verify_retained()
     require_current()
     c.spend_settings_retry(run.raw.parent, admission, dict(generation=run.generation, boot=boot, folder=folder))
-    output = adb(*picker_only_command(folder), timeout=105, allowed=(0, 1))
+    case = RUNNER_OWNED_PICKER_CASE if runner_owned else PICKER_CASE
+    output = adb(*picker_only_command(folder, runner_owned=runner_owned), timeout=105, allowed=(0, 1))
     run.path("fixture-provider-picker-instrumentation.txt").write_text(output, encoding="utf8")
-    c.need(c.read_results(output, (PICKER_CASE,)) == ([PICKER_CASE], []), "The real no-writer Files control did not cancel")
+    c.need(c.read_results(output, (case,)) == ([case], []), "The real no-writer Files control did not cancel")
     if retained is None:
         await_writer_exit(adb, None)
     else:
@@ -248,7 +254,7 @@ def diagnose_no_writer_files_cancellation(run, adb, observe_adb, require_current
              providerWriterLaunched=False, recoveryLaunched=False, grantsUnchanged=True, fixtureUnchanged=True), durable=True)
 
 
-def exercise_cold_settings(run, adb, private, require_boot, boot, grants, ordinary, source_catalog):
+def exercise_cold_settings(run, adb, private, require_boot, boot, grants, ordinary, source_catalog, *, runner_owned=False):
     build, ordinary_folder, prior_id, ordinary_baseline, previous = ordinary
     prior = previous["private"]
     pointer, activation = prior["active"], 3
@@ -312,7 +318,7 @@ def exercise_cold_settings(run, adb, private, require_boot, boot, grants, ordina
     phase, operation, pid = "writer-unconfirmed", None, None
     c.spend_settings_retry(run.raw.parent, WRITER_ADMISSION, dict(generation=run.generation, folder=folder, boot=boot))
     try:
-        writer = cold_settings_command(folder, issuing_digest, activation, initial_grants=grants_digest)
+        writer = cold_settings_command(folder, issuing_digest, activation, initial_grants=grants_digest, runner_owned=runner_owned)
         output = adb(*writer, timeout=240, allowed=(0, 1))
         run.path("cold-settings-writer-instrumentation.txt").write_text(output, encoding="utf8")
         operation, pid, reported_pointer, reported_grants, writes = c.read_settings_move_writer_death(output, source_id, destination_id)
@@ -359,7 +365,7 @@ def exercise_cold_settings(run, adb, private, require_boot, boot, grants, ordina
         c.spend_settings_retry(run.raw.parent, RECOVERY_ADMISSION, dict(generation=run.generation, boot=boot, operation=operation, writerPid=pid))
         phase = "recovery-unconfirmed"
         recover = cold_settings_command(folder, issuing_digest, activation,
-            recovery=(operation, pid, destination_id, publication_digest(pending[1]), boot))
+            recovery=(operation, pid, destination_id, publication_digest(pending[1]), boot), runner_owned=runner_owned)
         output = adb(*recover, timeout=180, allowed=(0, 1))
         run.path("cold-settings-recovery-instrumentation.txt").write_text(output, encoding="utf8")
         c.need(c.read_results(output, (COLD_CASE,)) == ([COLD_CASE], []), "Cold recovery did not pass in actual Settings")
