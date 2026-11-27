@@ -1,11 +1,13 @@
 package app.pristinepage.data
 
 import app.pristinepage.data.files.DirectorySync
+import app.pristinepage.data.library.ActiveLibraryFence
 import app.pristinepage.data.library.LibraryFolderGrantRecord
 import app.pristinepage.data.library.LibraryGeneration
 import app.pristinepage.data.library.LibraryMergeIntent
 import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
 import app.pristinepage.data.library.LocalLibraryMergeJournal
+import app.pristinepage.data.library.LocalSelectedLibraryAuthority
 import app.pristinepage.data.library.LocalSelectedMergeAttempts
 import app.pristinepage.data.library.SelectedLibraryMoveIntent
 import java.io.File
@@ -76,6 +78,78 @@ class LocalSelectedMergeAttemptsTest {
         Files.createLink(pending, receipt)
         assertEquals(expected, reopened.inspectCompletedMove(id(2)))
         assertTrue(Files.isSameFile(receipt, pending))
+    }
+
+    @Test fun discoveryFindsAnInterruptedMoveForItsExactSelectionWithoutTreatingImportAsMove() {
+        val (root, attempts) = fixture()
+        val generic = complete(attempts, 1)
+        val merge = intent(2)
+        val move = move(merge).copy(bootCount = 9)
+        val issuing = selected(move.issuingActivation, move.sourceGrant, move.source)
+        assertNull(attempts.discoverMove(issuing))
+        val allocation = attempts.allocate(id(2))
+        allocation.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+        val live = allocation.journal.startSelected(merge, move = move)
+        assertEquals(LocalLibraryMergeJournal.SelectedState(merge, false, move), attempts.discoverMove(issuing))
+        assertNull(attempts.discoverMove(selected(move.issuingActivation + 1, move.sourceGrant, move.source)))
+        assertThrows(IOException::class.java) { attempts.discoverMove(selected(move.issuingActivation + 1, move.destinationGrant, merge.candidate)) }
+        live.recordCompletion(merge.candidate)
+        val reopened = LocalSelectedMergeAttempts(root.toPath()) { journal(it) }
+        val expected = LocalLibraryMergeJournal.SelectedState(merge, true, move)
+        assertEquals(expected, reopened.discoverMove(issuing))
+        assertEquals(expected, reopened.discoverMove(selected(move.issuingActivation + 1, move.destinationGrant, merge.candidate)))
+        assertNull(reopened.discoverMove(selected(move.issuingActivation + 2, move.destinationGrant, merge.candidate)))
+        assertEquals(generic, firstReceipt(root, 1))
+    }
+
+    @Test fun discoveryRefusesUnexplainedFilesEvenBesideAGenericReceiptOrAnIncompleteMove() {
+        val (root, attempts) = fixture()
+        complete(attempts, 1)
+        val merge = intent(2)
+        val move = move(merge).copy(bootCount = 9)
+        val selection = selected(move.issuingActivation, move.sourceGrant, move.source)
+        val allocated = attempts.allocate(merge.candidate.id)
+        allocated.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+        allocated.journal.startSelected(merge, move = move)
+        for (operation in listOf(id(1), id(2))) {
+            val partial = File(root, "merge-stages/$operation/.pristinepage-unbound.part")
+            partial.writeText("retained interruption")
+            assertThrows(IOException::class.java) { attempts.discoverMove(selection) }
+            assertEquals("retained interruption", partial.readText())
+            Files.delete(partial.toPath())
+        }
+    }
+
+    @Test fun discoveryRefusesTwoCompletedMovesBoundToTheSameIssuingSelection() {
+        val (root, attempts) = fixture()
+        for (number in 1..2) {
+            val merge = intent(number)
+            val allocated = attempts.allocate(merge.candidate.id)
+            allocated.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+            allocated.journal.startSelected(merge, move = move(merge).copy(bootCount = 9)).recordCompletion(merge.candidate)
+        }
+        val move = move(intent(1))
+        val issuing = selected(move.issuingActivation, move.sourceGrant, move.source)
+        assertThrows(IOException::class.java) { attempts.discoverMove(issuing) }
+        assertEquals((1..2).map(::id), File(root, "merge-stages").list()?.sorted())
+    }
+
+    @Test fun discoveryRefusesTwoIncompleteMovesEvenWithDifferentIssuingBindings() {
+        val (root, attempts) = fixture()
+        val stages = (1..2).map { number ->
+            val merge = intent(number)
+            val move = move(merge).copy(issuingActivation = number + 1L, bootCount = 9)
+            val allocated = attempts.allocate(merge.candidate.id)
+            allocated.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+            allocated.journal.startSelected(merge, move = move).recordCompletion(merge.candidate)
+            allocated.stage
+        }
+        // A second incomplete attempt could not be allocated normally. Model contradictory retained evidence.
+        stages.forEach { Files.delete(it.resolve("selected-merge.complete")) }
+        val move = move(intent(1))
+        val issuing = selected(move.issuingActivation, move.sourceGrant, move.source)
+        assertThrows(IOException::class.java) { attempts.discoverMove(issuing) }
+        assertEquals((1..2).map(::id), File(root, "merge-stages").list()?.sorted())
     }
 
     @Test fun coldMoveReadbackRefusesAnUnexplainedRetainedNodeCreatedDuringVerification() {
@@ -211,6 +285,12 @@ class LocalSelectedMergeAttemptsTest {
     private fun move(intent: LibraryMergeIntent) = SelectedLibraryMoveIntent(intent.candidate.id, 2, intent.incomingRootKey, intent.destinationRootKey,
         LibraryFolderGrantRecord(id(50), "content://com.android.externalstorage.documents/tree/home%3ASource", 3),
         LibraryFolderGrantRecord(id(51), "content://com.android.externalstorage.documents/tree/home%3ATarget", 3), incoming, destination)
+
+    private fun selected(activation: Long, grant: LibraryFolderGrantRecord, generation: LibraryGeneration): LocalSelectedLibraryAuthority.Selected.Folder {
+        val selection = ActiveLibraryFence.Selection(ActiveLibraryFence.Location.Folder(grant.grantId, generation.id),
+            ActiveLibraryFence.Identity(generation.libraryId, activation))
+        return LocalSelectedLibraryAuthority.Selected.Folder(LocalSelectedLibraryAuthority.boundSelection(selection, grant, generation), grant, generation)
+    }
 
     private fun id(n: Int) = UUID(0, n.toLong()).toString()
 }

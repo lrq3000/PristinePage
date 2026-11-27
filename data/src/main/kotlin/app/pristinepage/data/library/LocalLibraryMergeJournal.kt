@@ -74,10 +74,17 @@ internal class LocalLibraryMergeJournal(
     fun inspectCompletedMove(generation: String, checkpoint: () -> Unit,
         observeInventory: ((Path, BasicFileAttributes) -> Any) -> Map<String, MergeNode>,
     ): SelectedState? =
-        inspectSelected(generation, checkpoint, null) { observeInventory(nodeIdentity) }?.takeIf { it.completed && it.move != null }
+        inspectSelected(generation, checkpoint, null) { state ->
+            if (state.completed && state.move != null) observeInventory(nodeIdentity) else null
+        }?.takeIf { it.completed && it.move != null }
+
+    /** Discovery cannot skip an unexplained attempt merely because it is not the matching completed Move. */
+    fun inspectForMoveDiscovery(generation: String, checkpoint: () -> Unit,
+        observeInventory: (SelectedState, (Path, BasicFileAttributes) -> Any) -> Map<String, MergeNode>,
+    ): SelectedState? = inspectSelected(generation, checkpoint, null) { observeInventory(it, nodeIdentity) }
 
     private fun inspectSelected(generation: String, checkpoint: () -> Unit, expected: SelectedMergeEvidence?,
-        observeMoveInventory: (() -> Map<String, MergeNode>)? = null,
+        observeInventory: ((SelectedState) -> Map<String, MergeNode>?)? = null,
     ): SelectedState? {
         checkpoint()
         val evidence = scratch.selectedMergeEvidence(generation, nodeIdentity) ?: return null
@@ -90,13 +97,12 @@ internal class LocalLibraryMergeJournal(
         fun requireEvidence() {
             if (scratch.selectedMergeEvidence(generation, nodeIdentity) != evidence) conflict()
         }
-        val observeInventory = observeMoveInventory?.takeIf { state.completed && state.move != null }
-        val retained = observeInventory?.invoke()
+        val retained = observeInventory?.invoke(state)
         requireEvidence()
         scratch.forceMergeStage(generation, durableAncestor, exactBytes)
         verifyStage(state.intent, checkpoint)
         if (readSelected(generation) != state) conflict()
-        if (observeInventory?.invoke() != retained) conflict()
+        if (observeInventory?.invoke(state) != retained) conflict()
         requireEvidence()
         checkpoint()
         return state
