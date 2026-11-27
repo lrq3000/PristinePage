@@ -259,6 +259,63 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 read_stable_move_leaf(private, "receipt", 64)
 
+    def test_move_folders_preserve_source_predecessor_and_unowned_originals(self):
+        from make_library_folder_picker_fixture import GENERATION, make_fixture, synthetic_scan
+        from run_library_folder_picker_ldplayer import observe_move_folders
+
+        folder = "PristinePage-tree-0123456789ab"
+        with TemporaryDirectory(prefix="pristinepage-move-folders-") as temporary:
+            root = Path(temporary)
+            parent = root / folder
+            parent.mkdir()
+            source, target = (parent / f"Library-{side}-0123456789ab" for side in ("Left", "Right"))
+            left_files = make_fixture(source, with_scan=True, alternate_scan=True, library=SOURCE)
+            right_files = make_fixture(target, with_scan=True, library=TARGET)
+            private = private_transport(root)
+
+            replace_stage = False
+
+            def adb(prefix, program, *args):
+                self.assertEqual("shell", prefix)
+                relative = args[-1].removeprefix("/sdcard/Documents/")
+                result = private(program, *args[:-1], relative)
+                if replace_stage and program == "stat" and args[-1].endswith(f"/merge-staging-{OPERATION}") and not (root / "old-stage").exists():
+                    (root / relative).rename(root / "old-stage")
+                    (root / relative).mkdir()
+                return result.replace(f"  {relative}\n", f"  {args[-1]}\n") if program == "sha256sum" else result
+
+            baseline = observe_move_folders(adb, folder, left_files, right_files)
+            catalog = b"C" * 512
+            child = f"pristinepage-library-v1\n{TARGET}\n{OPERATION}\n{GENERATION}\n8\n512\n{sha256(catalog).hexdigest()}\n"
+            extra_digest, extra_bytes, _ = synthetic_scan(alternate=True)
+            (target / f"catalogs/{OPERATION}.sqlite").write_bytes(catalog)
+            (target / f"generations/{OPERATION}.complete").write_bytes(child.encode("ascii"))
+            (target / f"objects/{extra_digest}").write_bytes(extra_bytes)
+            stage = target / f"merge-staging-{OPERATION}"
+            stage.mkdir()
+
+            def observe():
+                return observe_move_folders(adb, folder, left_files, right_files, operation=OPERATION, baseline=baseline)
+
+            published = observe()
+            self.assertEqual(child, published["child_marker"])
+            self.assertEqual((len(extra_bytes), extra_digest), published["payloads"][f"objects/{extra_digest}"])
+            self.assertEqual(published, observe())
+            (stage / "unexplained").write_bytes(b"preserve")
+            with self.assertRaises(RuntimeError):
+                observe()
+            (stage / "unexplained").rename(root / "retained-stage-entry")
+            replace_stage = True
+            with self.assertRaises(RuntimeError):
+                observe()
+            self.assertTrue((root / "old-stage").is_dir())
+            replace_stage = False
+            (source / f"objects/{extra_digest}").rename(root / "retired-original")
+            (source / f"objects/{extra_digest}").write_bytes(extra_bytes)
+            with self.assertRaises(RuntimeError):
+                observe()
+            self.assertEqual(extra_bytes, (root / "retired-original").read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()
