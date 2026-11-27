@@ -712,9 +712,12 @@ def continue_recipe_recovery(manifest):
             return c.inspect_prior_pid(super().process, pid)
 
     raw.mkdir()
+    with (raw / f"{prefix}-artifacts.json").open("x", encoding="ascii") as artifact:
+        json.dump(dict(source=evidence["source"], pair=pair, recipeWriterRelease=RECIPE_DEATH_RELEASE,
+                       operation=operation, folder=folder), artifact)
+        artifact.flush()
+        os.fsync(artifact.fileno())
     run = Recovery(prefix, None, 0)
-    run.save(run.path("artifacts.json"), dict(source=evidence["source"], pair=pair, recipeWriterRelease=RECIPE_DEATH_RELEASE,
-                                             operation=operation, folder=folder), durable=True)
     try:
         c.wait_for_allocator(run, lambda: run.prepare(False, None, False), before_claim=True)
         c.recheck_target(run, ns)
