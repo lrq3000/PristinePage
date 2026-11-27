@@ -60,7 +60,6 @@ internal class RoomLibraryFolderExport(
         beforeMarker: ((LibraryGeneration) -> Nothing)?,
     ): LibraryFolderExportReceipt {
             val generation = input.generation
-            val folder = "PristinePage-backup-${generation.id}"
             val required = input.requiredSpace(scratchCopies = 1, maximumOriginalBytes = AndroidLibraryTreeRead.MAX_TREE_ORIGINAL_BYTES)
             val journal = LocalLibraryFolderExportJournal(attempt.toFile(), checkpoint = checkpoint)
             val stage = journal.anchorClosedStage(request.operationId, generation, requireAttempt, requireCatalog)
@@ -69,32 +68,19 @@ internal class RoomLibraryFolderExport(
                 throw LibraryBackupCapacityRefused()
             }
             val privateIdentities = listOf(files, source, attempt).mapTo(HashSet()) { directoryIdentity(it) }
-            val spend = LocalLibraryMoveAuthorization(attempt.toFile())
             lateinit var intent: LibraryFolderExportRecords.Intent
             lateinit var live: LocalLibraryFolderExportJournal.LiveCompletion
+            val publication = AndroidFolderBackupPublication(attempt, input, required, privateIdentities, recordIntent = { parent ->
+                checkSelection()
+                intent = LibraryFolderExportRecords.Intent(
+                    request.operationId, request.issuedAt, request.selected, parent.first, parent.second, generation,
+                )
+                live = stage.start(intent)
+                checkSelection()
+            }, beforeMarker = beforeMarker)
             try {
                 destination.useTree(tree, request.access) { provider ->
-                    AndroidNewLibraryBackup.create(provider, folder, required, privateIdentities, spend, recordIntent = { parent ->
-                        checkSelection()
-                        intent = LibraryFolderExportRecords.Intent(
-                            request.operationId, request.issuedAt, request.selected, parent.first, parent.second, generation,
-                        )
-                        live = stage.start(intent)
-                        checkSelection()
-                    }) { target, capacity ->
-                        val transfer = LibraryObjectTransfer(target, checkpoint)
-                        transfer.prepare(input.requirements, input.metadataBytes(scratchCopies = 1), capacity).copyAndVerify()
-                        LibraryCatalogPublication(target, attempt, checkpoint).publish(
-                            generation, maxCatalogBytes, input::openCatalog, requiresObjects = input.requirements.isNotEmpty(),
-                            beforeNewMarker = beforeMarker,
-                        ) { candidate ->
-                            input.verifyCatalog(candidate)
-                            transfer.prepare(input.requirements.map { LibraryObjectTransfer.Requirement(it.id, null) }, 0L, 0L)
-                            checkSelection()
-                        }
-                        target.requireCompleteLayout()
-                        checkSelection()
-                    }
+                    publication.write(provider, input.requirements, checkpoint, checkSelection)
                 }
             } catch (_: BackupCapacityBeforePublication) {
                 stage.discardCapacityRefusal()
