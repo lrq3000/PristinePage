@@ -158,8 +158,10 @@ INPUTS = ("app", "data", "core", "image-android", "test-fixtures", "gradle",
           "settings.gradle.kts", "build.gradle.kts", "gradle.properties", "gradlew", "gradlew.bat", "buildSrc", "build-logic")
 
 
-def recheck_target(run, ns):
+def recheck_target(run, ns, *, retry_empty_serial=False):
     """Retry a deadlined identity read once; reject any observed mismatching identity immediately."""
+    if retry_empty_serial:
+        return verify_target(run, ns, retry_empty_serial=True)
     try:
         verify_target(run, ns)
     except subprocess.TimeoutExpired:

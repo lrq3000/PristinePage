@@ -164,14 +164,18 @@ def mark_restoration(run, pending):
         run.lock.rmdir()
 
 
-def verify_target(run, ns):
+def verify_target(run, ns, *, retry_empty_serial=False):
     record = run.owned()
     row = run.exact(run.inventory())
     need(record["generation"] == run.generation and row[0] == str(run.index) and
          [int(row[i]) for i in (5, 6)] == [pid for pid, _ in record["runtime_processes"]] and
          all((p := run.process(pid)) and p["running"] and p["start"] == start for pid, start in record["runtime_processes"]) and
-         run.protocol() == 41 and
-         run.command([ns["CONSOLE"], "adb", "--index", str(run.index), "--command", "get-serialno"], timeout=12).strip() == run.serial,
+         run.protocol() == 41, "Current guest processes and local ADB must match the active claim")
+    observed = run.command([ns["CONSOLE"], "adb", "--index", str(run.index), "--command", "get-serialno"], timeout=12).strip()
+    if not observed and retry_empty_serial:
+        # A blank CLI response is inconclusive, not an observed mismatch. Recheck the entire claim once without using a guessed serial.
+        return verify_target(run, ns)
+    need(observed == run.serial and bool(observed),
          "Current guest processes, local ADB and exact serial must match the active claim")
 
 

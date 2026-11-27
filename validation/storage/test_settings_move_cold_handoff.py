@@ -128,6 +128,50 @@ class SettingsMoveColdHandoffTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             successor_package_files(installed, corrected)
 
+    def test_missing_console_serial_can_only_repeat_one_complete_identity_check(self):
+        from run_local_ocr_airplane import verify_target
+
+        class Guest:
+            generation, index, serial = "exact-claim", 3, "emulator-5560"
+
+            def __init__(self, replies, identity_changes=False):
+                self.replies = iter(replies)
+                self.identity_changes = identity_changes
+                self.verifications = 0
+                self.calls = 0
+
+            def owned(self):
+                self.verifications += 1
+                return dict(generation=self.generation, runtime_processes=((11, 101), (12, 102)))
+
+            def inventory(self):
+                return ()
+
+            def exact(self, _):
+                return ["3", "exact", "0", "0", "1", "11", "99" if self.identity_changes and self.verifications == 2 else "12"]
+
+            def process(self, pid):
+                return {"running": True, "start": pid + 90}
+
+            def protocol(self):
+                return 41
+
+            def command(self, args, **_):
+                assert args == ["console", "adb", "--index", "3", "--command", "get-serialno"]
+                self.calls += 1
+                return next(self.replies)
+
+        stable = Guest(["\r\n", "emulator-5560\n"])
+        verify_target(stable, {"CONSOLE": "console"}, retry_empty_serial=True)
+        self.assertEqual((2, 2), (stable.verifications, stable.calls))
+        for replies, changed, expected in ((["", ""], False, (2, 2)), (["other", "emulator-5560"], False, (1, 1)),
+                                          (["", "emulator-5560"], True, (2, 1))):
+            with self.subTest(replies=replies, changed=changed):
+                refused = Guest(replies, changed)
+                with self.assertRaises(RuntimeError):
+                    verify_target(refused, {"CONSOLE": "console"}, retry_empty_serial=True)
+                self.assertEqual(expected, (refused.verifications, refused.calls))
+
     def test_start_reason_requires_new_unique_user_zero_event_for_the_exact_process(self):
         from run_settings_move_cold_handoff import picker_process_attribution
 
