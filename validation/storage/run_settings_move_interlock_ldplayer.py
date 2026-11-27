@@ -3,11 +3,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 from uuid import uuid4
 
 from run_recipe_process_diagnostic_ldplayer import READBACK_RELEASE, reconciled_grant_inventory
-from run_selected_recipe_death_ldplayer import await_writer_exit
+from run_selected_recipe_death_ldplayer import await_writer_exit, require_build_receipt, require_idle_installer
 from run_settings_move_ldplayer import (
     GUEST_PURPOSE, admit_early_open_failure, c, preserve_spent_recipes, publication_digest, require_guest_documents, require_local_transport,
     require_released_slot, verify_closed_move_catalog,
@@ -16,6 +18,7 @@ from run_settings_move_readback_ldplayer import MOVE_RUN, retained_move, retry_r
 
 
 CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#competingSelectedApplyCannotStrandAnInterruptedMove"
+LATE_GRANT_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#moveDoesNotAcknowledgeAfterLosingTheDestinationWriteGrant"
 PRIOR = "picker-adapter-settings-move-readback-009b942964fb"
 RELEASE = "ef5bc91fe4c8c1480cd370c98b622e3464f5eb505feec720767f638921212f6b"
 PHASES = ("issuing", "adopted")
@@ -25,6 +28,8 @@ ADOPTED_REFUSAL_RUN = "picker-adapter-settings-move-interlock-2ab92c45a1ef"
 ADOPTED_REFUSAL_RELEASE = "c973cfb0ab208d9dcf7a38039e77f48c3e8dfb6dc83cc05122bacdaabf3783c0"
 ADOPTED_GRANT_RUN = "picker-adapter-settings-move-interlock-0e1ab64421d7"
 ADOPTED_GRANT_RELEASE = "979dc3b4c9819bc035bd1463517a937db47a4aacb4952de9ae8f155c09ac4212"
+ADOPTED_TRANSPORT_RUN = "picker-adapter-settings-move-interlock-f0754991a632"
+ADOPTED_TRANSPORT_RELEASE = "6918761053c6ac71475463de32408dbcccb246ffbcdeb8a22136b280ab24201d"
 
 
 def frozen(value):
@@ -72,18 +77,26 @@ def retained_output(trace, args):
 
 
 def observe_isolated(attempt, adb, private):
-    folder, source_files, destination_files, operation, baseline, source = attempt
+    folder, source_files, destination_files, operation, baseline, source, late_grant_loss = attempt
     _, destination_name = c.independent_fixture_children(folder)
     publication = c.observe_move_folders(adb, folder, source_files, destination_files, operation=operation, baseline=baseline)
     destination = f"/sdcard/Documents/{folder}/{destination_name}"
     nodes = {leaf: publication["nodes"][f"{destination}/{leaf}"]["node"][:2] for leaf in publication["payloads"]}
-    captured = c.observe_move_private(private, folder, operation, source, publication["payloads"], interlock=True, final_nodes=nodes)
+    captured = c.observe_move_private(private, folder, operation, source, publication["payloads"], interlock=True,
+                                      final_nodes=nodes, late_grant_loss=late_grant_loss)
     return publication, captured
 
 
 def phase_command(folder, phase):
-    return ("shell", "am", "instrument", "-w", "-r", "-e", "class", CASE, "-e", "libraryFixtureFolder", folder,
-            "-e", "libraryMoveInterruption", phase, c.RUNNER)
+    launch = ("shell", "am", "instrument", "-w", "-r", "-e", "class", case_for(phase), "-e", "libraryFixtureFolder", folder)
+    if phase != "late-grant":
+        launch += ("-e", "libraryMoveInterruption", phase.removesuffix("-fresh"))
+    return (*launch, c.RUNNER)
+
+
+def case_for(phase):
+    c.need(phase in (*PHASES, "adopted-fresh", "late-grant"), "Unknown interlock witness")
+    return LATE_GRANT_CASE if phase == "late-grant" else CASE
 
 
 def retained_fixtures(raw, phase, folder, baseline):
@@ -189,6 +202,29 @@ def retained_adopted_grant(storage, pair, old_claim, original_grants, failed_fol
     return claim, raw / f"{raw.name}-final-manifest.json", grants
 
 
+def retained_readiness_timeout(storage, pair, old_claim):
+    raw = storage / ADOPTED_TRANSPORT_RUN
+    anchor = c.settings_run_anchors(raw, ADOPTED_TRANSPORT_RELEASE)
+    manifest = raw / f"{raw.name}-final-manifest.json"
+    snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
+    artifacts, closed = (json.loads(anchor(file)) for file in ("artifacts.json", "shutdown.json"))
+    before_exit = [row for line in anchor("commands.jsonl").splitlines() if
+                   Path((row := json.loads(line))["argv"][0]).name.lower() == "adb.exe"]
+    exe = str(Path(snapshot["installation"]) / "adb.exe")
+    scoped = before_exit[1:]
+    c.need(artifacts == dict(priorRelease=ADOPTED_GRANT_RELEASE, installedSha256=pair, phases=[], installsPermitted=False) and
+           snapshot["name"] == old_claim["name"] and snapshot["ownership_history"][-1]["generation"] == old_claim["generation"] and
+           snapshot["serial"] is None and snapshot["reservedKiB"] == 4 * 1024 * 1024 and snapshot["generation"] == closed["generation"] and
+           snapshot["runtime_processes"] == closed["originalProcesses"] and closed["ownedShutdownVerified"] is True and
+           closed["usageReleased"] is False and closed["storageDeleted"] is False and before_exit[0]["argv"] == [exe, "version"] and
+           len(scoped) == 4 and all(row["argv"][:3] == [exe, "-s", scoped[-1]["argv"][2]] for row in scoped) and
+           [row["argv"][3:] for row in scoped] == [["get-state"], ["shell", "getprop", "sys.boot_completed"],
+               ["shell", "pm", "path", "android"], ["shell", "getprop", "ro.build.version.sdk"]] and
+           [row.get("exit") for row in scoped] == [0, 0, 0, None] and scoped[-1].get("timeout") == 15,
+           "The retained release is not the exact read-only Android SDK readiness timeout")
+    return snapshot, manifest
+
+
 def verify_phase(run, adb, private, require_current, starting_grants, phase, boot, folder, fixtures, baseline):
     originals = f"/sdcard/Documents/{folder}"
     source_name, destination_name = c.independent_fixture_children(folder)
@@ -199,7 +235,8 @@ def verify_phase(run, adb, private, require_current, starting_grants, phase, boo
     entries = private("ls", "-A", "-1", f"files/{scope}/library-selected-merge-v1/merge-stages").splitlines()
     c.need(len(entries) == 1 and re.fullmatch(c.UUID_TEXT, entries[0]), "Expected one exact isolated Move")
     operation = entries[0]
-    attempt = folder, source_files, destination_files, operation, baseline, source
+    late_grant_loss = phase == "late-grant"
+    attempt = folder, source_files, destination_files, operation, baseline, source, late_grant_loss
     published, captured = observe_isolated(attempt, adb, private)
     c.need(c.default_settings_pointer_id(captured["origin"], 1), "The isolated origin is not the exact Default form")
     records = captured["records"]
@@ -212,7 +249,13 @@ def verify_phase(run, adb, private, require_current, starting_grants, phase, boo
         destination_marker=published["destination_marker"], child_marker=published["child_marker"], source_uri=source_uri,
         destination_uri=destination_uri, boot=boot, operation=operation, issuing_pointer=issuing,
         issuing_pointer_sha256=publication_digest(issuing))
-    ack = c.verify_move_acknowledgment(pending, captured["active"], records["completion"], captured["acknowledgment"])
+    if late_grant_loss:
+        c.need(captured["acknowledgment"] is None, "A refused Move may not acknowledge delivery")
+        c.verify_move_recovery_records(pending, adopted_pointer=captured["active"],
+                                       observed_completion_sha256=publication_digest(records["completion"]))
+        ack = None
+    else:
+        ack = c.verify_move_acknowledgment(pending, captured["active"], records["completion"], captured["acknowledgment"])
     catalog = verify_closed_move_catalog(adb, run.path(f"{phase}-catalog.sqlite"), f"{originals}/{destination_name}",
         operation, published["payloads"], source_fixture / f"catalogs/{source}.sqlite",
         destination_fixture / f"catalogs/{dest}.sqlite")
@@ -244,7 +287,8 @@ def exercise_phase(run, adb, private, require_current, starting_grants, starting
         output = adb(*phase_command(folder, phase), timeout=240, allowed=(0, 1))
         run.path(f"{phase}-instrumentation.txt").write_text(output, encoding="utf8")
         step = "instrumentation-returned"
-        c.need(c.read_results(output, (CASE,)) == ([CASE], []), f"The {phase} interlock did not pass; do not replay it")
+        case = case_for(phase)
+        c.need(c.read_results(output, (case,)) == ([case], []), f"The {phase} interlock did not pass; do not replay it")
         try:
             await_writer_exit(adb, None)
         except RuntimeError as failure:
@@ -267,10 +311,51 @@ def exercise_phase(run, adb, private, require_current, starting_grants, starting
         raise
 
 
+def check_successor(receipt, digest, installed):
+    c.need(re.fullmatch(r"[0-9a-f]{64}", digest) and 0 < receipt.stat().st_size <= 65536, "Invalid exact build receipt")
+    content = receipt.read_bytes()
+    current = subprocess.check_output(["git", "--no-optional-locks", "rev-parse", "HEAD"], text=True).strip()
+    c.need(c.sha256(content).hexdigest() == digest and
+           not subprocess.check_output(["git", "--no-optional-locks", "status", "--porcelain"]),
+           "Require the clean checked source and exact development receipt")
+    pair = json.loads(content)["sha256"]
+    require_build_receipt(content, current, pair)
+    c.need(set(pair) == set(installed) and all(pair[name] != installed[name] for name in pair) and
+           shutil.disk_usage(c.ROOT).free >= 13 * 1024**3, "The corrected interlock pair or disk is not eligible")
+    files = {c.APP: c.ROOT / "app/build/outputs/apk/debug/app-debug.apk",
+             c.TEST: c.ROOT / "app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"}
+    inspection = {name: c.exact_apk(path, pair[name], c.ROOT / "validation/raw/providers/ocr-app-standard-full",
+                                   name == c.TEST) for name, path in files.items()}
+    c.require_independent_manifests(inspection.values())
+    return pair, files, inspection
+
+
+def install_successor(run, adb, require_current, previous, pair, retained, digest, grants):
+    require_current()
+    require_idle_installer(adb)
+    c.spend_settings_retry(run.raw.parent, "settings-move-interlock-reviewed-install-v1",
+                           dict(generation=run.generation, receiptSha256=digest))
+    for name in (c.APP, c.TEST):
+        require_current()
+        c.need(run.installed_hash(name) == previous[name] and c.sha(retained[name]) == pair[name],
+               "A package or retained APK changed before the exact qualified update")
+        flags = c.install_flags(name, previous[name], pair[name], previous[c.TEST], previous[c.APP], require_installed=True)
+        c.need(adb("install", *flags, "--no-streaming", retained[name], timeout=145).strip().splitlines()[-1:] == ["Success"],
+               "The exact update could not be confirmed")
+        c.need(run.installed_hash(name) == pair[name], "Installed successor bytes did not match")
+    require_current()
+    c.need(adb("shell", "pm", "list", "instrumentation", c.APP).strip() == f"instrumentation:{c.RUNNER} (target={c.APP})" and
+           c.read_app_persisted_grants(adb, with_created=True) == grants, "The successor changed instrumentation or retained grants")
+
+
 def main():
     args = sys.argv[1:]
+    build_receipt = None
+    if len(args) == 3 and args[0] == "--verify-adopted-successor":
+        build_receipt = Path(args[1]), args[2]
+        args = ["--after-adopted-readiness-timeout"]
     c.need(__debug__ and args in ([], ["--after-issuing-process-refusal"], ["--reconcile-adopted-picker"],
-           ["--after-adopted-grant-observation"]) and Path.cwd().resolve() == c.ROOT and
+           ["--after-adopted-grant-observation"], ["--after-adopted-readiness-timeout"]) and Path.cwd().resolve() == c.ROOT and
            not any(os.environ.get(key) for key in c.LOCAL_ADB_OVERRIDES), "Require the exact worktree and local ADB")
     storage = c.ROOT / "validation/raw/storage"
     claim, manifest, pair, grants, ordinary, earlier = prior_move(storage)
@@ -283,15 +368,28 @@ def main():
         claim, manifest, retained = retained_issuing(storage, pair, claim)
         phases = ("adopted",)
         prior_release = ISSUING_RELEASE
-    if args in (["--reconcile-adopted-picker"], ["--after-adopted-grant-observation"]):
+    if args and args != ["--after-issuing-process-refusal"]:
         claim, manifest, refused_adopted = retained_adopted_refusal(storage, pair, claim)
         phases = ()
         prior_release = ADOPTED_REFUSAL_RELEASE
-    if args == ["--after-adopted-grant-observation"]:
+    if args in (["--after-adopted-grant-observation"], ["--after-adopted-readiness-timeout"]):
         claim, manifest, grants = retained_adopted_grant(storage, pair, claim, grants, refused_adopted[0])
         prior_release = ADOPTED_GRANT_RELEASE
-    phase_spends = tuple(storage / f"settings-retry-spent-settings-move-interlock-{phase}-v1.json" for phase in phases)
+    if args == ["--after-adopted-readiness-timeout"]:
+        claim, manifest = retained_readiness_timeout(storage, pair, claim)
+        prior_release = ADOPTED_TRANSPORT_RELEASE
+    old_pair = pair
+    checked = None
+    if build_receipt is not None:
+        checked = check_successor(*build_receipt, pair)
+        phases = ("adopted-fresh", "late-grant")
+    phase_spends = [storage / f"settings-retry-spent-settings-move-interlock-{phase}-v1.json" for phase in phases]
+    if checked is not None:
+        phase_spends.append(storage / "settings-retry-spent-settings-move-interlock-reviewed-install-v1.json")
     snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
+    if prior_release == ADOPTED_TRANSPORT_RELEASE:
+        # This timed-out launch reached shutdown with a reserved RAM slot; the verified terminal allocator left none.
+        snapshot = dict(snapshot, reservedKiB=0)
     label = "picker-adapter-settings-move-interlock-" + uuid4().hex[:12]
     raw = storage / label
     ns = c.load_allocator(c.ROOT, claim["name"], raw, "pristinepage-tree-" + os.environ["OPENCODE_SESSION_ID"])
@@ -307,15 +405,25 @@ def main():
             return c.inspect_prior_pid(super().process, pid)
 
     raw.mkdir()
+    sealed = {}
+    installed_input = dict(priorRelease=prior_release, installedSha256=old_pair, phases=list(phases), installsPermitted=checked is not None)
+    if checked is not None:
+        pair, files, inspection = checked
+        for name, path in files.items():
+            sealed[name] = raw / f"{name}.apk"
+            with path.open("rb") as source, sealed[name].open("xb") as result:
+                shutil.copyfileobj(source, result)
+            c.need(c.sha(sealed[name]) == pair[name], "The retained interlock candidate changed")
+        installed_input.update(successorSha256=pair, proof=inspection, receiptSha256=build_receipt[1])
     with (raw / f"{label}-artifacts.json").open("x", encoding="ascii") as inputs:
-        json.dump(dict(priorRelease=prior_release, installedSha256=pair, phases=list(phases), installsPermitted=False), inputs)
+        json.dump(installed_input, inputs)
         inputs.flush()
         os.fsync(inputs.fileno())
     run = Run(label, None, 0)
     try:
         c.wait_for_allocator(run, lambda: run.prepare(False, None, False), before_claim=True)
         c.recheck_target(run, ns)
-        c.need(run.owned()["api"] == 28 and {name: run.installed_hash(name) for name in pair} == pair,
+        c.need(run.owned()["api"] == 28 and {name: run.installed_hash(name) for name in old_pair} == old_pair,
                "The exact installed app or test changed")
 
         def raw_adb(*args, **options):
@@ -348,7 +456,7 @@ def main():
             c.require_selected_cold_process(adb, None)
 
         require_current()
-        original_boot = 15 if prior_release == ADOPTED_GRANT_RELEASE else 14 if refused_adopted is not None else 13 if retained else 12
+        original_boot = 15 if prior_release in (ADOPTED_GRANT_RELEASE, ADOPTED_TRANSPORT_RELEASE) else 14 if refused_adopted is not None else 13 if retained else 12
         c.need(starting_boot > original_boot and adb("shell", "pm", "list", "instrumentation", c.APP).strip() ==
                f"instrumentation:{c.RUNNER} (target={c.APP})", "The interlock entry is not the exact released Android test")
         c.need(c.read_app_persisted_grants(adb, with_created=True) == grants, "The retained exact grant inventory changed")
@@ -374,25 +482,32 @@ def main():
 
         check_ordinary()
         check_earlier()
-        first_case = None
+        cases = []
         if retained is not None:
             old_folder, old_fixtures, old_baseline, writer_boot = retained
             _, attempt, verified = verify_phase(run, adb, private, require_current, grants, "issuing", writer_boot,
                                                  old_folder, old_fixtures, old_baseline)
-            first_case = attempt, verified
+            cases.append((attempt, verified))
         if refused_adopted is not None:
             failed_folder, fixtures, preflight, failed_boot, pinned = refused_adopted
-            c.need(first_case is not None and frozen(first_case[1]) == [pinned["publication"], pinned["private"]] and
-                   c.observe_move_folders(adb, failed_folder, fixtures[0][1], fixtures[1][1]) == preflight and
-                   c.read_app_persisted_grants(adb, with_created=True) == grants,
-                   "The failed adopted picker, issuing publication, or prior grants changed")
+
+            def check_failed_adopted():
+                c.need(cases and frozen(cases[0][1]) == [pinned["publication"], pinned["private"]] and
+                       c.observe_move_folders(adb, failed_folder, fixtures[0][1], fixtures[1][1]) == preflight and
+                       c.read_app_persisted_grants(adb, with_created=True) == grants,
+                       "The failed adopted picker, issuing publication, or prior grants changed")
+
+            check_failed_adopted()
             require_current()
-            c.need({name: run.installed_hash(name) for name in pair} == pair, "The exact installed pair changed during readback")
-            run.save(run.path("outcomes.json"), dict(issuingVerified=True, failedAdoptedPickerBoot=failed_boot, readbackBoot=starting_boot,
+            c.need({name: run.installed_hash(name) for name in old_pair} == old_pair, "The exact installed pair changed during readback")
+            run.save(run.path("picker-reconciled.json"), dict(issuingVerified=True, failedAdoptedPickerBoot=failed_boot, readbackBoot=starting_boot,
                 unchangedFailedFixture=True, adoptedInterlockVerified=False, appLaunched=False, installsPermitted=False,
                 retainedGrantCount=len(grants), replayPermitted=False), durable=True)
-            print("Verified the retained adopted picker fixture and issuing outcome without opening either package.", flush=True)
-            return
+            if checked is None:
+                print("Verified the retained adopted picker fixture and issuing outcome without opening either package.", flush=True)
+                return
+            install_successor(run, adb, require_current, old_pair, pair, sealed, build_receipt[1], grants)
+            c.need(set(private("ls", "-A", "-1", "files").splitlines()) == leaves, "APK updates changed the retained app's private inventory")
         for phase in phases:
             name = "PristinePage-tree-" + uuid4().hex[:12]
             fixtures = []
@@ -401,20 +516,21 @@ def main():
                 fixtures.append((target, c.make_fixture(target, with_scan=True, alternate_scan=alternate, library=str(uuid4()))))
             scope, attempt, verified = exercise_phase(run, adb, private, require_current, grants, leaves, phase, starting_boot, name, fixtures)
             leaves.add(scope)
-            if first_case is None:
-                first_case = attempt, verified
-            else:
-                earlier_attempt, earlier_verified = first_case
+            for earlier_attempt, earlier_verified in cases:
                 c.need(observe_isolated(earlier_attempt, adb, private) == earlier_verified,
-                       "The adopted control changed the issuing control's durable evidence")
+                       "The new control changed an earlier interlock's durable evidence")
+            cases.append((attempt, verified))
             c.need(c.read_selected_history_record(private, "files/library-settings/active-library", 320) ==
                    evidence["private"]["active"], "A competing control changed the ordinary Settings pointer")
         check_ordinary()
         check_earlier()
+        if refused_adopted is not None:
+            check_failed_adopted()
         require_current()
         c.need(c.read_app_persisted_grants(adb, with_created=True) == grants and {name: run.installed_hash(name) for name in pair} == pair,
                "The retained grant inventory or exact package pair changed")
-        run.save(run.path("outcomes.json"), dict(phases=list(PHASES), issuingBoot=retained[3] if retained else starting_boot,
+        run.save(run.path("outcomes.json"), dict(phases=["issuing", *phases] if retained else list(phases),
+                 issuingBoot=retained[3] if retained else starting_boot,
                  adoptedBoot=starting_boot, earlierFixturesPreserved=True, providerCallCountProven=False,
                  processDeathExercised=False), durable=True)
     finally:

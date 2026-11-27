@@ -1268,12 +1268,13 @@ def read_stable_move_leaf(command, path, maximum, *, text=True):
     return record, {"node": before, "sha256": fields[0]}
 
 
-def observe_move_private(private, folder, operation, source_generation, payloads, *, settings_move=False, interlock=False, final_nodes=None):
+def observe_move_private(private, folder, operation, source_generation, payloads, *, settings_move=False, interlock=False,
+                         final_nodes=None, late_grant_loss=False):
     """Capture an exact private Move attempt, without changing any guest file."""
     independent_fixture_children(folder)
     need(all(re.fullmatch(UUID_TEXT, item) for item in (operation, source_generation)) and operation != source_generation,
          "Invalid synthetic Move generation")
-    need(not (settings_move and interlock), "Move fixture modes are exclusive")
+    need(not (settings_move and interlock) and (not late_grant_loss or interlock), "Move fixture modes are exclusive")
     need((not interlock and final_nodes is None) or (final_nodes is not None and final_nodes.keys() == payloads.keys() and
          all(len(node) == 2 and re.fullmatch(r"[0-9]+:[1-9][0-9]*", ":".join(node)) for node in final_nodes.values())),
          "Missing exact published file identities")
@@ -1351,12 +1352,13 @@ def observe_move_private(private, folder, operation, source_generation, payloads
     attempt_records = {"catalog.sqlite", "merge.intent", "move.intent", "selected-merge.complete"} | {f"{key}.spent" for key in spent}
     if settings_move or interlock:
         need(not pending, "The acknowledged Settings Move has unexpected private pointer stages")
-        settlement = {"acknowledgment": read(f"{attempt}/move.ack", 256)}
+        settlement = {"acknowledgment": None if late_grant_loss else read(f"{attempt}/move.ack", 256)}
         if settings_move:
             issuing_path = f"{scope}/library-settings-move-witness-{folder}"
             settlement["issuing"] = read(issuing_path, 320)
             need(active_node["node"][:2] != stable[issuing_path]["node"][:2], "The Settings Move pointer aliases the witness")
-        attempt_records.add("move.ack")
+        if not late_grant_loss:
+            attempt_records.add("move.ack")
     else:
         need(len(pending) == 1 and all(re.fullmatch(r"\.active-library-[0-9]+\.pending", item) for item in pending),
              "The exact unpublished Move pointer stage was not retained")

@@ -39,6 +39,17 @@ class SettingsMoveRunnerTest(unittest.TestCase):
             with self.subTest(actual=actual), self.assertRaises(RuntimeError):
                 require_adopted_picker_grants((origin,), actual, folder)
 
+    def test_fresh_adopted_and_late_grant_use_distinct_named_instrumentation_admissions(self):
+        from run_settings_move_interlock_ldplayer import CASE, LATE_GRANT_CASE, c, phase_command
+
+        folder = "PristinePage-tree-0123456789ab"
+        self.assertEqual(("shell", "am", "instrument", "-w", "-r", "-e", "class", CASE, "-e", "libraryFixtureFolder",
+                          folder, "-e", "libraryMoveInterruption", "adopted", c.RUNNER), phase_command(folder, "adopted-fresh"))
+        self.assertEqual(("shell", "am", "instrument", "-w", "-r", "-e", "class", LATE_GRANT_CASE, "-e", "libraryFixtureFolder",
+                          folder, c.RUNNER), phase_command(folder, "late-grant"))
+        with self.assertRaises(RuntimeError):
+            phase_command(folder, "issuing-fresh")
+
     def test_grants_bind_both_exact_children_and_preserve_predecessors(self):
         parent = "/sdcard/Documents/PristinePage-tree-0123456789ab"
         source, destination = "Library-Left-0123456789ab", "Library-Right-0123456789ab"

@@ -360,6 +360,14 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
             interlock_ack.rename(interlock / "orphan.ack")
             with self.assertRaises((RuntimeError, FileNotFoundError)):
                 observe_interlock()
+            (interlock / "orphan.ack").rename(root / "retained.ack")
+            lost = observe_move_private(private_transport(root), folder, OPERATION, SOURCE, payloads,
+                                        interlock=True, final_nodes=final_nodes, late_grant_loss=True)
+            self.assertIsNone(lost["acknowledgment"])
+            (root / "retained.ack").rename(interlock_ack)
+            with self.assertRaises(RuntimeError):
+                observe_move_private(private_transport(root), folder, OPERATION, SOURCE, payloads,
+                                     interlock=True, final_nodes=final_nodes, late_grant_loss=True)
 
             def observe():
                 return observe_move_private(private_transport(root), folder, OPERATION, SOURCE, payloads)
@@ -499,6 +507,57 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 observe()
             self.assertEqual(extra_bytes, (root / "retired-original").read_bytes())
+
+    def test_cold_settings_target_admits_only_the_direct_child_and_expected_original(self):
+        from make_library_folder_picker_fixture import GENERATION, make_fixture, synthetic_scan
+        from run_settings_move_cold_evidence import observe_cold_move_target
+
+        folder = "PristinePage-tree-0123456789ab"
+        target = f"{folder}/Library-Left-0123456789ab"
+        with TemporaryDirectory(prefix="pristinepage-settings-cold-target-") as temporary:
+            root = Path(temporary)
+            (root / folder).mkdir()
+            inventory = make_fixture(root / target, with_scan=True, library=TARGET)
+            actual = private_transport(root)
+
+            def adb(prefix, program, *args):
+                self.assertEqual("shell", prefix)
+                relative = args[-1].removeprefix("/sdcard/Documents/")
+                result = actual(program, *args[:-1], relative)
+                return result.replace(f"  {relative}\n", f"  {args[-1]}\n") if program == "sha256sum" else result
+
+            baseline = observe_cold_move_target(adb, folder, inventory)
+            catalog = b"C" * 512
+            marker = f"pristinepage-library-v1\n{TARGET}\n{OPERATION}\n{GENERATION}\n8\n512\n{sha256(catalog).hexdigest()}\n"
+            incoming, payload, _ = synthetic_scan(alternate=True)
+            (root / target / f"catalogs/{OPERATION}.sqlite").write_bytes(catalog)
+            (root / target / f"generations/{OPERATION}.complete").write_text(marker, encoding="ascii", newline="\n")
+            (root / target / f"objects/{incoming}").write_bytes(payload)
+            (root / target / f"merge-staging-{OPERATION}").mkdir()
+            post = observe_cold_move_target(adb, folder, inventory, operation=OPERATION, baseline=baseline,
+                                            original=(len(payload), incoming))
+            self.assertEqual(marker, post["child"])
+            self.assertEqual((len(payload), incoming), post["payloads"][f"objects/{incoming}"])
+            old = root / target / f"catalogs/{GENERATION}.sqlite"
+            old.rename(root / "old-catalog")
+            old.write_bytes((root / "old-catalog").read_bytes())
+            with self.assertRaises(RuntimeError):
+                observe_cold_move_target(adb, folder, inventory, operation=OPERATION, baseline=baseline,
+                                         original=(len(payload), incoming))
+
+    def test_cold_settings_adoption_is_not_accepted_if_recovery_changes_the_old_pending_stage(self):
+        from run_settings_move_cold_evidence import verify_settings_cold_transition
+
+        before = dict(active="issuing pointer", activeNode={"node": ("1", "5"), "sha256": "a" * 64},
+                      pending="adopted pointer", stable={"pending": "pinned pending node"}, records={"completion": "done"},
+                      directories={"scratch": "pinned scratch"}, acknowledgment=None)
+        after = dict(before, active="adopted pointer", activeNode={"node": ("1", "6"), "sha256": "b" * 64},
+                     acknowledgment="ack")
+        verify_settings_cold_transition(before, after, "adopted pointer")
+        for change in (dict(stable={"pending": "replaced pending node"}), dict(activeNode=before["activeNode"]),
+                       dict(active="unrelated pointer"), dict(acknowledgment=None), dict(pending="unrelated stage")):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                verify_settings_cold_transition(before, after | change, "adopted pointer")
 
 
 if __name__ == "__main__":
