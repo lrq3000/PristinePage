@@ -10,6 +10,24 @@ from run_settings_move_readback_ldplayer import retry_read_once
 
 
 class SettingsMoveRunnerTest(unittest.TestCase):
+    def test_failed_picker_verification_keeps_its_original_fixture_after_another_readback(self):
+        from run_settings_move_interlock_ldplayer import failed_picker_check
+
+        seen = []
+        def observe(folder, left, right):
+            seen.append((folder, left, right))
+            return {"fixture": "failed picker"}
+        folder, fixtures, expected, proved = "older", [("old left", {"l": 1}), ("old right", {"r": 2})], {"fixture": "failed picker"}, (
+            {"publication": "issuing publication", "private": "issuing private"})
+        verify = failed_picker_check(observe, folder, fixtures, expected, proved, ("five grants",))
+        folder, fixtures, expected, proved = "later", [("new left", {}), ("new right", {})], {}, {}
+        verify(("issuing publication", "issuing private"), lambda: ("five grants",))
+        self.assertEqual([("older", {"l": 1}, {"r": 2})], seen)
+        with self.assertRaises(RuntimeError):
+            verify(("different publication", "issuing private"), lambda: ("five grants",))
+        with self.assertRaises(RuntimeError):
+            verify(("issuing publication", "issuing private"), lambda: ("different grants",))
+
     def test_valid_build_receipt_does_not_admit_a_different_reviewed_candidate(self):
         from run_settings_move_interlock_ldplayer import c, verify_reviewed_successor
 
