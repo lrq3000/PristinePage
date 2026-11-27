@@ -57,6 +57,44 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
                 make_fixture(base / "invalid", with_scan=True, library="invalid")
             self.assertFalse((base / "invalid").exists())
 
+    def test_move_receipt_and_both_pointers_bind_exact_independent_evidence(self):
+        from run_library_folder_picker_ldplayer import verify_move_recovery_records
+
+        def checked(body):
+            return body + sha256(body.encode("ascii")).hexdigest() + "\n"
+
+        source_generation = "c2000000-0000-4000-8000-000000000001"
+        target_generation = "c2000000-0000-4000-8000-000000000002"
+        source_grant = "c3000000-0000-4000-8000-000000000001"
+        target_grant = "c3000000-0000-4000-8000-000000000002"
+        uri = "content://com.android.externalstorage.documents/tree/"
+        source_uri, target_uri = uri + "home%3ASource", uri + "home%3ATarget"
+        source_root, target_root = "d" * 64, "e" * 64
+        old_source = f"pristinepage-library-v1\n{SOURCE}\n{source_generation}\n-\n8\n512\n{'1' * 64}\n"
+        old_target = f"pristinepage-library-v1\n{TARGET}\n{target_generation}\n-\n8\n1024\n{'2' * 64}\n"
+        child = f"pristinepage-library-v1\n{TARGET}\n{OPERATION}\n{target_generation}\n8\n1536\n{'3' * 64}\n"
+        left = checked(f"pristinepage-library-grant-v1\n{source_grant}\n3\n{source_uri}\n")
+        right = checked(f"pristinepage-library-grant-v1\n{target_grant}\n3\n{target_uri}\n")
+        move_body = (f"pristinepage-selected-move-intent-v2\n42\n{OPERATION}\n2\n{source_root}\n{target_root}\n" +
+                     left + right + old_source + old_target)
+        move = checked(move_body)
+        merge = f"pristinepage-library-copy-intent-v1\n{target_root}\n{source_root}\n" + old_target + old_source + child
+        completion = "pristinepage-selected-move-complete-v1\n" + merge + move
+        source_binding = sha256((left + old_source).encode("ascii")).hexdigest()
+        target_binding = sha256((right + child).encode("ascii")).hexdigest()
+        prior = checked(f"pristinepage-active-library-v2\n{SOURCE}\n2\n{source_grant}\n{source_generation}\n{source_binding}\n")
+        adopted = checked(f"pristinepage-active-library-v2\n{TARGET}\n3\n{target_grant}\n{OPERATION}\n{target_binding}\n")
+        evidence = dict(move=move, merge=merge, completion=completion, source_marker=old_source, destination_marker=old_target,
+                        child_marker=child, source_uri=source_uri, destination_uri=target_uri, boot=42, operation=OPERATION,
+                        issuing_pointer=prior, adopted_pointer=adopted)
+        self.assertEqual(sha256(completion.encode("ascii")).hexdigest(), verify_move_recovery_records(**evidence))
+        for change in ({"boot": 43}, {"destination_uri": source_uri}, {"adopted_pointer": prior},
+                       {"issuing_pointer": adopted}, {"completion": "pristinepage-selected-merge-complete-v1\n" + merge},
+                       {"move": checked(move_body.replace("\n42\n", "\n042\n"))},
+                       {"child_marker": child.replace(target_generation, source_generation)}):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                verify_move_recovery_records(**(evidence | change))
+
 
 if __name__ == "__main__":
     unittest.main()

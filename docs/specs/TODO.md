@@ -878,6 +878,8 @@ Independent source review confirmed the pre-swap kill wiring and exact Files tit
 
 Exact instrumentation compiled under strict offline Gradle. The host controls first failed on the missing Move transcript parser and distinct-library fixture option, then all 319 storage checks passed. The parser accepts only the exact armed `74` status after the named writer test starts and before Android's crash terminal; the new synthetic fixtures bind different library IDs and originals without altering the old default generator. No test APK was assembled or installed. The host parser identifies only a candidate for reconciliation, not permission to launch the cold phase without exact process-absence, APK, fixture and lifecycle proof.
 
+The independent Move receipt oracle reconstructs both pointers, exact persisted grant records, full input and child markers, boot count, and type-specific completion from independently read inputs. Its negative controls refuse wrong boot, grants, ancestry, pointers and generic Import completion. All 320 host storage checks passed, and instrumentation compilation scratch was removed. The remaining proof requires actual same-boot process death, whole-folder and retained-record readback, and safe guest release; no live runner admission or provider mutation occurred.
+
 ### Current coordination: transition to `main`
 
 - [x] Operator approved the local fast-forward and `main`-based PR/handoff cadence; see [operational authority](OPERATIONAL_PLAN.md) and [queue rules](PARALLEL_EXECUTION_PLAN.md#coordination). Earlier branch/base references below describe their historical claims.
