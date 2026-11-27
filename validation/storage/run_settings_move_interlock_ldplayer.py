@@ -8,6 +8,7 @@ import sys
 from uuid import uuid4
 
 from run_recipe_process_diagnostic_ldplayer import READBACK_RELEASE, reconciled_grant_inventory
+from run_selected_recipe_death_ldplayer import await_writer_exit
 from run_settings_move_ldplayer import (
     GUEST_PURPOSE, admit_early_open_failure, c, preserve_spent_recipes, publication_digest, require_guest_documents, require_local_transport,
     require_released_slot, verify_closed_move_catalog,
@@ -34,21 +35,45 @@ def prior_move(storage):
     writer = storage / MOVE_RUN
     writer_anchor, writer_claim, build, folder, operation, _, baseline, _, _ = retained_move(writer)
     pair = {name: proof["sha256"] for name, proof in build["proof"].items()}
+    grants = c.read_app_persisted_grants(
+        lambda *args, **_: retained_output(anchor("commands.jsonl"), args), with_created=True)
     c.need(claim["name"] == writer_claim["name"] and artifacts["readOnly"] is True and
            artifacts["operation"] == outcome["operation"] == operation and artifacts["installedSha256"] == pair and
            set(pair) == {c.APP, c.TEST} and outcome["boot"] == 10 and outcome["readbackBoot"] == 12 and
            outcome["earlierFixturesPreserved"] is True and outcome["sourcePreserved"] is True and
            all(outcome[key] is False for key in ("replayPermitted", "appLaunched", "providerWriterLaunched")) and
-           outcome["activePointerSha256"] == publication_digest(evidence["private"]["active"]),
+           outcome["activePointerSha256"] == publication_digest(evidence["private"]["active"]) and
+           len(grants) == 4 and frozen([grant[:-1] for grant in grants]) == evidence["grants"],
            "The prior ordinary Settings Move is not the exact completed release")
     first = storage / "picker-adapter-settings-move-34f054f02a17"
     _, first_build, first_folder, recipes = admit_early_open_failure(first)
     old = c.settings_run_anchors(storage / "picker-adapter-recipe-readback-98337ebfbd8f", READBACK_RELEASE)
     original_grants = reconciled_grant_inventory(json.loads(row) for row in old("commands.jsonl").splitlines())
     manifest = prior / f"{PRIOR}-final-manifest.json"
-    return claim, manifest, pair, (build, folder, operation, baseline, evidence), (
+    return claim, manifest, pair, grants, (build, folder, operation, baseline, evidence), (
         first_build, first_folder, json.loads(writer_anchor("prior-fixtures-before.json")), recipes, original_grants,
     )
+
+
+def retained_output(trace, args):
+    responses = set()
+    for line in trace.splitlines():
+        row = json.loads(line)
+        if row.get("exit") == 0 and tuple(row["argv"][3:]) == args:
+            responses.add(c.parse_app_persisted_grants(row["stdout"], with_created=True))
+            last = row["stdout"]
+    c.need(len(responses) == 1, "The released API 28 grant creation inventory is missing or inconsistent")
+    return last
+
+
+def observe_isolated(attempt, adb, private):
+    folder, source_files, destination_files, operation, baseline, source = attempt
+    _, destination_name = c.independent_fixture_children(folder)
+    publication = c.observe_move_folders(adb, folder, source_files, destination_files, operation=operation, baseline=baseline)
+    destination = f"/sdcard/Documents/{folder}/{destination_name}"
+    nodes = {leaf: publication["nodes"][f"{destination}/{leaf}"]["node"][:2] for leaf in publication["payloads"]}
+    captured = c.observe_move_private(private, folder, operation, source, publication["payloads"], interlock=True, final_nodes=nodes)
+    return publication, captured
 
 
 def exercise_phase(run, adb, private, require_current, starting_grants, starting_leaves, phase, boot, folder, fixtures):
@@ -56,7 +81,7 @@ def exercise_phase(run, adb, private, require_current, starting_grants, starting
     source_name, destination_name = c.independent_fixture_children(folder)
     scope = f"library-move-interlock-{folder}"
     require_current()
-    c.need(scope not in starting_leaves and c.read_app_persisted_grants(adb) == starting_grants,
+    c.need(scope not in starting_leaves and c.read_app_persisted_grants(adb, with_created=True) == starting_grants,
            "Interlock test requires a new private scope and unchanged grants")
     parent = require_guest_documents(adb)
     c.stage_independent_fixture_pair(adb, originals, folder, fixtures,
@@ -67,7 +92,7 @@ def exercise_phase(run, adb, private, require_current, starting_grants, starting
     dest = c.parse_move_fixture_marker(baseline["destination_marker"])[2]
     require_current()
     c.need(set(private("ls", "-A", "-1", "files").splitlines()) == starting_leaves and
-           c.read_app_persisted_grants(adb) == starting_grants, "Staging changed the app scope or exact grants")
+           c.read_app_persisted_grants(adb, with_created=True) == starting_grants, "Staging changed the app scope or exact grants")
     run.save(run.path(f"{phase}-baseline.json"), dict(folder=folder, baseline=baseline, boot=boot), durable=True)
     c.spend_settings_retry(run.raw.parent, f"settings-move-interlock-{phase}-v1",
                            dict(generation=run.generation, phase=phase, boot=boot, folder=folder))
@@ -78,14 +103,16 @@ def exercise_phase(run, adb, private, require_current, starting_grants, starting
         run.path(f"{phase}-instrumentation.txt").write_text(output, encoding="utf8")
         step = "instrumentation-returned"
         c.need(c.read_results(output, (CASE,)) == ([CASE], []), f"The {phase} interlock did not pass; do not replay it")
+        await_writer_exit(adb, None)
         require_current()
         c.need(set(private("ls", "-A", "-1", "files").splitlines()) == starting_leaves | {scope} and
-               c.read_app_persisted_grants(adb) == starting_grants, "The test changed ordinary private leaves or left extra grants")
+               c.read_app_persisted_grants(adb, with_created=True) == starting_grants,
+               "The test changed ordinary private leaves or changed retained grants")
         entries = private("ls", "-A", "-1", f"files/{scope}/library-selected-merge-v1/merge-stages").splitlines()
         c.need(len(entries) == 1 and re.fullmatch(c.UUID_TEXT, entries[0]), "Expected one fresh isolated Move")
         operation = entries[0]
-        published = c.observe_move_folders(adb, folder, source_files, destination_files, operation=operation, baseline=baseline)
-        captured = c.observe_move_private(private, folder, operation, source, published["payloads"], interlock=True)
+        attempt = folder, source_files, destination_files, operation, baseline, source
+        published, captured = observe_isolated(attempt, adb, private)
         c.need(c.default_settings_pointer_id(captured["origin"], 1), "The isolated origin is not the exact Default form")
         records = captured["records"]
         source_uri, destination_uri = [records[name].splitlines()[3] for name in ("source_grant", "destination_grant")]
@@ -103,10 +130,11 @@ def exercise_phase(run, adb, private, require_current, starting_grants, starting
             operation, published["payloads"], source_fixture / f"catalogs/{source}.sqlite",
             destination_fixture / f"catalogs/{dest}.sqlite")
         require_current()
-        c.need(c.read_app_persisted_grants(adb) == starting_grants, "The exact grant inventory changed after interlock recovery")
+        c.need(c.read_app_persisted_grants(adb, with_created=True) == starting_grants,
+               "The exact grant inventory changed after interlock recovery")
         run.save(run.path(f"{phase}-verified.json"), dict(operation=operation, private=captured, publication=published,
                  acknowledgmentSha256=ack, destinationCatalogSha256=catalog), durable=True)
-        return scope
+        return scope, attempt, (published, captured)
     except Exception as failure:
         run.save(run.path(f"{phase}-refusal.json"), dict(lastPhase=step, failureType=type(failure).__name__,
                  preservation="unverified", replayPermitted=False), durable=True)
@@ -117,7 +145,7 @@ def main():
     c.need(__debug__ and len(sys.argv) == 1 and Path.cwd().resolve() == c.ROOT and
            not any(os.environ.get(key) for key in c.LOCAL_ADB_OVERRIDES), "Require the exact worktree and local ADB")
     storage = c.ROOT / "validation/raw/storage"
-    claim, manifest, pair, ordinary, earlier = prior_move(storage)
+    claim, manifest, pair, grants, ordinary, earlier = prior_move(storage)
     build, ordinary_folder, operation, baseline, evidence = ordinary
     phase_spends = tuple(storage / f"settings-retry-spent-settings-move-interlock-{phase}-v1.json" for phase in PHASES)
     snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
@@ -179,8 +207,7 @@ def main():
         require_current()
         c.need(starting_boot > 12 and adb("shell", "pm", "list", "instrumentation", c.APP).strip() ==
                f"instrumentation:{c.RUNNER} (target={c.APP})", "The interlock entry is not the exact released Android test")
-        grants = tuple(tuple(row) for row in evidence["grants"])
-        c.need(len(grants) == 4 and c.read_app_persisted_grants(adb) == grants, "The retained four exact grants changed")
+        c.need(c.read_app_persisted_grants(adb, with_created=True) == grants, "The retained four exact grants changed")
         leaves = set(private("ls", "-A", "-1", "files").splitlines())
         c.need(not any(x.startswith("library-move-interlock-") for x in leaves), "An unexplained interlock scope already exists")
 
@@ -191,25 +218,38 @@ def main():
             source = c.parse_move_fixture_marker(current["source_marker"])[2]
             captured = c.observe_move_private(private, ordinary_folder, operation, source, current["payloads"], settings_move=True)
             c.need(frozen(current) == retained and frozen(captured) == evidence["private"] and
-                   c.read_app_persisted_grants(adb) == grants, "The completed ordinary Move or its grants changed")
+                   c.read_app_persisted_grants(adb, with_created=True) == grants, "The completed ordinary Move or its grants changed")
+
+        first_build, first_folder, first_baseline, recipes, original_grants = earlier
+
+        def check_earlier():
+            c.need(frozen(c.observe_move_folders(adb, first_folder, first_build["sourceInventory"], first_build["destinationInventory"])) ==
+                   first_baseline and preserve_spent_recipes(storage, adb, tuple(grant[:-1] for grant in grants), original_grants) == recipes,
+                   "An earlier retained fixture or spent recipe changed")
 
         check_ordinary()
+        check_earlier()
+        first_case = None
         for phase in PHASES:
             name = "PristinePage-tree-" + uuid4().hex[:12]
             fixtures = []
             for role, alternate in (("source", True), ("destination", False)):
                 target = raw / f"{phase}-{role}"
                 fixtures.append((target, c.make_fixture(target, with_scan=True, alternate_scan=alternate, library=str(uuid4()))))
-            leaves.add(exercise_phase(run, adb, private, require_current, grants, leaves, phase, starting_boot, name, fixtures))
+            scope, attempt, verified = exercise_phase(run, adb, private, require_current, grants, leaves, phase, starting_boot, name, fixtures)
+            leaves.add(scope)
+            if first_case is None:
+                first_case = attempt, verified
+            else:
+                earlier_attempt, earlier_verified = first_case
+                c.need(observe_isolated(earlier_attempt, adb, private) == earlier_verified,
+                       "The adopted control changed the issuing control's durable evidence")
             c.need(c.read_selected_history_record(private, "files/library-settings/active-library", 320) ==
                    evidence["private"]["active"], "A competing control changed the ordinary Settings pointer")
         check_ordinary()
-        first_build, first_folder, first_baseline, recipes, original_grants = earlier
-        c.need(frozen(c.observe_move_folders(adb, first_folder, first_build["sourceInventory"], first_build["destinationInventory"])) ==
-               first_baseline and preserve_spent_recipes(storage, adb, grants, original_grants) == recipes,
-               "An earlier retained fixture or spent recipe changed")
+        check_earlier()
         require_current()
-        c.need(c.read_app_persisted_grants(adb) == grants and {name: run.installed_hash(name) for name in pair} == pair,
+        c.need(c.read_app_persisted_grants(adb, with_created=True) == grants and {name: run.installed_hash(name) for name in pair} == pair,
                "The retained grant inventory or exact package pair changed")
         run.save(run.path("outcomes.json"), dict(phases=list(PHASES), boot=starting_boot, earlierFixturesPreserved=True,
                  providerCallCountProven=False, processDeathExercised=False), durable=True)

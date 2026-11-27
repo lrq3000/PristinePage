@@ -323,15 +323,21 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
             (interlock / "scratch").mkdir()
             interlock_ack = interlock / attempt.relative_to(scope) / "move.ack"
             interlock_ack.write_bytes(b"acknowledged\n")
+            final_nodes = {leaf: ("1", "4") for leaf in payloads}
 
             def observe_interlock():
-                return observe_move_private(private_transport(root), folder, OPERATION, SOURCE, payloads, interlock=True)
+                return observe_move_private(private_transport(root), folder, OPERATION, SOURCE, payloads,
+                                            interlock=True, final_nodes=final_nodes)
 
             recovered = observe_interlock()
             self.assertEqual("new pointer\n", recovered["active"])
             self.assertEqual("acknowledged\n", recovered["acknowledgment"])
             self.assertNotIn("issuing", recovered)
             self.assertNotIn("pending", recovered)
+            final_nodes[f"catalogs/{OPERATION}.sqlite"] = ("1", "5")
+            with self.assertRaisesRegex(RuntimeError, "exact published file identity"):
+                observe_interlock()
+            final_nodes[f"catalogs/{OPERATION}.sqlite"] = ("1", "4")
             extra = interlock / "scratch" / "unexplained"
             extra.mkdir()
             with self.assertRaisesRegex(RuntimeError, "left private scratch"):

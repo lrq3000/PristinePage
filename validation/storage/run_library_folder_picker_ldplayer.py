@@ -1159,7 +1159,7 @@ def select_selected_death(enabled, *, selected_append, repeat, reassigned, faile
     return enabled
 
 
-def parse_app_persisted_grants(text):
+def parse_app_persisted_grants(text, *, with_created=False):
     """Decode only the Android 9 package-filtered grant section, never a global dump."""
     refused = "Could not establish the package-scoped persisted grant inventory"
     rows = text.strip().splitlines()
@@ -1169,42 +1169,46 @@ def parse_app_persisted_grants(text):
     if [row.strip() for row in body] == ["(nothing)"]:
         return ()
     need(len(body) >= 5 and body[0] == "  Granted Uri Permissions:" and re.fullmatch(r"  \* UID [1-9][0-9]{0,4} holds:", body[1]), refused)
-    result = set()
+    result = {}
     index = 2
     while index < len(body):
         need(index + 2 < len(body), refused)
         uri, package, modes = body[index:index + 3]
         locator = re.fullmatch(r"    UriPermission\{[a-f0-9]+ (content://\S+) \[user (0)\]( \[prefix\])?\}", uri)
         parties = re.fullmatch(rf"      targetUserId=0 sourcePkg=([a-zA-Z0-9._]+) targetPkg={re.escape(APP)}", package)
-        bits = re.fullmatch(r"      mode=0x[0-3] owned=0x[0-3] global=0x[0-3] persistable=0x[0-3] persisted=0x([0-3])(?: persistedCreate=[0-9]+)?", modes)
+        bits = re.fullmatch(r"      mode=0x[0-3] owned=0x[0-3] global=0x[0-3] persistable=0x[0-3] persisted=0x([0-3])(?: persistedCreate=([0-9]+))?", modes)
         need(locator is not None and parties is not None and bits is not None, refused)
         if bits[1] != "0":
             grant = (locator[1], bool(locator[3]), parties[1], int(bits[1]))
             need(grant not in result and len(result) < 8, refused)
-            result.add(grant)
+            if with_created:
+                need(bits[2] is not None and re.fullmatch(r"[1-9][0-9]{0,18}", bits[2]) and int(bits[2]) <= 2**63 - 1, refused)
+            result[grant] = int(bits[2]) if with_created else None
         index += 3
         while index < len(body) and re.fullmatch(r"      (?:readOwners:|writeOwners:|  \* .+)", body[index]):
             index += 1
-    return tuple(sorted(result))
+    return tuple((*grant, result[grant]) if with_created else grant for grant in sorted(result))
 
 
-def read_app_persisted_grants(adb):
+def read_app_persisted_grants(adb, *, with_created=False):
     # API 28's direct permissions subcommand ignores -p. The full -a -p branch passes it to the section; filter on-device so unrelated sections never reach ADB.
     command = (f"set -o pipefail; dumpsys -t 10 activity -a -p {APP} | "
                f"sed -n '/^{URI_PERMISSIONS_HEADER}$/,/^----------------/p'")
-    return parse_app_persisted_grants(adb("shell", command, timeout=20))
+    return parse_app_persisted_grants(adb("shell", command, timeout=20), with_created=with_created)
 
 
 def require_same_repeat_grants(expected, actual):
     need(actual == expected, "The package's persisted grant inventory changed")
 
 
-def verify_library_move_spend(text, key, size, digest):
+def verify_library_move_spend(text, key, size, digest, *, final_node=None):
     fields = text.splitlines()
     need(0 < len(text.encode("ascii")) <= 512 and text == "\n".join(fields) + "\n" and len(fields) == 6 and
          fields[:2] == ["pristinepage-library-move-spent-v1", key] and re.fullmatch(r"[a-f0-9]{64}", fields[2]) and
          re.fullmatch(r"[0-9]+:[1-9][0-9]*", fields[3]) and fields[4:] == [digest, str(size)],
          "The library move spend does not bind its exact payload")
+    if final_node is not None:
+        need(fields[3] == ":".join(final_node), "The library move spend does not bind the exact published file identity")
 
 
 def verify_library_move_spends(adb, stage, actual_names, payloads):
@@ -1251,12 +1255,15 @@ def read_stable_move_leaf(command, path, maximum, *, text=True):
     return record, {"node": before, "sha256": fields[0]}
 
 
-def observe_move_private(private, folder, operation, source_generation, payloads, *, settings_move=False, interlock=False):
+def observe_move_private(private, folder, operation, source_generation, payloads, *, settings_move=False, interlock=False, final_nodes=None):
     """Capture an exact private Move attempt, without changing any guest file."""
     independent_fixture_children(folder)
     need(all(re.fullmatch(UUID_TEXT, item) for item in (operation, source_generation)) and operation != source_generation,
          "Invalid synthetic Move generation")
     need(not (settings_move and interlock), "Move fixture modes are exclusive")
+    need((not interlock and final_nodes is None) or (final_nodes is not None and final_nodes.keys() == payloads.keys() and
+         all(len(node) == 2 and re.fullmatch(r"[0-9]+:[1-9][0-9]*", ":".join(node)) for node in final_nodes.values())),
+         "Missing exact published file identities")
     scope = "files" if settings_move else f"files/library-move-{'interlock' if interlock else 'death'}-{folder}"
     settings = f"{scope}/library-settings"
     grants, verifications = (f"{settings}/{leaf}" for leaf in ("folder-grants", "folder-verifications"))
@@ -1320,9 +1327,10 @@ def observe_move_private(private, folder, operation, source_generation, payloads
     read(f"{attempt}/catalog.sqlite", 2 * 1024 * 1024, text=False)
     fingerprint = stable[f"{attempt}/catalog.sqlite"]
     need((int(fingerprint["node"][2]), fingerprint["sha256"]) == payloads[catalog], "The retained Move catalog differs from the destination")
-    spent = {sha256(leaf.encode("ascii")).hexdigest(): proof for leaf, proof in payloads.items()}
-    for key, (size, digest) in spent.items():
-        verify_library_move_spend(read(f"{attempt}/{key}.spent", 512), key, size, digest)
+    spent = {sha256(leaf.encode("ascii")).hexdigest(): leaf for leaf in payloads}
+    for key, leaf in spent.items():
+        verify_library_move_spend(read(f"{attempt}/{key}.spent", 512), key, *payloads[leaf],
+                                  final_node=None if final_nodes is None else final_nodes[leaf])
     settings_entries = listing(settings)
     known = {"active-library", "folder-grants", "folder-verifications", "default-origin"}
     pending = settings_entries - known
