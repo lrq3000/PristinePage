@@ -6,6 +6,7 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.db.RecipeRevisionRow
 import app.pristinepage.data.model.DocumentId
 import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.SaveRecipeResult
@@ -201,14 +202,17 @@ internal fun requireExactLibraryAlbums(actual: List<RoomLibrarySavedCatalog.Albu
             checkpoint()
             if (page.row != prior.row || page.filename != prior.filename || page.revisionCount != prior.revisionCount ||
                 page.revisions.zip(prior.revisions).any { (a, b) ->
-                    a.copy(canonicalRecipe = b.canonicalRecipe) != b || !a.canonicalRecipe.contentEquals(b.canonicalRecipe)
-                } || !sameOcr(page.savedOcr, prior.savedOcr)
+                    !sameLibraryRecipe(a, b)
+                } || !sameLibraryOcr(page.savedOcr, prior.savedOcr)
             ) throw IOException("Staged library page history changed")
         }
     }
 }
 
-private fun sameOcr(a: LibrarySavedOcr?, b: LibrarySavedOcr?): Boolean = if (a == null || b == null) a === b else
+internal fun sameLibraryRecipe(a: RecipeRevisionRow, b: RecipeRevisionRow): Boolean =
+    a.copy(canonicalRecipe = b.canonicalRecipe) == b && a.canonicalRecipe.contentEquals(b.canonicalRecipe)
+
+internal fun sameLibraryOcr(a: LibrarySavedOcr?, b: LibrarySavedOcr?): Boolean = if (a == null || b == null) a === b else
     a.producerId == b.producerId && a.intent == b.intent && a.text.value == b.text.value &&
         a.attempt == b.attempt && a.createdAt == b.createdAt && a.updatedAt == b.updatedAt
 

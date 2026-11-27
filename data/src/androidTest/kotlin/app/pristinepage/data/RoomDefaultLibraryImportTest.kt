@@ -5,11 +5,16 @@ import android.content.ContextWrapper
 import android.system.Os
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import app.pristinepage.core.ocr.OcrConfiguration
+import app.pristinepage.core.ocr.OcrLanguagePack
+import app.pristinepage.core.ocr.OcrLanguagePacks
+import app.pristinepage.core.ocr.OcrLayout
 import app.pristinepage.core.pipeline.OutputSpec
 import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.RenderPurpose
 import app.pristinepage.data.library.DefaultLibraryImportBinding
 import app.pristinepage.data.library.DefaultLibraryImportIntent
+import app.pristinepage.data.library.DefaultImportMatchProof
 import app.pristinepage.data.library.AndroidLibraryStartup
 import app.pristinepage.data.library.AndroidLibraryTreeRead
 import app.pristinepage.data.library.DefaultFolderImportPreview
@@ -37,8 +42,11 @@ import app.pristinepage.data.repository.ExportAdmission
 import app.pristinepage.data.repository.FileExportSourceProof
 import app.pristinepage.data.repository.RecipeAdmission
 import app.pristinepage.data.repository.RoomDocumentRepository
+import app.pristinepage.data.repository.RoomEditablePages
 import app.pristinepage.data.repository.RoomExportSnapshots
 import app.pristinepage.data.repository.RoomMetadataAccess
+import app.pristinepage.data.repository.RoomOcrCurrentWork
+import app.pristinepage.data.repository.RoomOcrQueue
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -270,6 +278,24 @@ class RoomDefaultLibraryImportTest {
         }
     }
 
+    @Test fun aReceiptSideEffectCannotChangeTheFinalVerifiedRoomProjection() = runBlocking {
+        withPreparedImport { local, baseline, candidate, binding, imported, staged ->
+            val sql = local.database.openHelper.writableDatabase
+            val old = baseline.albums.single().row
+            sql.execSQL("""CREATE TRIGGER alter_test_import_projection AFTER INSERT ON FileTransaction
+                WHEN NEW.transactionId='${binding.operationId}' BEGIN
+                UPDATE Document SET updatedAt=updatedAt+1 WHERE documentId='${old.documentId}'; END""")
+            val failure = runCatching { RoomDefaultLibraryImport(InstrumentationRegistry.getInstrumentation().context, local.database)
+                .commit(binding, baseline, candidate, staged, requireCurrent = { check(sql.isOpen) }) }.exceptionOrNull()
+            assertTrue(failure is IOException && failure.message.orEmpty().contains("metadata changed"))
+            assertEquals(old, local.database.catalog().document(old.documentId))
+            assertNull(local.database.catalog().page(imported.pageId.value))
+            assertEquals(0L, receiptCount(sql, binding.operationId))
+            val newBlob = candidate.incomingBlobByCandidate.keys.single()
+            assertArrayEquals(byteArrayOf(8, 9, 10), local.files.finalFile(newBlob).readBytes())
+        }
+    }
+
     @Test fun aMismatchedClosedStageCannotCommitAnOtherwiseAdmittedDelta() = runBlocking {
         withPreparedImport { local, baseline, candidate, binding, imported, staged ->
             val different = binding.copy(candidate = binding.candidate.copy(sha256 = "a".repeat(64)))
@@ -296,6 +322,119 @@ class RoomDefaultLibraryImportTest {
             assertEquals(0L, receiptCount(sql, binding.operationId))
             assertFalse(local.files.finalFile(candidate.incomingBlobByCandidate.keys.single()).exists())
             assertFalse(DefaultImportReceiptRead(sql).completed(binding))
+        }
+    }
+
+    @Test fun aMatchedImportAddsHistoryWithoutReplacingTheLiveScanOrFrozenPage() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().context
+        val root = Files.createTempDirectory(context.filesDir.canonicalFile.toPath(), "default-library-match-test-").toFile()
+        try {
+            RoomSourceIngestIntegrationTest.Fixture(ownedRoot = root.childDirectory("local")).use { local ->
+                RoomSourceIngestIntegrationTest.Fixture(ownedRoot = root.childDirectory("incoming")).use { incoming ->
+                    local.sourceDisplayName = "Verified original.png"
+                    incoming.sourceDisplayName = "Verified original.png"
+                    val retained = local.store.ingest(local.reference, local.reserve().single()) as IngestResult.Committed
+                    val received = incoming.store.ingest(incoming.reference, incoming.reserve().single()) as IngestResult.Committed
+                    val oldStore = RoomLibrarySavedCatalog(local.database)
+                    val snapshots = exportSnapshots(local)
+                    val oldRepo = RoomDocumentRepository(RoomMetadataAccess(local.database), RecipeAdmission { _, _ -> null }, snapshots = snapshots)
+                    val receivedRepo = RoomDocumentRepository(RoomMetadataAccess(incoming.database), RecipeAdmission { _, _ -> null })
+                    val frozen = oldRepo.freezeExport(local.document, retained.documentRevision, ExportSettings(ExportFormat.PNG,
+                        listOf(PageOutputSettings(retained.pageId, OutputSpec(PixelSize(3, 2), RenderPurpose.EXPORT))), null, null, emptyList()))
+                    assertTrue(receivedRepo.rotatePage(received.pageId, 1, 1) is DocumentMutationResult.Applied)
+                    val before = oldStore.capture()
+                    val oldAlbum = before.albums.single()
+                    val oldPage = oldAlbum.pages.single()
+                    val oldBlob = before.originals.single()
+                    val activeStore = local.database.openHelper.readableDatabase
+                    val owners = ownerKeys(activeStore, oldPage.row.sourceId).toSet()
+                    val liveOriginal = local.files.finalFile(oldBlob.sourceBlobId)
+                    val originalNode = Os.stat(liveOriginal.path).let { it.st_dev to it.st_ino }
+                    val activation = LibraryActivation(UUID.randomUUID().toString(), 1)
+                    withPreparedStage(local, incoming, activation, root, copyPayload = false) { plan, binding, stage ->
+                        assertEquals(1, plan.requiredMatches.size)
+                        assertTrue(plan.incomingBlobByCandidate.isEmpty())
+                        val writer = RoomDefaultLibraryImport(context, local.database)
+                        val guard = { check(activeStore.isOpen) }
+                        writer.requireFreshFileAdmission(binding, before, plan, stage, guard)
+                        assertTrue(runCatching { writer.commit(binding, before, plan, stage, guard) }.exceptionOrNull() is IOException)
+                        val receipts = DefaultImportReceiptRead(activeStore)
+                        assertFalse(receipts.completed(binding))
+                        assertEquals(1L, local.database.catalog().page(retained.pageId.value)?.currentRecipeRevision)
+                        val from = RoomLibrarySavedCatalog(incoming.database).capture().originals
+                        val compared = DefaultImportMatchProof.verify(plan, before.originals, from, 4, guard,
+                            openDefault = { local.files.finalFile(it).inputStream() },
+                            openIncoming = { exact -> incoming.files.finalFile(from.single { it.byteSha256 == exact.sha256 }.sourceBlobId).inputStream() })
+                        assertTrue(writer.commit(binding, before, plan, stage, compared, guard))
+                        assertTrue(receipts.completed(binding))
+                    }
+                    val after = oldStore.capture()
+                    val album = after.albums.single()
+                    val page = album.pages.single()
+                    assertEquals(oldAlbum.row.documentId, album.row.documentId)
+                    assertEquals(oldPage.row.pageId, page.row.pageId)
+                    assertEquals(oldPage.row.sourceId, page.row.sourceId)
+                    assertEquals(3L, page.row.currentRecipeRevision)
+                    assertEquals(listOf(1L to null, 2L to null, 3L to 2L), page.revisions.map { it.recipeRevision to it.parentRevision })
+                    assertArrayEquals(oldPage.revisions.single().canonicalRecipe, page.revisions.first().canonicalRecipe)
+                    assertEquals("Verified original.png", page.filename)
+                    assertEquals(1, album.undo.size)
+                    assertEquals(originalNode, Os.stat(liveOriginal.path).let { it.st_dev to it.st_ino })
+                    assertArrayEquals(local.bytes, liveOriginal.readBytes())
+                    val updatedOwners = ownerKeys(activeStore, oldPage.row.sourceId).toSet()
+                    assertTrue(updatedOwners.containsAll(owners))
+                    assertEquals(setOf("RECIPE_HISTORY", "UNDO"), (updatedOwners - owners).map { it.first }.toSet())
+                    assertEquals(3, (updatedOwners - owners).size)
+                    assertEquals(updatedOwners.size.toLong(), after.sources.single().refCount)
+                    assertEquals(frozen.snapshotHash, snapshots.load(frozen.snapshotId).snapshotHash)
+                    assertEquals(1L, snapshots.load(frozen.snapshotId).pages.single().recipeRevision)
+                    local.assertForeignKeys()
+                }
+            }
+        } finally {
+            check(root.deleteRecursively() && !root.exists()) { "Owned matched Default Import test scratch was not retired" }
+        }
+    }
+
+    @Test fun anIdenticalMatchedRecipeKeepsPendingOcrEligibleByRefusingBeforeFileAdmission() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().context
+        val root = Files.createTempDirectory(context.filesDir.canonicalFile.toPath(), "default-library-ocr-hold-test-").toFile()
+        try {
+            RoomSourceIngestIntegrationTest.Fixture(ownedRoot = root.childDirectory("local")).use { local ->
+                RoomSourceIngestIntegrationTest.Fixture(ownedRoot = root.childDirectory("incoming")).use { incoming ->
+                    local.sourceDisplayName = "Cover.png"
+                    incoming.sourceDisplayName = "cover.png"
+                    val saved = local.store.ingest(local.reference, local.reserve().single()) as IngestResult.Committed
+                    check(incoming.store.ingest(incoming.reference, incoming.reserve().single()) is IngestResult.Committed)
+                    val commands = RoomMetadataAccess(local.database)
+                    val page = RoomEditablePages(commands, local.database.catalog()).load(local.document, saved.pageId)
+                    val config = OcrConfiguration("fixture-ocr", 1, OcrLayout.SPARSE_TEXT,
+                        OcrLanguagePacks(listOf(OcrLanguagePack("eng", "e".repeat(64)))))
+                    val queued = RoomOcrQueue(local.database).enqueue(page, config, rerun = false)
+                    val work = RoomOcrCurrentWork(local.database)
+                    val pending = commands.transaction { checkNotNull(work.readInTransaction(saved.pageId)) }
+                    val baseline = RoomLibrarySavedCatalog(local.database).capture()
+                    val sql = local.database.openHelper.readableDatabase
+                    val owners = ownerKeys(sql, page.sourceId.value)
+                    assertTrue(("JOB" to queued.value) in owners)
+                    withPreparedStage(local, incoming, LibraryActivation(UUID.randomUUID().toString(), 1), root, copyPayload = false) { plan, binding, stage ->
+                        assertEquals(1, plan.requiredMatches.size)
+                        val writer = RoomDefaultLibraryImport(context, local.database)
+                        val refused = runCatching { writer.requireFreshFileAdmission(binding, baseline, plan, stage) { check(sql.isOpen) } }.exceptionOrNull()
+                        assertTrue(refused is IOException && refused.message.orEmpty().contains("pending text recognition"))
+                        assertEquals(0L, receiptCount(sql, binding.operationId))
+                        assertFalse(File(local.root, "library-default-import-intents").exists())
+                        assertFalse(File(local.root, "library-default-import-stages").exists())
+                    }
+                    val after = commands.transaction { checkNotNull(work.readInTransaction(saved.pageId)) }
+                    assertEquals(queued.value, after.job.jobId)
+                    assertEquals("PENDING", after.job.state)
+                    assertEquals(pending.intent, after.intent)
+                    assertEquals(owners, ownerKeys(sql, page.sourceId.value))
+                }
+            }
+        } finally {
+            check(root.deleteRecursively() && !root.exists()) { "Owned pending OCR test scratch was not retired" }
         }
     }
 

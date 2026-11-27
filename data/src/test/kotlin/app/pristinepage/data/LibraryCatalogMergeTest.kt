@@ -19,6 +19,7 @@ import app.pristinepage.data.db.SourceCaptureDayRow
 import app.pristinepage.data.db.SourceRow
 import app.pristinepage.data.db.SourceReferenceRow
 import app.pristinepage.data.db.UndoEntryRow
+import app.pristinepage.data.library.DefaultImportDelta
 import app.pristinepage.data.library.LibraryCatalogMerge
 import app.pristinepage.data.library.LibrarySavedOcr
 import app.pristinepage.data.library.PortableUndoEntry
@@ -41,6 +42,65 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LibraryCatalogMergeTest {
+    @Test fun defaultDeltaRetainsTheMatchedPageAndAppendsOnlyTheNewRows() {
+        val local = Fixture(1, "Test album", Scan(1, "Cover.png", 'a'))
+        val incoming = Fixture(2, "Test album",
+            Scan(2, "cover.png", 'a', secondRevision = true),
+            Scan(3, "Appendix.png", 'b'),
+        )
+        val delta = DefaultImportDelta.derive(local.catalog, merge(local, incoming)) {}
+        assertTrue(delta.newRows.albums.isEmpty())
+        assertEquals(listOf(id(303)), delta.newRows.originals.map { it.sourceBlobId })
+        assertEquals(listOf(id(203)), delta.newRows.sources.map { it.sourceId })
+        val album = delta.patches.single()
+        assertEquals(id(1), album.target.documentId)
+        assertEquals(5L, album.target.documentRevision)
+        assertEquals(listOf(id(103)), album.appended.map { it.row.pageId })
+        val retained = album.edits.single()
+        assertEquals(id(101), retained.row.pageId)
+        assertEquals(id(201), retained.row.sourceId)
+        assertEquals(3L, retained.row.currentRecipeRevision)
+        assertEquals(listOf(2L to null, 3L to 2L), retained.revisions.map { it.recipeRevision to it.parentRevision })
+    }
+
+    @Test fun defaultDeltaRefusesARewrittenRetainedPageEvenInAVerifiedNamedMatch() {
+        val local = Fixture(1, "Test album", Scan(1, "Cover.png", 'a'))
+        val incoming = Fixture(2, "Test album", Scan(2, "cover.png", 'a', secondRevision = true))
+        val valid = merge(local, incoming)
+        val rows = valid.catalog
+        val album = rows.albums.single()
+        val page = album.pages.single()
+        val changed = RoomLibrarySavedCatalog.Page(page.row.copy(createdAt = page.row.createdAt + 1), page.filename, page.revisions, page.savedOcr)
+        val replaced = RoomLibrarySavedCatalog.Snapshot(listOf(RoomLibrarySavedCatalog.Album(album.row, listOf(changed), album.undo)),
+            rows.sources, rows.originals, rows.days)
+        assertThrows(IOException::class.java) {
+            DefaultImportDelta.derive(local.catalog, LibraryCatalogMerge.Candidate(replaced, valid.requiredMatches, valid.incomingBlobByCandidate)) {}
+        }
+    }
+
+    @Test fun defaultDeltaCannotChangeAnExistingPageWithoutAnOriginalMatch() {
+        val local = Fixture(1, "Test album", Scan(1, "Cover.png", 'a'))
+        val incoming = Fixture(2, "Test album", Scan(2, "cover.png", 'a', secondRevision = true))
+        val candidate = merge(local, incoming)
+        assertThrows(IOException::class.java) {
+            DefaultImportDelta.derive(local.catalog, LibraryCatalogMerge.Candidate(candidate.catalog, emptyList(), emptyMap())) {}
+        }
+    }
+
+    @Test fun anIdenticalRecipeCannotSupersedeTheExactRevisionOfPendingOcr() {
+        val local = Fixture(1, "Test album", Scan(1, "Cover.png", 'a'))
+        val incoming = Fixture(2, "Test album", Scan(2, "cover.png", 'a'))
+        val delta = DefaultImportDelta.derive(local.catalog, merge(local, incoming)) {}
+        assertThrows(IOException::class.java) {
+            delta.requireQuiescentOcr { original ->
+                assertEquals(id(101), original.pageId)
+                assertEquals(1L, original.currentRecipeRevision)
+                true
+            }
+        }
+        delta.requireQuiescentOcr { false }
+    }
+
     @Test fun matchingBytesPlanRetainsLocalHistoryAndRemapsIncomingAcceptedHistoryAndOcr() {
         val target = Fixture(1, "Receipts", Scan(1, "one.jpg", 'a', ocrJob = 8), Scan(2, "local.jpg", 'b'))
         val source = Fixture(2, "RECEIPTS", Scan(3, "ONE.JPG", 'a', ocrJob = 9, secondRevision = true), Scan(4, "incoming.jpg", 'c'))

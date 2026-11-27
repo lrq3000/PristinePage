@@ -6,8 +6,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import app.pristinepage.data.db.FileTransactionRow
 import app.pristinepage.data.db.PristineDatabase
 import app.pristinepage.data.library.RoomLibrarySavedCatalog.Snapshot
+import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.requireOpaqueId
 import app.pristinepage.data.repository.RoomMetadataAccess
+import app.pristinepage.data.repository.RoomOcrCurrentWork
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
@@ -34,10 +36,11 @@ internal data class DefaultLibraryImportBinding(
     }
 }
 
-/** First live-store commit boundary: add independent albums to the existing Room database. The caller owns the activation fence, closed candidate proof, and verified missing-original publication. There are no provider calls or private file writes in this transaction. */
+/** Apply an append-only delta to the existing Room database. The caller owns the activation fence, closed candidate and original-byte proof. There are no provider calls or private file writes in this transaction. */
 internal class RoomDefaultLibraryImport(context: Context, private val database: PristineDatabase) {
     private val metadata = RoomMetadataAccess(database)
     private val catalog = RoomLibrarySavedCatalog(database)
+    private val ocrWork = RoomOcrCurrentWork(database)
     private val reader = RoomLibraryCatalogReader(context.applicationContext, RoomLibraryCatalogReader.MAX_PORTABLE_BYTES)
 
     /** Checks live metadata before the caller may begin a new private file intent. No mutation is admitted on an existing receipt. */
@@ -59,6 +62,10 @@ internal class RoomDefaultLibraryImport(context: Context, private val database: 
     /** The caller must retain its exact Default graph/operation lease from preflight through completion. A late refusal can withhold delivery, never roll back a completed transaction. */
     suspend fun commit(binding: DefaultLibraryImportBinding, baseline: Snapshot, candidate: LibraryCatalogMerge.Candidate, stage: File,
         requireCurrent: () -> Unit,
+    ): Boolean = commit(binding, baseline, candidate, stage, null, requireCurrent)
+
+    suspend fun commit(binding: DefaultLibraryImportBinding, baseline: Snapshot, candidate: LibraryCatalogMerge.Candidate, stage: File,
+        matchProof: DefaultImportMatchProof?, requireCurrent: () -> Unit,
     ): Boolean = withContext(Dispatchers.IO) {
         val checkpoint = { coroutineContext.ensureActive() }
         requireCurrent()
@@ -69,20 +76,32 @@ internal class RoomDefaultLibraryImport(context: Context, private val database: 
             requireCurrent()
             return@withContext false
         }
+        if (candidate.requiredMatches.isNotEmpty() && matchProof == null) throw IOException("The matched library originals were not compared")
+        matchProof?.requireExact(candidate)
         verifyStage(binding, candidate.catalog, stage, requireCurrent, checkpoint)
         metadata.transaction {
             val sql = database.openHelper.writableDatabase
             if (hasReceipt(sql, binding, receipt)) return@transaction false
             val delta = admittedDelta(sql, baseline, candidate, checkpoint)
             checkpoint()
-            catalog.insertNewAlbumsInTransaction(delta, checkpoint)
+            val writtenCounts = catalog.applyDefaultImportInTransaction(delta, checkpoint)
+            database.ingestPreparation().insertFileTransaction(FileTransactionRow(binding.operationId, KIND,
+                binding.operationId, "COMMITTED", null, null, null, null, null, receipt, 1, null, System.currentTimeMillis()))
+            // The receipt may have its own effects. Prove the complete final state inside the same rollback boundary.
+            catalog.verifyWrittenIntegrityInTransaction(checkpoint)
             val after = catalog.captureInTransaction(checkpoint)
             requireExactLibraryAlbums(after.albums, candidate.catalog.albums, checkpoint)
             requireSameOriginals(after, candidate.catalog, keepCounts = false)
-            requireRetainedOriginals(after, baseline)
-            checkpoint()
-            database.ingestPreparation().insertFileTransaction(FileTransactionRow(binding.operationId, KIND,
-                binding.operationId, "COMMITTED", null, null, null, null, null, receipt, 1, null, System.currentTimeMillis()))
+            val priorRefs = baseline.sources.associate { it.sourceId to it.refCount }
+            val priorCounts = baseline.originals.associate { it.sourceBlobId to it.sourceCount }
+            val newCounts = delta.newRows.sources.groupingBy { it.sourceBlobId }.eachCount()
+            if (after.sources.any { it.refCount != (writtenCounts[it.sourceId] ?: priorRefs[it.sourceId]) } ||
+                after.originals.any { it.sourceCount != (priorCounts[it.sourceBlobId] ?: newCounts[it.sourceBlobId]?.toLong()) }
+            ) throw IOException("The live library original ownership changed")
+            for ((source, count) in writtenCounts) {
+                checkpoint()
+                if (database.catalog().countSourceReferences(source) != count) throw IOException("The live library source pins changed")
+            }
             if (!hasReceipt(sql, binding, receipt)) throw IOException("The library import receipt could not be verified")
             checkpoint()
             true
@@ -106,16 +125,25 @@ internal class RoomDefaultLibraryImport(context: Context, private val database: 
 
     private fun admittedDelta(sql: SupportSQLiteDatabase, baseline: Snapshot, candidate: LibraryCatalogMerge.Candidate,
         checkpoint: () -> Unit,
-    ): Snapshot {
+    ): DefaultImportDelta {
         val before = catalog.captureInTransaction(checkpoint)
         requireExactLibraryAlbums(before.albums, baseline.albums, checkpoint)
         requireSameOriginals(before, baseline, keepCounts = true)
-        val delta = additionalAlbums(before, candidate, checkpoint)
+        val delta = DefaultImportDelta.derive(before, candidate, checkpoint)
+        if (delta.patches.any { it.edits.any { edit -> edit.importedOcr != null } }) {
+            throw IOException("The matched library import requires live OCR replacement")
+        }
+        delta.requireQuiescentOcr { original ->
+            checkpoint()
+            val current = ocrWork.readStoredInTransaction(PageId(original.pageId))
+            current != null && current.job.state in IN_FLIGHT_OCR &&
+                ocrWork.isSavedInputInTransaction(current.intent)
+        }
         requireVacancy(sql, delta, checkpoint)
         return delta
     }
 
-    private fun requireVacancy(sql: SupportSQLiteDatabase, delta: Snapshot, checkpoint: () -> Unit) {
+    private fun requireVacancy(sql: SupportSQLiteDatabase, delta: DefaultImportDelta, checkpoint: () -> Unit) {
         fun absent(table: String, key: String, ids: List<String>) {
             for (chunk in ids.chunked(96)) {
                 checkpoint()
@@ -126,43 +154,16 @@ internal class RoomDefaultLibraryImport(context: Context, private val database: 
                 }
             }
         }
-        val pages = delta.albums.flatMap { it.pages }
+        val pages = delta.newRows.albums.flatMap { it.pages } + delta.patches.flatMap { it.appended }
         val ocr = pages.mapNotNull { it.savedOcr }
-        absent("Document", "documentId", delta.albums.map { it.row.documentId })
+        absent("Document", "documentId", delta.newRows.albums.map { it.row.documentId })
         absent("Page", "pageId", pages.map { it.row.pageId })
-        absent("Source", "sourceId", delta.sources.map { it.sourceId })
-        absent("SourceBlob", "sourceBlobId", delta.originals.map { it.sourceBlobId })
-        absent("SourceBlob", "relativePath", delta.originals.map { it.relativePath })
-        absent("UndoEntry", "undoId", delta.albums.flatMap { a -> a.undo.map { it.id } })
+        absent("Source", "sourceId", delta.newRows.sources.map { it.sourceId })
+        absent("SourceBlob", "sourceBlobId", delta.newRows.originals.map { it.sourceBlobId })
+        absent("SourceBlob", "relativePath", delta.newRows.originals.map { it.relativePath })
+        absent("UndoEntry", "undoId", (delta.newRows.albums.flatMap { it.undo } + delta.patches.flatMap { it.undo }).map { it.id })
         absent("Job", "jobId", ocr.map { it.producerId.value })
         absent("Job", "idempotenceKey", ocr.map { it.intent.key })
-    }
-
-    private fun additionalAlbums(before: Snapshot, merged: LibraryCatalogMerge.Candidate, checkpoint: () -> Unit): Snapshot {
-        val result = merged.catalog
-        if (merged.requiredMatches.isNotEmpty()) throw IOException("This library import needs a matched-album transaction")
-        val existingAlbums = before.albums.mapTo(HashSet()) { it.row.documentId }
-        requireExactLibraryAlbums(result.albums.filter { it.row.documentId in existingAlbums }, before.albums, checkpoint)
-        requireRetainedOriginals(result, before)
-        val existingSources = before.sources.mapTo(HashSet()) { it.sourceId }
-        val existingBlobs = before.originals.mapTo(HashSet()) { it.sourceBlobId }
-        val albums = result.albums.filterNot { it.row.documentId in existingAlbums }
-        val sources = result.sources.filterNot { it.sourceId in existingSources }
-        val originals = result.originals.filterNot { it.sourceBlobId in existingBlobs }
-        val sourceIds = sources.mapTo(HashSet()) { it.sourceId }
-        val blobIds = originals.mapTo(HashSet()) { it.sourceBlobId }
-        if (albums.flatMap { it.pages }.mapTo(HashSet()) { it.row.sourceId } != sourceIds ||
-            sources.mapTo(HashSet()) { it.sourceBlobId } != blobIds || blobIds != merged.incomingBlobByCandidate.keys
-        ) throw IOException("The new library albums do not own their exact original and source rows")
-        return Snapshot(albums, sources, originals, result.days.filter { it.sourceBlobId in blobIds })
-    }
-
-    private fun requireRetainedOriginals(actual: Snapshot, expected: Snapshot) {
-        val sourceIds = expected.sources.mapTo(HashSet()) { it.sourceId }
-        val blobIds = expected.originals.mapTo(HashSet()) { it.sourceBlobId }
-        val retained = Snapshot(emptyList(), actual.sources.filter { it.sourceId in sourceIds },
-            actual.originals.filter { it.sourceBlobId in blobIds }, actual.days.filter { it.sourceBlobId in blobIds })
-        requireSameOriginals(retained, expected, keepCounts = true)
     }
 
     private fun requireSameOriginals(actual: Snapshot, expected: Snapshot, keepCounts: Boolean) {
@@ -175,6 +176,7 @@ internal class RoomDefaultLibraryImport(context: Context, private val database: 
 
     private companion object {
         private const val PRIVATE_ID_OCCUPANCY = "SELECT 1 FROM \$table WHERE \$key IN (\$parameters) LIMIT 1"
+        private val IN_FLIGHT_OCR = setOf("PENDING", "ADMITTED", "RUNNING")
     }
 }
 
