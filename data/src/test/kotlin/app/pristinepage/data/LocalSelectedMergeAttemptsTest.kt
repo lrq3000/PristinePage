@@ -92,15 +92,31 @@ class LocalSelectedMergeAttemptsTest {
         allocation.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
         val live = allocation.journal.startSelected(merge, move = move)
         assertEquals(LocalLibraryMergeJournal.SelectedState(merge, false, move), attempts.discoverMove(issuing))
-        assertNull(attempts.discoverMove(selected(move.issuingActivation + 1, move.sourceGrant, move.source)))
+        assertThrows(IOException::class.java) { attempts.discoverMove(selected(move.issuingActivation + 1, move.sourceGrant, move.source)) }
         assertThrows(IOException::class.java) { attempts.discoverMove(selected(move.issuingActivation + 1, move.destinationGrant, merge.candidate)) }
         live.recordCompletion(merge.candidate)
         val reopened = LocalSelectedMergeAttempts(root.toPath()) { journal(it) }
         val expected = LocalLibraryMergeJournal.SelectedState(merge, true, move)
         assertEquals(expected, reopened.discoverMove(issuing))
         assertEquals(expected, reopened.discoverMove(selected(move.issuingActivation + 1, move.destinationGrant, merge.candidate)))
-        assertNull(reopened.discoverMove(selected(move.issuingActivation + 2, move.destinationGrant, merge.candidate)))
+        assertThrows(IOException::class.java) { reopened.discoverMove(selected(move.issuingActivation + 2, move.destinationGrant, merge.candidate)) }
         assertEquals(generic, firstReceipt(root, 1))
+    }
+
+    @Test fun settingsAdmissionDoesNotTreatANonmatchingUnacknowledgedMoveAsCleared() {
+        val (_, attempts) = fixture()
+        val merge = intent(1)
+        val move = move(merge).copy(bootCount = 9)
+        val live = attempts.allocate(id(1))
+        live.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+        live.journal.startSelected(merge, move = move).recordCompletion(merge.candidate)
+        val newer = selected(4, move.destinationGrant, merge.candidate)
+        assertThrows(IOException::class.java) { attempts.discoverMove(newer) }
+        val adopted = selected(3, move.destinationGrant, merge.candidate)
+        val receipt = checkNotNull(attempts.discoverMove(adopted))
+        attempts.acknowledgeMove(receipt, adopted) { }
+        assertNull(attempts.discoverMove(newer))
+        assertTrue(Files.exists(live.stage.resolve("selected-merge.complete")))
     }
 
     @Test fun discoveryRefusesUnexplainedFilesEvenBesideAGenericReceiptOrAnIncompleteMove() {

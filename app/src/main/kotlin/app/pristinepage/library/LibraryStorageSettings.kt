@@ -28,6 +28,7 @@ import androidx.lifecycle.viewModelScope
 import app.pristinepage.ApplicationServices
 import app.pristinepage.R
 import app.pristinepage.data.library.AndroidLibraryStartup
+import app.pristinepage.data.library.AndroidLibraryStartup.SelectedMoveStatus
 import app.pristinepage.data.library.LibraryActivation
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
@@ -60,12 +61,12 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
     data class Change(val old: LibraryActivation, val current: LibraryActivation?)
     data class State(val location: AndroidLibraryStartup.Location? = null, val picker: Picker? = null,
         val review: Review? = null, val returnReview: Boolean = false, val busy: Boolean = false, val error: Boolean = false,
-        val change: Change? = null)
+        val change: Change? = null, val moveStatus: SelectedMoveStatus = SelectedMoveStatus.Unavailable)
     private val current = MutableStateFlow(State())
     val state = current.asStateFlow()
 
     fun refresh() {
-        viewModelScope.launch { refreshStorageLocation(current, services::storageLocation) }
+        viewModelScope.launch { refreshStorageLocation(current, services::selectedMoveStatus, services::storageLocation) }
     }
 
     fun pick(action: Action) {
@@ -122,7 +123,8 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
                         replacingPointer.set(true)
                     }
                     acquired.retain()
-                    current.value = current.value.copy(location = services.storageLocation(), change = Change(location.activation, verified))
+                    current.value = current.value.copy(location = services.storageLocation(), change = Change(location.activation, verified),
+                        moveStatus = SelectedMoveStatus.Unavailable)
                 } else {
                     val preview = when (picker.action) {
                         Action.IMPORT -> Prepared.ImportFolder(services.inspectSelectedImport(location.activation, acquired.tree))
@@ -155,7 +157,8 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
 
     private fun reportUnconfirmedReconnect(issuing: LibraryActivation) {
         // Do not wait for a best-effort readback to invalidate the old graph. Its ordinary reopen checks the exact durable selection.
-        current.value = current.value.copy(location = null, error = true, change = Change(issuing, current = null))
+        current.value = current.value.copy(location = null, error = true, change = Change(issuing, current = null),
+            moveStatus = SelectedMoveStatus.Unavailable)
     }
 
     fun cancelReview() {
@@ -179,13 +182,15 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
                     is Prepared.ChangeFolder -> services.selectLibraryFolder(review.issuing, prepared.preview, review::retainGrant)
                     is Prepared.ImportFolder -> services.importIntoSelected(prepared.preview)
                 }
-                current.value = current.value.copy(location = services.storageLocation(), change = Change(review.issuing, next))
+                current.value = current.value.copy(location = services.storageLocation(), change = Change(review.issuing, next),
+                    moveStatus = SelectedMoveStatus.Unavailable)
             } catch (canceled: CancellationException) { throw canceled }
             catch (_: Exception) {
                 val observed = try { services.storageLocation() } catch (canceled: CancellationException) { throw canceled }
                 catch (_: Exception) { null }
                 current.value = current.value.copy(location = observed ?: current.value.location, error = true,
-                    change = observed?.activation?.takeUnless { it == review.issuing }?.let { Change(review.issuing, it) })
+                    change = observed?.activation?.takeUnless { it == review.issuing }?.let { Change(review.issuing, it) },
+                    moveStatus = SelectedMoveStatus.Unavailable)
             } finally {
                 withContext(NonCancellable + Dispatchers.IO) {
                     try { review.close() } catch (_: Exception) { /* Preserve all pre-existing grants. */ }
@@ -216,7 +221,8 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
         viewModelScope.launch {
             try {
                 val next = services.returnToDefaultLibrary(before.activation)
-                current.value = current.value.copy(location = services.storageLocation(), change = Change(before.activation, next))
+                current.value = current.value.copy(location = services.storageLocation(), change = Change(before.activation, next),
+                    moveStatus = SelectedMoveStatus.Unavailable)
             } catch (canceled: CancellationException) { throw canceled }
             catch (_: Exception) { current.value = current.value.copy(error = true) }
             finally { current.value = current.value.copy(busy = false) }
@@ -231,6 +237,7 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
 
 /** A status refresh has no authority to replace a transition or a picker that began while it was suspended. */
 internal suspend fun refreshStorageLocation(current: MutableStateFlow<LibraryStorageViewModel.State>,
+    readMove: suspend (LibraryActivation) -> SelectedMoveStatus = { SelectedMoveStatus.Unavailable },
     read: suspend () -> AndroidLibraryStartup.Location,
 ) {
     val before = current.value
@@ -238,10 +245,16 @@ internal suspend fun refreshStorageLocation(current: MutableStateFlow<LibrarySto
     try {
         val observed = read()
         currentCoroutineContext().ensureActive()
-        if (current.value === before) current.value = before.copy(location = observed)
+        if (current.value !== before) return
+        val status = if (observed.folderLabel == null) SelectedMoveStatus.Unavailable else try {
+            readMove(observed.activation)
+        } catch (canceled: CancellationException) { throw canceled }
+        catch (_: Exception) { SelectedMoveStatus.Unavailable }
+        currentCoroutineContext().ensureActive()
+        if (current.value === before) current.value = before.copy(location = observed, moveStatus = status)
     } catch (canceled: CancellationException) { throw canceled }
     catch (_: Exception) {
-        if (current.value === before) current.value = before.copy(error = true)
+        if (current.value === before) current.value = before.copy(error = true, moveStatus = SelectedMoveStatus.Unavailable)
     }
 }
 

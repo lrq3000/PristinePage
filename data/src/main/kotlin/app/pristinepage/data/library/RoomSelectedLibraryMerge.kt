@@ -113,6 +113,11 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
         fun inspectCompletedMove(files: Path, operationId: String, checkpoint: () -> Unit): LocalLibraryMergeJournal.SelectedState? =
             LocalSelectedMergeAttempts(files.resolve(STORAGE)) { journal(it, files) }.inspectCompletedMove(operationId, checkpoint)
 
+        fun discoverMove(files: Path, current: LocalSelectedLibraryAuthority.Selected.Folder,
+            checkpoint: () -> Unit,
+        ): LocalLibraryMergeJournal.SelectedState? =
+            LocalSelectedMergeAttempts(files.resolve(STORAGE)) { journal(it, files) }.discoverMove(current, checkpoint)
+
         /** Inspect one retained private attempt. A completion is historical, not proof the external folder is still accessible. */
         suspend fun inspect(context: Context, operationId: String): LocalLibraryMergeJournal.SelectedState? = withContext(Dispatchers.IO) {
             requireOpaqueId(operationId)
