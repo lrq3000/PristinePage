@@ -1000,10 +1000,11 @@ def parse_move_fixture_marker(value):
 
 def verify_pending_move_records(*, move, merge, completion, source_marker, destination_marker, child_marker,
                                 source_uri, destination_uri, boot, operation, issuing_pointer, issuing_pointer_sha256,
-                                source_grant, destination_grant, source_verification, destination_verification):
+                                source_grant, destination_grant, source_verification, destination_verification, issuing_activation=2):
     """Authenticate the pre-swap readback and derive the only acceptable successor pointer."""
     error = "The selected Move receipt or pointer does not match its exact confirmation"
     need(type(boot) is int and 0 < boot <= 2**31 - 1 and re.fullmatch(UUID_TEXT, operation) and source_uri != destination_uri, error)
+    need(type(issuing_activation) is int and 0 < issuing_activation < 2**63 - 1, error)
     source, dest, child = [parse_move_fixture_marker(value) for value in (source_marker, destination_marker, child_marker)]
     need(source[1] != dest[1] and child[1] == dest[1] and child[2] == operation and child[3] == dest[2] and
          operation not in {source[2], source[3], dest[2], dest[3]}, error)
@@ -1028,12 +1029,12 @@ def verify_pending_move_records(*, move, merge, completion, source_marker, desti
 
     need(source_grant == grant(left[1], source_uri) and destination_grant == grant(right[1], destination_uri) and
          source_verification == source_marker and destination_verification == child_marker, error)
-    move_body = (f"pristinepage-selected-move-intent-v2\n{boot}\n{operation}\n2\n{source_root}\n{dest_root}\n" +
+    move_body = (f"pristinepage-selected-move-intent-v2\n{boot}\n{operation}\n{issuing_activation}\n{source_root}\n{dest_root}\n" +
                  source_grant + destination_grant + source_marker + destination_marker)
     need(move == checked(move_body) and completion == "pristinepage-selected-move-complete-v1\n" + merge + move and
-         issuing_pointer == pointer(source_marker, 2, left[1], source_grant) and
+         issuing_pointer == pointer(source_marker, issuing_activation, left[1], source_grant) and
          sha256(issuing_pointer.encode("ascii")).hexdigest() == issuing_pointer_sha256, error)
-    return sha256(completion.encode("ascii")).hexdigest(), pointer(child_marker, 3, right[1], destination_grant)
+    return sha256(completion.encode("ascii")).hexdigest(), pointer(child_marker, issuing_activation + 1, right[1], destination_grant)
 
 
 def verify_move_recovery_records(pending, *, adopted_pointer, observed_completion_sha256):
@@ -1042,6 +1043,19 @@ def verify_move_recovery_records(pending, *, adopted_pointer, observed_completio
     need(adopted_pointer == expected and observed_completion_sha256 == digest,
          "The recovered Move pointer or completion does not match the pre-launch proof")
     return digest
+
+
+def verify_move_acknowledgment(pending, adopted_pointer, completion, acknowledgment):
+    """Bind the observed acknowledgment to authenticated completion bytes and the exact adopted pointer."""
+    digest = verify_move_recovery_records(pending, adopted_pointer=adopted_pointer,
+                                          observed_completion_sha256=sha256(completion.encode("ascii")).hexdigest())
+    fields = adopted_pointer.splitlines()
+    error = "The selected Move acknowledgment does not match the exact adoption"
+    need(len(fields) == 7 and fields[0] == "pristinepage-active-library-v2" and
+         re.fullmatch(r"[1-9][0-9]{0,18}", fields[2]) and re.fullmatch(r"[a-f0-9]{64}", fields[5]), error)
+    expected = f"pristinepage-selected-move-adopted-v1\n{digest}\n{fields[2]}\n{fields[5]}\n"
+    need(acknowledgment == expected, error)
+    return sha256(acknowledgment.encode("ascii")).hexdigest()
 
 
 def exercise_selected_repeat(run, adb, ns, raw, guest_root, folder, files, received, hashes, operation, repeat, missing, missing_bytes):
