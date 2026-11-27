@@ -1306,7 +1306,7 @@ def observe_move_private(private, folder, operation, source_generation, payloads
         "source_verification": read(f"{verifications}/{source_name}", 256),
         "destination_verification": read(f"{verifications}/{destination_name}", 256),
     }
-    read(f"{settings}/default-origin", 320)
+    origin = read(f"{settings}/default-origin", 320)
     read(f"{scope}/{lane}", 0, text=False)
     catalog = f"catalogs/{operation}.sqlite"
     marker = f"generations/{operation}.complete"
@@ -1352,7 +1352,7 @@ def observe_move_private(private, folder, operation, source_generation, payloads
         expected[residue] = set()
     need(all(listing(path) == entries for path, entries in expected.items()) and directory_nodes(parents) == parents,
          "Unexpected retained private Move inventory")
-    return {"active": active, "activeNode": active_node, **settlement, "records": records, "stable": stable, "parents": parents}
+    return {"active": active, "activeNode": active_node, "origin": origin, **settlement, "records": records, "stable": stable, "parents": parents}
 
 
 def verify_move_private_transition(before, after, pending):
