@@ -46,6 +46,20 @@ def private_transport(root, read=lambda path, content: content):
 
 
 class SelectedMoveDeathEvidenceTest(unittest.TestCase):
+    def test_settings_move_death_requires_positive_counts_from_the_real_provider_writer(self):
+        from run_library_folder_picker_ldplayer import read_settings_move_writer_death
+
+        start = START.replace("endsProcessAfterSelectedMoveCompletionBeforePointerReplacement",
+                              "endsProcessWithAnUnacknowledgedSettingsMove")
+        measured = BOUNDARY.replace("INSTRUMENTATION_STATUS_CODE: 74\n", "INSTRUMENTATION_STATUS: moveDeathProviderCalls=9,3,3\n"
+                                    "INSTRUMENTATION_STATUS_CODE: 74\n")
+        self.assertEqual((OPERATION, "2441", BEFORE, GRANTS, (9, 3, 3)), read_settings_move_writer_death(start + measured + CRASH, SOURCE, TARGET))
+        for invalid in (start + BOUNDARY + CRASH, START + measured + CRASH,
+                        start + measured.replace("9,3,3", "9,0,3") + CRASH,
+                        start + measured.replace("9,3,3", "9,3,3,1") + CRASH):
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                read_settings_move_writer_death(invalid, SOURCE, TARGET)
+
     def test_armed_move_without_positive_writer_exit_never_launches_recovery(self):
         from run_selected_recipe_death_ldplayer import exercise_move
         from run_library_folder_picker_ldplayer import MOVE_DEATH_CASE
