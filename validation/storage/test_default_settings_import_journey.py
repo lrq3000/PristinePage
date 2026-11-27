@@ -6,7 +6,8 @@ import unittest
 from unittest.mock import patch
 
 from run_default_settings_import_ldplayer import (
-    CASE, c, default_import_command, fresh_allocator, is_exact_fresh_allocation, observe_source, read_pool_before_admission, write_inputs,
+    CASE, c, default_import_command, fresh_allocator, is_exact_fresh_allocation, observe_source, read_pool_before_admission,
+    require_exact_stopped_registration, write_inputs,
 )
 
 
@@ -19,6 +20,15 @@ INVENTORY = {f"{namespace}/{leaf}": DIGEST for namespace, names in LOCATIONS.ite
 
 
 class DefaultSettingsImportJourneyTest(unittest.TestCase):
+    def test_nonzero_add_recovers_only_its_unique_new_stopped_registration(self):
+        prior = [["3", "retained", "0", "0", "0", "-1", "-1"]]
+        new = ["4", "fresh", "0", "0", "0", "-1", "-1"]
+        self.assertEqual(4, require_exact_stopped_registration(prior, [*prior, new], "fresh", 4))
+        for rows, code in ((prior, 4), ([*prior, new], 3), ([new], 4), ([*prior, new, new], 4),
+                           ([*prior, [*new[:4], "1", "12", "13"]], 4)):
+            with self.subTest(rows=rows, code=code), self.assertRaises(RuntimeError):
+                require_exact_stopped_registration(prior, rows, "fresh", code)
+
     def test_fresh_allocator_allows_observed_add_status_but_uses_the_shared_registration_checks(self):
         with patch.object(c, "run_type", return_value="shared allocator") as allocator:
             self.assertEqual("shared allocator", fresh_allocator({"COORD": "fixture"}))
