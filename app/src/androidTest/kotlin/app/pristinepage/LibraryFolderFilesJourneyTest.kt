@@ -41,6 +41,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
@@ -137,6 +138,9 @@ import org.junit.runners.model.Statement
 class LibraryFolderFilesJourneyTest {
     private val compose = createAndroidComposeRule<MainActivity>()
     private val interruptionCompose = createAndroidComposeRule<LibraryInterruptionPickerActivity>()
+    private val ownedMain = AndroidComposeTestRule(RunnerOwnedLibraryActivity(MainActivity::class.java)) { it.activity }
+    private val ownedPicker = AndroidComposeTestRule(RunnerOwnedLibraryActivity(LibraryInterruptionPickerActivity::class.java)) { it.activity }
+    private fun runnerOwnsMoveActivity() = InstrumentationRegistry.getArguments().getString("runnerOwnsMoveActivity") == "1"
     private val coldMoveMutations = TestRule { next, description ->
         if (description.methodName != "coldSettingsRecoversTheExactCompletedMoveWithoutWriting") next else
             object : Statement() {
@@ -168,6 +172,15 @@ class LibraryFolderFilesJourneyTest {
             }
     }
     private val chooseHost = TestRule { next, description ->
+        if (description.methodName == "runnerOwnedFilesCancelsWithoutSelection") {
+            return@TestRule if (runnerOwnsMoveActivity()) ownedPicker.apply(next, description) else object : Statement() {
+                override fun evaluate() = org.junit.Assume.assumeTrue("Requires the exact runner-owned Files qualification", false)
+            }
+        }
+        if (runnerOwnsMoveActivity()) when (description.methodName) {
+            "endsProcessWithAnUnacknowledgedSettingsMove" -> return@TestRule ownedPicker.apply(next, description)
+            "coldSettingsRecoversTheExactCompletedMoveWithoutWriting" -> return@TestRule ownedMain.apply(next, description)
+        }
         if (description.methodName in setOf("coldProcessReconnectsTheCompletedRecipeWithoutRepublishing",
                 "coldProcessAdoptsTheCompletedMoveWithoutRepublishing", "endsInstrumentedProcessWithoutOpeningTheLibrary")) return@TestRule next
         val rule = if (description.methodName in setOf("endsProcessAfterPayloadBeforeTheCompletionMarker", "persistsIndependentFilesRootsAndAnchor",
@@ -1905,8 +1918,9 @@ class LibraryFolderFilesJourneyTest {
         require(listOf(expectedPointer, expectedGrants).all { it.matches(Regex("[a-f0-9]{64}")) } &&
             expectedActivation in 2 until Long.MAX_VALUE)
 
+        val ownsHost = runnerOwnsMoveActivity()
         withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, singleDestination = true,
-            verifiedTouchResult = true) { app, _, trees, before ->
+            verifiedTouchResult = true, pickerCompose = if (ownsHost) ownedPicker else interruptionCompose) { app, _, trees, before ->
             val target = trees.single()
             val files = app.filesDir.canonicalFile
             val pointer = File(files, "library-settings/active-library")
@@ -1918,7 +1932,8 @@ class LibraryFolderFilesJourneyTest {
             assertEquals(before + (target.toString() to (true to true)), grants.inventory(app))
             assertEquals(expectedGrants, LibraryAncestryGrantWitness.fingerprint(before))
             // End the picker Activity before interrupting the writer; do not start ordinary MainActivity on this process.
-            finishColdWitnessActivity(interruptionCompose.activityRule.scenario)
+            if (ownsHost) ownedPicker.activityRule.finishAndAwaitDestruction()
+            else finishColdWitnessActivity(interruptionCompose.activityRule.scenario)
             LibraryProviderMutationWitness.start().use { mutations ->
                 runBlocking {
                     val startup = AndroidLibraryStartup(app)
@@ -2005,6 +2020,7 @@ class LibraryFolderFilesJourneyTest {
     }
 
     @Test fun coldSettingsRecoversTheExactCompletedMoveWithoutWriting() {
+        val compose = if (runnerOwnsMoveActivity()) ownedMain else this.compose
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext.applicationContext as PristinePageApplication
         val args = InstrumentationRegistry.getArguments()
@@ -2470,6 +2486,7 @@ class LibraryFolderFilesJourneyTest {
 
     private fun withIndependentFilesSelections(chooseAnchor: Boolean, writableDestination: Boolean = false, singleDestination: Boolean = false,
         nestedEmptyLeaf: String? = null, bothWritable: Boolean = false, verifiedTouchResult: Boolean = false,
+        pickerCompose: AndroidComposeTestRule<*, LibraryInterruptionPickerActivity> = interruptionCompose,
         use: (Context, String, List<Uri>, Map<String, Pair<Boolean, Boolean>>) -> Unit,
     ) {
         check(!writableDestination || !chooseAnchor)
@@ -2508,8 +2525,8 @@ class LibraryFolderFilesJourneyTest {
             for ((index, path) in targets.withIndex()) {
                 val result = AtomicReference<ActivityResult>()
                 val platform = LibraryFolderPickerContract(writable = isWritable(index))
-                val (picker, launcher) = interruptionCompose.runOnUiThread {
-                    val host = interruptionCompose.activity
+                val (picker, launcher) = pickerCompose.runOnUiThread {
+                    val host = pickerCompose.activity
                     val intent = platform.createIntent(host, Unit).putExtra(DocumentsContract.EXTRA_INITIAL_URI,
                         DocumentsContract.buildDocumentUri(witness.AUTHORITY, "primary:Documents/$path"))
                     val launch = host.activityResultRegistry.register("library-independent-root-$index",
@@ -2528,7 +2545,7 @@ class LibraryFolderFilesJourneyTest {
                              allowExactWindowTitle = true, touchNavigation = verifiedTouchResult,
                              receivedResult = if (verifiedTouchResult) ({ result.get() != null }) else null)
                     }
-                    interruptionCompose.waitUntil(10_000) { result.get() != null }
+                    pickerCompose.waitUntil(10_000) { result.get() != null }
                     val raw = requireNotNull(result.get())
                     val picked = platform.parseResult(raw.resultCode, raw.data) as? LibraryFolderPickerContract.Picked
                         ?: error("Files did not return the expected synthetic tree")
@@ -2544,9 +2561,9 @@ class LibraryFolderFilesJourneyTest {
                     if (result.get() == null && instrumentation.uiAutomation.rootInActiveWindow?.packageName?.toString() == picker) {
                         try {
                             cancelExactFiles(instrumentation, picker, app.packageName) { timeout, condition ->
-                                interruptionCompose.waitUntil(timeout, condition)
+                                 pickerCompose.waitUntil(timeout, condition)
                             }
-                            interruptionCompose.waitUntil(5_000) { result.get() != null }
+                             pickerCompose.waitUntil(5_000) { result.get() != null }
                             assertEquals(Activity.RESULT_CANCELED, result.get().resultCode)
                         } catch (cancelFailure: Throwable) {
                             failure.addSuppressed(cancelFailure)
@@ -2554,7 +2571,7 @@ class LibraryFolderFilesJourneyTest {
                     }
                     throw failure
                 } finally {
-                    interruptionCompose.runOnUiThread { launcher.unregister() }
+                    pickerCompose.runOnUiThread { launcher.unregister() }
                 }
             }
             use(app, folder, selected, before)
@@ -2638,6 +2655,39 @@ class LibraryFolderFilesJourneyTest {
     }
 
     @Test fun checksTheBackupDeathPickerRouteWithoutSelection() = verifyJourney(backupDeathPickerOnly = true)
+
+    @Test fun runnerOwnedFilesCancelsWithoutSelection() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext
+        val folder = settingsFixtureFolder()
+        val witness = LibraryIndependentRootGrants
+        val before = witness.inventory(app)
+        assertTrue(witness.spellings(folder).none { it.toString() in before })
+        val platform = LibraryFolderPickerContract(writable = true)
+        val result = AtomicReference<ActivityResult>()
+        val (picker, launcher) = ownedPicker.runOnUiThread {
+            val host = ownedPicker.activity
+            val request = platform.createIntent(host, Unit).putExtra(DocumentsContract.EXTRA_INITIAL_URI,
+                DocumentsContract.buildDocumentUri(witness.AUTHORITY, "primary:Documents/$folder"))
+            val registered = host.activityResultRegistry.register("runner-owned-files-cancel", ActivityResultContracts.StartActivityForResult()) {
+                result.set(it)
+            }
+            registered.launch(request)
+            requireNotNull(request.component).packageName to registered
+        }
+        try {
+            selectSettingsDestination(instrumentation, picker, folder, selectFolder = false, navigateFromRoot = false)
+            assertTrue(cancelExactFiles(instrumentation, picker, app.packageName) { timeout, condition ->
+                ownedPicker.waitUntil(timeout, condition)
+            } > 0)
+            ownedPicker.waitUntil(10_000) { result.get() != null }
+            val canceled = requireNotNull(result.get())
+            assertEquals(LibraryFolderPickerContract.Canceled, platform.parseResult(canceled.resultCode, canceled.data))
+            assertEquals(before, witness.inventory(app))
+        } finally {
+            ownedPicker.runOnUiThread { launcher.unregister() }
+        }
+    }
 
     private fun backupDeathOperation() =
         InstrumentationRegistry.getArguments().getString("libraryBackupDeathOperation")?.let {
