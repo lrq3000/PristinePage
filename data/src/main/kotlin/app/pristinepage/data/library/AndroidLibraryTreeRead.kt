@@ -175,7 +175,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                     if (!live || id !in inventory || id.byteCount > allowedBytes) throw IOException("The import original is outside its read loan")
                     allowedBytes -= id.byteCount
                     checkpoint()
-                    read.openAdmittedImportOriginal(id)
+                    read.openAdmittedOriginal(id)
                 }.also {
                     rebind()
                     read.requireCurrent(verified.generation)
@@ -184,6 +184,67 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
             } finally {
                 live = false
             }
+        }
+    }
+
+    /** Rebind both roots and run the shared publisher inside one provider attempt. Neither port nor any descriptor can escape. */
+    internal suspend fun publishSelectedBackupDestination(
+        source: PairInput, originals: SelectedBackupOriginals, destination: Uri, access: AndroidLibraryWritableFolder.Access,
+        requireAuthority: () -> Unit, publicationFor: (AndroidLibraryDescriptorAncestry.Observation) -> AndroidFolderBackupPublication,
+    ) {
+        val generation = source.expected ?: throw IOException("The selected backup source has no verified generation")
+        val sourceRoot = source.root ?: throw IOException("The selected backup source has no verified directory")
+        val from = localTreeDocumentId(source.tree) ?: throw LibraryTreeUnavailable("The selected backup source is unavailable")
+        val to = localTreeDocumentId(destination) ?: throw IOException("The backup destination is unavailable")
+        // A hint can refuse already known overlap; only retained kernel descriptors can admit separation.
+        val hints = LibraryTreeAncestryHint.parentHops(from, to)
+        withReadBackend(source.tree, scratchDirectory, requireOwner = requireAuthority, bindAcrossChecks = true) { backend, read, checkpoint ->
+            val thread = Thread.currentThread()
+            var live = true
+            fun requireScope() {
+                if (!live || Thread.currentThread() !== thread) throw IOException("The selected backup folder loan ended")
+                checkpoint()
+                requireAuthority()
+                checkpoint()
+            }
+            val writable = backend.backupDestination(destination, to, access, ::requireScope)
+            try {
+                writable.guarded { provider ->
+                    backend.openRootDirectory().use { heldSource ->
+                        if (AndroidLibraryDescriptorAncestry.observe(heldSource) != sourceRoot) {
+                            throw LibraryTreeUnavailable("The selected backup source directory changed")
+                        }
+                        provider.openDirectory(provider.root).use { heldTarget ->
+                            val targetRoot = AndroidLibraryDescriptorAncestry.observe(heldTarget)
+                            AndroidLibraryDescriptorAncestry.withDerivedAnchor(heldSource, heldTarget, hints, ::requireScope) { requireAncestry ->
+                                fun requireRoots() {
+                                    requireScope()
+                                    backend.rebindRoot(sourceRoot)
+                                    provider.openDirectory(provider.root).use {
+                                        if (AndroidLibraryDescriptorAncestry.observe(it) != targetRoot) {
+                                            throw IOException("The backup destination directory changed")
+                                        }
+                                    }
+                                    requireAncestry()
+                                }
+                                fun requireSource() {
+                                    requireRoots()
+                                    read.requireCurrent(generation)
+                                    requireRoots()
+                                }
+                                requireSource()
+                                val publication = publicationFor(targetRoot)
+                                originals.withReadLoan(::requireRoots, read::openAdmittedOriginal) { requirements ->
+                                    publication.write(provider, requirements, checkpoint, ::requireRoots, targetRoot, ::requireSource)
+                                }.also { requireSource() }
+                            }
+                        }
+                    }
+                    requireScope()
+                    backend.requireReadAccess()
+                    provider.requireExactAccess()
+                }
+            } finally { live = false }
         }
     }
 
@@ -1119,6 +1180,11 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
             AndroidLibraryWritableFolder.WritableTree(app, tree, rootId, signal, checkpoint,
                 AndroidLibraryWritableFolder.Access.PERSISTED).requireExactAccess()
         }
+
+        fun backupDestination(tree: Uri, root: String, access: AndroidLibraryWritableFolder.Access, requireScope: () -> Unit) =
+            AndroidLibraryWritableFolder.WritableTree(app, tree, root, signal, requireScope, access)
+
+        fun requireReadAccess() = checkAccess()
 
         fun requireRoot() {
             checkAccess()
