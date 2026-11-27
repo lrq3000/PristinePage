@@ -142,6 +142,15 @@ object LibraryDescriptorAncestryWitness {
     suspend fun recoverSelectedMove(context: Context, scratch: File, operation: String): LibraryActivation? =
         AndroidLibraryStartup(context).recoverSelectedMove(scratch, operation)
 
+    suspend fun observeSelectedMovePointer(context: Context, scratch: File, issuing: LibraryActivation, destination: Uri,
+        onPointerVerified: (LibraryActivation) -> Unit,
+    ): LibraryActivation {
+        val startup = AndroidLibraryStartup(context)
+        val target = startup.prepareOpenExistingFolder(scratch, issuing, destination)
+        val move = startup.prepareSelectedMove(scratch, target)
+        return startup.moveToSelectedFolder(scratch, move, acknowledge = true, onPointerVerified = onPointerVerified)
+    }
+
     suspend fun interruptSelectedMove(context: Context, scratch: File, issuing: LibraryActivation, destination: Uri,
         afterSwitch: Boolean, interrupt: () -> Nothing,
     ): LibraryActivation {
