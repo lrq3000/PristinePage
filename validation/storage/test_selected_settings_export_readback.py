@@ -9,7 +9,7 @@ from contextlib import closing
 
 from make_library_folder_picker_fixture import GENERATION, make_fixture, synthetic_scan
 from selected_settings_export_readback import (
-    CASE, exercise_selected_settings_export, require_source_grant_delta, selected_settings_export_command,
+    CASE, exercise_selected_settings_export, observe_backup_child, require_source_grant_delta, selected_settings_export_command,
     verify_saved_projection, verify_selected_receipt,
 )
 
@@ -85,6 +85,46 @@ class SelectedSettingsExportReadbackTest(unittest.TestCase):
                         (old, source, ("destination", *source[1:]))):
             with self.subTest(current=current), self.assertRaisesRegex(RuntimeError, "exact source grant"):
                 require_source_grant_delta((old,), current, "exact-source-tree")
+
+    def test_closed_child_readback_distinguishes_an_identical_replacement_original(self):
+        with tempfile.TemporaryDirectory(prefix="selected-backup-child-") as temporary:
+            parent = Path(temporary) / "destination"
+            parent.mkdir()
+            fixture = parent / f"PristinePage-backup-{GENERATION}"
+            make_fixture(fixture, with_scan=True)
+            (fixture / "staging").mkdir()
+            marker = fixture / "generations" / f"{GENERATION}.complete"
+            _, library, generation, _, _, extent, catalog_hash = marker.read_text("ascii").splitlines()
+            name = synthetic_scan()[0]
+            original = fixture / "objects" / name
+            prefix = f"/sdcard/Documents/{self.destination}"
+
+            def adb(*args):
+                self.assertEqual("shell", args[0])
+                path = parent / args[-1].removeprefix(prefix).lstrip("/")
+                if args[1:4] == ("ls", "-A", "-1"):
+                    return "".join(entry.name + "\n" for entry in path.iterdir())
+                if args[1:3] == ("stat", "-c"):
+                    stat = path.stat()
+                    if args[3] == "%F:%d:%i":
+                        return f"directory:{stat.st_dev}:{stat.st_ino}\n"
+                    return f"regular file:{stat.st_dev}:{stat.st_ino}:{stat.st_size}:1:1\n"
+                if args[1] == "sha256sum":
+                    return f"{sha256(path.read_bytes()).hexdigest()}  {args[-1]}\n"
+                if args[1] == "head":
+                    return path.read_text("ascii")
+                self.fail(f"Unexpected readback: {args}")
+
+            receipt = library, generation, int(extent), catalog_hash
+            before = observe_backup_child(adb, self.destination, receipt)
+            outside = parent.parent / "retained-original"
+            original.rename(outside)
+            shutil.copyfile(outside, original)
+            self.assertFalse(original.samefile(outside))
+            self.assertEqual(outside.read_bytes(), original.read_bytes())
+            after = observe_backup_child(adb, self.destination, receipt)
+            self.assertEqual(before["originals"], after["originals"])
+            self.assertNotEqual(before, after)
 
     def test_nonempty_destination_cannot_spend_or_launch_the_selected_writer(self):
         source = f"/sdcard/Documents/{self.source}"

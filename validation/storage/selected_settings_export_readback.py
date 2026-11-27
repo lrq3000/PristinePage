@@ -92,6 +92,14 @@ def observe_backup_child(adb, destination, receipt):
         observed = shell("ls", "-A", "-1", path).splitlines()
         checks.need(sorted(observed) == sorted(expected), "Unexpected Selected backup children")
 
+    def directory_nodes():
+        paths = (parent, root, *(f"{root}/{name}" for name in ("catalogs", "generations", "objects", "staging")))
+        nodes = {path: shell("stat", "-c", "%F:%d:%i", path).strip() for path in paths}
+        checks.need(all(re.fullmatch(r"directory:[0-9]+:[1-9][0-9]*", value) for value in nodes.values()) and
+                    len(nodes) == len(set(nodes.values())), "The selected backup directories are not distinct physical nodes")
+        return nodes
+
+    directories = directory_nodes()
     require_listing(parent, [folder])
     require_listing(root, ["catalogs", "generations", "objects", "staging"])
     require_listing(f"{root}/catalogs", [f"{generation}.sqlite"])
@@ -105,13 +113,17 @@ def observe_backup_child(adb, destination, receipt):
     checks.need(0 < len(names) <= 16 and len(set(names)) == len(names) and all(re.fullmatch(HEX, name) for name in names),
                 "The synthetic Selected backup did not contain its bounded distinct originals")
     originals = {}
+    object_nodes = {}
     for name in names:
         _, proof = checks.read_stable_move_leaf(shell, f"{root}/objects/{name}", 2 * 1024 * 1024, text=False)
         checks.need(proof["sha256"] == name, "The Selected backup object bytes do not match their name")
         originals[name] = int(proof["node"][2])
+        object_nodes[name] = proof["node"]
     require_listing(f"{root}/objects", names)
     require_listing(parent, [folder])
-    return dict(folder=root, catalogPath=catalog_path, marker=marker_proof, catalog=catalog_proof, originals=originals)
+    checks.need(directory_nodes() == directories, "The Selected backup directories changed during readback")
+    return dict(folder=root, catalogPath=catalog_path, directories=directories, marker=marker_proof, catalog=catalog_proof,
+                originals=originals, objectNodes=object_nodes)
 
 
 def verify_saved_projection(source, exported, originals):
