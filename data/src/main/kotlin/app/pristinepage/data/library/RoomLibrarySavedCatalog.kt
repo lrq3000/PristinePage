@@ -8,6 +8,7 @@ import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.core.recipe.SourceBinding
 import app.pristinepage.data.db.DocumentRow
 import app.pristinepage.data.db.LibraryScanNameRow
+import app.pristinepage.data.db.OcrPageWorkRow
 import app.pristinepage.data.db.PageRow
 import app.pristinepage.data.db.PristineDatabase
 import app.pristinepage.data.db.RecipeRevisionRow
@@ -148,15 +149,16 @@ internal class RoomLibrarySavedCatalog(private val database: PristineDatabase) {
 
     /** Insert a disjoint set of admitted albums and their wholly new sources. Never assign projected counts to an existing source. */
     internal fun insertNewAlbumsInTransaction(snapshot: Snapshot, checkpoint: () -> Unit) {
-        writeRowsInTransaction(snapshot, emptyList(), emptyList(), checkpoint)
+        writeRowsInTransaction(snapshot, emptyList(), emptyList(), emptyMap(), checkpoint)
         verifyWrittenIntegrityInTransaction(checkpoint)
     }
 
-    internal fun applyDefaultImportInTransaction(delta: DefaultImportDelta, checkpoint: () -> Unit): Map<String, Long> =
-        writeRowsInTransaction(delta.newRows, delta.patches, delta.retainedDays, checkpoint)
+    internal fun applyDefaultImportInTransaction(delta: DefaultImportDelta, expectedOcr: Map<String, OcrPageWorkRow?>,
+        checkpoint: () -> Unit,
+    ): Map<String, Long> = writeRowsInTransaction(delta.newRows, delta.patches, delta.retainedDays, expectedOcr, checkpoint)
 
     private fun writeRowsInTransaction(snapshot: Snapshot, patches: List<DefaultImportDelta.AlbumPatch>,
-        retainedDays: List<SourceCaptureDayRow>, checkpoint: () -> Unit,
+        retainedDays: List<SourceCaptureDayRow>, expectedOcr: Map<String, OcrPageWorkRow?>, checkpoint: () -> Unit,
     ): Map<String, Long> {
         check(database.inTransaction())
         val sql = database.openHelper.writableDatabase
@@ -241,9 +243,13 @@ internal class RoomLibrarySavedCatalog(private val database: PristineDatabase) {
             patch.appended.forEach(::insertPage)
             for (edit in patch.edits) {
                 checkpoint()
-                if (edit.importedOcr != null) invalid()
                 edit.revisions.forEach(::insertRecipe)
                 if (catalog.updatePage(edit.row) != 1) invalid()
+                edit.importedOcr?.let { imported ->
+                    val page = edit.row.pageId
+                    if (page !in expectedOcr) invalid()
+                    savedOcr.replaceInTransaction(imported, expectedOcr[page])
+                }
             }
             insertUndo(patch.undo)
         }

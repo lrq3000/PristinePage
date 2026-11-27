@@ -20,10 +20,16 @@ internal class DefaultImportDelta private constructor(
     )
     data class PagePatch(val original: PageRow, val row: PageRow, val revisions: List<RecipeRevisionRow>, val importedOcr: LibrarySavedOcr?)
 
-    /** A queued job binds the exact accepted revision, even if a proposed revision has identical recipe bytes. */
+    fun insertedPages(): Sequence<Page> =
+        newRows.albums.asSequence().flatMap { it.pages } + patches.asSequence().flatMap { it.appended }
+
+    fun insertedOcr(): Sequence<LibrarySavedOcr> =
+        insertedPages().mapNotNull { it.savedOcr } + patches.asSequence().flatMap { it.edits }.mapNotNull { it.importedOcr }
+
+    /** Without a separately verified replacement, a queued job must keep its exact accepted revision even when the new recipe bytes agree. */
     fun requireQuiescentOcr(isEligibleInFlight: (PageRow) -> Boolean) {
         for (patch in patches) for (edit in patch.edits) {
-            if (edit.row.currentRecipeRevision != edit.original.currentRecipeRevision && isEligibleInFlight(edit.original)) {
+            if (edit.importedOcr == null && edit.row.currentRecipeRevision != edit.original.currentRecipeRevision && isEligibleInFlight(edit.original)) {
                 throw IOException("A matched scan still has pending text recognition")
             }
         }

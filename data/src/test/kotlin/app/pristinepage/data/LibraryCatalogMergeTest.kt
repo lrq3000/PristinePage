@@ -12,6 +12,7 @@ import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.core.recipe.SourceBinding
 import app.pristinepage.data.db.DocumentRow
+import app.pristinepage.data.db.OcrPageWorkRow
 import app.pristinepage.data.db.PageRow
 import app.pristinepage.data.db.RecipeRevisionRow
 import app.pristinepage.data.db.SourceBlobRow
@@ -20,6 +21,7 @@ import app.pristinepage.data.db.SourceRow
 import app.pristinepage.data.db.SourceReferenceRow
 import app.pristinepage.data.db.UndoEntryRow
 import app.pristinepage.data.library.DefaultImportDelta
+import app.pristinepage.data.library.DefaultImportOcrReview
 import app.pristinepage.data.library.LibraryCatalogMerge
 import app.pristinepage.data.library.LibrarySavedOcr
 import app.pristinepage.data.library.PortableUndoEntry
@@ -42,6 +44,84 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LibraryCatalogMergeTest {
+    @Test fun defaultOcrStagesAnIncomingResultAboveTheCurrentRerunRatherThanItsOldResult() {
+        val target = Fixture(1, "Cover album", Scan(1, "One.png", 'a', ocrJob = 8))
+        val source = Fixture(2, "Cover album", Scan(2, "one.png", 'a', ocrJob = 9, secondRevision = true))
+        val merged = merge(target, source)
+        val before = OcrPageWorkRow(id(101), id(501), 12, "e".repeat(64), 200, id(408), 1)
+        val prepared = DefaultImportOcrReview.prepare(target.catalog, merged, {}) { retained ->
+            assertEquals(id(101), retained.pageId)
+            assertEquals(1L, retained.currentRecipeRevision)
+            before
+        }
+        val imported = checkNotNull(prepared.candidate.catalog.albums.single().pages.single().savedOcr)
+        assertEquals(13L, imported.intent.generation)
+        assertEquals(3L, imported.intent.input.recipeRevision)
+        assertEquals(id(409), imported.producerId.value)
+        assertEquals("  exact job 9\n", imported.text.value)
+        assertEquals(1L, merged.catalog.albums.single().pages.single().savedOcr?.intent?.generation)
+        assertEquals(before, prepared.expectedCurrent(prepared.candidate, id(101)))
+        assertThrows(IOException::class.java) { prepared.expectedCurrent(merged, id(101)) }
+    }
+
+    @Test fun defaultOcrDoesNotStageAGenerationAfterTheLiveLimit() {
+        val target = Fixture(1, "Cover album", Scan(1, "One.png", 'a', ocrJob = 8))
+        val source = Fixture(2, "Cover album", Scan(2, "one.png", 'a', ocrJob = 9, secondRevision = true))
+        val merged = merge(target, source)
+        assertThrows(IOException::class.java) {
+            DefaultImportOcrReview.prepare(target.catalog, merged, {}) {
+                OcrPageWorkRow(id(101), id(501), Long.MAX_VALUE, "e".repeat(64), 200, id(408), 1)
+            }
+        }
+    }
+
+    @Test fun defaultOcrRemapsAnIncomingProducerStillOccupiedByHistoricalWorkOutsideTheProjection() {
+        val target = Fixture(1, "Cover album", Scan(1, "One.png", 'a', ocrJob = 8))
+        val source = Fixture(2, "Cover album", Scan(2, "one.png", 'a', ocrJob = 9, secondRevision = true))
+        val merged = merge(target, source)
+        val checked = mutableListOf<String>()
+        val prepared = DefaultImportOcrReview.prepare(target.catalog, merged, {}, isJobOccupied = {
+            checked += it
+            it == id(409)
+        }) { OcrPageWorkRow(id(101), id(501), 12, "e".repeat(64), 200, id(408), 1) }
+        val admitted = checkNotNull(prepared.candidate.catalog.albums.single().pages.single().savedOcr)
+        assertNotEquals(id(409), admitted.producerId.value)
+        assertEquals(listOf(id(409), admitted.producerId.value), checked)
+        assertEquals(13L, admitted.intent.generation)
+        assertEquals("  exact job 9\n", admitted.text.value)
+    }
+
+    @Test fun defaultOcrAlsoRemapsHistoricalProducersForAppendedPagesAndSeparateAlbums() {
+        val cover = Fixture(1, "Cover album", Scan(1, "Cover.png", 'a', ocrJob = 8))
+        val renamed = Fixture(2, "Renamed album", Scan(2, "Old.png", 'b', ocrJob = 10))
+        val restoredCover = Fixture(3, "Cover album",
+            Scan(3, "cover.png", 'a', ocrJob = 9, secondRevision = true),
+            Scan(4, "Appendix.png", 'c', ocrJob = 12),
+        )
+        val restoredOldName = Fixture(2, "Old title", Scan(2, "Old.png", 'b', ocrJob = 11))
+        val target = combine(cover, renamed)
+        val incoming = combine(restoredCover, restoredOldName)
+        val merged = LibraryCatalogMerge.plan(id(99), target, incoming)
+        val checked = mutableSetOf<String>()
+        val prepared = DefaultImportOcrReview.prepare(target, merged, {}, isJobOccupied = {
+            checked += it
+            it == id(411) || it == id(412)
+        }) { page ->
+            assertEquals(id(101), page.pageId)
+            OcrPageWorkRow(id(101), id(501), 12, "e".repeat(64), 200, id(408), 1)
+        }
+        val albums = prepared.candidate.catalog.albums.associateBy { it.row.title }
+        val same = checkNotNull(albums["Cover album"])
+        val appended = checkNotNull(same.pages.last().savedOcr)
+        val separate = checkNotNull(albums.values.single { it.row.title.startsWith("Old title") }.pages.single().savedOcr)
+        assertNotEquals(id(412), appended.producerId.value)
+        assertNotEquals(id(411), separate.producerId.value)
+        assertEquals("  exact job 12\n", appended.text.value)
+        assertEquals("  exact job 11\n", separate.text.value)
+        assertEquals(id(410), albums["Renamed album"]?.pages?.single()?.savedOcr?.producerId?.value)
+        assertTrue(id(410) !in checked)
+    }
+
     @Test fun defaultDeltaRetainsTheMatchedPageAndAppendsOnlyTheNewRows() {
         val local = Fixture(1, "Test album", Scan(1, "Cover.png", 'a'))
         val incoming = Fixture(2, "Test album",
