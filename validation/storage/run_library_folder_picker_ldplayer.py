@@ -988,17 +988,23 @@ def verify_selected_append_records(intent, completion, baseline_marker, incoming
     return fields.groups()
 
 
+def parse_move_fixture_marker(value):
+    pattern = (rf"pristinepage-library-v1\n({UUID_TEXT})\n({UUID_TEXT})\n({UUID_TEXT}|-)\n8\n"
+               r"([1-9][0-9]{0,6})\n([a-f0-9]{64})\n")
+    match = re.fullmatch(pattern, value)
+    # The cap is for the known synthetic witness, not a limit on user libraries.
+    need(match is not None and match[2] != match[3] and 512 <= int(match[4]) <= 2 * 1024 * 1024 and int(match[4]) % 512 == 0,
+         "The synthetic Move generation marker is invalid")
+    return match
+
+
 def verify_pending_move_records(*, move, merge, completion, source_marker, destination_marker, child_marker,
                                 source_uri, destination_uri, boot, operation, issuing_pointer, issuing_pointer_sha256,
                                 source_grant, destination_grant, source_verification, destination_verification):
     """Authenticate the pre-swap readback and derive the only acceptable successor pointer."""
     error = "The selected Move receipt or pointer does not match its exact confirmation"
     need(type(boot) is int and 0 < boot <= 2**31 - 1 and re.fullmatch(UUID_TEXT, operation) and source_uri != destination_uri, error)
-    marker_pattern = (rf"pristinepage-library-v1\n({UUID_TEXT})\n({UUID_TEXT})\n({UUID_TEXT}|-)\n8\n"
-                      r"([1-9][0-9]{0,6})\n([a-f0-9]{64})\n")
-    source, dest, child = [re.fullmatch(marker_pattern, value) for value in (source_marker, destination_marker, child_marker)]
-    need(all(match is not None and match[2] != match[3] and 512 <= int(match[4]) <= 2 * 1024 * 1024 and int(match[4]) % 512 == 0
-             for match in (source, dest, child)), error)
+    source, dest, child = [parse_move_fixture_marker(value) for value in (source_marker, destination_marker, child_marker)]
     need(source[1] != dest[1] and child[1] == dest[1] and child[2] == operation and child[3] == dest[2] and
          operation not in {source[2], source[3], dest[2], dest[3]}, error)
     dest_root, source_root = verify_selected_append_records(merge, None, destination_marker, source_marker, child_marker)
@@ -1333,6 +1339,88 @@ def verify_pending_move_private(observed, **fixture):
     pending = verify_pending_move_records(**observed["records"], issuing_pointer=observed["active"], **fixture)
     need(observed["pending"] == pending[1], "The unpublished Move pointer does not match the sole confirmed successor")
     return pending
+
+
+def observe_move_folders(adb, folder, source_files, destination_files, *, operation=None, baseline=None):
+    """Observe both exact synthetic trees without staging, adopting, or changing grants."""
+    error = "The exact synthetic Move folder inventory changed"
+    need((operation is None and baseline is None) or (re.fullmatch(UUID_TEXT, operation or "") and baseline is not None), error)
+    left, right = independent_fixture_children(folder)
+    parent = f"/sdcard/Documents/{folder}"
+    source, destination = f"{parent}/{left}", f"{parent}/{right}"
+    namespaces = {"catalogs", "generations", "objects"}
+    locator = rf"(?:catalogs/{UUID_TEXT}\.sqlite|generations/{UUID_TEXT}\.complete|objects/[a-f0-9]{{64}})"
+
+    def guest(*args):
+        return adb("shell", *args)
+
+    listings = {}
+
+    def observe_directory(path, entries):
+        node = guest("stat", "-c", "%F:%d:%i", path)
+        need(re.fullmatch(r"directory:[0-9]+:[1-9][0-9]*\n", node) and
+             sorted(guest("ls", "-A", "-1", path).splitlines()) == sorted(entries), error)
+        listings[path] = entries
+        return node
+
+    def starter(files):
+        need(len(files) == 4 and all(re.fullmatch(locator, leaf) and re.fullmatch(r"[a-f0-9]{64}", digest)
+                                    for leaf, digest in files.items()), error)
+        markers = [leaf for leaf in files if leaf.startswith("generations/")]
+        objects = [leaf for leaf in files if leaf.startswith("objects/")]
+        need(len(markers) == 1 and f"catalogs/{markers[0].split('/')[1].removesuffix('.complete')}.sqlite" in files and
+             len(objects) == 2 and all(leaf == f"objects/{files[leaf]}" for leaf in objects), error)
+        return markers[0]
+
+    start_source, start_destination = starter(source_files), starter(destination_files)
+    directories = {parent: observe_directory(parent, {left, right})}
+    merged = dict(destination_files)
+    child_marker, extras, payloads = None, set(), {}
+    if operation is not None:
+        stage = f"merge-staging-{operation}"
+        extras.add(stage)
+        directories[f"{destination}/{stage}"] = observe_directory(f"{destination}/{stage}", ())
+        marker, catalog = f"generations/{operation}.complete", f"catalogs/{operation}.sqlite"
+        missing = source_files.keys() - destination_files.keys()
+        missing = {leaf for leaf in missing if leaf.startswith("objects/")}
+        need(len(missing) == 1 and marker not in merged and catalog not in merged, error)
+        incoming, = missing
+        child_marker, marker_node = read_stable_move_leaf(guest, f"{destination}/{marker}", 256)
+        child, expected = (parse_move_fixture_marker(text) for text in (child_marker, baseline["destination_marker"]))
+        need(child[1] == expected[1] and child[2] == operation and child[3] == expected[2], error)
+        merged.update({incoming: source_files[incoming], marker: marker_node["sha256"], catalog: child[5]})
+        payloads = {marker: (int(marker_node["node"][2]), marker_node["sha256"]), catalog: (int(child[4]), child[5]),
+                    incoming: (int(baseline["nodes"][f"{source}/{incoming}"]["node"][2]), source_files[incoming])}
+
+    nodes, marker_texts = {}, {}
+    for root, files, additions in ((source, source_files, set()), (destination, merged, extras)):
+        directories[root] = observe_directory(root, namespaces | additions)
+        for namespace in sorted(namespaces):
+            entries = {leaf.split("/")[1] for leaf in files if leaf.startswith(namespace + "/")}
+            directories[f"{root}/{namespace}"] = observe_directory(f"{root}/{namespace}", entries)
+        for leaf, digest in sorted(files.items()):
+            path = f"{root}/{leaf}"
+            is_marker = leaf.startswith("generations/")
+            text, fingerprint = read_stable_move_leaf(guest, path, 256 if is_marker else 2 * 1024 * 1024, text=is_marker)
+            need(fingerprint["sha256"] == digest and
+                 (leaf not in payloads or root != destination or int(fingerprint["node"][2]) == payloads[leaf][0]), error)
+            nodes[path] = fingerprint
+            if is_marker:
+                marker_texts[path] = text
+    source_marker, destination_marker = marker_texts[f"{source}/{start_source}"], marker_texts[f"{destination}/{start_destination}"]
+    first, predecessor = (parse_move_fixture_marker(text) for text in (source_marker, destination_marker))
+    for root, name, record in ((source, start_source, first), (destination, start_destination, predecessor)):
+        catalog_node = nodes.get(f"{root}/catalogs/{record[2]}.sqlite")
+        need(name == f"generations/{record[2]}.complete" and record[3] == "-" and catalog_node and
+             (int(catalog_node["node"][2]), catalog_node["sha256"]) == (int(record[4]), record[5]), error)
+    need(directories[source] != directories[destination] and first[1] != predecessor[1], error)
+    if baseline is not None:
+        need(all(nodes.get(path) == proof for path, proof in baseline["nodes"].items()) and
+             all(directories.get(path) == node for path, node in baseline["directories"].items()) and
+             marker_texts[f"{destination}/{marker}"] == child_marker, error)
+    need(all(observe_directory(path, listings[path]) == node for path, node in directories.items()), error)
+    return dict(source_marker=source_marker, destination_marker=destination_marker, child_marker=child_marker,
+                payloads=payloads, directories=directories, nodes=nodes)
 
 
 def observe_selected_history(adb, folder, files, incoming, scope, operations, *, catalogs=None):
