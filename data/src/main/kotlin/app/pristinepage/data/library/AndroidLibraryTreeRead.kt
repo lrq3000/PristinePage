@@ -150,10 +150,17 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     internal data class PairMember(val tree: Uri, val generation: LibraryGeneration, val snapshot: RoomLibrarySavedCatalog.Snapshot)
     internal data class MergePlan(val destination: PairInput, val incoming: PairInput, val candidate: LibraryCatalogMerge.Candidate)
 
+    internal fun confirmedWritableInput(verified: Verified): PairInput {
+        val candidate = requireVerifiedTree(verified)
+        val root = candidate.editRoot ?: throw IOException("Expected a confirmed writable folder")
+        return PairInput(Uri.parse(candidate.tree), candidate.generation, root)
+    }
+
     private class PairedOriginals(val destination: LibraryTreeReadSource, val incoming: LibraryTreeReadSource,
         val requireCurrent: () -> Unit, val checkpoint: () -> Unit, val availableDestinationBytes: () -> Long,
         val destinationIdentity: AndroidLibraryDescriptorAncestry.Observation,
         val incomingIdentity: AndroidLibraryDescriptorAncestry.Observation,
+        val requireBothTips: () -> Unit,
         val writableDestination: () -> AndroidLibraryWritableFolder.WritableTree,
     )
 
@@ -191,6 +198,26 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     internal suspend fun <T : Any> withVerifiedPair(left: PairInput, right: PairInput, requireAuthority: () -> Unit,
         project: (PairMember, PairMember) -> T,
     ): T = withVerifiedPairOriginals(left, right, requireAuthority) { a, b, _ -> project(a, b) }
+
+    /** Independently reopen both verified catalogs and their originals after the merge writer closes. Keep both roots bound through cutover. */
+    internal suspend fun <T : Any> reopenSelectedMove(
+        destination: PairInput, predecessor: LibraryGeneration, source: PairInput, requireAuthority: () -> Unit,
+        choose: (LibraryGeneration, () -> Unit) -> T,
+    ): T {
+        if (destination.expected == null || source.expected == null || destination.root == null || source.root == null) {
+            throw IOException("Move requires two exact folder bindings")
+        }
+        return withVerifiedPairOriginals(destination, source, requireAuthority, retainedDestination = predecessor) { reopened, _, pair ->
+            val target = pair.writableDestination()
+            fun requireMoveRoots() {
+                target.requireExactAccess()
+                pair.requireBothTips()
+                target.requireExactAccess()
+            }
+            requireMoveRoots()
+            choose(reopened.generation, ::requireMoveRoots).also { target.requireExactAccess() }
+        }
+    }
 
     internal data class SelectedAppend(val generation: LibraryGeneration, val completion: LocalLibraryMergeJournal.SelectedCompletion)
 
@@ -710,7 +737,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     }
 
     private suspend fun <T : Any> withVerifiedPairOriginals(left: PairInput, right: PairInput, requireAuthority: () -> Unit,
-        appended: LibraryGeneration? = null,
+        appended: LibraryGeneration? = null, retainedDestination: LibraryGeneration? = null,
         project: (PairMember, PairMember, PairedOriginals) -> T,
     ): T = withContext(Dispatchers.IO) {
         LibraryProviderAttempt.runOwned { owner ->
@@ -754,13 +781,13 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                                 val verifiedRight = readCatalog(rightRead, right.expected, checkpoint, second::member).value
                                 fun requireBothTips() {
                                     requireCurrent()
-                                    leftRead.requireCurrent(verifiedLeft.generation)
+                                     leftRead.requireCurrent(verifiedLeft.generation, retainedDestination, verifyRetainedCatalog = retainedDestination != null)
                                     rightRead.requireCurrent(verifiedRight.generation)
                                     requireCurrent()
                                  }
                                  requireBothTips()
-                                 val projected = project(verifiedLeft, verifiedRight, PairedOriginals(leftObjects, rightObjects, ::requireCurrent,
-                                     checkpoint, { availableBytes(heldLeft) }, leftIdentity, rightIdentity, {
+                                  val projected = project(verifiedLeft, verifiedRight, PairedOriginals(leftObjects, rightObjects, ::requireCurrent,
+                                      checkpoint, { availableBytes(heldLeft) }, leftIdentity, rightIdentity, ::requireBothTips, {
                                          AndroidLibraryWritableFolder.WritableTree(app, left.tree, a, signal, checkpoint,
                                              AndroidLibraryWritableFolder.Access.PERSISTED)
                                      }))

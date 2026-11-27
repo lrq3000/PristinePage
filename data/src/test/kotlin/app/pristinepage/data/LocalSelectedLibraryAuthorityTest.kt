@@ -19,7 +19,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 
 class LocalSelectedLibraryAuthorityTest {
-    @get:Rule val roots = TemporaryFolder()
+    @get:Rule val roots = TemporaryFolder.builder().assureDeletion().build()
     private val sync = DirectorySync { true }
     private val initial = Selection(Location.Default, Identity("130a8d5d-c9c8-4b02-b6ea-3ea03139983d", 1))
     private val generation = LibraryGeneration(
@@ -155,6 +155,72 @@ class LocalSelectedLibraryAuthorityTest {
         assertEquals(advanced, writer.readAdvancedFolderGeneration(selected, successor))
         assertEquals(null, writer.readAdvancedFolderGeneration(selected, successor.copy(catalogSchema = 7)))
         assertEquals(null, writer.readAdvancedFolderGeneration(selected, successor.copy(catalog = ObjectId("d".repeat(64), 621))))
+    }
+
+    @Test fun moveCutoverUsesTheDestinationLibraryAndRetainsTheExactSourceBinding() {
+        val root = roots.newFolder().canonicalFile
+        val authority = LocalSelectedLibraryAuthority(root, sync)
+        val source = select(authority, writable = true)
+        val pointer = root.resolve("active-library")
+        val before = pointer.readBytes().toList()
+        val sourceMarker = root.resolve("folder-verifications/${grant.grantId}-${generation.id}")
+        val destinationMarker = successor.copy(libraryId = "6c4a282e-ccab-489a-9e57-119a0608b416")
+        val destinationGrant = LibraryFolderGrantRecord("114a07aa-0a31-410c-b5b1-b031859a779e", uri.replace("Scans", "Archive"), 3)
+        assertFailsWith<IOException> {
+            authority.switchVerifiedFolder(source, destinationGrant, destinationMarker, beforePointerReplace = {
+                error("The unverified destination must not reach pointer replacement")
+            }) {
+                if (root.list().orEmpty().any { it.startsWith(".active-library-") && it.endsWith(".pending") }) {
+                    throw IOException("The destination changed during pointer staging")
+                }
+            }
+        }
+        assertEquals(before, pointer.readBytes().toList())
+        var replacements = 0
+        val moved = authority.switchVerifiedFolder(source, destinationGrant, destinationMarker, beforePointerReplace = {
+            assertEquals(before, pointer.readBytes().toList())
+            assertEquals(source, authority.read())
+            replacements++
+        }) {}
+        val reopened = LocalSelectedLibraryAuthority(root, sync)
+        assertEquals(moved, reopened.read())
+        assertEquals(Identity(destinationMarker.libraryId, 3), moved.selection.identity)
+        assertEquals(destinationMarker, moved.expectedGeneration)
+        assertEquals(destinationGrant, moved.grant)
+        assertEquals(source, reopened.readArchivedRecipePredecessor(2, grant.grantId, generation))
+        assertEquals(generation.encode().toList(), sourceMarker.readBytes().toList())
+        assertFailsWith<IOException> {
+            reopened.switchVerifiedFolder(source, destinationGrant, destinationMarker) { error("A stale Move entered verification") }
+        }
+        assertEquals(1, replacements)
+        assertEquals(moved, reopened.read())
+        assertEquals(initial.identity.copy(activation = 4), reopened.returnToDefault(moved.selection) {}.selection.identity)
+    }
+
+    @Test fun crossFolderCutoverReconcilesOnlyTheExactDurablePointerAfterLostAcknowledgment() {
+        val root = roots.newFolder().canonicalFile
+        val stable = LocalSelectedLibraryAuthority(root, sync)
+        val source = select(stable, writable = true)
+        val pointer = root.resolve("active-library")
+        val before = pointer.readBytes().toList()
+        val destinationGrant = LibraryFolderGrantRecord("114a07aa-0a31-410c-b5b1-b031859a779e", uri.replace("Scans", "Archive"), 3)
+        var lost = false
+        var replacements = 0
+        val flaky = LocalSelectedLibraryAuthority(root, DirectorySync {
+            if (pointer.readBytes().toList() != before && !lost) { lost = true; false } else true
+        })
+        assertFailsWith<IOException> { stable.switchVerifiedFolder(source, source.grant, successor) { error("Same grant accepted") } }
+        assertFailsWith<IOException> {
+            stable.switchVerifiedFolder(source, destinationGrant.copy(exactUri = uri), successor) { error("Same tree accepted") }
+        }
+        val moved = flaky.switchVerifiedFolder(source, destinationGrant, successor, beforePointerReplace = { replacements++ }) {
+            check(!lost) { "A lost acknowledgment cannot trigger another provider check or pointer write" }
+        }
+        assertEquals(true, lost)
+        assertEquals(1, replacements)
+        assertEquals(destinationGrant, moved.grant)
+        assertEquals(moved, stable.read())
+        assertEquals(source, stable.readArchivedRecipePredecessor(2, grant.grantId, generation))
     }
 
     @Test fun aDeliberateReturnToDefaultReadsOnlyTheOriginalPrivateLibraryIdentity() {
