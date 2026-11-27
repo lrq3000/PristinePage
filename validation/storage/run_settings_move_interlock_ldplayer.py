@@ -23,6 +23,8 @@ ISSUING_RUN = "picker-adapter-settings-move-interlock-6290636ceba9"
 ISSUING_RELEASE = "3a70ffcab86cfc1b38fd8b5072b73e920d731871666c26f86d82b3393a6ff0a8"
 ADOPTED_REFUSAL_RUN = "picker-adapter-settings-move-interlock-2ab92c45a1ef"
 ADOPTED_REFUSAL_RELEASE = "c973cfb0ab208d9dcf7a38039e77f48c3e8dfb6dc83cc05122bacdaabf3783c0"
+ADOPTED_GRANT_RUN = "picker-adapter-settings-move-interlock-0e1ab64421d7"
+ADOPTED_GRANT_RELEASE = "979dc3b4c9819bc035bd1463517a937db47a4aacb4952de9ae8f155c09ac4212"
 
 
 def frozen(value):
@@ -157,6 +159,36 @@ def retained_adopted_refusal(storage, pair, old_claim):
     return claim, raw / f"{raw.name}-final-manifest.json", (folder, fixtures, baseline, boot, verified)
 
 
+def require_adopted_picker_grants(previous, observed, folder):
+    left, _ = c.independent_fixture_children(folder)
+    original, actual = set(previous), set(observed)
+    extra = actual - original
+    c.need(len(actual) == len(observed) and original <= actual and len(extra) == 1,
+           "The failed picker did not preserve the exact four grants and leave only one new grant")
+    uri, prefix, provider, mode, created = next(iter(extra))
+    c.need((prefix, provider, mode) == (True, "com.android.externalstorage", 3) and type(created) is int and created > 0,
+           "The failed picker left an unsupported grant")
+    c.require_bound_recipe_grant_destination(uri, f"/sdcard/Documents/{folder}/{left}")
+
+
+def retained_adopted_grant(storage, pair, old_claim, original_grants, failed_folder):
+    raw = storage / ADOPTED_GRANT_RUN
+    anchor = c.settings_run_anchors(raw, ADOPTED_GRANT_RELEASE)
+    claim, inputs, shutdown = (json.loads(anchor(key)) for key in ("claim.json", "artifacts.json", "shutdown.json"))
+    trace = anchor("commands.jsonl")
+    scoped = [row for line in trace.splitlines() if (row := json.loads(line))["argv"][1:3] == ["-s", claim["serial"]]]
+    c.need(claim["name"] == old_claim["name"] and claim["ownership_history"][-1]["generation"] == old_claim["generation"] and
+           claim["generation"] == shutdown["generation"] and shutdown["originalProcesses"] == claim["runtime_processes"] and
+           shutdown["ownedShutdownVerified"] is True and shutdown["storageDeleted"] is False and
+           inputs == dict(priorRelease=ADOPTED_REFUSAL_RELEASE, installedSha256=pair, phases=[], installsPermitted=False) and
+           all(not {"install", "instrument", "push", "mkdir", "rm", "force-stop"}.intersection(row["argv"][3:]) for row in scoped) and
+           {row["stdout"] for row in scoped if row["argv"][3:] == ["shell", "settings", "get", "global", "boot_count"]} == {"15\n"},
+           "The late grant observation is not the exact released read-only batch")
+    grants = c.read_app_persisted_grants(lambda *args, **_: retained_output(trace, args), with_created=True)
+    require_adopted_picker_grants(original_grants, grants, failed_folder)
+    return claim, raw / f"{raw.name}-final-manifest.json", grants
+
+
 def verify_phase(run, adb, private, require_current, starting_grants, phase, boot, folder, fixtures, baseline):
     originals = f"/sdcard/Documents/{folder}"
     source_name, destination_name = c.independent_fixture_children(folder)
@@ -237,7 +269,8 @@ def exercise_phase(run, adb, private, require_current, starting_grants, starting
 
 def main():
     args = sys.argv[1:]
-    c.need(__debug__ and args in ([], ["--after-issuing-process-refusal"], ["--reconcile-adopted-picker"]) and Path.cwd().resolve() == c.ROOT and
+    c.need(__debug__ and args in ([], ["--after-issuing-process-refusal"], ["--reconcile-adopted-picker"],
+           ["--after-adopted-grant-observation"]) and Path.cwd().resolve() == c.ROOT and
            not any(os.environ.get(key) for key in c.LOCAL_ADB_OVERRIDES), "Require the exact worktree and local ADB")
     storage = c.ROOT / "validation/raw/storage"
     claim, manifest, pair, grants, ordinary, earlier = prior_move(storage)
@@ -250,10 +283,13 @@ def main():
         claim, manifest, retained = retained_issuing(storage, pair, claim)
         phases = ("adopted",)
         prior_release = ISSUING_RELEASE
-    if args == ["--reconcile-adopted-picker"]:
+    if args in (["--reconcile-adopted-picker"], ["--after-adopted-grant-observation"]):
         claim, manifest, refused_adopted = retained_adopted_refusal(storage, pair, claim)
         phases = ()
         prior_release = ADOPTED_REFUSAL_RELEASE
+    if args == ["--after-adopted-grant-observation"]:
+        claim, manifest, grants = retained_adopted_grant(storage, pair, claim, grants, refused_adopted[0])
+        prior_release = ADOPTED_GRANT_RELEASE
     phase_spends = tuple(storage / f"settings-retry-spent-settings-move-interlock-{phase}-v1.json" for phase in phases)
     snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
     label = "picker-adapter-settings-move-interlock-" + uuid4().hex[:12]
@@ -312,10 +348,10 @@ def main():
             c.require_selected_cold_process(adb, None)
 
         require_current()
-        original_boot = 14 if refused_adopted is not None else 13 if retained is not None else 12
+        original_boot = 15 if prior_release == ADOPTED_GRANT_RELEASE else 14 if refused_adopted is not None else 13 if retained else 12
         c.need(starting_boot > original_boot and adb("shell", "pm", "list", "instrumentation", c.APP).strip() ==
                f"instrumentation:{c.RUNNER} (target={c.APP})", "The interlock entry is not the exact released Android test")
-        c.need(c.read_app_persisted_grants(adb, with_created=True) == grants, "The retained four exact grants changed")
+        c.need(c.read_app_persisted_grants(adb, with_created=True) == grants, "The retained exact grant inventory changed")
         leaves = set(private("ls", "-A", "-1", "files").splitlines())
         expected = {f"library-move-interlock-{retained[0]}"} if retained is not None else set()
         c.need({x for x in leaves if x.startswith("library-move-interlock-")} == expected, "Unexpected private interlock scopes")
@@ -353,7 +389,8 @@ def main():
             require_current()
             c.need({name: run.installed_hash(name) for name in pair} == pair, "The exact installed pair changed during readback")
             run.save(run.path("outcomes.json"), dict(issuingVerified=True, failedAdoptedPickerBoot=failed_boot, readbackBoot=starting_boot,
-                unchangedFailedFixture=True, adoptedInterlockVerified=False, appLaunched=False, installsPermitted=False, replayPermitted=False), durable=True)
+                unchangedFailedFixture=True, adoptedInterlockVerified=False, appLaunched=False, installsPermitted=False,
+                retainedGrantCount=len(grants), replayPermitted=False), durable=True)
             print("Verified the retained adopted picker fixture and issuing outcome without opening either package.", flush=True)
             return
         for phase in phases:
