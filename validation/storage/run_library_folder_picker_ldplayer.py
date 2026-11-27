@@ -1022,19 +1022,21 @@ def verify_pending_move_records(*, move, merge, completion, source_marker, desti
              not any(bad in uri[len(prefix):] for bad in "/?#"), error)
         return checked(f"pristinepage-library-grant-v1\n{grant_id}\n3\n{uri}\n")
 
-    def pointer(marker, activation, grant_id, binding):
-        digest = sha256((binding + marker).encode("ascii")).hexdigest()
-        fields = marker.splitlines()
-        return checked(f"pristinepage-active-library-v2\n{fields[1]}\n{activation}\n{grant_id}\n{fields[2]}\n{digest}\n")
-
     need(source_grant == grant(left[1], source_uri) and destination_grant == grant(right[1], destination_uri) and
          source_verification == source_marker and destination_verification == child_marker, error)
     move_body = (f"pristinepage-selected-move-intent-v2\n{boot}\n{operation}\n{issuing_activation}\n{source_root}\n{dest_root}\n" +
                  source_grant + destination_grant + source_marker + destination_marker)
     need(move == checked(move_body) and completion == "pristinepage-selected-move-complete-v1\n" + merge + move and
-         issuing_pointer == pointer(source_marker, issuing_activation, left[1], source_grant) and
+         issuing_pointer == move_pointer(source_marker, issuing_activation, source_grant) and
          sha256(issuing_pointer.encode("ascii")).hexdigest() == issuing_pointer_sha256, error)
-    return sha256(completion.encode("ascii")).hexdigest(), pointer(child_marker, issuing_activation + 1, right[1], destination_grant)
+    return sha256(completion.encode("ascii")).hexdigest(), move_pointer(child_marker, issuing_activation + 1, destination_grant)
+
+
+def move_pointer(marker, activation, grant):
+    marker_fields = marker.splitlines()
+    digest = sha256((grant + marker).encode("ascii")).hexdigest()
+    body = f"pristinepage-active-library-v2\n{marker_fields[1]}\n{activation}\n{grant.splitlines()[1]}\n{marker_fields[2]}\n{digest}\n"
+    return body + sha256(body.encode("ascii")).hexdigest() + "\n"
 
 
 def verify_move_recovery_records(pending, *, adopted_pointer, observed_completion_sha256):
@@ -1249,12 +1251,13 @@ def read_stable_move_leaf(command, path, maximum, *, text=True):
     return record, {"node": before, "sha256": fields[0]}
 
 
-def observe_move_private(private, folder, operation, source_generation, payloads, *, settings_move=False):
+def observe_move_private(private, folder, operation, source_generation, payloads, *, settings_move=False, interlock=False):
     """Capture an exact private Move attempt, without changing any guest file."""
     independent_fixture_children(folder)
     need(all(re.fullmatch(UUID_TEXT, item) for item in (operation, source_generation)) and operation != source_generation,
          "Invalid synthetic Move generation")
-    scope = "files" if settings_move else f"files/library-move-death-{folder}"
+    need(not (settings_move and interlock), "Move fixture modes are exclusive")
+    scope = "files" if settings_move else f"files/library-move-{'interlock' if interlock else 'death'}-{folder}"
     settings = f"{scope}/library-settings"
     grants, verifications = (f"{settings}/{leaf}" for leaf in ("folder-grants", "folder-verifications"))
     storage = f"{scope}/library-selected-merge-v1"
@@ -1277,7 +1280,7 @@ def observe_move_private(private, folder, operation, source_generation, payloads
     parents = directory_nodes(("files", scope, settings, grants, verifications, storage, stages, attempt, scratch))
     residues = listing(scratch)
     residue = None
-    if settings_move:
+    if settings_move or interlock:
         need(not residues, "The acknowledged Settings Move left private scratch")
     else:
         # Death occurs inside the final pair verification, after the two temporary catalog readers already closed.
@@ -1325,13 +1328,13 @@ def observe_move_private(private, folder, operation, source_generation, payloads
     pending = settings_entries - known
     active, active_node = read_stable_move_leaf(private, f"{settings}/active-library", 320)
     attempt_records = {"catalog.sqlite", "merge.intent", "move.intent", "selected-merge.complete"} | {f"{key}.spent" for key in spent}
-    if settings_move:
+    if settings_move or interlock:
         need(not pending, "The acknowledged Settings Move has unexpected private pointer stages")
-        issuing_path = f"{scope}/library-settings-move-witness-{folder}"
-        issuing = read(issuing_path, 320)
-        need(active_node["node"][:2] != stable[issuing_path]["node"][:2], "The Settings Move pointer aliases the witness")
-        acknowledgment = read(f"{attempt}/move.ack", 256)
-        settlement = {"issuing": issuing, "acknowledgment": acknowledgment}
+        settlement = {"acknowledgment": read(f"{attempt}/move.ack", 256)}
+        if settings_move:
+            issuing_path = f"{scope}/library-settings-move-witness-{folder}"
+            settlement["issuing"] = read(issuing_path, 320)
+            need(active_node["node"][:2] != stable[issuing_path]["node"][:2], "The Settings Move pointer aliases the witness")
         attempt_records.add("move.ack")
     else:
         need(len(pending) == 1 and all(re.fullmatch(r"\.active-library-[0-9]+\.pending", item) for item in pending),
@@ -1350,7 +1353,8 @@ def observe_move_private(private, folder, operation, source_generation, payloads
     }
     if not settings_move:
         expected[scope] = {"library-settings", "library-selected-merge-v1", lane, "scratch"}
-        expected[residue] = set()
+        if residue is not None:
+            expected[residue] = set()
     need(all(listing(path) == entries for path, entries in expected.items()) and directory_nodes(parents) == parents,
          "Unexpected retained private Move inventory")
     return {"active": active, "activeNode": active_node, "origin": origin, **settlement, "records": records, "stable": stable, "parents": parents}

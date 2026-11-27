@@ -166,21 +166,30 @@ def verify_settings_publication(run, adb, private, folder, fixtures, boot, basel
         destination_marker=publication["destination_marker"], child_marker=publication["child_marker"],
         source_uri=source_uri, destination_uri=destination_uri, boot=boot, operation=operation)
     ack = c.verify_move_acknowledgment(pending, captured["active"], captured["records"]["completion"], captured["acknowledgment"])
-    catalog = run.path("settings-move-catalog.sqlite")
-    leaf = f"catalogs/{operation}.sqlite"
-    adb("pull", f"{parent}/{destination_name}/{leaf}", catalog, timeout=25)
-    c.need((catalog.stat().st_size, c.sha(catalog)) == publication["payloads"][leaf], "The closed Settings Move catalog changed")
-    history = import_recipe_history(catalog)
-    c.verify_selected_append_catalog(catalog, c.synthetic_scan()[0], c.synthetic_scan(alternate=True)[0])
-    c.need(history == import_recipe_history(destination_fixture / f"catalogs/{destination[2]}.sqlite") +
-           import_recipe_history(source_fixture / f"catalogs/{source[2]}.sqlite"), "The Settings Move lost canonical recipe history")
+    catalog_digest = verify_closed_move_catalog(adb, run.path("settings-move-catalog.sqlite"), f"{parent}/{destination_name}",
+        operation, publication["payloads"], source_fixture / f"catalogs/{source[2]}.sqlite",
+        destination_fixture / f"catalogs/{destination[2]}.sqlite")
     require_current()
     c.need(c.observe_move_private(private, folder, operation, source[2], publication["payloads"], settings_move=True) == captured and
            c.read_app_persisted_grants(adb) == proves, "Move evidence changed during independent readback")
     run.save(run.path("verified-move-evidence.json"), dict(private=captured, publication=publication, grants=proves), durable=True)
     return dict(boot=boot, operation=operation, acknowledgmentSha256=ack, completionSha256=pending[0],
-                activePointerSha256=publication_digest(captured["active"]), sourcePreserved=True,
-                destinationCatalogSha256=c.sha(catalog), replayPermitted=False)
+                 activePointerSha256=publication_digest(captured["active"]), sourcePreserved=True,
+                 destinationCatalogSha256=catalog_digest, replayPermitted=False)
+
+
+def verify_closed_move_catalog(adb, catalog, destination_root, operation, payloads, source_baseline, destination_baseline):
+    leaf = f"catalogs/{operation}.sqlite"
+    adb("pull", f"{destination_root}/{leaf}", catalog, timeout=25)
+    size, digest = payloads[leaf]
+    c.need(0 < size <= 2 * 1024 * 1024 and catalog.stat().st_size == size, "The closed Move catalog extent changed")
+    catalog_digest = c.sha(catalog)
+    c.need(catalog_digest == digest, "The closed Move catalog changed")
+    history = import_recipe_history(catalog)
+    c.verify_selected_append_catalog(catalog, c.synthetic_scan()[0], c.synthetic_scan(alternate=True)[0])
+    c.need(history == import_recipe_history(destination_baseline) + import_recipe_history(source_baseline),
+           "The Move lost canonical recipe history")
+    return catalog_digest
 
 
 def publication_digest(text):
