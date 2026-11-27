@@ -408,10 +408,63 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         }
     }
 
-    /** Only for a fresh private restore: opaque blob IDs, never source-row paths or logical filenames. */
+    /** Opaque app-private blob IDs, never source-row paths or logical filenames. */
     fun openPrivateOriginal(blob: String): InputStream? = open(privateOriginalPath(blob))
 
     fun createPrivateOriginal(blob: String, write: (OutputStream) -> Unit) = create(privateOriginalPath(blob), write = write)
+
+    fun createImportedPrivateOriginal(blob: String, requireCurrent: () -> Unit, write: (OutputStream) -> Unit) {
+        claimAbsentPrivateOriginalDirectory(blob, requireCurrent)
+        create(privateOriginalPath(blob), beforeStage = requireCurrent, beforeLink = requireCurrent, write = write)
+    }
+
+    fun requireAbsentPrivateOriginal(blob: String) {
+        if (!Files.notExists(readPath(privateOriginalPath(blob)).parent, NOFOLLOW_LINKS)) {
+            throw IOException("The private import original locator is not absent")
+        }
+    }
+
+    private fun claimAbsentPrivateOriginalDirectory(blob: String, requireCurrent: () -> Unit) {
+        val node = readPath(privateOriginalPath(blob)).parent
+        requireCurrent()
+        paths.createDirectories(node.parent.toFile(), ::forceDirectory)
+        requireCurrent()
+        // A failed copy can leave a stage without a final original. An existing blob directory is never this import's namespace.
+        Files.createDirectory(node)
+        forceDirectory(node.parent.toFile())
+        requireCurrent()
+    }
+
+    fun requireSamePrivateOriginal(primary: String, alias: String) {
+        val before = readPath(privateOriginalPath(primary))
+        val after = readPath(privateOriginalPath(alias))
+        if (!presentRegularFile(before) || !presentRegularFile(after) || !Files.isSameFile(before, after)) {
+            throw IOException("The linked private import original changed")
+        }
+    }
+
+    /** An attempt directory is permanently spent on creation, even if its intent did not become positively durable. */
+    fun beginDefaultImportIntent(operation: String, bytes: ByteArray, requireCurrent: () -> Unit) {
+        requireOpaqueId(operation)
+        require(bytes.size in 1..512 * 1024)
+        val journal = paths.beneath("library-default-import-intents")
+        val attempt = readPath("library-default-import-intents/$operation")
+        requireCurrent()
+        paths.createDirectories(journal, ::forceDirectory)
+        admitPrivateSupportStage(journal.toPath())
+        requireCurrent()
+        Files.createDirectory(attempt)
+        forceDirectory(journal)
+        val record = "library-default-import-intents/$operation/intent"
+        create(record, beforeStage = requireCurrent, beforeLink = requireCurrent) { it.write(bytes) }
+        requireCurrent()
+        val retained = open(record) ?: throw IOException("The private import intent is missing")
+        retained.buffered().use {
+            for (byte in bytes) if (it.read() != byte.toInt().and(255)) throw IOException("The private import intent changed")
+            if (it.read() != -1) throw IOException("The private import intent changed")
+        }
+        requireCurrent()
+    }
 
     fun publishRestoreReceipt(expected: ByteArray) {
         val path = "catalog.ready"
@@ -424,12 +477,19 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
     }
 
     /** Duplicate destination locators can share their already verified immutable inode; never link back to the backup. */
-    fun linkPrivateOriginal(existing: String, duplicate: String) {
+    fun linkPrivateOriginal(existing: String, duplicate: String) = linkPrivateOriginal(existing, duplicate, claimNew = false) {}
+
+    fun linkImportedPrivateOriginal(existing: String, duplicate: String, requireCurrent: () -> Unit) =
+        linkPrivateOriginal(existing, duplicate, claimNew = true, requireCurrent)
+
+    private fun linkPrivateOriginal(existing: String, duplicate: String, claimNew: Boolean, requireCurrent: () -> Unit) {
+        requireCurrent()
         val source = readPath(privateOriginalPath(existing))
         if (!presentRegularFile(source)) throw IOException("Primary restored original is missing")
         val target = paths.beneath(privateOriginalPath(duplicate))
         val parent = checkNotNull(target.parentFile)
-        paths.createDirectories(parent, ::forceDirectory)
+        if (claimNew) claimAbsentPrivateOriginalDirectory(duplicate, requireCurrent) else paths.createDirectories(parent, ::forceDirectory)
+        requireCurrent()
         Files.createLink(target.toPath(), source)
         forceDirectory(parent)
     }

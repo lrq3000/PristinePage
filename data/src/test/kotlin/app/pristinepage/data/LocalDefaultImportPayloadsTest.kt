@@ -1,0 +1,106 @@
+package app.pristinepage.data
+
+import app.pristinepage.data.files.DirectorySync
+import app.pristinepage.data.library.DefaultLibraryImportBinding
+import app.pristinepage.data.library.LibraryActivation
+import app.pristinepage.data.library.LibraryGeneration
+import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
+import app.pristinepage.data.library.LocalDefaultImportPayloads
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class LocalDefaultImportPayloadsTest {
+    @get:Rule val temporary = TemporaryFolder.builder().assureDeletion().build()
+
+    private val bytes = "abc".encodeToByteArray()
+    private val original = ObjectId("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", 3)
+    private val catalog = ObjectId("a".repeat(64), 4096)
+    private val binding = DefaultLibraryImportBinding(id(1), LibraryActivation(id(2), 2),
+        LibraryGeneration(id(3), id(4), null, 8, catalog), catalog)
+    private val first = id(5)
+    private val second = id(6)
+
+    @Test fun aDurableIntentPrecedesOriginalCopyAndTheSameOperationNeverCopiesAgain() {
+        val root = temporary.newFolder().canonicalFile
+        val imports = LocalDefaultImportPayloads(root, DirectorySync { true })
+        fun copy() = imports.copy(binding, "b".repeat(64), mapOf(first to original, second to original), {}, {
+            assertTrue(File(root, "library-default-import-intents/${binding.operationId}/intent").isFile)
+            assertEquals(original, it)
+            bytes.inputStream()
+        })
+        copy()
+        val path = stored(root, first)
+        val alias = stored(root, second)
+        assertArrayEquals(bytes, path.readBytes())
+        assertTrue(java.nio.file.Files.isSameFile(path.toPath(), alias.toPath()))
+        val intent = File(root, "library-default-import-intents/${binding.operationId}/intent")
+        val retained = intent.readBytes()
+        assertTrue(retained.toString(Charsets.US_ASCII).contains("$first\n3\n${original.sha256}\n"))
+        assertTrue(retained.toString(Charsets.US_ASCII).contains("$second\n3\n${original.sha256}\n"))
+        assertThrows(IOException::class.java) { copy() }
+        assertTrue(java.nio.file.Files.isSameFile(path.toPath(), alias.toPath()))
+        assertArrayEquals(retained, intent.readBytes())
+    }
+
+    @Test fun failedIntentDurabilityCannotOpenAnOriginalOrMakeTheSameOperationFresh() {
+        val root = temporary.newFolder().canonicalFile
+        val operation = File(root, "library-default-import-intents/${binding.operationId}")
+        val intent = File(operation, "intent")
+        val imports = LocalDefaultImportPayloads(root, DirectorySync { directory -> directory != operation || !intent.exists() })
+        fun copy(writer: LocalDefaultImportPayloads) = writer.copy(binding, "b".repeat(64), mapOf(first to original), {},
+            { error("No source stream is allowed without the intent barrier") })
+        assertThrows(IOException::class.java) { copy(imports) }
+        assertTrue(intent.isFile)
+        assertFalse(stored(root, first).exists())
+        assertThrows(IOException::class.java) { copy(LocalDefaultImportPayloads(root, DirectorySync { true })) }
+    }
+
+    @Test fun anOccupiedPrivateLocatorIsNotAnOwnedImportEvenWhenItsBytesMatch() {
+        val root = temporary.newFolder().canonicalFile
+        val occupied = stored(root, first)
+        assertTrue(occupied.parentFile!!.mkdirs())
+        occupied.writeBytes(bytes)
+        val imports = LocalDefaultImportPayloads(root, DirectorySync { true })
+        assertThrows(IOException::class.java) {
+            imports.copy(binding, "b".repeat(64), mapOf(first to original), {}, { error("The occupied locator blocks preflight") })
+        }
+        assertFalse(File(root, "library-default-import-intents/${binding.operationId}").exists())
+        assertArrayEquals(bytes, occupied.readBytes())
+    }
+
+    @Test fun anUncertainCopyOwnsItsBlobDirectoryEvenWithoutAnOriginalLeaf() {
+        val root = temporary.newFolder().canonicalFile
+        val imports = LocalDefaultImportPayloads(root, DirectorySync { true })
+        assertThrows(IOException::class.java) {
+            imports.copy(binding, "b".repeat(64), mapOf(first to original), {}, {
+                object : InputStream() {
+                    override fun read(): Int = throw IOException("Lost synthetic original stream")
+                }
+            })
+        }
+        val originalPath = stored(root, first)
+        assertFalse(originalPath.exists())
+        val partials = originalPath.parentFile!!.list()!!.toSet()
+        assertTrue(partials.single().endsWith(".part"))
+        val newcomer = binding.copy(operationId = id(7))
+        var sourceOpened = false
+        assertThrows(IOException::class.java) {
+            imports.copy(newcomer, "b".repeat(64), mapOf(first to original), {}, {
+                sourceOpened = true
+                bytes.inputStream()
+            })
+        }
+        assertFalse(sourceOpened)
+        assertFalse(File(root, "library-default-import-intents/${newcomer.operationId}").exists())
+        assertEquals(partials, originalPath.parentFile!!.list()!!.toSet())
+        assertFalse(originalPath.exists())
+    }
+
+    private fun id(n: Int) = "a0000000-0000-4000-8000-${n.toString().padStart(12, '0')}"
+    private fun stored(root: File, blob: String) = File(root, "sources/$blob/original.bin")
+}
