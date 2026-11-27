@@ -79,16 +79,14 @@ internal class RoomDefaultFolderImport(context: Context, private val database: P
             if (!preview.claim()) throw IOException("The confirmed library import was already used")
             val origin = startup.observeDefaultImportOrigin(files, preview.issuedAt)
             // Settings' detached status may predate this confirmation. Recheck under the writer lane without forcing for every historical read.
-            val retained = history.discoverOnIo(preview.issuedAt, verifiedOrigin = origin, hashCheckpoint = checkpoint) {
+            val capacity = history.requireNewAttemptOnIo(preview.issuedAt, preview.operation, origin, checkpoint) {
                 checkpoint()
                 lease.requireCurrent(files)
                 if (startup.observeDefaultImportOrigin(files, preview.issuedAt) != origin) throw IOException("The Default library history owner changed")
             }
-            if (!retained.permitsAnotherImport) {
-                throw IOException("An earlier library import needs verification")
-            }
             current()
             withStage(preview, ::current) { stage, binding, requireStage ->
+                capacity.requireCandidate(binding.candidate.byteCount)
                 rooms.requireFreshFileAdmission(binding, preview.baseline, preview.candidate, stage, requireStage)
                 val originals = validateOriginals(preview, binding.candidate.byteCount, requireStage)
                 reader.useDefaultImportSource(preview.incoming, requireStage) { source, _, open ->
