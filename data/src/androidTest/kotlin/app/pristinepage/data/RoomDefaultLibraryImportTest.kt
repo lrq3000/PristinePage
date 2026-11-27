@@ -84,6 +84,9 @@ class RoomDefaultLibraryImportTest {
             assertEquals(DefaultImportStatus.Retained(1, 0), history.discover(binding.issuedAt, guard))
             assertEquals(DefaultImportStatus.Retained(1, 0, binding.operationId), history.discover(binding.issuedAt, guard, binding.operationId))
             assertEquals(DefaultImportStatus.Retained(1, 0), history.discover(binding.issuedAt, guard, UUID.randomUUID().toString()))
+            val returned = binding.issuedAt.copy(number = binding.issuedAt.number + 2)
+            assertEquals(DefaultImportStatus.Retained(0, 1), history.discover(returned, guard, binding.operationId))
+            assertEquals(DefaultImportStatus.Retained(1, 0), history.discover(returned, guard, binding.operationId, verifiedOrigin = binding.issuedAt))
             assertEquals(DefaultImportObservation.NeedsVerification,
                 history.observe(binding.operationId, binding.issuedAt.copy(number = binding.issuedAt.number + 1), guard))
             assertEvidenceRetained()

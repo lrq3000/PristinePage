@@ -55,10 +55,9 @@ class AndroidLibraryStartup(context: Context) {
     fun recordedDefaultActivationOnIo(): LibraryActivation? =
         (readSelectionOnIo(allowBootstrap = false)?.selected as? LocalSelectedLibraryAuthority.Selected.Default)?.activation()
 
-    internal fun requireRecordedDefaultOnIo(files: Path, issuedAt: LibraryActivation) {
-        val observed = LocalLibrarySettingsBootstrap(files.toFile()).observeExistingDefault()
-        if (observed?.libraryId != issuedAt.libraryId || observed.activation != issuedAt.number) activationChanged()
-    }
+    internal fun observeDefaultImportOrigin(files: Path, issuedAt: LibraryActivation): LibraryActivation? =
+        LocalLibrarySettingsBootstrap(files.toFile()).observeDefaultOrigin(ActiveLibraryFence.Identity(issuedAt.libraryId, issuedAt.number))
+            ?.let { LibraryActivation(it.libraryId, it.activation) }
 
     data class Location(val activation: LibraryActivation, val folderLabel: String?, val needsReconnect: Boolean,
         val selectedRecipeWritable: Boolean = false)

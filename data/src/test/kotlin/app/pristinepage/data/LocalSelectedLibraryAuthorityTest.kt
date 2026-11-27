@@ -1,6 +1,7 @@
 package app.pristinepage.data
 
 import app.pristinepage.data.files.DirectorySync
+import app.pristinepage.data.library.LocalLibrarySettingsBootstrap
 import app.pristinepage.data.library.ActiveLibraryFence.Identity
 import app.pristinepage.data.library.ActiveLibraryFence.Location
 import app.pristinepage.data.library.ActiveLibraryFence.Selection
@@ -292,6 +293,22 @@ class LocalSelectedLibraryAuthorityTest {
         val reread = assertIs<LocalSelectedLibraryAuthority.Selected.Folder>(writer.read())
         assertFailsWith<IOException> { writer.verifiedDefaultOrigin(switched) }
         assertEquals(initial.identity.copy(activation = 5), writer.returnToDefault(reread.selection) {}.selection.identity)
+    }
+
+    @Test fun returnedDefaultHistoryNeedsItsOriginalIdentityWithoutForcingThePointer() {
+        val files = roots.newFolder().canonicalFile
+        val settings = files.resolve("library-settings").apply { check(mkdir()) }
+        val writer = LocalSelectedLibraryAuthority(settings, sync)
+        val folder = select(writer, writable = true)
+        val returned = writer.returnToDefault(folder.selection) {}
+        val observer = LocalLibrarySettingsBootstrap(files, DirectorySync { error("History may not force private directories") })
+        assertEquals(initial.identity, observer.observeDefaultOrigin(returned.selection.identity))
+        val pointer = settings.resolve("active-library").readBytes().toList()
+        val origin = settings.resolve("default-origin")
+        assertEquals(true, origin.delete()) // This directory belongs only to this test.
+        assertFailsWith<IOException> { observer.observeDefaultOrigin(returned.selection.identity) }
+        assertEquals(pointer, settings.resolve("active-library").readBytes().toList())
+        assertEquals(false, origin.exists())
     }
 
     @Test fun aLostPointerAcknowledgmentReadsBackTheExactSuccessorWithoutReenteringPublication() {

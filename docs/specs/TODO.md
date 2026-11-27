@@ -976,6 +976,8 @@ The Default Settings observer now combines bounded private and indexed Room inve
 
 The confirmed Default writer now spends its one-use review and rechecks retained history on the same already-open graph while holding its actual writer lane, before allocating a new attempt stage. The isolated conflict fixture reached the missing history binding at Kotlin compilation and subsequently compiled, along with the data release variant. Its behavioral assertions have not run on Android. Independent static review cleared the narrow interlock. Historical continuity after Return, prospective retention capacity, and repeated and interrupted Settings delivery remain open.
 
+After an explicit Return to Default, the exact current pointer and the retained initial Default origin can now admit an exact earlier same-library receipt as completed history. This does not clear a warning issued for another activation or authorize replay or cleanup. Independent static review found no blocker. The strict-offline run compiled data release and Android test Kotlin, but three existing pointer tests failed during Windows temporary-folder teardown; a direct JUnit run of the same compiled classes passed all 31 cases and found no residual test entries. The cause of the transient cleanup failures was not established. The Android historical-receipt checks are compiled only; post-Return Settings, capacity and actual interruption remain open.
+
 ### Current coordination: transition to `main`
 
 - [x] Operator approved the local fast-forward and `main`-based PR/handoff cadence; see [operational authority](OPERATIONAL_PLAN.md) and [queue rules](PARALLEL_EXECUTION_PLAN.md#coordination). Earlier branch/base references below describe their historical claims.

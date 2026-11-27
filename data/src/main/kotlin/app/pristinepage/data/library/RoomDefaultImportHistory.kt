@@ -26,6 +26,7 @@ sealed interface DefaultImportStatus {
 /** Reports the historical copy result in the already-open Default graph. It does not open Files or settle an interrupted write. */
 internal class RoomDefaultImportHistory(sql: SupportSQLiteDatabase, private val files: Path, private val root: File) {
     private val receipts = DefaultImportReceiptRead(sql)
+    private data class Attempt(val observation: DefaultImportObservation, val completedAt: LibraryActivation? = null)
 
     suspend fun observe(operation: String, issuedAt: LibraryActivation, requireCurrent: () -> Unit): DefaultImportObservation {
         requireOpaqueId(operation)
@@ -33,7 +34,7 @@ internal class RoomDefaultImportHistory(sql: SupportSQLiteDatabase, private val 
             val checkpoint = { coroutineContext.ensureActive(); requireCurrent() }
             try {
                 withRoot(checkpoint) { journal, requireRoot ->
-                    observeAt(journal, operation, issuedAt, requireRoot, requireRoot) {}
+                    observeAt(journal, operation, { it == issuedAt }, requireRoot, requireRoot) {}.observation
                 }
             } catch (_: IOException) {
                 checkpoint()
@@ -43,16 +44,20 @@ internal class RoomDefaultImportHistory(sql: SupportSQLiteDatabase, private val 
     }
 
     suspend fun discover(issuedAt: LibraryActivation, requireCurrent: () -> Unit,
-        requestedOperation: String? = null,
+        requestedOperation: String? = null, verifiedOrigin: LibraryActivation? = null,
     ): DefaultImportStatus = withContext(Dispatchers.IO) {
         val checkpoint = { coroutineContext.ensureActive() }
-        discoverOnIo(issuedAt, requestedOperation, checkpoint) { checkpoint(); requireCurrent() }
+        discoverOnIo(issuedAt, requestedOperation, verifiedOrigin, checkpoint) { checkpoint(); requireCurrent() }
     }
 
-    fun discoverOnIo(issuedAt: LibraryActivation, requestedOperation: String? = null, hashCheckpoint: () -> Unit,
+    fun discoverOnIo(issuedAt: LibraryActivation, requestedOperation: String? = null, verifiedOrigin: LibraryActivation? = null,
+        hashCheckpoint: () -> Unit,
         requireCurrent: () -> Unit,
     ): DefaultImportStatus {
         requestedOperation?.let(::requireOpaqueId)
+        require(verifiedOrigin == null || verifiedOrigin.number == 1L && verifiedOrigin.libraryId == issuedAt.libraryId && issuedAt.number > 1L)
+        fun sameDefault(issued: LibraryActivation): Boolean = issued == issuedAt ||
+            (verifiedOrigin != null && issued.libraryId == verifiedOrigin.libraryId && issued.number in verifiedOrigin.number until issuedAt.number)
         requireCurrent()
         return try {
             withRoot(requireCurrent) { journal, requireRoot ->
@@ -71,19 +76,19 @@ internal class RoomDefaultImportHistory(sql: SupportSQLiteDatabase, private val 
                     for (operation in all) {
                         requireRoot()
                         val observed = try {
-                            observeAt(journal, operation, issuedAt, requireRoot, hashCheckpoint) { bytes ->
+                            observeAt(journal, operation, ::sameDefault, requireRoot, hashCheckpoint) { bytes ->
                                 if (bytes > remaining) unverifiable()
                                 remaining -= bytes
                             }
                         } catch (_: IOException) {
                             requireRoot()
-                            DefaultImportObservation.NeedsVerification
+                            Attempt(DefaultImportObservation.NeedsVerification)
                         }
                         // Inventory under a vanished known ID is not a clean absence.
-                        if (observed == DefaultImportObservation.NotObserved) unverifiable()
-                        if (observed == DefaultImportObservation.Completed) {
+                        if (observed.observation == DefaultImportObservation.NotObserved) unverifiable()
+                        if (observed.observation == DefaultImportObservation.Completed) {
                             completed++
-                            if (requestedOperation == operation) confirmed = operation
+                            if (requestedOperation == operation && observed.completedAt == issuedAt) confirmed = operation
                         }
                     }
                     if (indexedIds() != receiptIds) unverifiable()
@@ -98,13 +103,14 @@ internal class RoomDefaultImportHistory(sql: SupportSQLiteDatabase, private val 
         }
     }
 
-    private fun observeAt(journal: LocalLibraryDirectory?, operation: String, issuedAt: LibraryActivation,
+    private fun observeAt(journal: LocalLibraryDirectory?, operation: String, admits: (LibraryActivation) -> Boolean,
         requireRoot: () -> Unit, hashCheckpoint: () -> Unit, admitBytes: (Long) -> Unit,
-    ): DefaultImportObservation {
-        fun outcome(intent: DefaultLibraryImportIntent?): DefaultImportObservation = when {
-            intent == null && !receipts.hasRetainedAttempt(operation) -> DefaultImportObservation.NotObserved
-            intent != null && intent.binding.issuedAt == issuedAt && receipts.completed(intent.binding) -> DefaultImportObservation.Completed
-            else -> DefaultImportObservation.NeedsVerification
+    ): Attempt {
+        fun outcome(intent: DefaultLibraryImportIntent?): Attempt = when {
+            intent == null && !receipts.hasRetainedAttempt(operation) -> Attempt(DefaultImportObservation.NotObserved)
+            intent != null && admits(intent.binding.issuedAt) && receipts.completed(intent.binding) ->
+                Attempt(DefaultImportObservation.Completed, intent.binding.issuedAt)
+            else -> Attempt(DefaultImportObservation.NeedsVerification)
         }
         return journal?.withObservedDefaultImport(
             operation, requireRoot, { path, _ -> androidPrivateLibraryNode(path) }, admitBytes, hashCheckpoint, ::outcome,
