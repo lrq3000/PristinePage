@@ -125,6 +125,8 @@ def qualify_picker_self_death(run, adb, require_boot, boot, initial_grants, reta
     before = adb("shell", PICKER_START_EVENTS, timeout=18)
     earliest = epoch()
     challenge = str(uuid4())
+    run.save(run.path("picker-self-death-before.json"),
+             dict(boot=boot, challenge=challenge, earliestEpoch=earliest, startEvents=before), durable=True)
     require_boot()
     c.spend_settings_retry(run.raw.parent, PICKER_SELF_DEATH_ADMISSION,
                            dict(generation=run.generation, boot=boot, folder=folder, challenge=challenge))
@@ -139,11 +141,15 @@ def qualify_picker_self_death(run, adb, require_boot, boot, initial_grants, reta
         await_writer_exit_with_evidence(run, adb, pid, require_boot, "picker-self-death-process-refusal.json")
         cutoff = epoch() + 1
         after = adb("shell", PICKER_START_EVENTS, timeout=18)
+        run.save(run.path("picker-self-death-after.json"),
+                 dict(boot=boot, exclusiveCutoffEpoch=cutoff, startEvents=after), durable=True)
         attributed, = picker_process_attribution([dict(pid=int(pid), name=c.APP)], before, after, earliest, cutoff)
         c.need(attributed.get("attribution") == "matched-start-event",
                "The armed PID is not uniquely attributed to the exact instrumented application")
     finally:
         preserve()
+    c.require_selected_cold_process(adb, pid)
+    require_boot()
     run.save(run.path("picker-self-death-outcome.json"),
              dict(boot=boot, challenge=challenge, pid=pid, attribution=attributed, grantsUnchanged=True, fixtureUnchanged=True,
                   allPackagesAndPidAbsent=True, providerCounts=[0, 0, 0, 0], writerLaunched=False, recoveryLaunched=False),
