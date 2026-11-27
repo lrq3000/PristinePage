@@ -28,10 +28,12 @@
     <string name="library_backup_export">Export library</string>
     <string name="library_backup_description">A library backup keeps your original scans, album information, and saved edits. It does not move your library.</string>
     <string name="library_backup_confirmation">Create a separate backup of the library in Default app storage? Choose a local destination in Files. Anyone with access to that folder may be able to read the originals, their embedded metadata, and saved text.</string>
+    <string name="library_backup_selected_confirmation">Create a separate backup of the library in %1$s? Choose a local destination in Files. Anyone with access to that folder may be able to read the originals, their embedded metadata, and saved text.</string>
     <string name="library_backup_choose_folder">Choose folder</string>
     <string name="library_backup_cancel">Cancel</string>
-    <string name="library_backup_unavailable">The default library is not currently available to export.</string>
+    <string name="library_backup_unavailable">The active library is not currently available to export.</string>
     <string name="library_backup_history_unavailable">PristinePage could not check earlier backups.</string>
+    <string name="library_backup_default_history_hint">If you made an earlier backup from Default app storage, return there to check it.</string>
     <string name="library_backup_check">Check backups again</string>
     <string name="library_backup_record">Previously verified backup: %1$s</string>
     <string name="library_backup_completed">Backup created: %1$s</string>

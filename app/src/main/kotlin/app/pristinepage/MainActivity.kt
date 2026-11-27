@@ -211,8 +211,8 @@ class MainActivity : ComponentActivity() {
                      storage.acknowledge(change)
                  }
              }
-               LaunchedEffect(library.activation, library.selectedFolder) {
-                   backup.show(library.activation.takeUnless { library.selectedFolder })
+                LaunchedEffect(library.activation) {
+                    backup.show(library.activation)
                   textSave.show(library.activation)
                   exportOwner.show(library.activation)
               }

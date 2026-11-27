@@ -360,6 +360,51 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     }
 
     /** Only a live, launched confirmation can enter the exact Files grant and provider-write lane. */
+    internal suspend fun exportConfirmedLibrary(delivery: LibraryBackupPickerRegistration.Delivery): LibraryFolderExportReceipt? {
+        if (!delivery.isPending()) return null
+        try {
+            val ticket = delivery.ticket
+            val picked = delivery.selection as? LibraryFolderPickerContract.Picked ?: return null
+            if (!picked.grant.returnedWrite) return null
+            val active = libraryStartup.location(allowBootstrap = false)
+            if (active.activation != ticket.issuedAt || active.needsReconnect) return null
+            if (active.folderLabel == null) return exportConfirmedDefaultLibrary(delivery)
+            return withSelectedLibraryLane {
+                val current = libraryStartup.location(allowBootstrap = false)
+                if (current != active || !delivery.consume(current.activation)) return@withSelectedLibraryLane null
+                val request = bindLiveBackupRequest(ticket, picked)
+                val receipt = libraryStartup.exportSelectedBackup(selectedLibraryScratch(), request)
+                if (libraryStartup.recordedActivation() != ticket.issuedAt) activationChanged()
+                receipt
+            }
+        } finally { delivery.cancel() }
+    }
+
+    internal suspend fun recordedBackupActivation(): LibraryActivation? = libraryStartup.recordedActivation()
+
+    internal suspend fun discoverLibraryBackups(issuedAt: LibraryActivation) =
+        AndroidLibraryBackupHistory(context).discoverForSettings(issuedAt)
+
+    internal suspend fun inspectConfirmedLibraryBackup(ticket: LibraryBackupConfirmation.Ticket) =
+        AndroidLibraryBackupHistory(context).inspectForSettings(ticket.operationId, ticket.issuedAt)
+
+    internal suspend fun acknowledgeConfirmedLibraryBackup(ticket: LibraryBackupConfirmation.Ticket, receipt: LibraryFolderExportReceipt) {
+        if (ticket.operationId != receipt.operationId) throw IOException("This backup does not match the retained confirmation")
+        AndroidLibraryBackupHistory(context).acknowledgeForSettings(ticket.issuedAt, receipt)
+    }
+
+    internal suspend fun archiveAcknowledgedLibraryBackup(ticket: LibraryBackupConfirmation.Ticket) =
+        AndroidLibraryBackupHistory(context).archiveForSettings(ticket.operationId, ticket.issuedAt)
+
+    private suspend fun bindLiveBackupRequest(
+        ticket: LibraryBackupConfirmation.Ticket, selection: LibraryFolderPickerContract.Picked,
+    ): LibraryFolderExportRequest = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
+        val exact = LibraryFolderGrantHandoff(context).resolveLiveWrite(selection)
+        if (exact.toString() != selection.uri.toString()) throw IOException("The export destination identity changed")
+        LibraryFolderExportRequest.bindLiveFilesResult(ticket.operationId, ticket.issuedAt, exact, returnedModes = 3)
+    }
+
     internal suspend fun exportConfirmedDefaultLibrary(
         delivery: LibraryBackupPickerRegistration.Delivery,
     ): LibraryFolderExportReceipt? {
@@ -376,13 +421,8 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
                 if (!delivery.consume(libraryStartup.recordedDefaultActivation())) return@withDefaultLibrary EditorValue(null)
                 // Spend authority before checking the destination. The live backup never acquires a persistent grant.
                 AndroidLibraryBackupHistory(context).preflightNew(ticket.operationId, issue)
-                val exact = withContext(Dispatchers.IO) {
-                    currentCoroutineContext().ensureActive()
-                    LibraryFolderGrantHandoff(context).resolveLiveWrite(selection)
-                }
-                if (exact.toString() != selection.uri.toString()) throw IOException("The export destination identity changed")
+                val request = bindLiveBackupRequest(ticket, selection)
                 requireSameDefault(issue)
-                val request = LibraryFolderExportRequest.bindLiveFilesResult(ticket.operationId, issue, exact, returnedModes = 3)
                 val receipt = graph.store.exportLibraryTo(request)
                 requireSameDefault(issue)
                 EditorValue(receipt)
