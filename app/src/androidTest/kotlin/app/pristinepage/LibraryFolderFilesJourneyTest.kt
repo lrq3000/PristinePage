@@ -154,7 +154,7 @@ class LibraryFolderFilesJourneyTest {
     }
     private val chooseHost = TestRule { next, description ->
         if (description.methodName in setOf("coldProcessReconnectsTheCompletedRecipeWithoutRepublishing",
-                "coldProcessAdoptsTheCompletedMoveWithoutRepublishing")) return@TestRule next
+                "coldProcessAdoptsTheCompletedMoveWithoutRepublishing", "endsInstrumentedProcessWithoutOpeningTheLibrary")) return@TestRule next
         val rule = if (description.methodName in setOf("endsProcessAfterPayloadBeforeTheCompletionMarker", "persistsIndependentFilesRootsAndAnchor",
                  "separatesIndependentlySelectedRootsWithoutAParentGrant", "selectedFilesMergeAppendsOnlyTheMissingOriginalAndKeepsItsPredecessor",
                  "selectedFilesMergeCanAppendTwiceWithoutReusingAnOlderStage", "endsProcessAfterSelectedAppendCompletionBeforeDelivery",
@@ -1475,6 +1475,22 @@ class LibraryFolderFilesJourneyTest {
             }
             error("The recipe writer process survived its armed death boundary")
         }
+    }
+
+    /** Isolate an Android instrumentation death from the picker, persisted-grant handoff and catalog publication. */
+    @Test fun endsInstrumentedProcessWithoutOpeningTheLibrary() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val args = InstrumentationRegistry.getArguments()
+        val challenge = requireNotNull(args.getString("libraryProcessDiagnostic"))
+        check(Build.VERSION.SDK_INT == 28 && UUID.fromString(challenge).toString() == challenge)
+        check(instrumentation.targetContext.packageName == "app.pristinepage.debug")
+        instrumentation.sendStatus(75, Bundle().apply {
+            putString("diagnosticChallenge", challenge)
+            putInt("diagnosticPid", Process.myPid())
+        })
+        Process.killProcess(Process.myPid())
+        java.util.concurrent.CountDownLatch(1).await()
+        error("The diagnostic process survived its armed death boundary")
     }
 
     @Test fun coldProcessReconnectsTheCompletedRecipeWithoutRepublishing() {
