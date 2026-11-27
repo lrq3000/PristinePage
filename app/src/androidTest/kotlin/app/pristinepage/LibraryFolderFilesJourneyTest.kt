@@ -1441,6 +1441,8 @@ class LibraryFolderFilesJourneyTest {
         require(UUID.fromString(operation).toString() == operation)
         withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, singleDestination = true) { app, _, selections, before ->
             val tree = selections.single()
+            // A resumed picker host can be recreated by Android when the process dies. Only the persisted grant should survive this test.
+            interruptionCompose.activityRule.scenario.close()
             val files = File(app.filesDir.canonicalFile, "library-recipe-death-$operation").apply { check(mkdir()) }
             val scope = isolatedFolderDeathContext(app, files)
             val scratch = File(files, "scratch").apply { check(mkdir()) }
@@ -1543,6 +1545,7 @@ class LibraryFolderFilesJourneyTest {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, bothWritable = true) { app, folder, trees, before ->
             val (source, target) = trees
+            interruptionCompose.activityRule.scenario.close()
             val files = File(app.filesDir.canonicalFile, "library-move-death-$folder").apply { check(mkdir()) }
             val scope = isolatedFolderDeathContext(app, files)
             val scratch = File(files, "scratch").apply { check(mkdir()) }
