@@ -6,10 +6,12 @@ import app.pristinepage.data.library.ActiveLibraryFence.Identity
 import app.pristinepage.data.library.ActiveLibraryFence.Location
 import app.pristinepage.data.library.ActiveLibraryFence.Selection
 import app.pristinepage.data.library.LibraryActivation
+import app.pristinepage.data.library.LibraryFolderExportRecords
 import app.pristinepage.data.library.LibraryFolderGrantRecord
 import app.pristinepage.data.library.LibraryGeneration
 import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
 import app.pristinepage.data.library.LocalSelectedLibraryAuthority
+import app.pristinepage.data.library.LocalLibraryBackupOwners
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -37,6 +39,60 @@ class LocalSelectedLibraryAuthorityTest {
     private val successor = generation.copy(
         id = "e6cbf4e1-0560-4e04-82eb-1d77fd44d961", predecessorId = generation.id, catalog = ObjectId("c".repeat(64), 621),
     )
+
+    @Test fun selectedBackupHistorySurvivesReturnToDefaultOnlyWithItsExactRetainedIssuer() {
+        val root = roots.newFolder().canonicalFile
+        val writer = LocalSelectedLibraryAuthority(root, sync)
+        val issuing = select(writer, writable = false)
+        val intent = selectedBackupIntent(issuing)
+        assertEquals(true, writer.admitsSelectedBackupIssuer(issuing, intent))
+        val returned = writer.returnToDefault(issuing.selection) {}
+        val cold = LocalSelectedLibraryAuthority(root, sync)
+        assertEquals(true, cold.admitsSelectedBackupIssuer(returned, intent))
+        assertEquals(false, cold.admitsSelectedBackupIssuer(returned, intent.copy(selectedSource = null)))
+        Files.delete(root.resolve("default-origin").toPath())
+        val active = LibraryActivation(initial.identity.libraryId, 3L)
+        val owners = LocalLibraryBackupOwners(cold, active)
+        assertEquals(true, owners.admits(intent))
+        assertEquals(true, owners.admits(intent.copy(issuedAt = active, selectedSource = null)))
+        assertFailsWith<IOException> { owners.admits(intent.copy(issuedAt = active.copy(number = 1), selectedSource = null)) }
+        val ancestor = root.resolve("folder-verifications/${grant.grantId}-${generation.id}")
+        ancestor.writeBytes(generation.copy(catalog = ObjectId("f".repeat(64), 512)).encode())
+        assertEquals(false, cold.admitsSelectedBackupIssuer(returned, intent))
+        Files.delete(ancestor.toPath())
+        assertEquals(false, cold.admitsSelectedBackupIssuer(returned, intent))
+        assertEquals(returned, cold.read())
+    }
+
+    @Test fun selectedBackupHistoryRefusesFutureOrConflictingCurrentIssuers() {
+        val authority = LocalSelectedLibraryAuthority(roots.newFolder().canonicalFile, sync)
+        val issuing = select(authority, writable = true)
+        val intent = selectedBackupIntent(issuing)
+        val current = authority.advanceVerifiedFolderGeneration(issuing, successor) {}
+        assertEquals(true, authority.admitsSelectedBackupIssuer(current, intent))
+        val selectedOwners = LocalLibraryBackupOwners(authority, intent.issuedAt.copy(number = 3))
+        assertFailsWith<IOException> { selectedOwners.admits(intent.copy(selectedSource = null)) }
+        assertEquals(false, authority.admitsSelectedBackupIssuer(current,
+            intent.copy(issuedAt = intent.issuedAt.copy(number = 3))))
+        assertEquals(false, authority.admitsSelectedBackupIssuer(current,
+            intent.copy(issuedAt = intent.issuedAt.copy(number = 4))))
+        assertEquals(false, authority.admitsSelectedBackupIssuer(current,
+            intent.copy(issuedAt = intent.issuedAt.copy(libraryId = initial.identity.libraryId))))
+        assertFailsWith<IOException> { authority.admitsSelectedBackupIssuer(issuing, intent) }
+    }
+
+    private fun selectedBackupIntent(issuing: LocalSelectedLibraryAuthority.Selected.Folder): LibraryFolderExportRecords.Intent {
+        val operation = "ad3053d6-69d5-4c0b-a2a3-bda3fa8627bc"
+        val location = assertIs<Location.Folder>(issuing.selection.location)
+        val backup = generation.copy(libraryId = "06d863dc-1b1d-463d-8254-8180acd41213", id = "414eda87-741d-4992-90e2-555ac7bdcb9f")
+        return LibraryFolderExportRecords.Intent(operation,
+            LibraryActivation(issuing.selection.identity.libraryId, issuing.selection.identity.activation),
+            LibraryFolderGrantRecord(operation, "content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FBackup", 3),
+            24L, 128L, backup, LibraryFolderExportRecords.SelectedSource(
+                issuing.grant.grantId, generation.id, checkNotNull(location.verificationSha256), "a".repeat(64),
+            ),
+        )
+    }
 
     @Test fun sameFolderAdvanceReopensAtOneNewActivationAndRetainsThePriorVerification() {
         val root = roots.newFolder().canonicalFile

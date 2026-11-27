@@ -7,6 +7,8 @@ import app.pristinepage.data.library.LocalLibraryDirectory.ExportRecord
 import app.pristinepage.data.model.requireOpaqueId
 import java.io.File
 import java.io.IOException
+import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Private journal for one operation directory held exclusively under an already durable app-files root. Nothing here opens the external tree or reenables publication. */
@@ -85,20 +87,23 @@ internal class LocalLibraryFolderExportJournal(
     }
 
     /** Idempotent private accounting only; even repeated acknowledgment never opens the provider or repeats a move. */
-    fun acknowledge(intent: Intent) {
+    fun acknowledge(intent: Intent) = acknowledge(intent, null, null)
+
+    fun acknowledge(intent: Intent, nodeIdentity: ((Path, BasicFileAttributes) -> Any)?, requireOwner: (() -> Unit)?) {
         val prior = reopen(intent.operationId)
         if (prior?.intent != intent || prior.phase == Phase.INTENT_ONLY) throw IOException("No exact completed backup to acknowledge")
         if (prior.phase == Phase.ACKNOWLEDGED) return
-        publish(ExportRecord.ACKNOWLEDGED, intent, intent.acknowledgment(), Phase.ACKNOWLEDGED)
+        publish(ExportRecord.ACKNOWLEDGED, intent, intent.acknowledgment(), Phase.ACKNOWLEDGED, nodeIdentity, requireOwner)
     }
 
     /** Only the catalog copy is reclaimable here; terminal records and every spend still fence repeat publication. */
-    fun reclaimAcknowledgedCatalog(operationId: String, expected: Observation? = null): Boolean {
+    fun reclaimAcknowledgedCatalog(operationId: String, expected: Observation? = null, requireOwner: (Intent) -> Unit = {}): Boolean {
         val observed = reopen(operationId) ?: return false
         if (expected != null && observed != expected) throw IOException("The authorized backup acknowledgment changed")
         if (observed.phase != Phase.ACKNOWLEDGED) return false
         // The archive-parent and catalog barriers do not authorize reclaiming a different completed intent for the same ID.
         directory.reclaimExportStage(observed.intent.generation, checkpoint) {
+            requireOwner(observed.intent)
             if (observe(operationId) != observed) throw IOException("The authorized backup acknowledgment changed")
         }
         if (reopen(operationId) != observed) throw IOException("The acknowledged backup record changed")
@@ -114,6 +119,14 @@ internal class LocalLibraryFolderExportJournal(
         return observed
     }
 
+    /** After the last admission callback, compare exact terminal bytes and stage links without another barrier. */
+    fun requireUnchangedForArchive(expected: Observation) {
+        requireAttempt(expected.intent.operationId)
+        if (observe(expected.intent.operationId, cancellable = false) != expected) {
+            throw IOException("The private backup attempt changed before archival")
+        }
+    }
+
     /** An observed typed intent may rule out a foreign owner; only full reopen can admit an exact receipt. */
     fun observeIntent(operationId: String): Intent? {
         requireAttempt(operationId)
@@ -121,10 +134,19 @@ internal class LocalLibraryFolderExportJournal(
         return readIntent(operationId)
     }
 
-    private fun publish(record: ExportRecord, intent: Intent, bytes: ByteArray, phase: Phase) {
+    private fun publish(record: ExportRecord, intent: Intent, bytes: ByteArray, phase: Phase,
+        nodeIdentity: ((Path, BasicFileAttributes) -> Any)? = null, requireOwner: (() -> Unit)? = null,
+    ) {
         checkpoint()
+        requireOwner?.invoke()
         val requiresStage = record != ExportRecord.ACKNOWLEDGED
-        directory.createExportRecord(record, bytes) {
+        if (!requiresStage && requireOwner != null) directory.createGuardedExportAcknowledgment(bytes, checkNotNull(nodeIdentity)) {
+            requireOwner()
+            if (readIntent(intent.operationId) != intent ||
+                directory.openExportRecord(ExportRecord.COMPLETE)?.use(intent::requireCompletion) == null
+            ) throw IOException("The completed backup changed before acknowledgment")
+        }
+        else directory.createExportRecord(record, bytes) {
             // After admitting the private acknowledgment, do not interrupt its bounded exclusive-link write between the forced stage and directory sync. Cancellation is still observed on readback.
             if (requiresStage) {
                 directory.requireExportStageOwner()
@@ -137,8 +159,8 @@ internal class LocalLibraryFolderExportJournal(
         checkpoint()
     }
 
-    private fun observe(operationId: String): Observation? {
-        checkpoint()
+    private fun observe(operationId: String, cancellable: Boolean = true): Observation? {
+        if (cancellable) checkpoint()
         val intent = readIntent(operationId)
         val complete = directory.openExportRecord(ExportRecord.COMPLETE)?.use {
             (intent ?: outOfOrder()).requireCompletion(it)
@@ -155,7 +177,7 @@ internal class LocalLibraryFolderExportJournal(
             if (complete) add(ExportRecord.COMPLETE)
             if (ack) add(ExportRecord.ACKNOWLEDGED)
         })
-        checkpoint()
+        if (cancellable) checkpoint()
         val phase = if (ack) Phase.ACKNOWLEDGED else if (complete) Phase.COMPLETED else Phase.INTENT_ONLY
         return intent?.let { Observation(it, phase) }
     }
