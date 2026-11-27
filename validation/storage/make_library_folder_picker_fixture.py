@@ -68,7 +68,9 @@ def synthetic_scan(alternate=False, *, conversion=None):
     return digest, payload, rows
 
 
-def make_fixture(destination: Path, *, with_scan=False, alternate_scan=False, conversion=None):
+def make_fixture(destination: Path, *, with_scan=False, alternate_scan=False, conversion=None, library=LIBRARY):
+    if not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", library):
+        raise ValueError("The synthetic library identity must be a canonical UUID")
     if (alternate_scan or conversion is not None) and not with_scan:
         raise ValueError("The requested fixture must contain a scan")
     cli = shutil.which("sqlite3")
@@ -94,7 +96,7 @@ def make_fixture(destination: Path, *, with_scan=False, alternate_scan=False, co
     data = catalog.read_bytes()
     digest = sha256(data).hexdigest()
     marker = generations / f"{GENERATION}.complete"
-    marker.write_bytes(f"pristinepage-library-v1\n{LIBRARY}\n{GENERATION}\n-\n8\n{len(data)}\n{digest}\n".encode("ascii"))
+    marker.write_bytes(f"pristinepage-library-v1\n{library}\n{GENERATION}\n-\n8\n{len(data)}\n{digest}\n".encode("ascii"))
     hashes = {f"catalogs/{catalog.name}": digest, f"generations/{marker.name}": sha256(marker.read_bytes()).hexdigest()}
     if scan:
         objects = destination / "objects"

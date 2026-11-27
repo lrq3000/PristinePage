@@ -194,6 +194,8 @@ def read_selected_delivery_death(output, operation):
 
 RECIPE_DEATH_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#endsProcessAfterSelectedRecipeCompletionBeforeAdoption"
 RECIPE_COLD_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#coldProcessReconnectsTheCompletedRecipeWithoutRepublishing"
+MOVE_DEATH_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#endsProcessAfterSelectedMoveCompletionBeforePointerReplacement"
+MOVE_COLD_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#coldProcessAdoptsTheCompletedMoveWithoutRepublishing"
 
 
 def read_recipe_writer_death(output, operation):
@@ -205,6 +207,18 @@ def read_recipe_writer_death(output, operation):
          fields["recipeDeathOperation"] == operation and re.fullmatch(r"[1-9][0-9]{0,8}", fields["recipeDeathPid"]) and
          all(re.fullmatch(r"[a-f0-9]{64}", fields[key]) for key in ("recipeDeathPointer", "recipeDeathGrantInventory")), error)
     return fields["recipeDeathPid"], fields["recipeDeathPointer"], fields["recipeDeathGrantInventory"]
+
+
+def read_move_writer_death(output, source, destination):
+    """The authenticated process transcript nominates readback only; the host must still prove process absence and exact evidence."""
+    error = "Missing exact selected Move checkpoint and ensuing Android process crash"
+    fields = read_deliberate_process_death(output, MOVE_DEATH_CASE, "74", error)
+    need(all(re.fullmatch(UUID_TEXT, value) for value in (source, destination)) and source != destination and
+         set(fields) == {"moveDeathOperation", "moveDeathPid", "moveDeathPointer", "moveDeathDestination", "moveDeathGrantInventory"} and
+         fields["moveDeathDestination"] == destination and re.fullmatch(UUID_TEXT, fields["moveDeathOperation"]) and
+         fields["moveDeathOperation"] not in (source, destination) and re.fullmatch(r"[1-9][0-9]{0,8}", fields["moveDeathPid"]) and
+         all(re.fullmatch(r"[a-f0-9]{64}", fields[key]) for key in ("moveDeathPointer", "moveDeathGrantInventory")), error)
+    return fields["moveDeathOperation"], fields["moveDeathPid"], fields["moveDeathPointer"], fields["moveDeathGrantInventory"]
 
 
 def read_deliberate_process_death(output, case, status, error):
