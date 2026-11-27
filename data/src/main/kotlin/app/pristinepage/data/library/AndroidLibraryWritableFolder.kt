@@ -103,7 +103,10 @@ class AndroidLibraryWritableFolder(context: Context) {
             val location = document(parent)
             // Retain a provisional grant only when the next step can actually mutate the provider.
             beforeMutation()
-            val returned = resolverCall { DocumentsContract.createDocument(resolver, location, mime, name) }
+            val returned = resolverCall {
+                LibraryProviderMutationObservation.create()
+                DocumentsContract.createDocument(resolver, location, mime, name)
+            }
             requireExactAccess()
             if (returned != document(expected)) throw IOException("The provider did not create the exact requested library name")
             return expected
@@ -111,13 +114,23 @@ class AndroidLibraryWritableFolder(context: Context) {
 
         fun move(id: String, stage: String, destination: String) {
             requireExactAccess()
+            val leaf = document(id)
+            val from = document(stage)
+            val into = document(destination)
             // The response is not a publication receipt, including a returned null. The caller always proves names and bytes.
-            resolverCall { DocumentsContract.moveDocument(resolver, document(id), document(stage), document(destination)) }
+            resolverCall {
+                LibraryProviderMutationObservation.move()
+                DocumentsContract.moveDocument(resolver, leaf, from, into)
+            }
         }
 
         fun open(id: String, mode: String): ParcelFileDescriptor {
             requireExactAccess()
-            val descriptor = resolverCall { resolver.openFileDescriptor(document(id), mode, signal) }
+            val leaf = document(id)
+            val descriptor = resolverCall {
+                if (mode != "r") LibraryProviderMutationObservation.writeOpen()
+                resolver.openFileDescriptor(leaf, mode, signal)
+            }
                 ?: throw IOException("The writable library document is unavailable")
             try {
                 requireExactAccess()
