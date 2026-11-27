@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from run_default_settings_import_ldplayer import (
-    CASE, c, default_import_command, is_exact_fresh_allocation, observe_source, read_pool_before_admission, write_inputs,
+    CASE, c, default_import_command, fresh_allocator, is_exact_fresh_allocation, observe_source, read_pool_before_admission, write_inputs,
 )
 
 
@@ -19,6 +19,13 @@ INVENTORY = {f"{namespace}/{leaf}": DIGEST for namespace, names in LOCATIONS.ite
 
 
 class DefaultSettingsImportJourneyTest(unittest.TestCase):
+    def test_fresh_allocator_allows_observed_add_status_but_uses_the_shared_registration_checks(self):
+        with patch.object(c, "run_type", return_value="shared allocator") as allocator:
+            self.assertEqual("shared allocator", fresh_allocator({"COORD": "fixture"}))
+        self.assertEqual(16, allocator.call_args.kwargs["fresh_disk_floor_gib"])
+        self.assertIn(3, allocator.call_args.kwargs["add_statuses"])
+        self.assertNotIn(4, allocator.call_args.kwargs["add_statuses"])
+
     @unittest.skipUnless(os.name == "nt", "Uses the Windows LDPlayer allocator constructor without executing a console command")
     def test_exact_shared_allocator_reads_pool_before_review_without_reusing_the_runner_transcript(self):
         home = Path(os.environ["LOCALAPPDATA"]) / "Temp/opencode"

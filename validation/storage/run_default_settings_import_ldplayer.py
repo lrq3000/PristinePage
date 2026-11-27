@@ -58,6 +58,12 @@ def is_exact_fresh_allocation(command, console, guest):
     return tuple(map(str, command)) == (str(console), "add", "--name", guest)
 
 
+def fresh_allocator(ns):
+    # LDPlayer emitted 3 after successful registration before. The shared allocator still proves the exact new stopped guest and its disks, and never repeats add.
+    return c.run_type(ns, purpose=PURPOSE, operation="PristinePage populated Default Import",
+                      fresh_disk_floor_gib=16, add_statuses=(0, 1, 2, 3))
+
+
 def snapshot_pool(ns, rows):
     coordinator = ns["COORD"]
     require_released_slot(coordinator)
@@ -123,7 +129,7 @@ def main(args):
     raw = storage / label
     raw.mkdir()
     ns = c.load_allocator(c.ROOT, guest, raw, "pristinepage-default-import-" + os.environ["OPENCODE_SESSION_ID"])
-    base = c.run_type(ns, purpose=PURPOSE, operation="PristinePage populated Default Import", fresh_disk_floor_gib=16)
+    base = fresh_allocator(ns)
     if inventory_only:
         print(json.dumps(read_pool_before_admission(ns, base, raw, label)))
         return
