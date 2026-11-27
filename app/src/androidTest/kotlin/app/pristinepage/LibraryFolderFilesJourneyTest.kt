@@ -394,6 +394,76 @@ class LibraryFolderFilesJourneyTest {
         witness.refuseParentAccess(app, parent)
     }
 
+    @Test fun settingsCopiesIntoTheExistingDefaultRoomStoreWithoutSwitchingOrWritingTheSource() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        val folder = settingsFixtureFolder()
+        val arguments = InstrumentationRegistry.getArguments()
+        val incomingDigest = requireNotNull(arguments.getString("libraryFixtureOriginal")).also { require(it.matches(Regex("[0-9a-f]{64}"))) }
+        val incomingExtent = requireNotNull(arguments.getString("libraryFixtureOriginalBytes")?.toLongOrNull()).also { require(it > 0) }
+        val witness = LibraryIndependentRootGrants
+        val (source, _) = witness.paths(folder)
+        val grants = witness.inventory(app)
+        witness.refuseEffectiveWrite(app, witness.spellings(source))
+        witness.refuseParentAccess(app, folder)
+        val graph = runBlocking { app.services.imports() }
+        val issued = graph.activation
+        val local = runBlocking { graph.store.catalog.list(null, 2) }.single()
+        assertEquals("Synthetic Settings backup", local.title)
+        val beforeAlbum = runBlocking { graph.store.catalog.load(local.documentId) }
+        val localPage = beforeAlbum.pages.single()
+        val existingSource = runBlocking { graph.store.committedSources.load(localPage.sourceId) }
+        val originalBytes = existingSource.file.readBytes()
+        val pointer = File(app.filesDir.canonicalFile, "library-settings/active-library")
+        val pointerBytes = pointer.readBytes()
+        val database = app.getDatabasePath("pristinepage.db")
+        fun identity(file: File) = Os.stat(file.path).let { it.st_dev to it.st_ino }
+        val pointerIdentity = identity(pointer)
+        val databaseIdentity = identity(database)
+        val owner = compose.runOnUiThread { ViewModelProvider(compose.activity)[LibraryStorageViewModel::class.java] }
+        val incoming = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000001")
+
+        LibraryProviderMutationWitness.start().use { mutations ->
+            compose.onNodeWithTag("atelier-settings").performClick()
+            compose.onNodeWithTag("settings-open-library_storage").performClick()
+            selectHintedSettingsFiles(instrumentation, app, owner, issued, source, select = true, action = LibraryStorageViewModel.Action.IMPORT)
+            compose.waitUntil(30_000) { owner.state.value.review != null || owner.state.value.error }
+            val review = checkNotNull(owner.state.value.review)
+            assertTrue(review.prepared is LibraryStorageViewModel.Prepared.DefaultImportFolder)
+            assertEquals(issued, review.issuing)
+            assertEquals(null, review.active)
+            val readGrant = (witness.inventory(app).keys - grants.keys).single()
+            assertTrue(Uri.parse(readGrant) in witness.spellings(source))
+            assertEquals(grants + (readGrant to (true to false)), witness.inventory(app))
+            assertEquals(listOf(local.documentId), runBlocking { graph.store.catalog.list(null, 2).map { it.documentId } })
+            assertArrayEquals(pointerBytes, pointer.readBytes())
+            compose.onNodeWithText(app.getString(R.string.library_copy_confirm, app.getString(R.string.library_default_location), review.picked))
+                .assertIsDisplayed()
+            compose.onNodeWithTag("library-storage-open").assertTextEquals(app.getString(R.string.library_copy_and_merge)).performClick()
+            compose.waitUntil(50_000) { !owner.state.value.busy && (owner.state.value.error || runBlocking {
+                graph.store.catalog.list(null, 3).any { it.documentId == incoming }
+            }) }
+            assertFalse(owner.state.value.error)
+            assertEquals(issued, runBlocking { app.services.storageLocation() }.activation)
+            assertEquals(null, runBlocking { app.services.storageLocation() }.folderLabel)
+            assertEquals(pointerIdentity, identity(pointer))
+            assertEquals(databaseIdentity, identity(database))
+            assertArrayEquals(pointerBytes, pointer.readBytes())
+            assertArrayEquals(originalBytes, existingSource.file.readBytes())
+            assertEquals(beforeAlbum.document, runBlocking { graph.store.catalog.load(local.documentId) }.document)
+            val imported = runBlocking { graph.store.catalog.load(incoming) }.pages.single()
+            assertEquals(0, imported.ordinal)
+            assertEquals(2L, imported.recipeRevision)
+            assertEquals(1, runBlocking { graph.store.editablePages.load(incoming, imported.pageId) }.recipe.geometry.outputQuarterTurns)
+            val copied = runBlocking { graph.store.committedSources.load(imported.sourceId) }
+            assertEquals(incomingDigest, copied.sourceByteHash)
+            assertEquals(incomingExtent, copied.file.length())
+            assertEquals(incomingDigest, sha256(copied.file.readBytes()))
+            assertEquals(grants, witness.inventory(app))
+            assertEquals(listOf(0, 0, 0), mutations.counts())
+        }
+    }
+
     @Test fun settingsMoveMergesOnlyAfterExplicitReviewAndPreservesTheOldTree() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext.applicationContext as PristinePageApplication

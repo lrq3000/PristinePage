@@ -70,6 +70,10 @@ internal class LibraryBackupRead(
         checkpoint()
     }
 
+    /** Within a held catalog/root scope only. The caller checked membership in the admitted projection and owns verification and close. */
+    fun openAdmittedImportOriginal(objectId: ObjectId): InputStream =
+        store.open(objectId) ?: throw IOException("The verified library original is missing")
+
     private fun checkTip(generation: LibraryGeneration, retainedPredecessor: LibraryGeneration? = null) {
         checkpoint()
         val inventory = store.generationInventory(checkpoint)

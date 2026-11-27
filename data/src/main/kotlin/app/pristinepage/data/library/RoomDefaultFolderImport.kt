@@ -1,0 +1,178 @@
+package app.pristinepage.data.library
+
+import android.content.Context
+import android.net.Uri
+import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.files.PlatformDirectorySync
+import app.pristinepage.data.files.SourceFiles
+import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+
+/** One detached read-only review; using it requires the original Default graph fence and exact source selection. */
+class DefaultFolderImportPreview internal constructor(
+    val issuedAt: LibraryActivation,
+    val hasAlbums: Boolean,
+    internal val operation: String,
+    internal val incoming: AndroidLibraryTreeRead.PairInput,
+    internal val baseline: RoomLibrarySavedCatalog.Snapshot,
+    internal val candidate: LibraryCatalogMerge.Candidate,
+) {
+    private val available = AtomicBoolean(true)
+    internal fun claim() = available.compareAndSet(true, false)
+}
+
+/** Copies into the current private store without choosing, closing or replacing that store. Only disjoint album additions are admitted by this first transaction. */
+internal class RoomDefaultFolderImport(context: Context, private val database: PristineDatabase, private val root: File, private val scratch: File) {
+    private val app = context.applicationContext
+    private val startup = AndroidLibraryStartup(app)
+    private val reader = AndroidLibraryTreeRead(app, scratch)
+    private val rooms = RoomDefaultLibraryImport(app, database)
+
+    suspend fun prepare(issuedAt: LibraryActivation, source: Uri): DefaultFolderImportPreview = withContext(Dispatchers.IO) {
+        val checkpoint = { coroutineContext.ensureActive() }
+        fun current() {
+            checkpoint()
+            requireDefault(issuedAt)
+        }
+        current()
+        val operation = UUID.randomUUID().toString()
+        val baseline = RoomLibrarySavedCatalog(database).capture()
+        val preview = reader.useDefaultImportSource(AndroidLibraryTreeRead.PairInput(source), ::current) { input, incoming, _ ->
+            val plan = LibraryCatalogMerge.plan(operation, baseline, incoming, checkpoint)
+            DefaultFolderImportPreview(issuedAt, baseline.albums.isNotEmpty(), operation, input, baseline, plan)
+        }
+        withStage(preview, ::current) { file, binding, requireStage ->
+            rooms.requireFreshFileAdmission(binding, baseline, preview.candidate, file, requireStage)
+            validateOriginals(preview, binding.candidate.byteCount, requireStage)
+        }
+        current()
+        preview
+    }
+
+    /** No replay on failure: the one-use review is consumed before filesystem intent, and completed or unresolved disk state cannot renew it. */
+    suspend fun confirm(preview: DefaultFolderImportPreview, beforeIntent: () -> Unit): Unit = withContext(Dispatchers.IO) {
+        val files = app.filesDir.toPath().toRealPath()
+        val checkpoint = { coroutineContext.ensureActive() }
+        withSelectedLibraryWriteLane(files) { lease ->
+            var privateKey: String? = null
+            fun current() {
+                checkpoint()
+                lease.requireCurrent(files)
+                requireDefault(preview.issuedAt)
+                privateKey?.let {
+                    if (localLibraryRootKey(root.toPath()) != it) throw IOException("The Default import store changed")
+                }
+            }
+            current()
+            if (!preview.claim()) throw IOException("The confirmed library import was already used")
+            withStage(preview, ::current) { stage, binding, requireStage ->
+                rooms.requireFreshFileAdmission(binding, preview.baseline, preview.candidate, stage, requireStage)
+                val originals = validateOriginals(preview, binding.candidate.byteCount, requireStage)
+                reader.useDefaultImportSource(preview.incoming, requireStage) { source, _, open ->
+                    if (Files.notExists(root.toPath(), NOFOLLOW_LINKS)) {
+                        requireStage()
+                        if (root.toPath().parent != files) throw IOException("Unavailable Default storage")
+                        Files.createDirectory(root.toPath())
+                        if (!PlatformDirectorySync.sync(files.toFile())) throw IOException("Default storage durability is unavailable")
+                    }
+                    privateKey = localLibraryRootKey(canonicalLibraryDirectory(root, files))
+                    val sourceKey = selectedMergeRootKey(source.tree, checkNotNull(source.root))
+                    LocalDefaultImportPayloads(root).copy(binding, sourceKey, originals, requireStage, open, beforeIntent = {
+                        beforeIntent()
+                        LocalLibraryDirectory(root).retainDefaultImportCatalog(binding.operationId, stage.toPath(), requireStage)
+                    })
+                }
+                // Provider scope closes before Room writes. A refused close or lost source grant withholds the commit.
+                fun requireCommitAuthority() {
+                    requireStage()
+                    if (!reader.hasReadGrantForImport(preview.incoming.tree)) throw IOException("The source library read grant changed")
+                }
+                if (!rooms.commit(binding, preview.baseline, preview.candidate, stage, ::requireCommitAuthority)) {
+                    throw IOException("The private library import was already completed")
+                }
+            }
+        }
+    }
+
+    private fun requireDefault(issuedAt: LibraryActivation) {
+        if (startup.recordedDefaultActivationOnIo() != issuedAt) throw IOException("The active library changed")
+    }
+
+    private fun validateOriginals(preview: DefaultFolderImportPreview, candidateBytes: Long, checkpoint: () -> Unit): Map<String, ObjectId> {
+        val originalFiles = SourceFiles(root)
+        val incoming = preview.candidate.incomingBlobByCandidate
+        val retained = preview.baseline.originals.mapTo(HashSet()) { it.sourceBlobId }
+        val originals = LinkedHashMap<String, ObjectId>()
+        var localBudget = AndroidLibraryTreeRead.MAX_TREE_ORIGINAL_BYTES
+        for (blob in preview.candidate.catalog.originals) {
+            checkpoint()
+            val id = ObjectId(blob.byteSha256, blob.byteCount)
+            if (blob.sourceBlobId in retained) {
+                if (id.byteCount > localBudget) throw IOException("The retained original verification exceeds the import budget")
+                localBudget -= id.byteCount
+                originalFiles.verifyOriginal(blob.sourceBlobId, id.byteCount, id.sha256, checkpoint)
+            } else if (blob.sourceBlobId in incoming) originals[blob.sourceBlobId] = id
+        }
+        if (originals.keys != incoming.keys) throw IOException("The import original identities changed")
+        if (Files.notExists(root.toPath(), NOFOLLOW_LINKS)) {
+            if (app.filesDir.usableSpace < LocalDefaultImportPayloads.requiredSpace(originals, candidateBytes, checkpoint)) {
+                throw IOException("Not enough private space for the library import")
+            }
+        } else LocalDefaultImportPayloads(root).checkCapacityAndVacancy(originals, candidateBytes, checkpoint)
+        return originals
+    }
+
+    private suspend fun <T> withStage(preview: DefaultFolderImportPreview, current: () -> Unit,
+        consume: suspend (File, DefaultLibraryImportBinding, () -> Unit) -> T,
+    ): T {
+        val files = app.filesDir.toPath().toRealPath()
+        val parent = canonicalLibraryDirectory(scratch, files)
+        val minimum = 3 * RoomLibraryCatalogReader.MAX_PORTABLE_BYTES
+        if (parent.toFile().usableSpace < minimum) throw IOException("Not enough private space for the import stage")
+        Files.newDirectoryStream(parent, "library-default-import-stage-*").use {
+            if (it.asSequence().take(4).count() >= 4) throw IOException("Retained library import stages need attention")
+        }
+        val attempt: Path = Files.createTempDirectory(parent, "library-default-import-stage-")
+        val original = localLibraryRootKey(attempt)
+        val path = attempt.resolve("candidate.sqlite")
+        val stage = path.toFile()
+        var node: Pair<Long, Long>? = null
+        fun requireAttempt() {
+            if (localLibraryRootKey(attempt) != original) throw IOException("The private import stage directory changed")
+        }
+        return AutoCloseable {
+            requireAttempt()
+            if (node != null) {
+                if (androidPrivateLibraryNode(path) != node || Files.exists(attempt.resolve("candidate.sqlite-wal"), NOFOLLOW_LINKS)) {
+                    throw IOException("The closed import stage changed")
+                }
+                Files.newDirectoryStream(attempt).use {
+                    if (it.asSequence().take(2).toList() != listOf(path)) throw IOException("The import stage needs attention")
+                }
+                Files.delete(path)
+            }
+            Files.delete(attempt)
+        }.use {
+            current()
+            RoomLibraryCatalogStage(app).write(preview.candidate.catalog, stage) { node = androidPrivateLibraryNode(path) }
+            fun requireStage() {
+                current()
+                requireAttempt()
+                if (node == null || androidPrivateLibraryNode(path) != node) throw IOException("The private import candidate changed")
+            }
+            requireStage()
+            val binding = DefaultLibraryImportBinding(preview.operation, preview.issuedAt, checkNotNull(preview.incoming.expected),
+                fingerprintClosedLibraryCatalog(stage, ::requireStage))
+            consume(stage, binding, ::requireStage)
+        }
+    }
+}
