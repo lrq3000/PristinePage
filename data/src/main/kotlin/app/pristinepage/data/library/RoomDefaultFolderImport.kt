@@ -26,6 +26,7 @@ class DefaultFolderImportPreview internal constructor(
     internal val incoming: AndroidLibraryTreeRead.PairInput,
     internal val baseline: RoomLibrarySavedCatalog.Snapshot,
     internal val candidate: LibraryCatalogMerge.Candidate,
+    internal val ocrReview: DefaultImportOcrReview? = null,
 ) {
     val operationId: String get() = operation
     private val available = AtomicBoolean(true)
@@ -50,14 +51,19 @@ internal class RoomDefaultFolderImport(context: Context, private val database: P
         current()
         val operation = UUID.randomUUID().toString()
         val baseline = RoomLibrarySavedCatalog(database).capture()
-        val preview = reader.useDefaultImportSource(AndroidLibraryTreeRead.PairInput(source), ::current) { input, incoming, open ->
+        val sourcePreview = reader.useDefaultImportSource(AndroidLibraryTreeRead.PairInput(source), ::current) { input, incoming, open ->
             val plan = LibraryCatalogMerge.plan(operation, baseline, incoming, checkpoint)
             DefaultFolderImportPreview(issuedAt, baseline.albums.isNotEmpty(), operation, input, baseline, plan).also {
                 compareMatches(it, incoming, ::current, checkpoint, open)
             }
         }
+        current()
+        val ocrReview = rooms.prepareOcr(baseline, sourcePreview.candidate)
+        val preview = DefaultFolderImportPreview(
+            issuedAt, sourcePreview.hasAlbums, operation, sourcePreview.incoming, baseline, ocrReview.candidate, ocrReview,
+        )
         withStage(preview, ::current) { file, binding, requireStage ->
-            rooms.requireFreshFileAdmission(binding, baseline, preview.candidate, file, requireStage)
+            rooms.requireFreshFileAdmission(binding, baseline, preview.candidate, file, preview.ocrReview, requireStage)
             validateOriginals(preview, binding.candidate.byteCount, requireStage)
         }
         current()
@@ -90,7 +96,7 @@ internal class RoomDefaultFolderImport(context: Context, private val database: P
             current()
             withStage(preview, ::current) { stage, binding, requireStage ->
                 capacity.requireCandidate(binding.candidate.byteCount)
-                rooms.requireFreshFileAdmission(binding, preview.baseline, preview.candidate, stage, requireStage)
+                rooms.requireFreshFileAdmission(binding, preview.baseline, preview.candidate, stage, preview.ocrReview, requireStage)
                 val originals = validateOriginals(preview, binding.candidate.byteCount, requireStage)
                 val compared = reader.useDefaultImportSource(preview.incoming, requireStage) { source, incoming, open ->
                     if (Files.notExists(root.toPath(), NOFOLLOW_LINKS)) {
@@ -113,7 +119,7 @@ internal class RoomDefaultFolderImport(context: Context, private val database: P
                     requireStage()
                     if (!reader.hasReadGrantForImport(preview.incoming.tree)) throw IOException("The source library read grant changed")
                 }
-                if (!rooms.commit(binding, preview.baseline, preview.candidate, stage, compared, ::requireCommitAuthority)) {
+                if (!rooms.commit(binding, preview.baseline, preview.candidate, stage, compared, preview.ocrReview, ::requireCommitAuthority)) {
                     throw IOException("The private library import was already completed")
                 }
             }

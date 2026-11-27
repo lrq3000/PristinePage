@@ -6,9 +6,11 @@ import android.system.Os
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.pristinepage.core.ocr.OcrConfiguration
+import app.pristinepage.core.ocr.OcrInput
 import app.pristinepage.core.ocr.OcrLanguagePack
 import app.pristinepage.core.ocr.OcrLanguagePacks
 import app.pristinepage.core.ocr.OcrLayout
+import app.pristinepage.core.ocr.OcrText
 import app.pristinepage.core.pipeline.OutputSpec
 import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.RenderPurpose
@@ -19,27 +21,33 @@ import app.pristinepage.data.library.AndroidLibraryStartup
 import app.pristinepage.data.library.AndroidLibraryTreeRead
 import app.pristinepage.data.library.DefaultFolderImportPreview
 import app.pristinepage.data.library.DefaultImportObservation
+import app.pristinepage.data.library.DefaultImportOcrReview
 import app.pristinepage.data.library.DefaultImportReceiptRead
 import app.pristinepage.data.library.DefaultImportStatus
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryCatalogMerge
 import app.pristinepage.data.library.LibraryGeneration
 import app.pristinepage.data.library.LibraryObjectTransfer
+import app.pristinepage.data.library.LibrarySavedOcr
 import app.pristinepage.data.library.LocalLibraryDirectory
 import app.pristinepage.data.library.RoomDefaultImportHistory
 import app.pristinepage.data.library.RoomDefaultFolderImport
 import app.pristinepage.data.library.RoomDefaultLibraryImport
 import app.pristinepage.data.library.RoomLibraryCatalogStage
 import app.pristinepage.data.library.RoomLibrarySavedCatalog
+import app.pristinepage.data.library.RoomLibrarySavedOcr
 import app.pristinepage.data.library.fingerprintClosedLibraryCatalog
 import app.pristinepage.data.model.DocumentMutationResult
 import app.pristinepage.data.model.ExportFormat
 import app.pristinepage.data.model.ExportSnapshotId
 import app.pristinepage.data.model.ExportSettings
 import app.pristinepage.data.model.IngestResult
+import app.pristinepage.data.model.JobId
 import app.pristinepage.data.model.PageOutputSettings
+import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.repository.ExportAdmission
 import app.pristinepage.data.repository.FileExportSourceProof
+import app.pristinepage.data.repository.OcrJobInput
 import app.pristinepage.data.repository.RecipeAdmission
 import app.pristinepage.data.repository.RoomDocumentRepository
 import app.pristinepage.data.repository.RoomEditablePages
@@ -438,6 +446,142 @@ class RoomDefaultLibraryImportTest {
         }
     }
 
+    @Test fun aMatchedIncomingOcrResultSurpassesTheLiveRerunAndPreservesItsJobAndPin() = runBlocking {
+        exerciseMatchedOcr()
+    }
+
+    @Test fun aReceiptCannotReplaceTheVerifiedIndexTextWhileKeepingTheVerbatimResult() = runBlocking {
+        exerciseMatchedOcr("UPDATE OcrResult SET indexedText='unrelated' WHERE pageId=?")
+    }
+
+    @Test fun aReceiptCannotReassignAnEarlierOcrJobPinWithoutChangingItsCount() = runBlocking {
+        exerciseMatchedOcr("UPDATE SourceReference SET ownerId='10000000-0000-4000-8000-000000000088' WHERE ownerType='JOB' AND ownerId=?")
+    }
+
+    @Test fun aReceiptCannotChangeTheAuthenticatedOcrPointerExtent() = runBlocking {
+        exerciseMatchedOcr("UPDATE OcrPageWork SET inputBytes=inputBytes+1 WHERE pageId=?")
+    }
+
+    @Test fun aSelfConsistentOcrPredecessorMustStillNameTheActualRetainedSourceBinding() = runBlocking {
+        exerciseMatchedOcr(wrongPredecessor = true)
+    }
+
+    private suspend fun exerciseMatchedOcr(receiptChange: String? = null, wrongPredecessor: Boolean = false) {
+        val context = InstrumentationRegistry.getInstrumentation().context
+        val root = Files.createTempDirectory(context.filesDir.canonicalFile.toPath(), "default-library-ocr-update-test-").toFile()
+        try {
+            RoomSourceIngestIntegrationTest.Fixture(ownedRoot = root.childDirectory("local")).use { local ->
+                RoomSourceIngestIntegrationTest.Fixture(ownedRoot = root.childDirectory("incoming")).use { incoming ->
+                    local.sourceDisplayName = "Cover.png"
+                    incoming.sourceDisplayName = "cover.png"
+                    val retained = local.store.ingest(local.reference, local.reserve().single()) as IngestResult.Committed
+                    val received = incoming.store.ingest(incoming.reference, incoming.reserve().single()) as IngestResult.Committed
+                    val localAccess = RoomMetadataAccess(local.database)
+                    val incomingAccess = RoomMetadataAccess(incoming.database)
+                    val incomingRepo = RoomDocumentRepository(incomingAccess, RecipeAdmission { _, _ -> null })
+                    assertTrue(incomingRepo.rotatePage(received.pageId, 1, 1) is DocumentMutationResult.Applied)
+                    val current = RoomEditablePages(localAccess, local.database.catalog()).load(local.document, retained.pageId)
+                    val next = RoomEditablePages(incomingAccess, incoming.database.catalog()).load(incoming.document, received.pageId)
+                    val config = OcrConfiguration("fixture-ocr", 1, OcrLayout.SPARSE_TEXT,
+                        OcrLanguagePacks(listOf(OcrLanguagePack("eng", "e".repeat(64)))))
+                    val resultText = "  incoming cafe\u0301\r\n"
+                    val localProducer = JobId(UUID.randomUUID().toString())
+                    val incomingProducer = JobId(UUID.randomUUID().toString())
+                    val localIntent = OcrJobInput(local.document, OcrInput(retained.pageId.value, 1, retained.sourcePixelHash),
+                        retained.sourceId, current.recipeHash, 11, config)
+                    val incomingIntent = OcrJobInput(incoming.document, OcrInput(received.pageId.value, 2, received.sourcePixelHash),
+                        received.sourceId, next.recipeHash, 1, config)
+                    localAccess.transaction {
+                        RoomLibrarySavedOcr(local.database).restoreInTransaction(LibrarySavedOcr(localProducer, localIntent, OcrText("old token"), 1, 11, 12))
+                    }
+                    incomingAccess.transaction {
+                        RoomLibrarySavedOcr(incoming.database).restoreInTransaction(LibrarySavedOcr(incomingProducer, incomingIntent, OcrText(resultText), 1, 13, 14))
+                    }
+                    val pending = RoomOcrQueue(local.database).enqueue(current, config, rerun = true)
+                    val live = RoomOcrCurrentWork(local.database)
+                    val oldWork = localAccess.transaction { checkNotNull(live.readInTransaction(retained.pageId)) }
+                    assertEquals(12L, oldWork.intent.generation)
+                    assertEquals(pending.value, oldWork.job.jobId)
+                    assertEquals(localProducer, oldWork.resultJobId)
+                    val sql = local.database.openHelper.readableDatabase
+                    val oldOwners = ownerKeys(sql, retained.sourceId.value)
+                    val baseline = RoomLibrarySavedCatalog(local.database).capture()
+                    val source = RoomLibrarySavedCatalog(incoming.database).capture()
+                    val writer = RoomDefaultLibraryImport(context, local.database)
+                    if (wrongPredecessor) {
+                        val input = oldWork.intent.input
+                        val other = "a".repeat(64).takeUnless { it == input.sourcePixelSha256 } ?: "b".repeat(64)
+                        val forged = oldWork.intent.copy(input = input.copy(sourcePixelSha256 = other))
+                        localAccess.transaction {
+                            sql.execSQL("UPDATE Job SET input=?, canonicalInputSha256=?, idempotenceKey=? WHERE jobId=?",
+                                arrayOf<Any>(forged.encode(), forged.digest, forged.key, pending.value))
+                            sql.execSQL("UPDATE OcrPageWork SET inputSha256=?, inputBytes=? WHERE pageId=?",
+                                arrayOf<Any>(forged.digest, forged.encode().size, retained.pageId.value))
+                            assertEquals(forged, live.readStoredInTransaction(retained.pageId)?.intent)
+                        }
+                        val plan = LibraryCatalogMerge.plan(UUID.randomUUID().toString(), baseline, source)
+                        val failure = runCatching { writer.prepareOcr(baseline, plan) }.exceptionOrNull()
+                        assertTrue(failure is IOException && failure.message.orEmpty().contains("retained OCR source or recipe"))
+                        assertFalse(File(root, "candidate.sqlite").exists())
+                        return
+                    }
+                    val activation = LibraryActivation(UUID.randomUUID().toString(), 1)
+                    lateinit var review: DefaultImportOcrReview
+                    withPreparedStage(local, incoming, activation, root, copyPayload = false, prepare = { plan ->
+                        writer.prepareOcr(baseline, plan).also { review = it }.candidate
+                    }) { candidate, binding, stage ->
+                        val intended = checkNotNull(candidate.catalog.albums.single().pages.single().savedOcr)
+                        assertEquals(13L, intended.intent.generation)
+                        assertEquals(3L, intended.intent.input.recipeRevision)
+                        val guard = { check(sql.isOpen) }
+                        val exact = DefaultImportMatchProof.verify(candidate, baseline.originals, source.originals, 4, guard,
+                            openDefault = { local.files.finalFile(it).inputStream() },
+                            openIncoming = { incoming.files.finalFile(source.originals.single().sourceBlobId).inputStream() })
+                        writer.requireFreshFileAdmission(binding, baseline, candidate, stage, review, guard)
+                        if (receiptChange != null) {
+                            val changesPin = receiptChange.startsWith("UPDATE SourceReference")
+                            val id = if (changesPin) pending.value else retained.pageId.value
+                            val update = receiptChange.replace("?", "'$id'")
+                            sql.execSQL("""CREATE TRIGGER alter_test_matched_ocr AFTER INSERT ON FileTransaction
+                                WHEN NEW.transactionId='${binding.operationId}' BEGIN $update; END""")
+                            val failure = runCatching { writer.commit(binding, baseline, candidate, stage, exact, review, guard) }
+                                .exceptionOrNull()
+                            if (changesPin) assertTrue(failure is IOException && failure.message.orEmpty().contains("retained OCR job or pin"))
+                            else assertTrue(failure is RepositoryFailure && failure.error.safeMessageKey == "library_saved_ocr_invalid")
+                            assertEquals(0L, receiptCount(sql, binding.operationId))
+                            val unchanged = localAccess.transaction { checkNotNull(live.readInTransaction(retained.pageId)) }
+                            assertEquals(oldWork.intent, unchanged.intent)
+                            assertEquals(oldWork.resultJobId, unchanged.resultJobId)
+                            return@withPreparedStage
+                        }
+                        assertTrue(writer.commit(binding, baseline, candidate, stage, exact, review, guard))
+                        val after = localAccess.transaction { checkNotNull(live.readInTransaction(retained.pageId)) }
+                        assertEquals(intended.intent, after.intent)
+                        assertEquals(intended.producerId, after.resultJobId)
+                        assertEquals(intended.producerId.value, after.job.jobId)
+                        assertTrue(DefaultImportReceiptRead(sql).completed(binding))
+                    }
+                    val captured = checkNotNull(RoomLibrarySavedCatalog(local.database).capture().albums.single().pages.single().savedOcr)
+                    assertEquals(if (receiptChange == null) resultText else "old token", captured.text.value)
+                    val old = checkNotNull(local.database.jobLeases().job(pending.value))
+                    assertArrayEquals(oldWork.job.input, old.input)
+                    assertEquals(oldWork.job, old.copy(input = oldWork.job.input))
+                    assertTrue(ownerKeys(sql, retained.sourceId.value).containsAll(oldOwners))
+                    assertTrue(local.database.jobLeases().job(localProducer.value) != null)
+                    fun hits(token: String) = sql.query("SELECT count(*) FROM OcrResultFts WHERE OcrResultFts MATCH ?", arrayOf(token)).use {
+                        check(it.moveToFirst())
+                        it.getInt(0)
+                    }
+                    assertEquals(if (receiptChange == null) 1 else 0, hits("incoming"))
+                    assertEquals(if (receiptChange == null) 0 else 1, hits("old"))
+                    local.assertForeignKeys()
+                }
+            }
+        } finally {
+            check(root.deleteRecursively() && !root.exists()) { "Owned matched Default OCR test scratch was not retired" }
+        }
+    }
+
     private suspend fun withPreparedImport(
         copyPayload: Boolean = true,
         exercise: suspend (RoomSourceIngestIntegrationTest.Fixture, RoomLibrarySavedCatalog.Snapshot,
@@ -471,11 +615,12 @@ class RoomDefaultLibraryImportTest {
 
     private suspend fun <T> withPreparedStage(local: RoomSourceIngestIntegrationTest.Fixture, incoming: RoomSourceIngestIntegrationTest.Fixture,
         activation: LibraryActivation, stageRoot: File, copyPayload: Boolean = true,
+        prepare: suspend (LibraryCatalogMerge.Candidate) -> LibraryCatalogMerge.Candidate = { it },
         exercise: suspend (LibraryCatalogMerge.Candidate, DefaultLibraryImportBinding, File) -> T,
     ): T {
         val received = RoomLibrarySavedCatalog(incoming.database).capture()
         val operation = UUID.randomUUID().toString()
-        val plan = LibraryCatalogMerge.plan(operation, RoomLibrarySavedCatalog(local.database).capture(), received)
+        val plan = prepare(LibraryCatalogMerge.plan(operation, RoomLibrarySavedCatalog(local.database).capture(), received))
         val stage = RoomLibraryCatalogStage(InstrumentationRegistry.getInstrumentation().context)
         val sourceCatalog = File(stageRoot, "incoming.sqlite")
         val schema = stage.write(received, sourceCatalog)

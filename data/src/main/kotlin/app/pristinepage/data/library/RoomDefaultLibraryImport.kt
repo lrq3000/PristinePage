@@ -4,12 +4,11 @@ import android.content.Context
 import android.database.sqlite.SQLiteException
 import androidx.sqlite.db.SupportSQLiteDatabase
 import app.pristinepage.data.db.FileTransactionRow
+import app.pristinepage.data.db.OcrPageWorkRow
 import app.pristinepage.data.db.PristineDatabase
 import app.pristinepage.data.library.RoomLibrarySavedCatalog.Snapshot
-import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.requireOpaqueId
 import app.pristinepage.data.repository.RoomMetadataAccess
-import app.pristinepage.data.repository.RoomOcrCurrentWork
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
@@ -40,19 +39,35 @@ internal data class DefaultLibraryImportBinding(
 internal class RoomDefaultLibraryImport(context: Context, private val database: PristineDatabase) {
     private val metadata = RoomMetadataAccess(database)
     private val catalog = RoomLibrarySavedCatalog(database)
-    private val ocrWork = RoomOcrCurrentWork(database)
+    private val ocrOwners = RoomDefaultImportOcrOwners(database)
+    private val savedOcr = RoomLibrarySavedOcr(database)
     private val reader = RoomLibraryCatalogReader(context.applicationContext, RoomLibraryCatalogReader.MAX_PORTABLE_BYTES)
+
+    suspend fun prepareOcr(baseline: Snapshot, candidate: LibraryCatalogMerge.Candidate): DefaultImportOcrReview =
+        withContext(Dispatchers.IO) {
+            val checkpoint = { coroutineContext.ensureActive() }
+            metadata.transaction {
+                val sql = database.openHelper.readableDatabase
+                DefaultImportOcrReview.prepare(baseline, candidate, checkpoint, isJobOccupied = { id ->
+                    sql.query("SELECT 1 FROM Job WHERE jobId=?", arrayOf(id)).use { it.moveToFirst() }
+                }) { page -> ocrOwners.observe(page)?.pointer }
+            }
+        }
 
     /** Checks live metadata before the caller may begin a new private file intent. No mutation is admitted on an existing receipt. */
     suspend fun requireFreshFileAdmission(binding: DefaultLibraryImportBinding, baseline: Snapshot,
         candidate: LibraryCatalogMerge.Candidate, stage: File, requireCurrent: () -> Unit,
+    ) = requireFreshFileAdmission(binding, baseline, candidate, stage, null, requireCurrent)
+
+    suspend fun requireFreshFileAdmission(binding: DefaultLibraryImportBinding, baseline: Snapshot,
+        candidate: LibraryCatalogMerge.Candidate, stage: File, review: DefaultImportOcrReview?, requireCurrent: () -> Unit,
     ) = withContext(Dispatchers.IO) {
         val checkpoint = { coroutineContext.ensureActive() }
         verifyStage(binding, candidate.catalog, stage, requireCurrent, checkpoint)
         metadata.transaction {
             val sql = database.openHelper.readableDatabase
             if (hasReceipt(sql, binding, binding.receipt())) throw IOException("The private library import is already complete")
-            admittedDelta(sql, baseline, candidate, checkpoint)
+            admittedDelta(sql, baseline, candidate, review, checkpoint)
             Unit
         }
         requireCurrent()
@@ -66,6 +81,10 @@ internal class RoomDefaultLibraryImport(context: Context, private val database: 
 
     suspend fun commit(binding: DefaultLibraryImportBinding, baseline: Snapshot, candidate: LibraryCatalogMerge.Candidate, stage: File,
         matchProof: DefaultImportMatchProof?, requireCurrent: () -> Unit,
+    ): Boolean = commit(binding, baseline, candidate, stage, matchProof, null, requireCurrent)
+
+    suspend fun commit(binding: DefaultLibraryImportBinding, baseline: Snapshot, candidate: LibraryCatalogMerge.Candidate, stage: File,
+        matchProof: DefaultImportMatchProof?, review: DefaultImportOcrReview?, requireCurrent: () -> Unit,
     ): Boolean = withContext(Dispatchers.IO) {
         val checkpoint = { coroutineContext.ensureActive() }
         requireCurrent()
@@ -82,13 +101,22 @@ internal class RoomDefaultLibraryImport(context: Context, private val database: 
         metadata.transaction {
             val sql = database.openHelper.writableDatabase
             if (hasReceipt(sql, binding, receipt)) return@transaction false
-            val delta = admittedDelta(sql, baseline, candidate, checkpoint)
+            val admitted = admittedDelta(sql, baseline, candidate, review, checkpoint)
+            val delta = admitted.delta
             checkpoint()
-            val writtenCounts = catalog.applyDefaultImportInTransaction(delta, checkpoint)
+            val writtenCounts = catalog.applyDefaultImportInTransaction(delta, admitted.expectedOcr, checkpoint)
             database.ingestPreparation().insertFileTransaction(FileTransactionRow(binding.operationId, KIND,
                 binding.operationId, "COMMITTED", null, null, null, null, null, receipt, 1, null, System.currentTimeMillis()))
             // The receipt may have its own effects. Prove the complete final state inside the same rollback boundary.
             catalog.verifyWrittenIntegrityInTransaction(checkpoint)
+            for (result in delta.insertedOcr()) {
+                checkpoint()
+                savedOcr.verifyInTransaction(result)
+            }
+            for (owner in admitted.retainedOcr) {
+                checkpoint()
+                ocrOwners.requireRetained(owner)
+            }
             val after = catalog.captureInTransaction(checkpoint)
             requireExactLibraryAlbums(after.albums, candidate.catalog.albums, checkpoint)
             requireSameOriginals(after, candidate.catalog, keepCounts = false)
@@ -123,24 +151,44 @@ internal class RoomDefaultLibraryImport(context: Context, private val database: 
         checkpoint()
     }
 
-    private fun admittedDelta(sql: SupportSQLiteDatabase, baseline: Snapshot, candidate: LibraryCatalogMerge.Candidate,
+    private data class Admission(val delta: DefaultImportDelta, val expectedOcr: Map<String, OcrPageWorkRow?>,
+        val retainedOcr: List<RoomDefaultImportOcrOwners.Owner>,
+    )
+
+    private fun admittedDelta(sql: SupportSQLiteDatabase, baseline: Snapshot, candidate: LibraryCatalogMerge.Candidate, review: DefaultImportOcrReview?,
         checkpoint: () -> Unit,
-    ): DefaultImportDelta {
+    ): Admission {
         val before = catalog.captureInTransaction(checkpoint)
         requireExactLibraryAlbums(before.albums, baseline.albums, checkpoint)
         requireSameOriginals(before, baseline, keepCounts = true)
         val delta = DefaultImportDelta.derive(before, candidate, checkpoint)
-        if (delta.patches.any { it.edits.any { edit -> edit.importedOcr != null } }) {
-            throw IOException("The matched library import requires live OCR replacement")
+        val expectedOcr = HashMap<String, OcrPageWorkRow?>()
+        val retainedOcr = ArrayList<RoomDefaultImportOcrOwners.Owner>()
+        var evidenceBytes = 0L
+        for (patch in delta.patches) for (edit in patch.edits) {
+            checkpoint()
+            val incoming = edit.importedOcr ?: continue
+            val page = edit.original.pageId
+            val admitted = review ?: throw IOException("The matched library OCR replacement was not reviewed")
+            val expected = admitted.expectedCurrent(candidate, page)
+            val observed = ocrOwners.observe(edit.original)
+            if (observed?.pointer != expected || expected != null && incoming.intent.generation <= expected.generation) {
+                throw IOException("The current private OCR work changed")
+            }
+            expectedOcr[page] = expected
+            for (owner in observed?.owners.orEmpty()) {
+                // Charge both the recovered canonical envelope and the detached Room row retained through rollback.
+                evidenceBytes += 2L * owner.job.input.size + 512
+                if (evidenceBytes > 16L * 1024 * 1024) throw IOException("The retained OCR work exceeds the import verification budget")
+                retainedOcr += owner
+            }
         }
         delta.requireQuiescentOcr { original ->
             checkpoint()
-            val current = ocrWork.readStoredInTransaction(PageId(original.pageId))
-            current != null && current.job.state in IN_FLIGHT_OCR &&
-                ocrWork.isSavedInputInTransaction(current.intent)
+            ocrOwners.eligibleInFlight(original)
         }
         requireVacancy(sql, delta, checkpoint)
-        return delta
+        return Admission(delta, expectedOcr, retainedOcr)
     }
 
     private fun requireVacancy(sql: SupportSQLiteDatabase, delta: DefaultImportDelta, checkpoint: () -> Unit) {
@@ -154,8 +202,8 @@ internal class RoomDefaultLibraryImport(context: Context, private val database: 
                 }
             }
         }
-        val pages = delta.newRows.albums.flatMap { it.pages } + delta.patches.flatMap { it.appended }
-        val ocr = pages.mapNotNull { it.savedOcr }
+        val pages = delta.insertedPages().toList()
+        val ocr = delta.insertedOcr().toList()
         absent("Document", "documentId", delta.newRows.albums.map { it.row.documentId })
         absent("Page", "pageId", pages.map { it.row.pageId })
         absent("Source", "sourceId", delta.newRows.sources.map { it.sourceId })
@@ -176,7 +224,6 @@ internal class RoomDefaultLibraryImport(context: Context, private val database: 
 
     private companion object {
         private const val PRIVATE_ID_OCCUPANCY = "SELECT 1 FROM \$table WHERE \$key IN (\$parameters) LIMIT 1"
-        private val IN_FLIGHT_OCR = setOf("PENDING", "ADMITTED", "RUNNING")
     }
 }
 
