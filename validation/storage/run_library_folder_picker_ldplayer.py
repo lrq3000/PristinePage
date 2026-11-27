@@ -2368,7 +2368,7 @@ def require_cold_backup_app(adb):
     need(not adb("shell", "pidof", APP, TEST, allowed=(0, 1)).strip(), "The app and test process must be absent")
 
 
-def require_selected_cold_process(adb, writer_pid):
+def selected_process_absence_command(writer_pid):
     need(writer_pid is None or re.fullmatch(r"[1-9][0-9]{0,8}", writer_pid), "Invalid selected writer process identity")
     claimed = writer_pid or "package"
     # Prove a successful guest process inventory that includes its own shell, and return only the package-scoped result.
@@ -2383,7 +2383,12 @@ def require_selected_cold_process(adb, writer_pid):
         '[ "$pid" != "$$" ] || observer=1; done; '
         f'[ "$observer" = 1 ] || refuse observer; printf "selected-processes-absent:{claimed}\\n")'
     )
-    reply = adb("shell", script, allowed=(0, 71))
+    return ("shell", script), claimed
+
+
+def require_selected_cold_process(adb, writer_pid):
+    command, claimed = selected_process_absence_command(writer_pid)
+    reply = adb(*command, allowed=(0, 71))
     diagnostic = re.fullmatch(r"selected-processes-refused:(unavailable|header|row|package-present|writer-pid-present|observer)\n", reply)
     detail = f" ({diagnostic[1]})" if diagnostic else ""
     need(reply == f"selected-processes-absent:{claimed}\n", "Could not establish exact selected process absence" + detail)

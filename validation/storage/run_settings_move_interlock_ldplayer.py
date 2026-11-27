@@ -1,4 +1,4 @@
-"""Run the two existing Move interlock controls in fresh isolated scopes, with no APK replacement."""
+"""Read back spent Move controls; optionally admit an independently reviewed successor on fresh fixtures."""
 import json
 import os
 from pathlib import Path
@@ -30,6 +30,13 @@ ADOPTED_GRANT_RUN = "picker-adapter-settings-move-interlock-0e1ab64421d7"
 ADOPTED_GRANT_RELEASE = "979dc3b4c9819bc035bd1463517a937db47a4aacb4952de9ae8f155c09ac4212"
 ADOPTED_TRANSPORT_RUN = "picker-adapter-settings-move-interlock-f0754991a632"
 ADOPTED_TRANSPORT_RELEASE = "6918761053c6ac71475463de32408dbcccb246ffbcdeb8a22136b280ab24201d"
+SUCCESSOR_REVIEW = "settings-move-interlock-successor-review.json"
+SUCCESSOR_PHASES = ("adopted-fresh", "late-grant")
+INSTALL_ADMISSION = "settings-move-interlock-reviewed-install-v1"
+SCOPED_START_EVENTS = (
+    "set -o pipefail; logcat -b events -d -t 150 -v brief -s am_proc_start:I | "
+    r"""grep -E ',app\.pristinepage\.debug(\.test)?(:[^, ]+)?,|$^' || [ "$?" = 1 ]"""
+)
 
 
 def frozen(value):
@@ -225,6 +232,57 @@ def retained_readiness_timeout(storage, pair, old_claim):
     return snapshot, manifest
 
 
+def verify_returned_control(trace, prefix, phase, folder, native):
+    error = "The retained control is not the exact passing return followed by process-presence refusal"
+    launches = [index for index, row in enumerate(trace) if row["argv"][3:6] == ["shell", "am", "instrument"]]
+    c.need(len(launches) == 1, error)
+    launch = trace[launches[0]]
+    case = case_for(phase)
+    c.need(launch["argv"] == [*prefix, *phase_command(folder, phase)] and launch["exit"] == 0 and launch["stdout"] == native and
+           "Process crashed." not in native and c.read_results(native, (case,)) == ([case], []), error)
+    probes = trace[launches[0] + 1:]
+    if probes and probes[-1]["argv"] == [*prefix, "shell", SCOPED_START_EVENTS]:
+        probes = probes[:-1]
+    probe_command, _ = c.selected_process_absence_command(None)
+    c.need(0 < len(probes) <= 32 and all(row["argv"] == [*prefix, *probe_command] and
+           ((row.get("exit") == 71 and row.get("stdout") == "selected-processes-refused:package-present\n") or
+            (row is probes[-1] and row.get("exit") is None and 0.5 <= row.get("timeout", 0) <= 3))
+           for row in probes) and probes[0].get("exit") == 71, error)
+
+
+def retained_fresh_adopted(storage, release, digest, previous, installed, approved):
+    raw = storage / release
+    anchor = c.settings_run_anchors(raw, digest)
+    manifest = raw / f"{raw.name}-final-manifest.json"
+    phase = SUCCESSOR_PHASES[0]
+    claim, inputs, staged, refusal, shutdown, picker = (json.loads(anchor(key)) for key in
+        ("claim.json", "artifacts.json", f"{phase}-baseline.json", f"{phase}-refusal.json", "shutdown.json", "picker-reconciled.json"))
+    folder, baseline, boot = (staged[key] for key in ("folder", "baseline", "boot"))
+    c.independent_fixture_children(folder)
+    trace = [json.loads(line) for line in anchor("commands.jsonl").splitlines()]
+    prefix = [str(Path(claim["installation"]) / "adb.exe"), "-s", claim["serial"]]
+    bound = [row for row in trace if row["argv"][:3] == prefix]
+    installs = [row for row in bound if row["argv"][3:4] == ["install"]]
+    phase_spend = json.loads((storage / f"settings-retry-spent-settings-move-interlock-{phase}-v1.json").read_bytes())
+    install_spend = json.loads((storage / f"settings-retry-spent-{INSTALL_ADMISSION}.json").read_bytes())
+    c.need(claim["name"] == previous["name"] and claim["ownership_history"][-1]["generation"] == previous["generation"] and
+           claim["generation"] == shutdown["generation"] and shutdown["originalProcesses"] == claim["runtime_processes"] and
+           shutdown["ownedShutdownVerified"] is True and shutdown["storageDeleted"] is False and
+           inputs["priorRelease"] == ADOPTED_TRANSPORT_RELEASE and inputs["installedSha256"] == installed and
+           inputs["successorSha256"] == approved["sha256"] and inputs["independentReview"] == approved and
+           inputs["receiptSha256"] == approved["receiptSha256"] and inputs["phases"] == list(SUCCESSOR_PHASES) and
+           inputs["installsPermitted"] is True and picker["unchangedFailedFixture"] is True and picker["readbackBoot"] == boot > 15 and
+           phase_spend == dict(generation=claim["generation"], phase=phase, boot=boot, folder=folder) and
+           install_spend == dict(generation=claim["generation"], receiptSha256=approved["receiptSha256"]) and
+           refusal["lastPhase"] == "awaiting-returned-control-absence" and refusal["preservation"] == "unverified" and
+           refusal["replayPermitted"] is False and
+           [Path(row["argv"][-1]).name for row in installs] == [f"{name}.apk" for name in (c.APP, c.TEST)] and
+           all(row.get("exit") == 0 and row["stdout"].strip().splitlines()[-1:] == ["Success"] for row in installs),
+           "The retained adopted successor, scoped installation or allocator release changed")
+    verify_returned_control(bound, prefix, phase, folder, anchor(f"{phase}-instrumentation.txt"))
+    return claim, manifest, (folder, retained_fixtures(raw, phase, folder, baseline), baseline, boot)
+
+
 def verify_phase(run, adb, private, require_current, starting_grants, phase, boot, folder, fixtures, baseline):
     originals = f"/sdcard/Documents/{folder}"
     source_name, destination_name = c.independent_fixture_children(folder)
@@ -262,7 +320,8 @@ def verify_phase(run, adb, private, require_current, starting_grants, phase, boo
     require_current()
     c.need(c.read_app_persisted_grants(adb, with_created=True) == starting_grants, "The exact grant inventory changed after interlock recovery")
     run.save(run.path(f"{phase}-verified.json"), dict(operation=operation, private=captured, publication=published, writerBoot=boot,
-             acknowledgmentSha256=ack, destinationCatalogSha256=catalog), durable=True)
+              acknowledgmentSha256=ack, destinationCatalogSha256=catalog,
+              providerMutationAssertions=phase in SUCCESSOR_PHASES, processDeathExercised=False), durable=True)
     return scope, attempt, (published, captured)
 
 
@@ -289,17 +348,18 @@ def exercise_phase(run, adb, private, require_current, starting_grants, starting
         step = "instrumentation-returned"
         case = case_for(phase)
         c.need(c.read_results(output, (case,)) == ([case], []), f"The {phase} interlock did not pass; do not replay it")
+        if phase == SUCCESSOR_PHASES[0]:
+            step = "awaiting-returned-control-absence"
         try:
             await_writer_exit(adb, None)
-        except RuntimeError as failure:
+        except (RuntimeError, subprocess.TimeoutExpired) as failure:
             # A returned test is not positive process termination. Capture only the app/test start events for diagnosis.
             try:
-                command = ("set -o pipefail; logcat -b events -d -t 150 -v brief -s am_proc_start:I | "
-                           r"""grep -E ',app\.pristinepage\.debug(\.test)?(:[^, ]+)?,|$^' || [ "$?" = 1 ]""")
-                run.path(f"{phase}-scoped-starts.txt").write_text(adb("shell", command, timeout=15), encoding="utf8")
+                run.path(f"{phase}-scoped-starts.txt").write_text(adb("shell", SCOPED_START_EVENTS, timeout=15), encoding="utf8")
             except Exception as observation:
                 failure.add_note(f"Scoped process start events unavailable: {type(observation).__name__}")
             raise
+        step = "independent-readback"
         require_current()
         c.need(set(private("ls", "-A", "-1", "files").splitlines()) == starting_leaves | {scope} and
                c.read_app_persisted_grants(adb, with_created=True) == starting_grants,
@@ -311,15 +371,31 @@ def exercise_phase(run, adb, private, require_current, starting_grants, starting
         raise
 
 
-def check_successor(receipt, digest, installed):
+def verify_reviewed_successor(content, checkout, review):
+    error = "The candidate does not match the independently reviewed Move successor"
+    c.need(set(review) == {"source", "harness", "receiptSha256", "sha256"} and
+           all(re.fullmatch(r"[0-9a-f]{40}", review[key]) for key in ("source", "harness")) and
+           checkout == review["harness"] and c.sha256(content).hexdigest() == review["receiptSha256"], error)
+    pair = review["sha256"]
+    c.need(set(pair) == {c.APP, c.TEST} and all(re.fullmatch(r"[0-9a-f]{64}", value) for value in pair.values()), error)
+    require_build_receipt(content, review["source"], pair)
+    return pair
+
+
+def check_successor(receipt, digest, installed, review_path):
     c.need(re.fullmatch(r"[0-9a-f]{64}", digest) and 0 < receipt.stat().st_size <= 65536, "Invalid exact build receipt")
     content = receipt.read_bytes()
     current = subprocess.check_output(["git", "--no-optional-locks", "rev-parse", "HEAD"], text=True).strip()
     c.need(c.sha256(content).hexdigest() == digest and
            not subprocess.check_output(["git", "--no-optional-locks", "status", "--porcelain"]),
            "Require the clean checked source and exact development receipt")
-    pair = json.loads(content)["sha256"]
-    require_build_receipt(content, current, pair)
+    c.need(review_path.is_file() and 0 < review_path.stat().st_size <= 4096,
+           "No independent Move successor review is sealed in the fixed local path")
+    approved = json.loads(review_path.read_bytes())
+    pair = verify_reviewed_successor(content, current, approved)
+    c.need(subprocess.run(["git", "--no-optional-locks", "diff", "--quiet", approved["source"], current, "--", ".",
+                         ":(exclude)docs", ":(exclude)validation"], check=False).returncode == 0,
+           "The reviewed harness and Android source have different build inputs")
     c.need(set(pair) == set(installed) and all(pair[name] != installed[name] for name in pair) and
            shutil.disk_usage(c.ROOT).free >= 13 * 1024**3, "The corrected interlock pair or disk is not eligible")
     files = {c.APP: c.ROOT / "app/build/outputs/apk/debug/app-debug.apk",
@@ -327,13 +403,13 @@ def check_successor(receipt, digest, installed):
     inspection = {name: c.exact_apk(path, pair[name], c.ROOT / "validation/raw/providers/ocr-app-standard-full",
                                    name == c.TEST) for name, path in files.items()}
     c.require_independent_manifests(inspection.values())
-    return pair, files, inspection
+    return pair, files, inspection, approved
 
 
 def install_successor(run, adb, require_current, previous, pair, retained, digest, grants):
     require_current()
     require_idle_installer(adb)
-    c.spend_settings_retry(run.raw.parent, "settings-move-interlock-reviewed-install-v1",
+    c.spend_settings_retry(run.raw.parent, INSTALL_ADMISSION,
                            dict(generation=run.generation, receiptSha256=digest))
     for name in (c.APP, c.TEST):
         require_current()
@@ -351,8 +427,17 @@ def install_successor(run, adb, require_current, previous, pair, retained, diges
 def main():
     args = sys.argv[1:]
     build_receipt = None
+    continuation = None
+    run_late = False
     if len(args) == 3 and args[0] == "--verify-adopted-successor":
         build_receipt = Path(args[1]), args[2]
+        args = ["--after-adopted-readiness-timeout"]
+    elif len(args) in (3, 4) and args[0] == "--readback-fresh-adopted":
+        c.need(re.fullmatch(r"picker-adapter-settings-move-interlock-[0-9a-f]{12}", args[1]) and
+               re.fullmatch(r"[0-9a-f]{64}", args[2]) and args[3:] in ([], ["--then-unspent-late-grant"]),
+               "The adopted readback requires its exact stopped release and optional distinct late-grant admission")
+        continuation = args[1], args[2]
+        run_late = bool(args[3:])
         args = ["--after-adopted-readiness-timeout"]
     c.need(__debug__ and args in ([], ["--after-issuing-process-refusal"], ["--reconcile-adopted-picker"],
            ["--after-adopted-grant-observation"], ["--after-adopted-readiness-timeout"]) and Path.cwd().resolve() == c.ROOT and
@@ -380,12 +465,26 @@ def main():
         prior_release = ADOPTED_TRANSPORT_RELEASE
     old_pair = pair
     checked = None
+    fresh_adopted = None
     if build_receipt is not None:
-        checked = check_successor(*build_receipt, pair)
-        phases = ("adopted-fresh", "late-grant")
+        checked = check_successor(*build_receipt, pair, storage / SUCCESSOR_REVIEW)
+        phases = SUCCESSOR_PHASES
+    if continuation is not None:
+        review_path = storage / SUCCESSOR_REVIEW
+        c.need(review_path.is_file() and 0 < review_path.stat().st_size <= 4096, "The independently reviewed successor is not sealed")
+        approved = json.loads(review_path.read_bytes())
+        current = subprocess.check_output(["git", "--no-optional-locks", "rev-parse", "HEAD"], text=True).strip()
+        c.need(current == approved["harness"] and not subprocess.check_output(["git", "--no-optional-locks", "status", "--porcelain"]),
+               "Require the exact unchanged reviewed readback harness")
+        claim, manifest, fresh_adopted = retained_fresh_adopted(storage, *continuation, claim, old_pair, approved)
+        pair = old_pair = approved["sha256"]
+        prior_release = continuation[1]
+        phases = (SUCCESSOR_PHASES[1],) if run_late else ()
     phase_spends = [storage / f"settings-retry-spent-settings-move-interlock-{phase}-v1.json" for phase in phases]
     if checked is not None:
-        phase_spends.append(storage / "settings-retry-spent-settings-move-interlock-reviewed-install-v1.json")
+        phase_spends.append(storage / f"settings-retry-spent-{INSTALL_ADMISSION}.json")
+    if fresh_adopted is not None and not run_late:
+        phase_spends.append(storage / f"settings-retry-spent-settings-move-interlock-{SUCCESSOR_PHASES[1]}-v1.json")
     snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
     if prior_release == ADOPTED_TRANSPORT_RELEASE:
         # This timed-out launch reached shutdown with a reserved RAM slot; the verified terminal allocator left none.
@@ -407,14 +506,16 @@ def main():
     raw.mkdir()
     sealed = {}
     installed_input = dict(priorRelease=prior_release, installedSha256=old_pair, phases=list(phases), installsPermitted=checked is not None)
+    if continuation is not None:
+        installed_input.update(independentReview=approved, returningAdoptedReadback=True, processDeathExercised=False)
     if checked is not None:
-        pair, files, inspection = checked
+        pair, files, inspection, approved = checked
         for name, path in files.items():
             sealed[name] = raw / f"{name}.apk"
             with path.open("rb") as source, sealed[name].open("xb") as result:
                 shutil.copyfileobj(source, result)
             c.need(c.sha(sealed[name]) == pair[name], "The retained interlock candidate changed")
-        installed_input.update(successorSha256=pair, proof=inspection, receiptSha256=build_receipt[1])
+        installed_input.update(successorSha256=pair, proof=inspection, receiptSha256=build_receipt[1], independentReview=approved)
     with (raw / f"{label}-artifacts.json").open("x", encoding="ascii") as inputs:
         json.dump(installed_input, inputs)
         inputs.flush()
@@ -456,12 +557,15 @@ def main():
             c.require_selected_cold_process(adb, None)
 
         require_current()
-        original_boot = 15 if prior_release in (ADOPTED_GRANT_RELEASE, ADOPTED_TRANSPORT_RELEASE) else 14 if refused_adopted is not None else 13 if retained else 12
+        original_boot = (fresh_adopted[3] if fresh_adopted else 15 if prior_release in (ADOPTED_GRANT_RELEASE, ADOPTED_TRANSPORT_RELEASE)
+                         else 14 if refused_adopted is not None else 13 if retained else 12)
         c.need(starting_boot > original_boot and adb("shell", "pm", "list", "instrumentation", c.APP).strip() ==
                f"instrumentation:{c.RUNNER} (target={c.APP})", "The interlock entry is not the exact released Android test")
         c.need(c.read_app_persisted_grants(adb, with_created=True) == grants, "The retained exact grant inventory changed")
         leaves = set(private("ls", "-A", "-1", "files").splitlines())
         expected = {f"library-move-interlock-{retained[0]}"} if retained is not None else set()
+        if fresh_adopted is not None:
+            expected.add(f"library-move-interlock-{fresh_adopted[0]}")
         c.need({x for x in leaves if x.startswith("library-move-interlock-")} == expected, "Unexpected private interlock scopes")
 
         def check_ordinary():
@@ -503,11 +607,21 @@ def main():
             run.save(run.path("picker-reconciled.json"), dict(issuingVerified=True, failedAdoptedPickerBoot=failed_boot, readbackBoot=starting_boot,
                 unchangedFailedFixture=True, adoptedInterlockVerified=False, appLaunched=False, installsPermitted=False,
                 retainedGrantCount=len(grants), replayPermitted=False), durable=True)
-            if checked is None:
+            if checked is None and fresh_adopted is None:
                 print("Verified the retained adopted picker fixture and issuing outcome without opening either package.", flush=True)
                 return
-            install_successor(run, adb, require_current, old_pair, pair, sealed, build_receipt[1], grants)
-            c.need(set(private("ls", "-A", "-1", "files").splitlines()) == leaves, "APK updates changed the retained app's private inventory")
+            if checked is not None:
+                install_successor(run, adb, require_current, old_pair, pair, sealed, build_receipt[1], grants)
+                c.need(set(private("ls", "-A", "-1", "files").splitlines()) == leaves, "APK updates changed the retained app's private inventory")
+        completed = ["issuing"] if retained else []
+        if fresh_adopted is not None:
+            folder, fixtures, preflight, writer_boot = fresh_adopted
+            phase = SUCCESSOR_PHASES[0]
+            _, attempt, verified = verify_phase(run, adb, private, require_current, grants, phase, writer_boot, folder, fixtures, preflight)
+            cases.append((attempt, verified))
+            completed.append(phase)
+            run.save(run.path("fresh-adopted-reconciled.json"), dict(writerBoot=writer_boot, readbackBoot=starting_boot,
+                appLaunched=False, processDeathExercised=False, replayPermitted=False), durable=True)
         for phase in phases:
             name = "PristinePage-tree-" + uuid4().hex[:12]
             fixtures = []
@@ -520,6 +634,7 @@ def main():
                 c.need(observe_isolated(earlier_attempt, adb, private) == earlier_verified,
                        "The new control changed an earlier interlock's durable evidence")
             cases.append((attempt, verified))
+            completed.append(phase)
             c.need(c.read_selected_history_record(private, "files/library-settings/active-library", 320) ==
                    evidence["private"]["active"], "A competing control changed the ordinary Settings pointer")
         check_ordinary()
@@ -529,14 +644,15 @@ def main():
         require_current()
         c.need(c.read_app_persisted_grants(adb, with_created=True) == grants and {name: run.installed_hash(name) for name in pair} == pair,
                "The retained grant inventory or exact package pair changed")
-        run.save(run.path("outcomes.json"), dict(phases=["issuing", *phases] if retained else list(phases),
+        run.save(run.path("outcomes.json"), dict(phases=completed,
                  issuingBoot=retained[3] if retained else starting_boot,
-                 adoptedBoot=starting_boot, earlierFixturesPreserved=True, providerCallCountProven=False,
+                 adoptedBoot=fresh_adopted[3] if fresh_adopted is not None else starting_boot,
+                 earlierFixturesPreserved=True, providerCallCountProvenFor=[phase for phase in completed if phase in SUCCESSOR_PHASES],
                  processDeathExercised=False), durable=True)
     finally:
         if run.claimed:
             c.close_owned(run)
-    print("Verified both issuing and adopted Move interlocks without replaying either control.", flush=True)
+    print(f"Verified these Move controls without replay: {', '.join(completed)}.", flush=True)
 
 
 if __name__ == "__main__":

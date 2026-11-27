@@ -1,4 +1,6 @@
 import unittest
+import json
+from hashlib import sha256
 from subprocess import TimeoutExpired
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -8,6 +10,24 @@ from run_settings_move_readback_ldplayer import retry_read_once
 
 
 class SettingsMoveRunnerTest(unittest.TestCase):
+    def test_valid_build_receipt_does_not_admit_a_different_reviewed_candidate(self):
+        from run_settings_move_interlock_ldplayer import c, verify_reviewed_successor
+
+        source, host = "a" * 40, "b" * 40
+        pair = {c.APP: "1" * 64, c.TEST: "2" * 64}
+        receipt = json.dumps(dict(source=source, sha256=pair)).encode("ascii")
+        digest = sha256(receipt).hexdigest()
+        approved = dict(source=source, harness=host, receiptSha256=digest, sha256=pair)
+        self.assertEqual(pair, verify_reviewed_successor(receipt, host, approved))
+        other = json.dumps(dict(source=source, sha256=pair | {c.TEST: "3" * 64})).encode("ascii")
+        for payload, checkout, review in (
+            (other, host, approved), (receipt, "c" * 40, approved),
+            (receipt, host, approved | {"source": host}),
+            (receipt, host, approved | {"sha256": pair | {c.TEST: "3" * 64}}),
+        ):
+            with self.subTest(checkout=checkout, review=review), self.assertRaises(RuntimeError):
+                verify_reviewed_successor(payload, checkout, review)
+
     def test_exact_grant_inventory_distinguishes_reacquisition_of_the_same_uri_and_modes(self):
         from run_library_folder_picker_ldplayer import parse_app_persisted_grants, URI_PERMISSIONS_HEADER
 
@@ -49,6 +69,34 @@ class SettingsMoveRunnerTest(unittest.TestCase):
                           folder, c.RUNNER), phase_command(folder, "late-grant"))
         with self.assertRaises(RuntimeError):
             phase_command(folder, "issuing-fresh")
+
+    def test_unsettled_normal_return_allows_readback_but_not_an_extra_launch_or_force_stop(self):
+        from run_settings_move_interlock_ldplayer import CASE, c, phase_command, verify_returned_control
+
+        folder = "PristinePage-tree-0123456789ab"
+        cls, method = CASE.split("#")
+        output = f"""INSTRUMENTATION_STATUS: class={cls}
+INSTRUMENTATION_STATUS: test={method}
+INSTRUMENTATION_STATUS_CODE: 1
+INSTRUMENTATION_STATUS: class={cls}
+INSTRUMENTATION_STATUS: test={method}
+INSTRUMENTATION_STATUS_CODE: 0
+INSTRUMENTATION_RESULT: stream=
+OK (1 test)
+INSTRUMENTATION_CODE: -1
+"""
+        prefix = ["adb.exe", "-s", "emulator-5560"]
+        launch = dict(argv=[*prefix, *phase_command(folder, "adopted-fresh")], exit=0, stdout=output)
+        command, _ = c.selected_process_absence_command(None)
+        probe = dict(argv=[*prefix, *command],
+                     exit=71, stdout="selected-processes-refused:package-present\n")
+        self.assertIsNone(verify_returned_control([launch, probe], prefix, "adopted-fresh", folder, output))
+        for rows in ([launch, launch, probe], [launch, probe, dict(argv=[*prefix, "shell", "am", "force-stop"])],
+                     [launch, probe | {"argv": [*prefix, "shell", "ps -A -o PID,NAME; am force-stop other"]}],
+                     [launch, probe | {"stdout": "selected-processes-absent:package\n", "exit": 0}],
+                     [launch | {"stdout": output + "Process crashed."}, probe], [launch]):
+            with self.subTest(rows=rows), self.assertRaises(RuntimeError):
+                verify_returned_control(rows, prefix, "adopted-fresh", folder, output)
 
     def test_grants_bind_both_exact_children_and_preserve_predecessors(self):
         parent = "/sdcard/Documents/PristinePage-tree-0123456789ab"
