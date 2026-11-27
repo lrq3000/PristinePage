@@ -22,6 +22,22 @@ class LocalLibrarySettingsBootstrapTest {
         assertEquals(emptyList(), files.list().orEmpty().toList())
     }
 
+    @Test fun observingDefaultDoesNotCreateOrForceAnySettingsDirectory() {
+        val files = roots.newFolder().canonicalFile
+        val observer = LocalLibrarySettingsBootstrap(files, DirectorySync { error("Status must not force storage") })
+        assertEquals(null, observer.observeExistingDefault())
+        assertEquals(emptyList(), files.list().orEmpty().toList())
+        val expected = assertIs<LocalSelectedLibraryAuthority.Selected.Default>(LocalLibrarySettingsBootstrap(files, sync).open().read())
+        assertEquals(expected.selection.identity, observer.observeExistingDefault())
+        val pointer = files.resolve("library-settings/active-library")
+        val original = pointer.readText()
+        pointer.writeText("unverified")
+        assertFailsWith<IOException> { observer.observeExistingDefault() }
+        assertEquals("unverified", pointer.readText())
+        pointer.writeText(original)
+        assertEquals(expected.selection.identity, observer.observeExistingDefault())
+    }
+
     @Test fun firstOpenAssignsOnePersistentDefaultActivation() {
         val files = roots.newFolder().canonicalFile
         val initial = assertIs<LocalSelectedLibraryAuthority.Selected.Default>(LocalLibrarySettingsBootstrap(files, sync).open().read())

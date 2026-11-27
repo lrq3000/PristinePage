@@ -213,11 +213,16 @@ private fun sameOcr(a: LibrarySavedOcr?, b: LibrarySavedOcr?): Boolean = if (a =
         a.attempt == b.attempt && a.createdAt == b.createdAt && a.updatedAt == b.updatedAt
 
 /** Extent and fingerprint of a closed regular catalog under the caller's stable local ownership. */
-internal fun fingerprintClosedLibraryCatalog(file: File, checkpoint: () -> Unit): LibraryObjectTransfer.ObjectId {
+internal fun fingerprintClosedLibraryCatalog(file: File, checkpoint: () -> Unit): LibraryObjectTransfer.ObjectId =
+    fingerprintClosedLibraryCatalog(file, expectedBytes = null, checkpoint = checkpoint)
+
+internal fun fingerprintClosedLibraryCatalog(file: File, expectedBytes: Long?, checkpoint: () -> Unit): LibraryObjectTransfer.ObjectId {
     val path = file.toPath()
     if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) throw IOException("Library catalog is not a regular file")
-    val length = Files.size(path)
+    val observed = Files.size(path)
+    val length = expectedBytes ?: observed
     if (length !in 1..RoomLibraryCatalogReader.MAX_PORTABLE_BYTES) throw IOException("Library catalog exceeds the size limit")
+    if (observed != length) throw IOException("Library catalog extent changed")
     val hash = MessageDigest.getInstance("SHA-256")
     var remaining = length
     Files.newInputStream(path, READ, NOFOLLOW_LINKS).use { stream ->

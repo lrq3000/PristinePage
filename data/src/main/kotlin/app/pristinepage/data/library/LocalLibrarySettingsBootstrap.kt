@@ -27,6 +27,15 @@ internal class LocalLibrarySettingsBootstrap(
         if (Files.notExists(settings, NOFOLLOW_LINKS)) null else readExisting(settings)
     }
 
+    /** For existing presentation status only; no bootstrap, verification barrier, grant or provider access. */
+    fun observeExistingDefault(): Identity? = synchronized(INITIALIZATION) {
+        requireFilesDirectory()
+        if (Files.notExists(settings, NOFOLLOW_LINKS)) return@synchronized null
+        val selection = LocalActiveLibrarySelection(settings.toFile(), sync).observe()
+            ?: throw IOException("The existing library settings have no active selection")
+        selection.identity.takeIf { selection.location == Location.Default }
+    }
+
     /** Cooperating Android callers share this process lane. A multiprocess consumer would need the same exclusive setup lane across processes. */
     fun open(): LocalSelectedLibraryAuthority = synchronized(INITIALIZATION) {
         requireFilesDirectory()

@@ -455,6 +455,53 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         }
     }
 
+    /** A bounded union for later exact inspection. One-sided entries stay visible and an unknown entry is not treated as absence. */
+    fun retainedDefaultImportIds(limit: Int, requireCurrent: () -> Unit,
+        nodeIdentity: (Path, BasicFileAttributes) -> Any,
+    ): Set<String> = withRetainedDefaultImportIds(limit, requireCurrent, nodeIdentity) { it }
+
+    fun <T> withRetainedDefaultImportIds(limit: Int, requireCurrent: () -> Unit,
+        nodeIdentity: (Path, BasicFileAttributes) -> Any, inspect: (Set<String>) -> T,
+    ): T {
+        require(limit in 1..128)
+        data class Inventory(val root: MergeNode, val namespaces: List<MergeNode?>, val attempts: List<Map<String, MergeNode>>)
+        fun read(): Inventory {
+            val root = defaultImportNode(rootPath, true, nodeIdentity) ?: unverifiableDefaultImport()
+            val namespaces = ArrayList<MergeNode?>(2)
+            val attempts = ArrayList<Map<String, MergeNode>>(2)
+            val union = HashSet<String>()
+            for (namespace in listOf(DEFAULT_IMPORT_INTENTS, DEFAULT_IMPORT_STAGES)) {
+                val directory = rootPath.resolve(namespace)
+                val parent = defaultImportNode(directory, true, nodeIdentity)
+                namespaces += parent
+                val observed = LinkedHashMap<String, MergeNode>()
+                if (parent != null) try {
+                    Files.newDirectoryStream(directory).use { entries ->
+                        for (entry in entries) {
+                            requireCurrent()
+                            val id = entry.fileName.toString()
+                            try { requireOpaqueId(id) } catch (_: IllegalArgumentException) { unverifiableDefaultImport() }
+                            if (union.add(id) && union.size > limit) throw IOException("Retained library imports need attention")
+                            val node = defaultImportNode(entry, true, nodeIdentity) ?: unverifiableDefaultImport()
+                            if (observed.putIfAbsent(id, node) != null) unverifiableDefaultImport()
+                        }
+                    }
+                } catch (_: DirectoryIteratorException) { unverifiableDefaultImport() }
+                attempts += observed
+            }
+            return Inventory(root, namespaces, attempts)
+        }
+        requireCurrent()
+        val observed = read()
+        val ids = buildSet { observed.attempts.forEach { addAll(it.keys) } }
+        requireCurrent()
+        val result = inspect(ids)
+        requireCurrent()
+        if (read() != observed) unverifiableDefaultImport()
+        requireCurrent()
+        return result
+    }
+
     /** Authenticate one retained copy attempt, not its Room outcome. Missing, malformed or changed evidence authorizes neither replay nor removal. */
     fun observeDefaultImport(operation: String, requireCurrent: () -> Unit = {},
         nodeIdentity: (Path, BasicFileAttributes) -> Any = { _, attrs ->
@@ -464,22 +511,19 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
 
     /** Keep a read-only metadata lookup inside the file identity proof without hashing the catalog again. */
     fun <T> withObservedDefaultImport(operation: String, requireCurrent: () -> Unit,
-        nodeIdentity: (Path, BasicFileAttributes) -> Any, read: (DefaultLibraryImportIntent?) -> T,
+        nodeIdentity: (Path, BasicFileAttributes) -> Any, admitBytes: (Long) -> Unit = {},
+        hashCheckpoint: () -> Unit = requireCurrent,
+        read: (DefaultLibraryImportIntent?) -> T,
     ): T {
         requireOpaqueId(operation)
-        fun unresolved(): Nothing = throw IOException("The retained Default import attempt could not be verified")
+        fun unresolved(): Nothing = unverifiableDefaultImport()
         val intentParent = rootPath.resolve(DEFAULT_IMPORT_INTENTS)
         val stageParent = rootPath.resolve(DEFAULT_IMPORT_STAGES)
         val intentAttempt = intentParent.resolve(operation)
         val stageAttempt = stageParent.resolve(operation)
         val intent = intentAttempt.resolve("intent")
         val catalog = stageAttempt.resolve("candidate.sqlite")
-        fun node(path: Path, directory: Boolean): MergeNode? {
-            val attrs = try { Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }
-            catch (_: NoSuchFileException) { return null }
-            if ((if (directory) !attrs.isDirectory else !attrs.isRegularFile) || path.toRealPath() != path) unresolved()
-            return MergeNode(nodeIdentity(path, attrs) to attrs.lastModifiedTime().takeUnless { directory }, if (directory) 0L else attrs.size())
-        }
+        fun node(path: Path, directory: Boolean): MergeNode? = defaultImportNode(path, directory, nodeIdentity)
         fun leaf(attempt: Path, expected: Path): MergeNode {
             try {
                 Files.newDirectoryStream(attempt).use {
@@ -504,7 +548,9 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         val intentNode = before.intent
         val catalogNode = before.catalog
         val observed = if (intentNode == null && catalogNode == null) null else {
-            if (intentNode == null || catalogNode == null || intentNode.byteCount !in 1..DefaultLibraryImportIntent.MAX_BYTES.toLong()) unresolved()
+            if (intentNode == null || catalogNode == null || intentNode.byteCount !in 1..DefaultLibraryImportIntent.MAX_BYTES.toLong() ||
+                catalogNode.byteCount !in 1..RoomLibraryCatalogReader.MAX_PORTABLE_BYTES) unresolved()
+            admitBytes(intentNode.byteCount + catalogNode.byteCount)
             val bytes = ByteArray(intentNode.byteCount.toInt())
             DataInputStream(Files.newInputStream(intent, READ, NOFOLLOW_LINKS)).use {
                 it.readFully(bytes)
@@ -512,7 +558,7 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
             }
             val parsed = DefaultLibraryImportIntent.read(bytes)
             if (parsed.binding.operationId != operation || parsed.binding.candidate.byteCount != catalogNode.byteCount ||
-                fingerprintClosedLibraryCatalog(catalog.toFile(), requireCurrent) != parsed.binding.candidate) unresolved()
+                fingerprintClosedLibraryCatalog(catalog.toFile(), catalogNode.byteCount, hashCheckpoint) != parsed.binding.candidate) unresolved()
             parsed
         }
         requireCurrent()
@@ -521,8 +567,20 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         // An authority callback may observe a changed owner after the first readback. Do not deliver its old file proof.
         requireCurrent()
         if (evidence() != before) unresolved()
+        requireCurrent()
         return result
     }
+
+    private fun defaultImportNode(path: Path, directory: Boolean,
+        identity: (Path, BasicFileAttributes) -> Any,
+    ): MergeNode? {
+        val attrs = try { Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }
+        catch (_: NoSuchFileException) { return null }
+        if ((if (directory) !attrs.isDirectory else !attrs.isRegularFile) || path.toRealPath() != path) unverifiableDefaultImport()
+        return MergeNode(identity(path, attrs) to attrs.lastModifiedTime().takeUnless { directory }, if (directory) 0L else attrs.size())
+    }
+
+    private fun unverifiableDefaultImport(): Nothing = throw IOException("The retained Default import attempt could not be verified")
 
     /** An attempt directory is permanently spent on creation, even if its intent did not become positively durable. */
     fun beginDefaultImportIntent(operation: String, bytes: ByteArray, requireCurrent: () -> Unit) {

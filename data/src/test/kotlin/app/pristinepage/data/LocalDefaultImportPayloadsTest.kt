@@ -8,6 +8,7 @@ import app.pristinepage.data.library.LibraryGeneration
 import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
 import app.pristinepage.data.library.LocalDefaultImportPayloads
 import app.pristinepage.data.library.LocalLibraryDirectory
+import app.pristinepage.data.library.fingerprintClosedLibraryCatalog
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -145,6 +146,68 @@ class LocalDefaultImportPayloadsTest {
         assertFalse(Files.isSameFile(record, original))
         assertArrayEquals(bytes, Files.readAllBytes(record))
         assertArrayEquals(bytes, Files.readAllBytes(original))
+    }
+
+    @Test fun defaultImportInventorySeesOneSidedEvidenceAndRefusesUnexplainedChildrenOrExcess() {
+        val root = temporary.newFolder().canonicalFile
+        val journal = LocalLibraryDirectory(root, DirectorySync { error("Enumeration is observational") })
+        fun ids(limit: Int) = journal.retainedDefaultImportIds(limit, {}, nodeIdentity = { _, attrs ->
+            attrs.fileKey() ?: attrs.creationTime()
+        })
+        assertEquals(emptySet<String>(), ids(2))
+        val intents = File(root, "library-default-import-intents").apply { check(mkdir()) }
+        val stages = File(root, "library-default-import-stages").apply { check(mkdir()) }
+        val both = binding.operationId
+        File(intents, both).apply { check(mkdir()) }
+        File(stages, both).apply { check(mkdir()) }
+        File(stages, first).apply { check(mkdir()) }
+        assertEquals(setOf(both, first), ids(2))
+        assertThrows(IOException::class.java) { ids(1) }
+        val unexplained = File(intents, "unexplained").apply { writeText("retained") }
+        assertThrows(IOException::class.java) { ids(3) }
+        assertEquals("retained", unexplained.readText())
+    }
+
+    @Test fun aStableInventoryIsNotDeliveredAfterLosingAuthorityDuringItsSecondScan() {
+        val root = temporary.newFolder().canonicalFile
+        val path = File(root, "library-default-import-intents/${binding.operationId}").apply { check(mkdirs()) }.toPath()
+        val inventory = LocalLibraryDirectory(root, DirectorySync { error("The observer cannot mutate evidence") })
+        var sightings = 0
+        fun current() {
+            if (sightings >= 2) throw IOException("The exact library owner is no longer current")
+        }
+        assertThrows(IOException::class.java) {
+            inventory.retainedDefaultImportIds(2, ::current) { observed, attrs ->
+                if (observed == path) sightings++
+                attrs.fileKey() ?: attrs.creationTime()
+            }
+        }
+        assertEquals(2, sightings)
+        assertTrue(Files.isDirectory(path))
+    }
+
+    @Test fun aCatalogGrowingAfterAdmissionIsRefusedBeforeTheHashLoop() {
+        val root = temporary.newFolder().canonicalFile
+        val selected = File(root, "copy-input.sqlite").apply { writeBytes(ByteArray(4096) { 19 }) }
+        val exact = binding.copy(candidate = fingerprintClosedLibraryCatalog(selected) {})
+        val journal = LocalLibraryDirectory(root, DirectorySync { true })
+        journal.retainDefaultImportCatalog(exact.operationId, selected.toPath()) {}
+        val bytes = DefaultLibraryImportIntent(exact, "b".repeat(64), emptyMap()).encode()
+        journal.beginDefaultImportIntent(exact.operationId, bytes) {}
+        var growthAdmitted = false
+        var checkpointsAfterGrowth = 0
+        assertThrows(IOException::class.java) {
+            journal.withObservedDefaultImport(exact.operationId, {
+                if (growthAdmitted) checkpointsAfterGrowth++
+            }, { _, attrs -> attrs.fileKey() ?: attrs.creationTime() }, { admitted ->
+                assertEquals(4096L + bytes.size, admitted)
+                selected.appendBytes(ByteArray(65_536))
+                growthAdmitted = true
+            }) { error("A grown file cannot yield a verified receipt") }
+        }
+        assertTrue(growthAdmitted)
+        assertEquals(0, checkpointsAfterGrowth)
+        assertEquals(4096L + 65_536, selected.length())
     }
 
     @Test fun aDurableIntentPrecedesOriginalCopyAndTheSameOperationNeverCopiesAgain() {

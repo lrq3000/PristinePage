@@ -35,6 +35,13 @@ internal class LocalActiveLibrarySelection(root: File, private val directorySync
         return first
     }
 
+    /** Advisory read in a graph that already passed startup. It cannot acknowledge pointer durability. */
+    fun observe(): Selection? {
+        val first = readExact()
+        if (readExact() != first) throw IOException("Active library selection changed during observation")
+        return first
+    }
+
     fun readDefaultOrigin(): Selection? {
         val first = readExact(defaultOrigin)
         forceDirectory()
