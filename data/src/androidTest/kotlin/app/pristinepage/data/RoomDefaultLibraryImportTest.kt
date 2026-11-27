@@ -138,7 +138,25 @@ class RoomDefaultLibraryImportTest {
         }
     }
 
+    @Test fun aTombstonedAlbumIdBlocksAdmissionBeforeAnyNewFileCanBeCopied() = runBlocking {
+        withPreparedImport(copyPayload = false) { local, baseline, candidate, binding, imported, staged ->
+            val sql = local.database.openHelper.writableDatabase
+            val id = imported.documentId.value
+            // This private tombstone is deliberately outside the portable active-album projection.
+            sql.execSQL("INSERT INTO Document(documentId,title,documentRevision,lifecycle,createdAt,updatedAt,deletedAt) VALUES(?, 'Retired synthetic album',1,'DELETED',1,2,2)",
+                arrayOf(id))
+            val writer = RoomDefaultLibraryImport(InstrumentationRegistry.getInstrumentation().context, local.database)
+            val refused = runCatching { writer.requireFreshFileAdmission(binding, baseline, candidate, staged) { check(sql.isOpen) } }.exceptionOrNull()
+            assertTrue(refused is IOException && refused.message.orEmpty().contains("occupied"))
+            assertNull(local.database.catalog().page(imported.pageId.value))
+            assertEquals(0L, receiptCount(sql, binding.operationId))
+            assertFalse(local.files.finalFile(candidate.incomingBlobByCandidate.keys.single()).exists())
+            assertFalse(writer.observeReceipt(binding) { check(sql.isOpen) })
+        }
+    }
+
     private suspend fun withPreparedImport(
+        copyPayload: Boolean = true,
         exercise: suspend (RoomSourceIngestIntegrationTest.Fixture, RoomLibrarySavedCatalog.Snapshot,
             LibraryCatalogMerge.Candidate, DefaultLibraryImportBinding, IngestResult.Committed, File) -> Unit,
     ) {
@@ -158,7 +176,7 @@ class RoomDefaultLibraryImportTest {
                     val baseline = RoomLibrarySavedCatalog(local.database).capture()
                     localRepo.freezeExport(local.document, baseline.albums.single().row.documentRevision, ExportSettings(ExportFormat.PNG,
                         listOf(PageOutputSettings(saved.pageId, OutputSpec(PixelSize(2, 3), RenderPurpose.EXPORT))), null, null, emptyList()))
-                    withPreparedStage(local, incoming, LibraryActivation(UUID.randomUUID().toString(), 1), root) { plan, binding, candidate ->
+                    withPreparedStage(local, incoming, LibraryActivation(UUID.randomUUID().toString(), 1), root, copyPayload) { plan, binding, candidate ->
                         exercise(local, RoomLibrarySavedCatalog(local.database).capture(), plan, binding, new, candidate)
                     }
                 }
@@ -169,7 +187,7 @@ class RoomDefaultLibraryImportTest {
     }
 
     private suspend fun <T> withPreparedStage(local: RoomSourceIngestIntegrationTest.Fixture, incoming: RoomSourceIngestIntegrationTest.Fixture,
-        activation: LibraryActivation, stageRoot: File,
+        activation: LibraryActivation, stageRoot: File, copyPayload: Boolean = true,
         exercise: suspend (LibraryCatalogMerge.Candidate, DefaultLibraryImportBinding, File) -> T,
     ): T {
         val received = RoomLibrarySavedCatalog(incoming.database).capture()
@@ -183,11 +201,13 @@ class RoomDefaultLibraryImportTest {
         val candidateCatalog = File(stageRoot, "candidate.sqlite")
         stage.write(plan.catalog, candidateCatalog)
         val binding = DefaultLibraryImportBinding(operation, activation, generation, fingerprintClosedLibraryCatalog(candidateCatalog) {})
-        val (target, input) = plan.incomingBlobByCandidate.entries.single()
-        // Supply the exclusive pre-copied payload to the metadata boundary, not an open provider stream or a path from the imported catalog.
-        val targetFile = local.files.finalFile(target)
-        assertTrue(targetFile.parentFile!!.mkdir())
-        Files.copy(incoming.files.finalFile(input).toPath(), targetFile.toPath())
+        if (copyPayload) {
+            val (target, input) = plan.incomingBlobByCandidate.entries.single()
+            // Supply the exclusive pre-copied payload, not an open provider stream or a path from the imported catalog.
+            val targetFile = local.files.finalFile(target)
+            assertTrue(targetFile.parentFile!!.mkdir())
+            Files.copy(incoming.files.finalFile(input).toPath(), targetFile.toPath())
+        }
         return exercise(plan, binding, candidateCatalog)
     }
 

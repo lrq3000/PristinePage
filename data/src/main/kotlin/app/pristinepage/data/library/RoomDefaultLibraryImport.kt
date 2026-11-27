@@ -44,6 +44,22 @@ internal class RoomDefaultLibraryImport(context: Context, private val database: 
         }
     }
 
+    /** Checks live metadata before the caller may begin a new private file intent. No mutation is admitted on an existing receipt. */
+    suspend fun requireFreshFileAdmission(binding: DefaultLibraryImportBinding, baseline: Snapshot,
+        candidate: LibraryCatalogMerge.Candidate, stage: File, requireCurrent: () -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        val checkpoint = { coroutineContext.ensureActive() }
+        verifyStage(binding, candidate.catalog, stage, requireCurrent, checkpoint)
+        metadata.transaction {
+            val sql = database.openHelper.readableDatabase
+            if (hasReceipt(sql, binding, binding.receipt())) throw IOException("The private library import is already complete")
+            admittedDelta(sql, baseline, candidate, checkpoint)
+            Unit
+        }
+        requireCurrent()
+        checkpoint()
+    }
+
     /** The caller must retain its exact Default graph/operation lease from preflight through completion. A late refusal can withhold delivery, never roll back a completed transaction. */
     suspend fun commit(binding: DefaultLibraryImportBinding, baseline: Snapshot, candidate: LibraryCatalogMerge.Candidate, stage: File,
         requireCurrent: () -> Unit,
@@ -57,25 +73,17 @@ internal class RoomDefaultLibraryImport(context: Context, private val database: 
             requireCurrent()
             return@withContext false
         }
-        // The caller pins this closed, private stage. Verify the actual bytes and rows outside the live database writer.
-        if (fingerprintClosedLibraryCatalog(stage, checkpoint) != binding.candidate) throw IOException("The verified library import stage changed")
-        reader.verifyStagedProjection(stage, candidate.catalog, checkpoint)
-        if (fingerprintClosedLibraryCatalog(stage, checkpoint) != binding.candidate) throw IOException("The verified library import stage changed")
-        requireCurrent()
-        checkpoint()
+        verifyStage(binding, candidate.catalog, stage, requireCurrent, checkpoint)
         metadata.transaction {
             val sql = database.openHelper.writableDatabase
             if (hasReceipt(sql, binding, receipt)) return@transaction false
-            val before = catalog.captureInTransaction(checkpoint)
-            requireExactLibraryAlbums(before.albums, baseline.albums, checkpoint)
-            requireSameOriginals(before, baseline, keepCounts = true)
-            val delta = additionalAlbums(before, candidate, checkpoint)
+            val delta = admittedDelta(sql, baseline, candidate, checkpoint)
             checkpoint()
             catalog.insertNewAlbumsInTransaction(delta, checkpoint)
             val after = catalog.captureInTransaction(checkpoint)
             requireExactLibraryAlbums(after.albums, candidate.catalog.albums, checkpoint)
             requireSameOriginals(after, candidate.catalog, keepCounts = false)
-            requireRetainedOriginals(after, before)
+            requireRetainedOriginals(after, baseline)
             checkpoint()
             database.ingestPreparation().insertFileTransaction(FileTransactionRow(binding.operationId, KIND,
                 binding.operationId, "COMMITTED", null, null, null, null, null, receipt, 1, null, System.currentTimeMillis()))
@@ -86,6 +94,52 @@ internal class RoomDefaultLibraryImport(context: Context, private val database: 
             checkpoint()
             requireCurrent()
         }
+    }
+
+    private fun verifyStage(binding: DefaultLibraryImportBinding, candidate: Snapshot, stage: File,
+        requireCurrent: () -> Unit, checkpoint: () -> Unit,
+    ) {
+        // The caller pins this closed, private stage. Verify actual bytes and rows outside the live database writer.
+        requireCurrent()
+        if (fingerprintClosedLibraryCatalog(stage, checkpoint) != binding.candidate) throw IOException("The verified library import stage changed")
+        reader.verifyStagedProjection(stage, candidate, checkpoint)
+        if (fingerprintClosedLibraryCatalog(stage, checkpoint) != binding.candidate) throw IOException("The verified library import stage changed")
+        requireCurrent()
+        checkpoint()
+    }
+
+    private fun admittedDelta(sql: SupportSQLiteDatabase, baseline: Snapshot, candidate: LibraryCatalogMerge.Candidate,
+        checkpoint: () -> Unit,
+    ): Snapshot {
+        val before = catalog.captureInTransaction(checkpoint)
+        requireExactLibraryAlbums(before.albums, baseline.albums, checkpoint)
+        requireSameOriginals(before, baseline, keepCounts = true)
+        val delta = additionalAlbums(before, candidate, checkpoint)
+        requireVacancy(sql, delta, checkpoint)
+        return delta
+    }
+
+    private fun requireVacancy(sql: SupportSQLiteDatabase, delta: Snapshot, checkpoint: () -> Unit) {
+        fun absent(table: String, key: String, ids: List<String>) {
+            for (chunk in ids.chunked(96)) {
+                checkpoint()
+                val parameters = List(chunk.size) { "?" }.joinToString(",")
+                val query = PRIVATE_ID_OCCUPANCY.replace("\$table", table).replace("\$key", key).replace("\$parameters", parameters)
+                sql.query(query, chunk.toTypedArray()).use {
+                    if (it.moveToFirst()) throw IOException("A private library import identity is already occupied")
+                }
+            }
+        }
+        val pages = delta.albums.flatMap { it.pages }
+        val ocr = pages.mapNotNull { it.savedOcr }
+        absent("Document", "documentId", delta.albums.map { it.row.documentId })
+        absent("Page", "pageId", pages.map { it.row.pageId })
+        absent("Source", "sourceId", delta.sources.map { it.sourceId })
+        absent("SourceBlob", "sourceBlobId", delta.originals.map { it.sourceBlobId })
+        absent("SourceBlob", "relativePath", delta.originals.map { it.relativePath })
+        absent("UndoEntry", "undoId", delta.albums.flatMap { a -> a.undo.map { it.id } })
+        absent("Job", "jobId", ocr.map { it.producerId.value })
+        absent("Job", "idempotenceKey", ocr.map { it.intent.key })
     }
 
     private fun additionalAlbums(before: Snapshot, merged: LibraryCatalogMerge.Candidate, checkpoint: () -> Unit): Snapshot {
@@ -137,5 +191,6 @@ internal class RoomDefaultLibraryImport(context: Context, private val database: 
 
     private companion object {
         const val KIND = "LIBRARY_IMPORT"
+        private const val PRIVATE_ID_OCCUPANCY = "SELECT 1 FROM \$table WHERE \$key IN (\$parameters) LIMIT 1"
     }
 }
