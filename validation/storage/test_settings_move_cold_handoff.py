@@ -284,3 +284,65 @@ class SettingsMoveColdHandoffTest(unittest.TestCase):
                          ("pickerDeathCanceled=1", "pickerDeathCanceled=0"), ("Process crashed.", "finished")):
             with self.subTest(changed=old), self.assertRaises(RuntimeError):
                 read_picker_self_death(transcript.replace(old, new), challenge)
+
+    def test_picker_self_death_does_not_qualify_an_unattributed_crash_or_launch_move(self):
+        from run_settings_move_cold_handoff import (
+            PICKER_SELF_DEATH_ADMISSION, PICKER_SELF_DEATH_CASE, PICKER_START_EVENTS, qualify_picker_self_death,
+        )
+
+        starts = []
+        writes = {}
+        spent = []
+        challenge = "aaaaaaaa-aaaa-4aaa-8aaa-000000000091"
+        owner, method = PICKER_SELF_DEATH_CASE.split("#")
+        event = f"100.5 42 42 I am_proc_start: [0,1234,10000,{c.APP},instrumentation,runner]\n"
+
+        class Run:
+            raw = Path("unused/cancellation")
+            generation = "same-claim"
+
+            def path(self, name):
+                if name.endswith(".txt"):
+                    return Output()
+                return name
+
+            def save(self, path, value, *, durable):
+                assert durable and path not in writes
+                writes[path] = value
+
+        class Output:
+            def write_text(self, text, *, encoding):
+                writes["transcript"] = text
+
+        def adb(*args, **options):
+            if args == ("shell", PICKER_START_EVENTS):
+                return event  # A start event that was present before the diagnostic is not positive attribution.
+            if args == ("shell", "date", "+%s"):
+                return "100\n"
+            if args[1:3] == ("am", "instrument"):
+                starts.append(args)
+                self.assertIn(PICKER_SELF_DEATH_CASE, args)
+                self.assertIn(challenge, args)
+                return (
+                    f"INSTRUMENTATION_STATUS: class={owner}\nINSTRUMENTATION_STATUS: test={method}\n"
+                    "INSTRUMENTATION_STATUS_CODE: 1\n"
+                    f"INSTRUMENTATION_STATUS: pickerDeathChallenge={challenge}\n"
+                    "INSTRUMENTATION_STATUS: pickerDeathPid=1234\n"
+                    "INSTRUMENTATION_STATUS: pickerDeathCanceled=1\n"
+                    "INSTRUMENTATION_STATUS: pickerDeathProvider=0:0:0:0\n"
+                    "INSTRUMENTATION_STATUS_CODE: 76\n"
+                    "INSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0\n"
+                )
+            self.fail(f"Unexpected guest operation: {args}")
+
+        module = "run_settings_move_cold_handoff"
+        with patch(f"{module}.uuid4", return_value=challenge), patch(f"{module}.c.read_app_persisted_grants", return_value=()), \
+                patch(f"{module}.c.verify_unchanged_settings_destination"), patch(f"{module}.c.require_selected_cold_process"), \
+                patch(f"{module}.await_writer_exit_with_evidence"), patch(f"{module}.c.spend_settings_retry",
+                        side_effect=lambda _storage, name, value: spent.append((name, value))), \
+                self.assertRaisesRegex(RuntimeError, "armed PID is not uniquely attributed"):
+            qualify_picker_self_death(Run(), adb, lambda: None, 25, (), (FOLDER, {}), lambda: None)
+        self.assertEqual(1, len(starts))
+        self.assertEqual([(PICKER_SELF_DEATH_ADMISSION, dict(generation="same-claim", boot=25, folder=FOLDER,
+                                                           challenge=challenge))], spent)
+        self.assertNotIn("picker-self-death-outcome.json", writes)
