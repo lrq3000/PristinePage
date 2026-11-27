@@ -926,6 +926,8 @@ A durable pointer proves cutover, not successful delivery or grant availability.
 
 Course check: the [same-boot headless batch](../../validation/storage/library-folder-android.md#same-boot-follow-up-stopped-before-recovery) installed only the verified test successor and armed a new recipe writer. Closing its picker Activity did not eliminate the process-presence refusal; writer replay is prohibited and neither cold nor Move admission was spent. Both VM exits and release were verified. Keep the recipe gate open and diagnose process identity without a new provider write; do not lengthen the timeout or relax the absence/root checks merely to reach a green result. Continue the independent exact Move acknowledgment and Settings admission work on the same worktree. Check again at the acknowledgment RED/GREEN or the next bounded runtime diagnostic.
 
+The follow-up readback reopened neither app package and made no provider mutation. On the same guest after a fresh boot it verified both spent publications, their issuing pointers, completion, retained private catalog links, per-leaf and revision spends, both exact writable grants and allocator release. The old fixture is no longer unknown after the latest refusal. The same-boot recovery question still needs a process diagnostic without another catalog write; keep source retirement, reboot/remount adoption and real Settings out of this evidence claim.
+
 ### Current coordination: transition to `main`
 
 - [x] Operator approved the local fast-forward and `main`-based PR/handoff cadence; see [operational authority](OPERATIONAL_PLAN.md) and [queue rules](PARALLEL_EXECUTION_PLAN.md#coordination). Earlier branch/base references below describe their historical claims.
