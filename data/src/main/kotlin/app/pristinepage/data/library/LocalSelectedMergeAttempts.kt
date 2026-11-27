@@ -14,6 +14,49 @@ import java.nio.file.attribute.BasicFileAttributes
 internal class LocalSelectedMergeAttempts(private val root: Path, private val openJournal: (Path) -> LocalLibraryMergeJournal) {
     data class Fresh(val journal: LocalLibraryMergeJournal, val stage: Path)
 
+    /** Find the single attempt for this private selection. The caller owns the lane; no provider is opened. */
+    fun discoverMove(current: LocalSelectedLibraryAuthority.Selected.Folder,
+        checkpoint: () -> Unit = {},
+    ): LocalLibraryMergeJournal.SelectedState? {
+        if (!directoryPresent(root)) return null
+        requireKnownNamespace()
+        val stages = root.resolve("merge-stages")
+        if (!directoryPresent(stages)) return null
+        val journal = openJournal(root)
+        if (journal.rootPath != root) throw IOException("The selected Move journal does not match the attempt root")
+        var matching: LocalLibraryMergeJournal.SelectedState? = null
+        try {
+            Files.newDirectoryStream(stages).use { entries ->
+                var count = 0
+                var incomplete = false
+                for (path in entries) {
+                    checkpoint()
+                    if (++count > MAX_RETAINED || !directoryPresent(path)) throw unknownEvidence()
+                    val id = path.fileName.toString()
+                    try { requireOpaqueId(id) } catch (_: IllegalArgumentException) { throw unknownEvidence() }
+                    // A stage allocated before its canonical intent might already be uncertain; do not rediscover it as a new confirmation.
+                    val retained = journal.inspectForMoveDiscovery(id, checkpoint) { phase, identity ->
+                        requireKnownNamespace()
+                        if (!directoryPresent(stages) || !directoryPresent(path)) throw unknownEvidence()
+                        if (!phase.completed && phase.move == null) throw unknownEvidence()
+                        readAttemptInventory(path, phase.move != null, checkpoint, identity, completed = phase.completed)
+                    } ?: throw unknownEvidence()
+                    // The allocator cannot create another stage while an earlier attempt is incomplete.
+                    if (!retained.completed) {
+                        if (incomplete) throw unknownEvidence()
+                        incomplete = true
+                    }
+                    val move = retained.move ?: continue // Only a completed, bounded generic receipt reaches this branch.
+                    if (!move.belongsTo(retained, current)) continue
+                    if (matching != null) throw IOException("Multiple retained Moves match the current selection")
+                    matching = retained
+                }
+            }
+        } catch (_: DirectoryIteratorException) { throw unknownEvidence() }
+        checkpoint()
+        return matching
+    }
+
     /** This read-only admission does not allocate an attempt, consume a grant, or nominate a new writer. */
     fun inspectCompletedMove(operation: String, checkpoint: () -> Unit = {}): LocalLibraryMergeJournal.SelectedState? {
         requireOpaqueId(operation)
@@ -27,7 +70,7 @@ internal class LocalSelectedMergeAttempts(private val root: Path, private val op
         return journal.inspectCompletedMove(operation, checkpoint) { identity ->
             requireKnownNamespace()
             if (!directoryPresent(stages) || !directoryPresent(attempt)) throw unknownEvidence()
-            try { readSettledInventory(attempt, isMove = true, checkpoint, identity) }
+            try { readAttemptInventory(attempt, isMove = true, checkpoint, identity) }
             catch (_: DirectoryIteratorException) { throw unknownEvidence() }
         }
     }
@@ -72,17 +115,22 @@ internal class LocalSelectedMergeAttempts(private val root: Path, private val op
                     if (state?.completed != true) {
                         throw IOException("An earlier selected merge is unresolved")
                     }
-                    readSettledInventory(entry, state.move != null, checkpoint)
+                    readAttemptInventory(entry, state.move != null, checkpoint)
                 }
             }
         } catch (_: DirectoryIteratorException) { throw unknownEvidence() }
         return Fresh(journal, createFresh(stage))
     }
 
-    private fun readSettledInventory(attempt: Path, isMove: Boolean, checkpoint: () -> Unit,
+    private fun readAttemptInventory(attempt: Path, isMove: Boolean, checkpoint: () -> Unit,
         identity: ((Path, BasicFileAttributes) -> Any)? = null,
+        completed: Boolean = true,
     ): Map<String, MergeNode> {
-        val journalRecords = if (isMove) JOURNAL_RECORDS + "move.intent" else JOURNAL_RECORDS
+        val journalRecords = buildSet {
+            add("merge.intent")
+            if (isMove) add("move.intent")
+            if (completed) add("selected-merge.complete")
+        }
         val records = journalRecords + "catalog.sqlite"
         val knownRecords = HashSet<String>()
         val linkedRecords = HashSet<String>()
@@ -138,7 +186,6 @@ internal class LocalSelectedMergeAttempts(private val root: Path, private val op
 
     private companion object {
         const val MAX_RETAINED = 4
-        val JOURNAL_RECORDS = setOf("merge.intent", "selected-merge.complete")
         val SPEND = Regex("[a-f0-9]{64}\\.spent")
     }
 }
