@@ -8,6 +8,7 @@ import app.pristinepage.data.library.ActiveLibraryFence.Selection
 import java.io.File
 import java.io.IOException
 import java.nio.file.FileAlreadyExistsException
+import java.nio.file.Path
 import java.security.MessageDigest
 
 /** Verify the private pointer and its supporting immutable records. The caller owns the cooperative settings lane and must admit the real graph independently. */
@@ -68,7 +69,7 @@ internal class LocalSelectedLibraryAuthority(root: File, sync: DirectorySync = P
         val next = origin.copy(identity = origin.identity.copy(activation = Math.addExact(expected.identity.activation, 1L)))
         val confirmed = Selected.Default(next)
         try {
-            if (!pointer.replace(expected, next, requireCurrent)) throw IOException("The default library was not selected")
+            if (!pointer.replace(expected, next, checkpoint = requireCurrent)) throw IOException("The default library was not selected")
         } catch (failure: IOException) {
             if (read() != confirmed) throw failure
         }
@@ -139,7 +140,7 @@ internal class LocalSelectedLibraryAuthority(root: File, sync: DirectorySync = P
     /** Switch libraries after the caller verifies the destination under its live lease. The source records are not retired. */
     fun switchVerifiedFolder(
         source: Selected.Folder, grant: LibraryFolderGrantRecord, generation: LibraryGeneration,
-        beforePointerReplace: () -> Unit = {}, requireCurrent: () -> Unit,
+        stageIdentity: (Path) -> Any, beforePointerReplace: () -> Unit = {}, requireCurrent: () -> Unit,
     ): Selected.Folder {
         if (grant.returnedModes != 3 || grant.grantId == source.grant.grantId || grant.exactUri == source.grant.exactUri ||
             source.selection.identity.activation == Long.MAX_VALUE || read() != source
@@ -147,7 +148,7 @@ internal class LocalSelectedLibraryAuthority(root: File, sync: DirectorySync = P
         val next = Selection(Location.Folder(grant.grantId, generation.id), Identity(generation.libraryId, source.selection.identity.activation + 1))
         val bound = Selected.Folder(boundSelection(next, grant, generation), grant, generation)
         try {
-            chooseFolder(source.selection, bound.selection, grant, generation, beforePointerReplace) {
+            chooseFolder(source.selection, bound.selection, grant, generation, beforePointerReplace, stageIdentity) {
                 if (read() != source) throw IOException("The source selection changed during cutover")
                 requireCurrent()
             }
@@ -172,6 +173,7 @@ internal class LocalSelectedLibraryAuthority(root: File, sync: DirectorySync = P
     /** Called only after verifying the exact next folder and candidate graph. Stage records before publishing the pointer; never delete an old binding on refusal. */
     fun chooseFolder(expected: Selection, next: Selection, grant: LibraryFolderGrantRecord, generation: LibraryGeneration,
         beforePointerReplace: () -> Unit = {},
+        stageIdentity: ((Path) -> Any)? = null,
         checkpoint: () -> Unit = {},
     ): Selection {
         val location = next.location as? Location.Folder ?: throw IOException("Expected a verified folder selection")
@@ -196,11 +198,10 @@ internal class LocalSelectedLibraryAuthority(root: File, sync: DirectorySync = P
             catch (_: FileAlreadyExistsException) { /* Require an exact durable immutable match below. */ }
         }
         if (readVerifiedGeneration(location) != generation) throw IOException("The folder generation verification conflicts")
-        if (!pointer.replace(expected, bound) {
-                checkpoint()
-                // No provider work or cancellation point may separate the grant handoff from attempting the atomic pointer move.
-                beforePointerReplace()
-            }) throw IOException("The selected folder was not published")
+        // No provider work or cancellation point may separate the grant handoff from attempting the atomic pointer move.
+        if (!pointer.replace(expected, bound, stageIdentity, beforePointerReplace, checkpoint)) {
+            throw IOException("The selected folder was not published")
+        }
         return bound
     }
 

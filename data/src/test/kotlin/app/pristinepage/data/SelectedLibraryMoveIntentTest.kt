@@ -55,22 +55,42 @@ class SelectedLibraryMoveIntentTest {
     }
 
     @Test fun onlyTheExactSourceOrDestinationPointerCanNominateAnAdoptionState() {
-        val completion = SelectedState(merge, completed = true, move = move)
-        assertEquals(Recovery.AdoptVerifiedChild(child), move.recovery(completion, issuing))
-        assertEquals(Recovery.VerifyAdoptedChild(child), move.recovery(completion, adopted))
-        assertFailsWith<IOException> { move.recovery(completion, folder(14, destinationGrant.copy(grantId = id(9)), child)) }
-        assertFailsWith<IOException> { move.recovery(completion, folder(15, destinationGrant, child)) }
-        assertFailsWith<IOException> { move.recovery(completion, folder(13, sourceGrant, source.copy(catalog = ObjectId("f".repeat(64), 512)))) }
+        val sameBoot = move.copy(bootCount = 42)
+        val completion = SelectedState(merge, completed = true, move = sameBoot)
+        assertEquals(Recovery.AdoptVerifiedChild(child), sameBoot.recovery(completion, issuing, observedBoot = 42))
+        assertEquals(Recovery.VerifyAdoptedChild(child), sameBoot.recovery(completion, adopted, observedBoot = 42))
+        assertFailsWith<IOException> { sameBoot.recovery(completion, folder(14, destinationGrant.copy(grantId = id(9)), child), 42) }
+        assertFailsWith<IOException> { sameBoot.recovery(completion, folder(15, destinationGrant, child), 42) }
+        assertFailsWith<IOException> {
+            sameBoot.recovery(completion, folder(13, sourceGrant, source.copy(catalog = ObjectId("f".repeat(64), 512))), 42)
+        }
+    }
+
+    @Test fun coldMoveRequiresAnExplicitlyRecordedMatchForTheCurrentAndroidBoot() {
+        val stamped = move.copy(bootCount = 42)
+        val current = stamped.encode().inputStream().use(SelectedLibraryMoveIntent::read)
+        assertEquals(stamped, current)
+        assertEquals(42, current.bootCount)
+        val completion = SelectedState(merge, completed = true, move = current)
+        assertEquals(Recovery.AdoptVerifiedChild(child), current.recovery(completion, issuing, observedBoot = 42))
+        assertEquals(Recovery.VerifyAdoptedChild(child), current.recovery(completion, adopted, observedBoot = 42))
+        for (unknownOrNew in listOf(null, 0, 41, 43)) {
+            assertFailsWith<IOException> { current.recovery(completion, issuing, observedBoot = unknownOrNew) }
+            assertFailsWith<IOException> { current.recovery(completion, adopted, observedBoot = unknownOrNew) }
+        }
+        assertFailsWith<IOException> { move.recovery(SelectedState(merge, completed = true, move = move), issuing, observedBoot = 42) }
+        assertFailsWith<IllegalArgumentException> { move.copy(bootCount = 0) }
     }
 
     @Test fun exactOperationCannotBeReboundByAnUnrelatedCompletedMerge() {
+        val sameBoot = move.copy(bootCount = 42)
         for (wrong in listOf(
             merge.copy(destinationRootKey = "f".repeat(64)),
             merge.copy(incomingRootKey = "f".repeat(64)),
             merge.copy(incoming = source.copy(catalog = ObjectId("f".repeat(64), 512))),
             merge.copy(destination = destination.copy(catalog = ObjectId("f".repeat(64), 1024))),
             merge.copy(candidate = child.copy(id = id(10))),
-        )) assertFailsWith<IOException> { move.recovery(SelectedState(wrong, completed = true, move = move), issuing) }
+        )) assertFailsWith<IOException> { sameBoot.recovery(SelectedState(wrong, completed = true, move = sameBoot), issuing, 42) }
     }
 
     private fun folder(activation: Long, grant: LibraryFolderGrantRecord, generation: LibraryGeneration): LocalSelectedLibraryAuthority.Selected.Folder {

@@ -10,6 +10,12 @@ import app.pristinepage.data.library.LibraryGeneration
 import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
 import app.pristinepage.data.library.LocalSelectedLibraryAuthority
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributeView
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import kotlin.coroutines.cancellation.CancellationException
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
@@ -167,7 +173,7 @@ class LocalSelectedLibraryAuthorityTest {
         val destinationMarker = successor.copy(libraryId = "6c4a282e-ccab-489a-9e57-119a0608b416")
         val destinationGrant = LibraryFolderGrantRecord("114a07aa-0a31-410c-b5b1-b031859a779e", uri.replace("Scans", "Archive"), 3)
         assertFailsWith<IOException> {
-            authority.switchVerifiedFolder(source, destinationGrant, destinationMarker, beforePointerReplace = {
+            authority.switchVerifiedFolder(source, destinationGrant, destinationMarker, ::moveNode, beforePointerReplace = {
                 error("The unverified destination must not reach pointer replacement")
             }) {
                 if (root.list().orEmpty().any { it.startsWith(".active-library-") && it.endsWith(".pending") }) {
@@ -177,7 +183,7 @@ class LocalSelectedLibraryAuthorityTest {
         }
         assertEquals(before, pointer.readBytes().toList())
         var replacements = 0
-        val moved = authority.switchVerifiedFolder(source, destinationGrant, destinationMarker, beforePointerReplace = {
+        val moved = authority.switchVerifiedFolder(source, destinationGrant, destinationMarker, ::moveNode, beforePointerReplace = {
             assertEquals(before, pointer.readBytes().toList())
             assertEquals(source, authority.read())
             replacements++
@@ -190,7 +196,7 @@ class LocalSelectedLibraryAuthorityTest {
         assertEquals(source, reopened.readArchivedRecipePredecessor(2, grant.grantId, generation))
         assertEquals(generation.encode().toList(), sourceMarker.readBytes().toList())
         assertFailsWith<IOException> {
-            reopened.switchVerifiedFolder(source, destinationGrant, destinationMarker) { error("A stale Move entered verification") }
+            reopened.switchVerifiedFolder(source, destinationGrant, destinationMarker, ::moveNode) { error("A stale Move entered verification") }
         }
         assertEquals(1, replacements)
         assertEquals(moved, reopened.read())
@@ -209,11 +215,11 @@ class LocalSelectedLibraryAuthorityTest {
         val flaky = LocalSelectedLibraryAuthority(root, DirectorySync {
             if (pointer.readBytes().toList() != before && !lost) { lost = true; false } else true
         })
-        assertFailsWith<IOException> { stable.switchVerifiedFolder(source, source.grant, successor) { error("Same grant accepted") } }
+        assertFailsWith<IOException> { stable.switchVerifiedFolder(source, source.grant, successor, ::moveNode) { error("Same grant accepted") } }
         assertFailsWith<IOException> {
-            stable.switchVerifiedFolder(source, destinationGrant.copy(exactUri = uri), successor) { error("Same tree accepted") }
+            stable.switchVerifiedFolder(source, destinationGrant.copy(exactUri = uri), successor, ::moveNode) { error("Same tree accepted") }
         }
-        val moved = flaky.switchVerifiedFolder(source, destinationGrant, successor, beforePointerReplace = { replacements++ }) {
+        val moved = flaky.switchVerifiedFolder(source, destinationGrant, successor, ::moveNode, beforePointerReplace = { replacements++ }) {
             check(!lost) { "A lost acknowledgment cannot trigger another provider check or pointer write" }
         }
         assertEquals(true, lost)
@@ -222,6 +228,55 @@ class LocalSelectedLibraryAuthorityTest {
         assertEquals(moved, stable.read())
         assertEquals(source, stable.readArchivedRecipePredecessor(2, grant.grantId, generation))
     }
+
+    @Test fun repeatedDefiniteMoveRefusalsDoNotSpendSharedPointerStageSlots() {
+        val root = roots.newFolder().canonicalFile
+        val authority = LocalSelectedLibraryAuthority(root, sync)
+        val source = select(authority, writable = true)
+        val destinationGrant = LibraryFolderGrantRecord("114a07aa-0a31-410c-b5b1-b031859a779e", uri.replace("Scans", "Archive"), 3)
+        var lateRefusals = 0
+        repeat(5) {
+            assertFailsWith<IOException> {
+                authority.switchVerifiedFolder(source, destinationGrant, successor, ::moveNode) {
+                    if (movePointerStages(root).isNotEmpty()) {
+                        lateRefusals++
+                        throw IOException("Synthetic late grant refusal before pointer replacement")
+                    }
+                }
+            }
+            assertEquals(source, authority.read())
+        }
+        assertEquals(5, lateRefusals)
+        assertEquals(emptyList(), movePointerStages(root))
+        assertEquals(initial.identity.copy(activation = 3), authority.returnToDefault(source.selection) {}.selection.identity)
+    }
+
+    @Test fun aReboundMovePointerStageIsNotDeletedOrPublished() {
+        val root = roots.newFolder().canonicalFile
+        val authority = LocalSelectedLibraryAuthority(root, sync)
+        val source = select(authority, writable = true)
+        val destinationGrant = LibraryFolderGrantRecord("114a07aa-0a31-410c-b5b1-b031859a779e", uri.replace("Scans", "Archive"), 3)
+        val retained = root.resolve("fixture-owned-original")
+        assertFailsWith<IOException> {
+            authority.switchVerifiedFolder(source, destinationGrant, successor, ::moveNode) {
+                movePointerStages(root).singleOrNull()?.let { staged ->
+                    Files.move(staged.toPath(), retained.toPath())
+                    Files.copy(retained.toPath(), staged.toPath())
+                    Files.getFileAttributeView(staged.toPath(), BasicFileAttributeView::class.java)
+                        .setTimes(null, null, FileTime.fromMillis(946_684_800_000))
+                }
+            }
+        }
+        assertEquals(source, authority.read())
+        assertEquals(retained.readBytes().toList(), movePointerStages(root).single().readBytes().toList())
+    }
+
+    private fun movePointerStages(root: java.io.File) =
+        root.listFiles().orEmpty().filter { it.name.startsWith(".active-library-") && it.name.endsWith(".pending") }
+
+    // On Windows JVMs without fileKey(), the substitution fixture assigns a distinct creation time.
+    private fun moveNode(path: Path): Any =
+        Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS).let { it.fileKey() ?: it.creationTime() }
 
     @Test fun aDeliberateReturnToDefaultReadsOnlyTheOriginalPrivateLibraryIdentity() {
         val root = roots.newFolder().canonicalFile
