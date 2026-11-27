@@ -856,6 +856,10 @@ All three substitution controls reproduced the review finding on the pre-fix jou
 
 The corrected strict-offline journal run exited 0 in Gradle and passed all 53 focused JVM tests (20 journal, 21 authority, 8 admission, 4 codec/classifier), including all three intended substitutions. The launcher returned its separate daemon-wait error; read actual Gradle exit and fresh reports, not the wrapper exit alone. Build cleanup was separately scoped after both original processes had exited. No LDPlayer or app Settings action ran.
 
+`LIBRARY-PORTABILITY-01`, `SELECTED-MOVE-COLD-EVIDENCE`, input `72f5d019fb5fbb4eb7c1fa6e4858bc5e2f22d815`: admit one exact completed Move from the existing selected attempt namespace only after verifying its original journal and bounded closed stage, both record types and the complete retained file inventory. Refuse an unexpected leaf or a byte-identical temporary copy instead of an exact same-inode link. No new provider writer, pointer change, grant, retirement, or Settings entry. A separate consumer still needs same-environment root proof and live provider re-verification.
+
+Independent review reproduced a missing comparison: two individually valid inventories could contain different allowed names or spend nodes. A hard-link rename during the barrier reproduced RED independently of its unchanged bytes and inode. The journal now compares exact names, identities and lengths before and after its barriers using the same node-identity backend as the records. All 56 focused JVM tests passed (11 selected merge-attempt, 20 journal, 21 authority, 4 codec/classifier). Spend contents have not been interpreted as recovery authority; cold evidence still does not authorize a provider write, pointer change, or source cleanup.
+
 ### Current coordination: transition to `main`
 
 - [x] Operator approved the local fast-forward and `main`-based PR/handoff cadence; see [operational authority](OPERATIONAL_PLAN.md) and [queue rules](PARALLEL_EXECUTION_PLAN.md#coordination). Earlier branch/base references below describe their historical claims.

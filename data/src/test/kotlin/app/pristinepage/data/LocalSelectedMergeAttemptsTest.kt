@@ -52,6 +52,68 @@ class LocalSelectedMergeAttemptsTest {
         assertArrayEquals(move.encode(), receipt.readBytes())
     }
 
+    @Test fun coldMoveReadbackRequiresAMoveCompletionAndKeepsEveryRetainedFile() {
+        val (root, attempts) = fixture()
+        assertNull(attempts.inspectCompletedMove(id(1)))
+        complete(attempts, 1)
+        assertNull(attempts.inspectCompletedMove(id(1)))
+        val allocated = attempts.allocate(id(2))
+        allocated.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+        val second = intent(2)
+        val move = move(second)
+        val live = allocated.journal.startSelected(second, move = move)
+        assertNull(attempts.inspectCompletedMove(id(2)))
+        live.recordCompletion(second.candidate)
+        val reopened = LocalSelectedMergeAttempts(root.toPath()) { journal(it) }
+        val expected = LocalLibraryMergeJournal.SelectedState(second, completed = true, move = move)
+        assertEquals(expected, reopened.inspectCompletedMove(id(2)))
+        val receipt = allocated.stage.resolve("selected-merge.complete")
+        val pending = allocated.stage.resolve(".pristinepage-cold-copy.part")
+        Files.copy(receipt, pending)
+        assertThrows(IOException::class.java) { reopened.inspectCompletedMove(id(2)) }
+        assertArrayEquals(Files.readAllBytes(receipt), Files.readAllBytes(pending))
+        Files.delete(pending)
+        Files.createLink(pending, receipt)
+        assertEquals(expected, reopened.inspectCompletedMove(id(2)))
+        assertTrue(Files.isSameFile(receipt, pending))
+    }
+
+    @Test fun coldMoveReadbackRefusesAnUnexplainedRetainedNodeCreatedDuringVerification() {
+        var inject = false
+        val (root, attempts) = fixture(DirectorySync { parent ->
+            if (inject && parent.name == id(1)) File(parent, "retained-alien").writeText("preserve")
+            true
+        })
+        val allocated = attempts.allocate(id(1))
+        allocated.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+        val first = intent(1)
+        allocated.journal.startSelected(first, move = move(first)).recordCompletion(first.candidate)
+        inject = true
+        assertThrows(IOException::class.java) { attempts.inspectCompletedMove(id(1)) }
+        assertEquals("preserve", File(root, "merge-stages/${id(1)}/retained-alien").readText())
+    }
+
+    @Test fun coldMoveReadbackRejectsAllowedInventoryThatChangesAcrossTheBarrier() {
+        var rename = false
+        val (root, attempts) = fixture(DirectorySync { parent ->
+            if (rename && parent.name == id(1)) {
+                rename = false
+                Files.move(parent.resolve(".pristinepage-original.part").toPath(), parent.resolve(".pristinepage-renamed.part").toPath())
+            }
+            true
+        })
+        val allocated = attempts.allocate(id(1))
+        allocated.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+        val first = intent(1)
+        allocated.journal.startSelected(first, move = move(first)).recordCompletion(first.candidate)
+        val receipt = allocated.stage.resolve("selected-merge.complete")
+        Files.createLink(allocated.stage.resolve(".pristinepage-original.part"), receipt)
+        rename = true
+        assertThrows(IOException::class.java) { attempts.inspectCompletedMove(id(1)) }
+        assertFalse(rename)
+        assertTrue(Files.isSameFile(receipt, File(root, "merge-stages/${id(1)}/.pristinepage-renamed.part").toPath()))
+    }
+
     @Test fun anUnresolvedPriorAttemptBlocksAnotherWriteWithoutChangingEvidence() {
         val (root, attempts) = fixture()
         val allocated = attempts.allocate(id(1))
@@ -145,6 +207,10 @@ class LocalSelectedMergeAttemptsTest {
 
     private fun intent(n: Int) =
         LibraryMergeIntent("a".repeat(64), "b".repeat(64), destination, incoming, destination.copy(id = id(n), predecessorId = destination.id))
+
+    private fun move(intent: LibraryMergeIntent) = SelectedLibraryMoveIntent(intent.candidate.id, 2, intent.incomingRootKey, intent.destinationRootKey,
+        LibraryFolderGrantRecord(id(50), "content://com.android.externalstorage.documents/tree/home%3ASource", 3),
+        LibraryFolderGrantRecord(id(51), "content://com.android.externalstorage.documents/tree/home%3ATarget", 3), incoming, destination)
 
     private fun id(n: Int) = UUID(0, n.toLong()).toString()
 }
