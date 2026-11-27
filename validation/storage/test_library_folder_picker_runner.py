@@ -131,6 +131,13 @@ class LibraryFolderPickerRunnerTest(unittest.TestCase):
                         await_writer_exit(adb, "2441")
                 self.assertEqual(expected, len(calls))
 
+    def test_recipe_death_never_starts_a_probe_after_the_deadline(self):
+        from run_selected_recipe_death_ldplayer import await_writer_exit
+
+        with patch("run_selected_recipe_death_ldplayer.time.monotonic", side_effect=(0, 12)):
+            with self.assertRaisesRegex(RuntimeError, "read-only continuation"):
+                await_writer_exit(lambda *args, **kw: self.fail("Process probe started past its deadline"), "2441")
+
     def test_recipe_death_admission_binds_both_build_artifacts_and_release_state(self):
         from run_selected_recipe_death_ldplayer import require_build_receipt, require_released_slot
 
@@ -243,6 +250,18 @@ class LibraryFolderPickerRunnerTest(unittest.TestCase):
                       [dict(probe, stdout=f"package:{app}"), install]):
             with self.subTest(trace=trace), self.assertRaises(RuntimeError):
                 require_initial_install_timeout(trace, prefix, retained)
+
+    def test_recipe_recovery_continuation_refuses_any_prior_cold_launch(self):
+        from run_selected_recipe_death_ldplayer import require_recipe_death_handoff, c
+
+        apk = [r"C:\LDPlayer\LDPlayer9\adb.exe", "-s", "emulator-5560"]
+        output = "exact already authenticated writer transcript"
+        writer = {"argv": [*apk, "shell", "am", "instrument", "-e", "class", c.RECIPE_DEATH_CASE], "exit": 0, "stdout": output}
+        self.assertIsNone(require_recipe_death_handoff([writer], apk, output))
+        for trace in ([writer, writer], [writer, {"argv": [*apk, "shell", "am", "instrument", c.RECIPE_COLD_CASE]}],
+                      [dict(writer, stdout="unrelated crash")], [writer, {"argv": [*apk, "shell", "rm", "something"]}]):
+            with self.subTest(trace=trace), self.assertRaises(RuntimeError):
+                require_recipe_death_handoff(trace, apk, output)
 
     def test_main_settings_open_admits_only_a_standalone_fresh_graph(self):
         from run_library_folder_picker_ldplayer import MAIN_SETTINGS_OPEN_CASE, select_main_settings_open

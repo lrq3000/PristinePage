@@ -18,7 +18,17 @@ from run_settings_reconnect_ldplayer import checks as c, import_recipe_history, 
 INSTALL_TIMEOUT_RELEASE = "28d0e1396d6d5805aee61fa0d51f264de3ef2060500a222be322127a6e7bf833"
 INSTALL_PROBE_RELEASE = "1f9008d12688fb8e5d48447d931eb55ac9d234f749da405e024e7c0c75d467d0"
 INSTALL_HELP_RELEASE = "101e33f6cba752ae69c70503ef7856ca1c77e24947ab1d92e95556215c600586"
+RECIPE_DEATH_RELEASE = "33b8c2ab0c20a23d08e11b7626460c2633fef885ab588276166b01010ef39615"
 GUEST_PURPOSE = "pristinepage-library-app-tree"
+
+
+def require_local_transport(record):
+    config = Path(record["installation"]) / "vms/config" / f"leidian{record['index']}.config"
+    c.need(config.resolve(strict=True) == config and 0 < config.stat().st_size <= 64 * 1024,
+           "The retained stopped guest config is not admitted")
+    settings = json.loads(config.read_bytes())
+    c.need(settings.get("statusSettings.playerName") == record["name"] and settings.get("basicSettings.adbDebug") == 1,
+           "The retained stopped guest no longer has its exact local-only transport")
 
 
 def require_build_receipt(receipt, source, pair):
@@ -174,7 +184,9 @@ def await_writer_exit(adb, pid, timeout=12):
     deadline = time.monotonic() + timeout
 
     def probe(*args, **options):
-        return adb(*args, timeout=min(3, max(0.1, deadline - time.monotonic())), **options)
+        remaining = deadline - time.monotonic()
+        c.need(remaining >= 0.5, "Writer absence not established within the budget; preserve for a read-only continuation")
+        return adb(*args, timeout=min(3, remaining), **options)
 
     while True:
         try:
@@ -186,11 +198,23 @@ def await_writer_exit(adb, pid, timeout=12):
             time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
 
 
-def exercise(run, ns, fixture, inventory, folder, operation, adb):
+def require_recipe_death_handoff(trace, prefix, output):
+    writers = [i for i, row in enumerate(trace) if "instrument" in row["argv"]]
+    c.need(len(writers) == 1, "A cold handoff requires exactly one prior instrumentation launch")
+    index = writers[0]
+    writer = trace[index]
+    c.need(writer["argv"][:6] == [*prefix, "shell", "am", "instrument"] and c.RECIPE_DEATH_CASE in writer["argv"]
+           and c.RECIPE_COLD_CASE not in writer["argv"] and writer.get("exit") == 0 and writer.get("stdout") == output
+           and all(not {"install", "push", "mkdir", "rm", "force-stop"}.intersection(row["argv"]) for row in trace[index + 1:]),
+           "The retained writer handoff is not exact")
+
+
+def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_writer=None):
     guest_root = f"/sdcard/Documents/{folder}"
     docs = require_guest_documents(adb)
-    c.stage_independent_fixture_pair(adb, guest_root, folder, [(fixture, inventory)] * 2,
-        lambda: c.need(require_guest_documents(adb) == docs, "The guest Documents parent changed"))
+    if retained_writer is None:
+        c.stage_independent_fixture_pair(adb, guest_root, folder, [(fixture, inventory)] * 2,
+            lambda: c.need(require_guest_documents(adb) == docs, "The guest Documents parent changed"))
     left, right = [f"{guest_root}/{name}" for name in c.independent_fixture_children(folder)]
 
     def private(*args):
@@ -225,6 +249,7 @@ def exercise(run, ns, fixture, inventory, folder, operation, adb):
         c.need(not adb("shell", "ls", "-A", "-1", f"{left}/{stage}").strip(), "Recipe provider stage is not empty")
         c.need(all(node(root, leaf) == identity for (root, leaf), identity in fixture_nodes.items()), "A preserved fixture file was replaced or rewritten")
         nodes = [node(left, leaf) for leaf in (marker, catalog)]
+        c.need(nodes[1].split(":")[2] == fields[5], "The actual recipe catalog extent does not match its marker")
         return child, fields[6], nodes
 
     def require_no_ordinary_selection():
@@ -233,22 +258,31 @@ def exercise(run, ns, fixture, inventory, folder, operation, adb):
         if "files" in entries:
             c.need("library-settings" not in private("ls", "-A", "-1", "files").splitlines(), "Unexpected ordinary selection")
 
-    require_no_ordinary_selection()
-    c.require_cold_backup_app(adb)
-    baseline = c.read_app_persisted_grants(adb)
-    c.need(not baseline, "This witness requires a fresh app with no other persisted grants")
     c.recheck_target(run, ns)
-    # The invocation is permanently spent even if the writer's device response is lost.
-    c.spend_settings_retry(run.raw.parent, "recipe-writer-death-v1", dict(operation=operation, folder=folder, generation=run.generation))
-    run.save(run.path("recipe-death-attempt.json"), {"operation": operation, "folder": folder}, durable=True)
-    output = adb("shell", "am", "instrument", "-w", "-r", "-e", "class", c.RECIPE_DEATH_CASE,
-                 "-e", "libraryFixtureFolder", folder, "-e", "librarySelectedAppendOperation", operation, c.RUNNER,
-                 timeout=180, allowed=(0, 1))
-    run.path("recipe-death-instrumentation.txt").write_text(output, encoding="utf-8")
+    if retained_writer is not None:
+        pid, _, _ = c.read_recipe_writer_death(retained_writer, operation)
+        c.require_selected_cold_process(adb, pid)
+    require_no_ordinary_selection()
+    baseline = ()
+    if retained_writer is None:
+        c.require_cold_backup_app(adb)
+        c.need(not c.read_app_persisted_grants(adb), "This witness requires a fresh app with no other persisted grants")
+        # The invocation is permanently spent even if the writer's device response is lost.
+        c.spend_settings_retry(run.raw.parent, "recipe-writer-death-v1", dict(operation=operation, folder=folder, generation=run.generation))
+        run.save(run.path("recipe-death-attempt.json"), {"operation": operation, "folder": folder}, durable=True)
+        output = adb("shell", "am", "instrument", "-w", "-r", "-e", "class", c.RECIPE_DEATH_CASE,
+                     "-e", "libraryFixtureFolder", folder, "-e", "librarySelectedAppendOperation", operation, c.RUNNER,
+                     timeout=180, allowed=(0, 1))
+        run.path("recipe-death-instrumentation.txt").write_text(output, encoding="utf-8")
+    else:
+        output = retained_writer
     pid, pointer_hash, grant_fingerprint = c.read_recipe_writer_death(output, operation)
     c.need(grant_fingerprint == sha256(b"").hexdigest(), "The writer did not start with the verified empty grant inventory")
     c.recheck_target(run, ns)
-    await_writer_exit(adb, pid)
+    if retained_writer is None:
+        await_writer_exit(adb, pid)
+    else:
+        c.require_selected_cold_process(adb, pid)
     child, digest, nodes = observe_publication()
     pointer = read(private, pointer_path, 320)
     c.need(sha256(pointer.encode("ascii")).hexdigest() == pointer_hash, "The writer process already changed its pointer")
@@ -270,12 +304,22 @@ def exercise(run, ns, fixture, inventory, folder, operation, adb):
         return {leaf: read(private, f"{directory}/{leaf}", 1024) for leaf in sorted(expected_records)}
 
     retained_records = private_records(attempt)
+    catalog_size = int(child.splitlines()[5])
+    private_catalog = [private("stat", "-c", "%d:%i:%h:%s", f"{attempt}/{leaf}").strip()
+                       for leaf in ("catalog.sqlite", "recipe-edit.catalog-owner")]
+    c.need(private_catalog[0] == private_catalog[1] and re.fullmatch(rf"[0-9]+:[1-9][0-9]*:2:{catalog_size}", private_catalog[0]),
+           "The exact two-link private recipe catalog is unavailable")
+    for leaf, size, fingerprint in ((marker, len(child.encode("ascii")), sha256(child.encode("ascii")).hexdigest()),
+                                     (catalog, catalog_size, digest)):
+        key = sha256(leaf.encode("ascii")).hexdigest()
+        c.verify_library_move_spend(retained_records[f"{key}.spent"], key, size, fingerprint)
     run.save(run.path("recipe-death-pre-reconnect.json"), {"pid": pid, "pointerSha256": pointer_hash,
              "catalogSha256": digest, "publishedNodes": nodes,
              "retainedRecordHashes": {leaf: sha256(value.encode("ascii")).hexdigest() for leaf, value in retained_records.items()},
              "revisionSpendSha256": sha256(prior_spend.encode("ascii")).hexdigest()}, durable=True)
     c.recheck_target(run, ns)
     c.require_selected_cold_process(adb, pid)
+    c.spend_settings_retry(run.raw.parent, "recipe-cold-reconnect-v1", dict(operation=operation, folder=folder, generation=run.generation))
     try:
         output = adb("shell", "am", "instrument", "-w", "-r", "-e", "class", c.RECIPE_COLD_CASE,
                      "-e", "libraryFixtureFolder", folder, "-e", "librarySelectedAppendOperation", operation,
@@ -284,17 +328,18 @@ def exercise(run, ns, fixture, inventory, folder, operation, adb):
         run.path("recipe-death-reconnect-instrumentation.txt").write_text(output, encoding="utf-8")
         c.need(c.read_results(output, (c.RECIPE_COLD_CASE,)) == ([c.RECIPE_COLD_CASE], []), "Cold recipe Reconnect did not pass")
     except Exception as failure:
+        verification = dict(publicationMatches="unknown", grantMatchesStartingInventory="unknown", replayPermitted=False)
         try:
             c.recheck_target(run, ns)
-            intact = observe_publication() == (child, digest, nodes)
-            run.save(run.path("recipe-death-reconnect-refusal.json"), {
-                "publicationMatches": intact, "grantMatchesStartingInventory": c.read_app_persisted_grants(adb) == baseline,
-                "replayPermitted": False,
-            }, durable=True)
+            c.require_selected_cold_process(adb, pid)
+            verification["publicationMatches"] = observe_publication() == (child, digest, nodes)
+            verification["grantMatchesStartingInventory"] = c.read_app_persisted_grants(adb) == baseline
         except Exception as observation:
             failure.add_note(f"Read-only preservation could not be confirmed: {observation}")
+        run.save(run.path("recipe-death-reconnect-refusal.json"), verification, durable=True)
         raise
     c.recheck_target(run, ns)
+    await_writer_exit(adb, pid)
     c.need(observe_publication() == (child, digest, nodes), "Reconnect republished or replaced the recipe")
     archived = f"{scope}/catalog-recipe-acknowledged-v1/{operation}"
     c.need(private_records(archived) == retained_records and read(private, revision_spend, 1024) == prior_spend,
@@ -551,12 +596,7 @@ def main():
 
     def admit_released(record):
         c.verify_bound_recipe_release(original, record, manifest, prior)
-        config = Path(record["installation"]) / "vms/config" / f"leidian{record['index']}.config"
-        c.need(config.resolve(strict=True) == config and 0 < config.stat().st_size <= 64 * 1024,
-               "The retained stopped guest config is not admitted")
-        settings = json.loads(config.read_bytes())
-        c.need(settings.get("statusSettings.playerName") == args.guest and settings.get("basicSettings.adbDebug") == 1,
-               "The retained stopped guest no longer has its exact local-only transport")
+        require_local_transport(record)
         require_released_slot(ns["COORD"])
         c.spend_settings_retry(parent, continuation_id, dict(guest=args.guest, prior=prior["generation"], source=source))
 
@@ -617,5 +657,84 @@ def main():
         print("Move writer exited; cold recovery adopted the exact child and both folder inventories were preserved.", flush=True)
 
 
+def continue_recipe_recovery(manifest):
+    """One recovery launch from the exact armed writer; no installation, restaging or writer invocation."""
+    c.need(__debug__ and Path.cwd().resolve() == c.ROOT and not any(os.environ.get(k) for k in c.LOCAL_ADB_OVERRIDES),
+           "Require the assigned worktree and default scoped ADB")
+    parent = c.ROOT / "validation/raw/storage"
+    manifest = manifest.absolute()
+    previous = manifest.parent
+    c.need(manifest.resolve(strict=True) == manifest and previous.parent == parent
+           and manifest.name == f"{previous.name}-final-manifest.json", "Unexpected retained recipe writer release")
+    anchor = c.settings_run_anchors(previous, RECIPE_DEATH_RELEASE)
+    original, evidence, shutdown, attempt = (json.loads(anchor(name)) for name in
+        ("claim.json", "artifacts.json", "shutdown.json", "recipe-death-attempt.json"))
+    snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
+    folder, operation = (attempt[key] for key in ("folder", "operation"))
+    c.need(re.fullmatch(r"PristinePage-tree-[a-f0-9]{12}", folder) and re.fullmatch(c.UUID_TEXT, operation)
+           and evidence["folder"] == folder and evidence["operation"] == operation and original["api"] == 28
+           and shutdown["generation"] == original["generation"] and shutdown["ownedShutdownVerified"] is True
+           and shutdown["storageDeleted"] is False and shutdown["originalProcesses"] == original["runtime_processes"],
+           "The retained recipe attempt or shutdown changed")
+    writer = anchor("recipe-death-instrumentation.txt")
+    pid, _, _ = c.read_recipe_writer_death(writer, operation)
+    trace = [json.loads(line) for line in anchor("commands.jsonl").splitlines()]
+    require_recipe_death_handoff(trace, [str(Path(original["installation"]) / "adb.exe"), "-s", original["serial"]], writer)
+    spends = lambda label: parent / f"settings-retry-spent-{label}.json"
+    c.need(json.loads(spends("recipe-writer-death-v1").read_bytes()) ==
+           dict(operation=operation, folder=folder, generation=original["generation"]) and
+           not any(spends(label).exists() for label in ("recipe-cold-reconnect-v1", "recipe-cold-claim-v1", MOVE_SPEND)),
+           "The writer admission or recovery budget changed")
+    fixture = previous / "synthetic-library"
+    inventory = evidence["fixture"]
+    c.need(fixture.resolve(strict=True) == fixture and all(
+        re.fullmatch(r"(?:objects/[a-f0-9]{64}|generations/[a-f0-9-]{36}\.complete|catalogs/[a-f0-9-]{36}\.sqlite)", leaf)
+        and (fixture / leaf).resolve(strict=True) == fixture / leaf and c.sha(fixture / leaf) == digest
+        for leaf, digest in inventory.items()), "The retained recipe fixture changed")
+    pair = {name: value["sha256"] for name, value in evidence["proof"].items()}
+    c.need(set(pair) == {c.APP, c.TEST}, "No exact APK pair in retained evidence")
+    apk_proofs = [c.exact_apk(previous / f"{name}.apk", digest, c.ROOT / "validation/raw/providers/ocr-app-standard-full", name == c.TEST)
+                  for name, digest in pair.items()]
+    c.require_independent_manifests(apk_proofs)
+    prefix = "picker-adapter-cold-recipe-" + uuid4().hex[:12]
+    raw = parent / prefix
+    guest = original["name"]
+    ns = c.load_allocator(c.ROOT, guest, raw, "pristinepage-tree-" + os.environ["OPENCODE_SESSION_ID"])
+
+    def admit_released(record):
+        require_released_slot(ns["COORD"])
+        c.verify_bound_recipe_release(original, record, manifest, snapshot)
+        require_local_transport(record)
+        c.spend_settings_retry(parent, "recipe-cold-claim-v1", dict(operation=operation, prior=original["generation"]))
+
+    class Recovery(c.run_type(ns, purpose=GUEST_PURPOSE, operation="PristinePage cold recipe Reconnect", admit_released=admit_released)):
+        def process(self, pid):
+            return c.inspect_prior_pid(super().process, pid)
+
+    raw.mkdir()
+    run = Recovery(prefix, None, 0)
+    run.save(run.path("artifacts.json"), dict(source=evidence["source"], pair=pair, recipeWriterRelease=RECIPE_DEATH_RELEASE,
+                                             operation=operation, folder=folder), durable=True)
+    try:
+        c.wait_for_allocator(run, lambda: run.prepare(False, None, False), before_claim=True)
+        c.recheck_target(run, ns)
+        c.need(run.owned()["api"] == 28 and all(run.installed_hash(name) == digest for name, digest in pair.items()),
+               "Retained guest or exact installed bytes changed")
+
+        def adb(*args, **options):
+            return run.command([ns["ADB"], "-s", run.serial, *args], **options)
+
+        c.require_selected_cold_process(adb, pid)
+        result = exercise(run, ns, fixture, inventory, folder, operation, adb, retained_writer=writer)
+        run.save(run.path("outcomes.json"), result, durable=True)
+    finally:
+        if run.claimed:
+            c.close_owned(run)
+    print("Recovered the exact spent recipe publication; no writer or install ran.", flush=True)
+
+
 if __name__ == "__main__":
-    main()
+    if len(os.sys.argv) == 3 and os.sys.argv[1] == "--continue-spent-recipe":
+        continue_recipe_recovery(Path(os.sys.argv[2]))
+    else:
+        main()
