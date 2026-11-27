@@ -20,6 +20,8 @@ CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#competingSelectedApplyCan
 PRIOR = "picker-adapter-settings-move-readback-4279c7cd20f6"
 RELEASE = "7ac9d43f0ce69cfb06c5e8590b0875c09a10c97fc27e3159cc76d64764c5f1a1"
 PHASES = ("issuing", "adopted")
+ISSUING_RUN = "picker-adapter-settings-move-interlock-b32865241882"
+ISSUING_RELEASE = "8eb54e354ee786bc342787a90ef44288deeeac6cdbc0b2a0a6f57bf3971d4919"
 
 
 def frozen(value):
@@ -76,9 +78,87 @@ def observe_isolated(attempt, adb, private):
     return publication, captured
 
 
-def exercise_phase(run, adb, private, require_current, starting_grants, starting_leaves, phase, boot, folder, fixtures):
+def phase_command(folder, phase):
+    return ("shell", "am", "instrument", "-w", "-r", "-e", "class", CASE, "-e", "libraryFixtureFolder", folder,
+            "-e", "libraryMoveInterruption", phase, c.RUNNER)
+
+
+def retained_issuing(storage, pair, old_claim):
+    raw = storage / ISSUING_RUN
+    anchor = c.settings_run_anchors(raw, ISSUING_RELEASE)
+    claim, inputs, staged, refusal, shutdown = (json.loads(anchor(key)) for key in
+        ("claim.json", "artifacts.json", "issuing-baseline.json", "issuing-refusal.json", "shutdown.json"))
+    folder, baseline, boot = (staged[key] for key in ("folder", "baseline", "boot"))
+    c.independent_fixture_children(folder)
+    spent = json.loads((storage / "settings-retry-spent-settings-move-interlock-issuing-v1.json").read_bytes())
+    trace = [json.loads(line) for line in anchor("commands.jsonl").splitlines()]
+    prefix = [str(Path(claim["installation"]) / "adb.exe"), "-s", claim["serial"]]
+    scoped = [row for row in trace if row["argv"][:3] == prefix]
+    launches = [index for index, row in enumerate(scoped) if row["argv"][3:6] == ["shell", "am", "instrument"]]
+    c.need(len(launches) == 1, "The spent issuing case must have exactly one launch")
+    launch = scoped[launches[0]]
+    post = scoped[launches[0] + 1:]
+    c.need(claim["name"] == old_claim["name"] and claim["ownership_history"][-1]["generation"] == old_claim["generation"] and
+           claim["generation"] == shutdown["generation"] and shutdown["originalProcesses"] == claim["runtime_processes"] and
+           shutdown["ownedShutdownVerified"] is True and shutdown["storageDeleted"] is False and
+           inputs == dict(priorRelease=RELEASE, installedSha256=pair, phases=list(PHASES), installsPermitted=False) and
+           boot == 13 and spent == dict(generation=claim["generation"], phase="issuing", boot=boot, folder=folder) and
+           refusal == dict(lastPhase="instrumentation-returned", failureType="RuntimeError", preservation="unverified", replayPermitted=False) and
+           launch["argv"][3:] == list(phase_command(folder, "issuing")) and launch["exit"] == 0 and
+           launch["stdout"] == anchor("issuing-instrumentation.txt") and c.read_results(launch["stdout"], (CASE,)) == ([CASE], []) and
+           bool(post) and all(len(row["argv"]) == 5 and row["argv"][3] == "shell" and "ps -A -o PID,NAME" in row["argv"][4]
+                              and row["exit"] == 71 and row["stdout"] == "selected-processes-refused:package-present\n" for row in post),
+           "The retained issuing result is not the exact passed transcript and subsequent process refusal")
+    fixtures = []
+    for role in ("source", "destination"):
+        root = raw / f"issuing-{role}"
+        name = c.independent_fixture_children(folder)[0 if role == "source" else 1]
+        endpoint = f"/sdcard/Documents/{folder}/{name}/"
+        inventory = {path.removeprefix(endpoint): proof["sha256"] for path, proof in baseline["nodes"].items() if path.startswith(endpoint)}
+        c.need(len(inventory) == 4 and all(root.joinpath(leaf).is_file() and c.sha(root / leaf) == value for leaf, value in inventory.items()),
+               "A retained issuing fixture changed")
+        fixtures.append((root, inventory))
+    for item in baseline["nodes"].values():
+        item["node"] = tuple(item["node"])
+    return claim, raw / f"{raw.name}-final-manifest.json", (folder, fixtures, baseline, boot)
+
+
+def verify_phase(run, adb, private, require_current, starting_grants, phase, boot, folder, fixtures, baseline):
     originals = f"/sdcard/Documents/{folder}"
     source_name, destination_name = c.independent_fixture_children(folder)
+    scope = f"library-move-interlock-{folder}"
+    (source_fixture, source_files), (destination_fixture, destination_files) = fixtures
+    source = c.parse_move_fixture_marker(baseline["source_marker"])[2]
+    dest = c.parse_move_fixture_marker(baseline["destination_marker"])[2]
+    entries = private("ls", "-A", "-1", f"files/{scope}/library-selected-merge-v1/merge-stages").splitlines()
+    c.need(len(entries) == 1 and re.fullmatch(c.UUID_TEXT, entries[0]), "Expected one exact isolated Move")
+    operation = entries[0]
+    attempt = folder, source_files, destination_files, operation, baseline, source
+    published, captured = observe_isolated(attempt, adb, private)
+    c.need(c.default_settings_pointer_id(captured["origin"], 1), "The isolated origin is not the exact Default form")
+    records = captured["records"]
+    source_uri, destination_uri = [records[name].splitlines()[3] for name in ("source_grant", "destination_grant")]
+    for uri, name in ((source_uri, source_name), (destination_uri, destination_name)):
+        c.require_bound_recipe_grant_destination(uri, f"{originals}/{name}")
+    # Pre-recovery activation is a native assertion; recompute the unique final pointer from the bound receipt.
+    issuing = c.move_pointer(published["source_marker"], 2, records["source_grant"])
+    pending = c.verify_pending_move_records(**records, source_marker=published["source_marker"],
+        destination_marker=published["destination_marker"], child_marker=published["child_marker"], source_uri=source_uri,
+        destination_uri=destination_uri, boot=boot, operation=operation, issuing_pointer=issuing,
+        issuing_pointer_sha256=publication_digest(issuing))
+    ack = c.verify_move_acknowledgment(pending, captured["active"], records["completion"], captured["acknowledgment"])
+    catalog = verify_closed_move_catalog(adb, run.path(f"{phase}-catalog.sqlite"), f"{originals}/{destination_name}",
+        operation, published["payloads"], source_fixture / f"catalogs/{source}.sqlite",
+        destination_fixture / f"catalogs/{dest}.sqlite")
+    require_current()
+    c.need(c.read_app_persisted_grants(adb, with_created=True) == starting_grants, "The exact grant inventory changed after interlock recovery")
+    run.save(run.path(f"{phase}-verified.json"), dict(operation=operation, private=captured, publication=published, writerBoot=boot,
+             acknowledgmentSha256=ack, destinationCatalogSha256=catalog), durable=True)
+    return scope, attempt, (published, captured)
+
+
+def exercise_phase(run, adb, private, require_current, starting_grants, starting_leaves, phase, boot, folder, fixtures):
+    originals = f"/sdcard/Documents/{folder}"
     scope = f"library-move-interlock-{folder}"
     require_current()
     c.need(scope not in starting_leaves and c.read_app_persisted_grants(adb, with_created=True) == starting_grants,
@@ -86,10 +166,7 @@ def exercise_phase(run, adb, private, require_current, starting_grants, starting
     parent = require_guest_documents(adb)
     c.stage_independent_fixture_pair(adb, originals, folder, fixtures,
         lambda: c.need(require_guest_documents(adb) == parent, "The guest Documents parent changed"))
-    (source_fixture, source_files), (destination_fixture, destination_files) = fixtures
-    baseline = c.observe_move_folders(adb, folder, source_files, destination_files)
-    source = c.parse_move_fixture_marker(baseline["source_marker"])[2]
-    dest = c.parse_move_fixture_marker(baseline["destination_marker"])[2]
+    baseline = c.observe_move_folders(adb, folder, fixtures[0][1], fixtures[1][1])
     require_current()
     c.need(set(private("ls", "-A", "-1", "files").splitlines()) == starting_leaves and
            c.read_app_persisted_grants(adb, with_created=True) == starting_grants, "Staging changed the app scope or exact grants")
@@ -98,43 +175,26 @@ def exercise_phase(run, adb, private, require_current, starting_grants, starting
                            dict(generation=run.generation, phase=phase, boot=boot, folder=folder))
     step = "instrumentation-unconfirmed"
     try:
-        output = adb("shell", "am", "instrument", "-w", "-r", "-e", "class", CASE, "-e", "libraryFixtureFolder", folder,
-                     "-e", "libraryMoveInterruption", phase, c.RUNNER, timeout=240, allowed=(0, 1))
+        output = adb(*phase_command(folder, phase), timeout=240, allowed=(0, 1))
         run.path(f"{phase}-instrumentation.txt").write_text(output, encoding="utf8")
         step = "instrumentation-returned"
         c.need(c.read_results(output, (CASE,)) == ([CASE], []), f"The {phase} interlock did not pass; do not replay it")
-        await_writer_exit(adb, None)
+        try:
+            await_writer_exit(adb, None)
+        except RuntimeError as failure:
+            # A returned test is not positive process termination. Capture only the app/test start events for diagnosis.
+            try:
+                command = ("set -o pipefail; logcat -b events -d -t 150 -v brief -s am_proc_start:I | "
+                           r"""grep -E ',app\.pristinepage\.debug(\.test)?(:[^, ]+)?,|$^' || [ "$?" = 1 ]""")
+                run.path(f"{phase}-scoped-starts.txt").write_text(adb("shell", command, timeout=15), encoding="utf8")
+            except Exception as observation:
+                failure.add_note(f"Scoped process start events unavailable: {type(observation).__name__}")
+            raise
         require_current()
         c.need(set(private("ls", "-A", "-1", "files").splitlines()) == starting_leaves | {scope} and
                c.read_app_persisted_grants(adb, with_created=True) == starting_grants,
                "The test changed ordinary private leaves or changed retained grants")
-        entries = private("ls", "-A", "-1", f"files/{scope}/library-selected-merge-v1/merge-stages").splitlines()
-        c.need(len(entries) == 1 and re.fullmatch(c.UUID_TEXT, entries[0]), "Expected one fresh isolated Move")
-        operation = entries[0]
-        attempt = folder, source_files, destination_files, operation, baseline, source
-        published, captured = observe_isolated(attempt, adb, private)
-        c.need(c.default_settings_pointer_id(captured["origin"], 1), "The isolated origin is not the exact Default form")
-        records = captured["records"]
-        source_uri, destination_uri = [records[name].splitlines()[3] for name in ("source_grant", "destination_grant")]
-        for uri, name in ((source_uri, source_name), (destination_uri, destination_name)):
-            c.require_bound_recipe_grant_destination(uri, f"{originals}/{name}")
-        # No issuing pointer file is produced by these returning controls. Native assertions prove the
-        # pre-recovery activation; this reconstruction only verifies the exact durable adopted result.
-        issuing = c.move_pointer(published["source_marker"], 2, records["source_grant"])
-        pending = c.verify_pending_move_records(**records, source_marker=published["source_marker"],
-            destination_marker=published["destination_marker"], child_marker=published["child_marker"], source_uri=source_uri,
-            destination_uri=destination_uri, boot=boot, operation=operation, issuing_pointer=issuing,
-            issuing_pointer_sha256=publication_digest(issuing))
-        ack = c.verify_move_acknowledgment(pending, captured["active"], records["completion"], captured["acknowledgment"])
-        catalog = verify_closed_move_catalog(adb, run.path(f"{phase}-catalog.sqlite"), f"{originals}/{destination_name}",
-            operation, published["payloads"], source_fixture / f"catalogs/{source}.sqlite",
-            destination_fixture / f"catalogs/{dest}.sqlite")
-        require_current()
-        c.need(c.read_app_persisted_grants(adb, with_created=True) == starting_grants,
-               "The exact grant inventory changed after interlock recovery")
-        run.save(run.path(f"{phase}-verified.json"), dict(operation=operation, private=captured, publication=published,
-                 acknowledgmentSha256=ack, destinationCatalogSha256=catalog), durable=True)
-        return scope, attempt, (published, captured)
+        return verify_phase(run, adb, private, require_current, starting_grants, phase, boot, folder, fixtures, baseline)
     except Exception as failure:
         run.save(run.path(f"{phase}-refusal.json"), dict(lastPhase=step, failureType=type(failure).__name__,
                  preservation="unverified", replayPermitted=False), durable=True)
@@ -142,12 +202,19 @@ def exercise_phase(run, adb, private, require_current, starting_grants, starting
 
 
 def main():
-    c.need(__debug__ and len(sys.argv) == 1 and Path.cwd().resolve() == c.ROOT and
+    c.need(__debug__ and sys.argv[1:] in ([], ["--after-issuing-process-refusal"]) and Path.cwd().resolve() == c.ROOT and
            not any(os.environ.get(key) for key in c.LOCAL_ADB_OVERRIDES), "Require the exact worktree and local ADB")
     storage = c.ROOT / "validation/raw/storage"
     claim, manifest, pair, grants, ordinary, earlier = prior_move(storage)
     build, ordinary_folder, operation, baseline, evidence = ordinary
-    phase_spends = tuple(storage / f"settings-retry-spent-settings-move-interlock-{phase}-v1.json" for phase in PHASES)
+    retained = None
+    phases = PHASES
+    prior_release = RELEASE
+    if sys.argv[1:]:
+        claim, manifest, retained = retained_issuing(storage, pair, claim)
+        phases = ("adopted",)
+        prior_release = ISSUING_RELEASE
+    phase_spends = tuple(storage / f"settings-retry-spent-settings-move-interlock-{phase}-v1.json" for phase in phases)
     snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
     label = "picker-adapter-settings-move-interlock-" + uuid4().hex[:12]
     raw = storage / label
@@ -165,7 +232,7 @@ def main():
 
     raw.mkdir()
     with (raw / f"{label}-artifacts.json").open("x", encoding="ascii") as inputs:
-        json.dump(dict(priorRelease=RELEASE, installedSha256=pair, phases=list(PHASES), installsPermitted=False), inputs)
+        json.dump(dict(priorRelease=prior_release, installedSha256=pair, phases=list(phases), installsPermitted=False), inputs)
         inputs.flush()
         os.fsync(inputs.fileno())
     run = Run(label, None, 0)
@@ -205,11 +272,12 @@ def main():
             c.require_selected_cold_process(adb, None)
 
         require_current()
-        c.need(starting_boot > 12 and adb("shell", "pm", "list", "instrumentation", c.APP).strip() ==
+        c.need(starting_boot > (13 if retained is not None else 12) and adb("shell", "pm", "list", "instrumentation", c.APP).strip() ==
                f"instrumentation:{c.RUNNER} (target={c.APP})", "The interlock entry is not the exact released Android test")
         c.need(c.read_app_persisted_grants(adb, with_created=True) == grants, "The retained four exact grants changed")
         leaves = set(private("ls", "-A", "-1", "files").splitlines())
-        c.need(not any(x.startswith("library-move-interlock-") for x in leaves), "An unexplained interlock scope already exists")
+        expected = {f"library-move-interlock-{retained[0]}"} if retained is not None else set()
+        c.need({x for x in leaves if x.startswith("library-move-interlock-")} == expected, "Unexpected private interlock scopes")
 
         def check_ordinary():
             retained = evidence["publication"]
@@ -230,7 +298,12 @@ def main():
         check_ordinary()
         check_earlier()
         first_case = None
-        for phase in PHASES:
+        if retained is not None:
+            old_folder, old_fixtures, old_baseline, writer_boot = retained
+            _, attempt, verified = verify_phase(run, adb, private, require_current, grants, "issuing", writer_boot,
+                                                 old_folder, old_fixtures, old_baseline)
+            first_case = attempt, verified
+        for phase in phases:
             name = "PristinePage-tree-" + uuid4().hex[:12]
             fixtures = []
             for role, alternate in (("source", True), ("destination", False)):
@@ -251,12 +324,13 @@ def main():
         require_current()
         c.need(c.read_app_persisted_grants(adb, with_created=True) == grants and {name: run.installed_hash(name) for name in pair} == pair,
                "The retained grant inventory or exact package pair changed")
-        run.save(run.path("outcomes.json"), dict(phases=list(PHASES), boot=starting_boot, earlierFixturesPreserved=True,
-                 providerCallCountProven=False, processDeathExercised=False), durable=True)
+        run.save(run.path("outcomes.json"), dict(phases=list(PHASES), issuingBoot=retained[3] if retained else starting_boot,
+                 adoptedBoot=starting_boot, earlierFixturesPreserved=True, providerCallCountProven=False,
+                 processDeathExercised=False), durable=True)
     finally:
         if run.claimed:
             c.close_owned(run)
-    print("Verified both issuing and adopted Move interlocks on one owned LDPlayer boot.", flush=True)
+    print("Verified both issuing and adopted Move interlocks without replaying either control.", flush=True)
 
 
 if __name__ == "__main__":
