@@ -1,4 +1,5 @@
 """One API 28 guest for recipe death and cold Reconnect, with an optional isolated Move witness."""
+# Historical local run pins below are non-authorizing public placeholders; the private evidence is not part of this checkpoint.
 
 from argparse import ArgumentParser
 from hashlib import sha256
@@ -13,6 +14,10 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from run_settings_reconnect_ldplayer import checks as c, import_recipe_history, require_guest_documents, verify_selected_edits
+
+
+INSTALL_TIMEOUT_RELEASE = "7ae6797dcce8f44374c41d755946951a03583ab67401fca88856d5a67f55b1d8"
+GUEST_PURPOSE = "pristinepage-library-app-tree"
 
 
 def require_build_receipt(receipt, source, pair):
@@ -38,6 +43,81 @@ def require_fresh_admission(receipt, slot, *, source, guest, include_move, rows)
     c.need(receipt == dict(decision="no-compatible-released-guest", source=source, guest=guest, includeMove=include_move,
                            releasedGeneration=slot["generation"], inventorySha256=current),
            "No exact coordinator reuse-first decision for the current pool and batch")
+
+
+def require_initial_install_timeout(trace, prefix, retained):
+    scoped = [row for row in trace if row["argv"][:3] == prefix]
+    probe = ["shell", "pm", "list", "packages", c.APP]
+    empty = [i for i, row in enumerate(scoped) if row["argv"][3:] == probe and row.get("exit") == 0 and row.get("stdout") == ""]
+    targets = [i for i, row in enumerate(scoped) if row["argv"][3:] == ["install", str(retained)]
+               and row.get("exit") is None and row.get("timeout") == 120]
+    c.need(len(empty) == len(targets) == 1 and empty[0] < targets[0] == len(scoped) - 1
+           and all(not {"install", "instrument", "push", "mkdir", "rm", "force-stop"}.intersection(row["argv"])
+                   for row in trace if row is not scoped[targets[0]]), "Not the exact pre-writer install timeout")
+
+
+def admit_install_timeout(manifest, parent, source, pair, guest, include_move):
+    raw = manifest.parent
+    c.need(manifest.resolve(strict=True) == manifest and raw.parent == parent
+           and manifest.name == f"{raw.name}-final-manifest.json", "Unexpected retained install timeout path")
+    anchor = c.settings_run_anchors(raw, INSTALL_TIMEOUT_RELEASE)
+    claim, artifacts, shutdown = (json.loads(anchor(name)) for name in ("claim.json", "artifacts.json", "shutdown.json"))
+    proof = json.loads(manifest.read_bytes())
+    stopped = proof["recordSnapshot"]
+    c.need(source == artifacts["source"] and include_move is artifacts["includeMove"] and guest == claim["name"] == stopped["name"]
+           and claim["purpose"] == GUEST_PURPOSE and claim["api"] == 28 and proof["generation"] == claim["generation"] == shutdown["generation"]
+           and shutdown["ownedShutdownVerified"] is True and shutdown["storageDeleted"] is False
+           and shutdown["originalProcesses"] == claim["runtime_processes"] and {p: pinfo["sha256"] for p, pinfo in artifacts["proof"].items()} == pair,
+           "The retained release does not bind this guest, build and batch")
+    retained = raw / f"{c.APP}.apk"
+    require_initial_install_timeout([json.loads(line) for line in anchor("commands.jsonl").splitlines()],
+                                    [str(Path(claim["installation"]) / "adb.exe"), "-s", claim["serial"]], retained)
+    return claim, stopped
+
+
+def require_idle_installer(adb):
+    output = adb("shell", "dumpsys", "-t", "10", "package", "installs")
+    # Android 9 retains active install sessions across boot. A missing header or truncated/different dump is not absence.
+    c.need(len(output) <= 256 * 1024 and re.fullmatch(
+        r"\s*Active install sessions:\s*\n\s*Historical install sessions:\n[\s\S]*?"
+        r"^Legacy install sessions:[ \t]*\n[ \t]*\{\}[ \t]*\s*", output, re.MULTILINE)
+        and output.count("Active install sessions:") == output.count("Legacy install sessions:") == 1,
+        "Cannot prove that the prior APK install session ended")
+
+
+def install_exact_absent_pair(adb, installed_hash, artifacts, require_target, *, reconcile=False):
+    def installed():
+        actual = adb("shell", "pm", "list", "packages", c.APP).splitlines()
+        mapped = {f"package:{package}": package for package in artifacts}
+        c.need(len(actual) == len(set(actual)) and set(actual) <= mapped.keys(), "Unknown PristinePage package inventory")
+        return {mapped[name] for name in actual}
+
+    require_target()
+    present = installed()
+    c.need(not present or (reconcile and present == {c.APP}), "Unexpected already installed app or test package")
+    for package, (apk, digest) in artifacts.items():
+        require_target()
+        c.need(installed() == present and c.sha(apk) == digest, "Package inventory or retained APK changed before install")
+        if package not in present:
+            flags = ["-t"] if package == c.TEST else []
+            # Android 9 accepts -R for explicit no-replace; push then install is the witnessed Files transport.
+            c.need(adb("install", *flags, "-R", "--no-streaming", apk, timeout=130).strip().splitlines()[-1:] == ["Success"],
+                   "Exact non-streaming package install failed")
+            present.add(package)
+        c.need(installed_hash(package) == digest, "Installed package digest changed")
+    require_target()
+    c.need(installed() == set(artifacts), "The exact package pair is not installed")
+
+
+def ensure_guest_documents(adb):
+    probe = ('test -d /sdcard && if test ! -e /sdcard/Documents && test ! -L /sdcard/Documents; '
+             'then echo absent; elif test -d /sdcard/Documents && test ! -L /sdcard/Documents; '
+             'then echo present; else exit 71; fi')
+    state = adb("shell", probe).strip()
+    c.need(state in {"absent", "present"}, "The guest-local Documents parent is uncertain")
+    if state == "absent":
+        adb("shell", "mkdir", "/sdcard/Documents")
+    return require_guest_documents(adb)
 
 
 def await_writer_exit(adb, pid, timeout=12):
@@ -325,34 +405,56 @@ def main():
     parser.add_argument("--test-sha256", required=True)
     parser.add_argument("--build-receipt", type=Path, required=True,
                         help="Reviewed local build receipt binding commit and both APK SHA-256 values")
-    parser.add_argument("--fresh-guest", required=True, help="New, unique agent-pristinepage-tree-<12 lowercase hex> name")
-    parser.add_argument("--fresh-admission", type=Path, required=True,
+    parser.add_argument("--guest", "--fresh-guest", required=True, help="Exact agent-pristinepage-tree-<12 lowercase hex> name")
+    admission_choice = parser.add_mutually_exclusive_group(required=True)
+    admission_choice.add_argument("--fresh-admission", type=Path,
                         help="Local coordinator decision: no compatible released guest, bound to the allocator generation and exact pool inventory")
+    admission_choice.add_argument("--resume-install-timeout", type=Path,
+                                  help="Exact released prior manifest for the first install timeout; reuse the same guest and APKs")
     parser.add_argument("--include-move", action="store_true", help="After recipe recovery, spend one separate synthetic Move witness in this same claim")
     args = parser.parse_args()
-    source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    c.need(source == args.commit and not subprocess.check_output(["git", "status", "--porcelain"], text=True),
-           "Require the exact clean committed candidate")
+    runner_source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    source = args.commit
+    c.need(re.fullmatch(r"[a-f0-9]{40}", source) and not subprocess.check_output(["git", "status", "--porcelain"], text=True),
+           "Require committed candidate and clean runner sources")
+    resume = args.resume_install_timeout is not None
+    if resume:
+        unchanged = subprocess.run(["git", "diff", "--quiet", source, runner_source, "--", ".",
+            ":(exclude)docs/specs/TODO.md", ":(exclude)validation/storage/library-folder-android.md",
+            ":(exclude)validation/storage/run_selected_recipe_death_ldplayer.py",
+            ":(exclude)validation/storage/test_library_folder_picker_runner.py"], check=False)
+        c.need(unchanged.returncode == 0, "Retained APK build inputs changed")
+    else:
+        c.need(source == runner_source, "Require the exact committed APK candidate")
     receipt = args.build_receipt
     c.need(receipt.is_file() and 0 < receipt.stat().st_size <= 65536, "Missing bounded local build receipt")
     receipt_bytes = receipt.read_bytes()
     pair = {c.APP: args.app_sha256, c.TEST: args.test_sha256}
     require_build_receipt(receipt_bytes, source, pair)
-    c.need(re.fullmatch(r"agent-pristinepage-tree-[a-f0-9]{12}", args.fresh_guest), "Invalid isolated guest name")
-    admission = args.fresh_admission
-    c.need(admission.is_file() and 0 < admission.stat().st_size <= 65536, "Missing bounded coordinator reuse-first decision")
-    admission_bytes = admission.read_bytes()
-    fresh_admission = json.loads(admission_bytes)
+    c.need(re.fullmatch(r"agent-pristinepage-tree-[a-f0-9]{12}", args.guest), "Invalid isolated guest name")
     parent = c.ROOT / "validation/raw/storage"
     c.need(parent.resolve() == parent and parent.is_dir() and not (parent / "settings-retry-spent-recipe-writer-death-v1.json").exists(),
            "This writer admission is already spent or its evidence path changed")
     c.need(not args.include_move or not (parent / f"settings-retry-spent-{MOVE_SPEND}.json").exists(), "The Move writer admission is already spent")
     provisioning_id = "recipe-writer-death-fresh-guest-v1"
-    c.need(not (parent / f"settings-retry-spent-{provisioning_id}.json").exists(), "The fresh guest allowance was already assigned")
-    c.need(shutil.disk_usage(c.ROOT).free >= 17 * 1024**3, "Need headroom for the verified APK pair and fresh guest")
+    continuation_id = "recipe-writer-death-nonstreaming-install-v1"
+    provisioning_spend = parent / f"settings-retry-spent-{provisioning_id}.json"
+    if resume:
+        manifest = args.resume_install_timeout.absolute()
+        original, prior = admit_install_timeout(manifest, parent, source, pair, args.guest, args.include_move)
+        c.need(json.loads(provisioning_spend.read_bytes()) == dict(guest=args.guest, generation=prior["generation"], commit=source)
+               and not (parent / f"settings-retry-spent-{continuation_id}.json").exists(), "No exact unspent install continuation")
+        admission_bytes = manifest.read_bytes()
+    else:
+        admission = args.fresh_admission
+        c.need(admission.is_file() and 0 < admission.stat().st_size <= 65536, "Missing bounded coordinator reuse-first decision")
+        admission_bytes = admission.read_bytes()
+        fresh_admission = json.loads(admission_bytes)
+        c.need(not provisioning_spend.exists(), "The fresh guest allowance was already assigned")
+    c.need(shutil.disk_usage(c.ROOT).free >= (13 if resume else 17) * 1024**3, "Need headroom for the verified APK pair and guest")
     prefix = "picker-adapter-recipe-death-" + uuid4().hex[:12]
     raw = parent / prefix
-    ns = c.load_allocator(c.ROOT, args.fresh_guest, raw, "pristinepage-tree-" + os.environ["OPENCODE_SESSION_ID"])
+    ns = c.load_allocator(c.ROOT, args.guest, raw, "pristinepage-tree-" + os.environ["OPENCODE_SESSION_ID"])
     require_released_slot(ns["COORD"])
     data = {
         c.APP: (c.ROOT / "app/build/outputs/apk/debug/app-debug.apk", args.app_sha256),
@@ -379,45 +481,60 @@ def main():
             move_fixtures.append((path, c.make_fixture(path, with_scan=True, alternate_scan=alternate, library=str(uuid4()))))
     with (raw / f"{prefix}-artifacts.json").open("x", encoding="utf-8") as output:
         json.dump({"source": source, "proof": proof, "fixture": inventory, "folder": folder, "operation": operation,
+                    "runnerSource": runner_source, "resumeInstallTimeout": resume,
                     "buildReceiptSha256": sha256(receipt_bytes).hexdigest(),
-                    "freshAdmissionSha256": sha256(admission_bytes).hexdigest(), "includeMove": args.include_move}, output)
+                    "admissionSha256": sha256(admission_bytes).hexdigest(), "includeMove": args.include_move}, output)
         output.flush()
         os.fsync(output.fileno())
 
-    class RecipeRun(c.run_type(ns, purpose="pristinepage-library-app-tree", operation="PristinePage selected recipe writer death",
-                                fresh_disk_floor_gib=16, add_statuses=(0, 1, 2, 3))):
+    def admit_released(record):
+        c.verify_bound_recipe_release(original, record, manifest, prior)
+        config = Path(record["installation"]) / "vms/config" / f"leidian{record['index']}.config"
+        c.need(config.resolve(strict=True) == config and 0 < config.stat().st_size <= 64 * 1024,
+               "The retained stopped guest config is not admitted")
+        settings = json.loads(config.read_bytes())
+        c.need(settings.get("statusSettings.playerName") == args.guest and settings.get("basicSettings.adbDebug") == 1,
+               "The retained stopped guest no longer has its exact local-only transport")
+        require_released_slot(ns["COORD"])
+        c.spend_settings_retry(parent, continuation_id, dict(guest=args.guest, prior=prior["generation"], source=source))
+
+    class RecipeRun(c.run_type(ns, purpose=GUEST_PURPOSE, operation="PristinePage selected recipe writer death",
+                                fresh_disk_floor_gib=16, add_statuses=(0, 1, 2, 3), admit_released=admit_released if resume else None)):
         def process(self, pid):
             return c.inspect_prior_pid(super().process, pid)
 
         def inventory(self):
             rows = super().inventory()
-            if not self.claimed:
+            if not self.claimed and not resume:
                 # prepare calls this before it records any claim or launches, while it holds the shared allocator lock.
                 require_released_slot(ns["COORD"])
-                require_fresh_admission(fresh_admission, json.loads(self.slot.read_text()), source=source, guest=args.fresh_guest,
-                                        include_move=args.include_move, rows=rows)
-                c.spend_settings_retry(parent, provisioning_id, dict(guest=args.fresh_guest, generation=self.generation, commit=source))
+                require_fresh_admission(fresh_admission, json.loads(self.slot.read_text()), source=source, guest=args.guest,
+                                         include_move=args.include_move, rows=rows)
+                c.spend_settings_retry(parent, provisioning_id, dict(guest=args.guest, generation=self.generation, commit=source))
             return rows
 
     run = RecipeRun(prefix, None, 0)
     try:
         require_released_slot(ns["COORD"])
-        c.wait_for_allocator(run, lambda: run.prepare(True, None, True), before_claim=True)
+        c.wait_for_allocator(run, lambda: run.prepare(not resume, None, not resume), before_claim=True)
         c.recheck_target(run, ns)
         c.need(run.owned()["api"] == 28, "Recipe death fixture requires API 28")
 
         def adb(*a, **kw):
             return run.command([ns["ADB"], "-s", run.serial, *a], **kw)
 
-        c.need(not adb("shell", "pm", "list", "packages", c.APP).strip(), "Unexpected already installed app")
-        for package, apk in retained.items():
+        if resume:
             c.recheck_target(run, ns)
-            c.need(c.sha(apk) == data[package][1], "Retained APK changed before install")
-            flags = ["-t"] if package == c.TEST else []
-            c.need("Success" in adb("install", *flags, apk, timeout=120), "Exact package install failed")
-            c.need(run.installed_hash(package) == data[package][1], "Installed package digest changed")
+            require_idle_installer(adb)
+        c.need(re.search(r"(?m)^\s*-R: disallow replacement of existing application\s*$",
+                         adb("shell", "cmd", "package", "help")), "The guest does not confirm a no-replace install mode")
+        c.require_cold_backup_app(adb)
+        install_exact_absent_pair(adb, run.installed_hash, {name: (apk, pair[name]) for name, apk in retained.items()},
+                                  lambda: c.recheck_target(run, ns), reconcile=resume)
         c.need(adb("shell", "pm", "list", "instrumentation", c.APP).strip() == f"instrumentation:{c.RUNNER} (target={c.APP})",
                "Wrong installed instrumentation target")
+        c.recheck_target(run, ns)
+        ensure_guest_documents(adb)
         result = exercise(run, ns, fixture, inventory, folder, operation, adb)
         run.save(run.path("outcomes.json"), result, durable=True)
         if args.include_move:

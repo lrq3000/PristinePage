@@ -155,6 +155,70 @@ class LibraryFolderPickerRunnerTest(unittest.TestCase):
             blocker.write_text('{"state":"stopped-released"}', encoding="ascii")
             require_released_slot(history)
 
+    def test_recipe_death_retry_reconciles_packages_before_using_nonstreaming(self):
+        from run_selected_recipe_death_ldplayer import install_exact_absent_pair
+
+        with TemporaryDirectory(prefix="pristinepage-install-test-") as temporary:
+            artifacts = {}
+            for package in ("app.pristinepage.debug", "app.pristinepage.debug.test"):
+                path = Path(temporary) / f"{package}.apk"
+                path.write_bytes(package.encode("ascii"))
+                artifacts[package] = (path, sha256(path.read_bytes()).hexdigest())
+            app, test = artifacts
+            for before, expected in (({}, [app, test]), ({app: artifacts[app][1]}, [test]),
+                                     ({app: "0" * 64}, None), ({test: artifacts[test][1]}, None)):
+                with self.subTest(before=before):
+                    installed, writes = dict(before), []
+
+                    def adb(*args, **kwargs):
+                        if args[:4] == ("shell", "pm", "list", "packages"):
+                            return "".join(f"package:{name}\n" for name in installed)
+                        self.assertEqual("install", args[0])
+                        self.assertIn("--no-streaming", args)
+                        self.assertIn("-R", args)
+                        self.assertNotIn("-r", args)
+                        package = args[-1].stem
+                        self.assertEqual(package == test, "-t" in args)
+                        self.assertNotIn(package, installed)
+                        writes.append(package)
+                        installed[package] = sha256(args[-1].read_bytes()).hexdigest()
+                        return "Performing Push Install\nSuccess\n"
+
+                    if expected is None:
+                        with self.assertRaises(RuntimeError):
+                            install_exact_absent_pair(adb, installed.__getitem__, artifacts, lambda: None, reconcile=True)
+                        self.assertEqual([], writes)
+                    else:
+                        install_exact_absent_pair(adb, installed.__getitem__, artifacts, lambda: None, reconcile=True)
+                        self.assertEqual(expected, writes)
+
+    def test_recipe_install_resume_demands_positive_empty_session_inventory(self):
+        from run_selected_recipe_death_ldplayer import require_idle_installer
+
+        complete = "Active install sessions:\n\nHistorical install sessions:\n\nLegacy install sessions:\n  {}\n"
+        require_idle_installer(lambda *args, **kw: complete)
+        for output in ("", "Active install sessions:\n", complete.replace("\n\nHistorical", "\n  Session 7:\n\nHistorical"),
+                       complete.replace("  {}", "  {7=true}"), complete + "DUMP TIMEOUT\n"):
+            with self.subTest(output=output), self.assertRaises(RuntimeError):
+                require_idle_installer(lambda *args, **kw: output)
+
+    def test_recipe_death_retry_accepts_only_the_first_uncertain_install_not_a_writer(self):
+        from run_selected_recipe_death_ldplayer import require_initial_install_timeout
+
+        adb = "C:/test/adb.exe"
+        serial = "emulator-5556"
+        app = "app.pristinepage.debug"
+        retained = Path("synthetic") / f"{app}.apk"
+        prefix = [adb, "-s", serial]
+        probe = {"argv": [*prefix, "shell", "pm", "list", "packages", app], "exit": 0, "stdout": ""}
+        install = {"argv": [*prefix, "install", str(retained)], "exit": None, "timeout": 120}
+        require_initial_install_timeout([probe, install], prefix, retained)
+        for trace in ([install], [probe, dict(install, exit=0)], [probe, install, install],
+                      [probe, install, {"argv": [*prefix, "shell", "am", "instrument"]}],
+                      [dict(probe, stdout=f"package:{app}"), install]):
+            with self.subTest(trace=trace), self.assertRaises(RuntimeError):
+                require_initial_install_timeout(trace, prefix, retained)
+
     def test_main_settings_open_admits_only_a_standalone_fresh_graph(self):
         from run_library_folder_picker_ldplayer import MAIN_SETTINGS_OPEN_CASE, select_main_settings_open
         exact = Namespace(settings_open=True, fresh=True, previous=None, settings_backup=False, probe_write=False)
