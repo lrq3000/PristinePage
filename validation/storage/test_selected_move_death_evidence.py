@@ -369,6 +369,47 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
                 observe_move_private(private_transport(root), folder, OPERATION, SOURCE, payloads,
                                      interlock=True, final_nodes=final_nodes, late_grant_loss=True)
 
+            from run_settings_move_cold_evidence import observe_cold_settings_move_private
+            next_id = "c3000000-0000-4000-8000-000000000009"
+            next_grant = "c3000000-0000-4000-8000-000000000008"
+            next_attempt = ordinary_attempt.parent / next_id
+            next_attempt.mkdir()
+            shutil_files = ("catalog.sqlite", "merge.intent", "selected-merge.complete")
+            for leaf in shutil_files:
+                (next_attempt / leaf).write_bytes((ordinary_attempt / leaf).read_bytes())
+            (next_attempt / "move.intent").write_text(intent.replace(OPERATION, next_id).replace(sg, dg).replace("destination-uri", "later-uri")
+                .replace(f"pristinepage-library-grant-v1\n{dg}\n3\nlater-uri", f"pristinepage-library-grant-v1\n{next_grant}\n3\nlater-uri"),
+                encoding="ascii", newline="\n")
+            later_settings = ordinary / "library-settings"
+            (later_settings / "folder-grants" / next_grant).write_bytes(b"later grant\n")
+            (later_settings / "folder-verifications" / f"{next_grant}-{next_id}").write_bytes(b"later marker\n")
+            (later_settings / ".active-library-345.pending").write_bytes(b"later pointer\n")
+            (ordinary / "library-working-scratch" / "library-pair-456").mkdir()
+            later_payloads = {leaf.replace(OPERATION, next_id): proof for leaf, proof in payloads.items()}
+            for leaf, (size, proof) in later_payloads.items():
+                key = sha256(leaf.encode("ascii")).hexdigest()
+                (next_attempt / f"{key}.spent").write_text(f"pristinepage-library-move-spent-v1\n{key}\n{'a' * 64}\n1:4\n{proof}\n{size}\n",
+                    encoding="ascii", newline="\n")
+            (ordinary_attempt / "alien.part").rename(root / "ordinary-alien.part")
+            later_nodes = {leaf: ("1", "4") for leaf in later_payloads}
+            def observe_real_cold(adopted):
+                return observe_cold_settings_move_private(private_transport(root), ordinary_receipt, OPERATION, next_id,
+                                                          later_payloads, later_nodes, adopted=adopted)
+
+            pending_settings = observe_real_cold(False)
+            self.assertEqual("new pointer\n", pending_settings["active"])
+            self.assertEqual("later pointer\n", pending_settings["pending"])
+            self.assertIsNone(pending_settings["acknowledgment"])
+            (later_settings / "active-library").rename(root / "retained-ordinary-pointer")
+            (later_settings / "active-library").write_bytes(b"later pointer\n")
+            (next_attempt / "move.ack").write_bytes(b"later ack\n")
+            adopted_settings = observe_real_cold(True)
+            self.assertEqual(pending_settings["stable"], adopted_settings["stable"])
+            self.assertEqual("later ack\n", adopted_settings["acknowledgment"])
+            (ordinary_attempt / "alien.part").write_bytes(b"unexpected\n")
+            with self.assertRaises(RuntimeError):
+                observe_real_cold(True)
+
             def observe():
                 return observe_move_private(private_transport(root), folder, OPERATION, SOURCE, payloads)
 
@@ -558,6 +599,27 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
                        dict(active="unrelated pointer"), dict(acknowledgment=None), dict(pending="unrelated stage")):
             with self.subTest(change=change), self.assertRaises(RuntimeError):
                 verify_settings_cold_transition(before, after | change, "adopted pointer")
+
+    def test_cold_settings_preserves_complete_remapped_history_for_matching_scan(self):
+        from run_settings_move_cold_evidence import verify_cold_settings_rows
+
+        base, extra = "a" * 64, "b" * 64
+        first, second, alternate, turned = b"first", b"second", b"alternate", b"turned"
+        def row(name, order, digest, current, revision, body, parent):
+            identity = sha256(b"pristinepage-recipe-json-v1\0" + len(body).to_bytes(4, "big") + body).hexdigest()
+            return ("Synthetic folder test", name, order, digest, current, revision, 1, body, identity, parent)
+
+        destination = [row("Synthetic.png", 0, base, 2, 1, first, None), row("Synthetic.png", 0, base, 2, 2, second, 1)]
+        incoming = [*destination, row("Additional synthetic.png", 1, extra, 2, 1, alternate, None),
+                    row("Additional synthetic.png", 1, extra, 2, 2, turned, 1)]
+        merged = [row("Synthetic.png", 0, base, 4, 1, first, None), row("Synthetic.png", 0, base, 4, 2, second, 1),
+                  row("Synthetic.png", 0, base, 4, 3, first, None), row("Synthetic.png", 0, base, 4, 4, second, 3),
+                  *incoming[2:]]
+        verify_cold_settings_rows(destination, incoming, merged)
+        for invalid in (merged[:-1], merged + merged[:1], [*merged[:3], (*merged[3][:-1], 1), *merged[4:]],
+                        [*merged[:5], (*merged[5][:4], 4, *merged[5][5:])]):
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                verify_cold_settings_rows(destination, incoming, invalid)
 
 
 if __name__ == "__main__":
