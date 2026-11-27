@@ -1205,11 +1205,13 @@ def parse_app_persisted_grants(text, *, with_created=False):
     return tuple((*grant, result[grant]) if with_created else grant for grant in sorted(result))
 
 
+# API 28's direct permissions subcommand ignores -p. Use the package-scoped branch and filter unrelated sections before they reach ADB.
+APP_PERSISTED_GRANTS_COMMAND = (f"set -o pipefail; dumpsys -t 10 activity -a -p {APP} | "
+                                f"sed -n '/^{URI_PERMISSIONS_HEADER}$/,/^----------------/p'")
+
+
 def read_app_persisted_grants(adb, *, with_created=False):
-    # API 28's direct permissions subcommand ignores -p. The full -a -p branch passes it to the section; filter on-device so unrelated sections never reach ADB.
-    command = (f"set -o pipefail; dumpsys -t 10 activity -a -p {APP} | "
-               f"sed -n '/^{URI_PERMISSIONS_HEADER}$/,/^----------------/p'")
-    return parse_app_persisted_grants(adb("shell", command, timeout=20), with_created=with_created)
+    return parse_app_persisted_grants(adb("shell", APP_PERSISTED_GRANTS_COMMAND, timeout=20), with_created=with_created)
 
 
 def require_same_repeat_grants(expected, actual):
