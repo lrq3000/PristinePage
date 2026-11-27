@@ -4,6 +4,7 @@ import app.pristinepage.data.files.DirectorySync
 import app.pristinepage.data.files.PlatformDirectorySync
 import app.pristinepage.data.files.PrivateStorePaths
 import app.pristinepage.data.model.requireOpaqueId
+import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -21,6 +22,8 @@ import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
 
 private const val CATALOG_REVISION_SPEND_HEADER = "pristinepage-catalog-revision-spent-v1\n"
+private const val DEFAULT_IMPORT_INTENTS = "library-default-import-intents"
+private const val DEFAULT_IMPORT_STAGES = "library-default-import-stages"
 
 /** Local filesystem only. The caller owns a stable, exclusively controlled app-managed directory; provider URIs cannot be translated into this capability. */
 internal class LocalLibraryDirectory(root: File, private val directorySync: DirectorySync = PlatformDirectorySync) :
@@ -446,25 +449,88 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
     /** Neither intent nor stage may already belong to this ID. Called under the same writer lane, before the first anchor side effect. */
     fun requireUnusedDefaultImport(operation: String) {
         requireOpaqueId(operation)
-        if (!Files.notExists(readPath("library-default-import-intents/$operation"), NOFOLLOW_LINKS) ||
-            !Files.notExists(readPath("library-default-import-stages/$operation"), NOFOLLOW_LINKS)) {
+        if (!Files.notExists(readPath("$DEFAULT_IMPORT_INTENTS/$operation"), NOFOLLOW_LINKS) ||
+            !Files.notExists(readPath("$DEFAULT_IMPORT_STAGES/$operation"), NOFOLLOW_LINKS)) {
             throw IOException("The private library import operation is already retained")
         }
+    }
+
+    /** Authenticate one retained copy attempt, not its Room outcome. Missing, malformed or changed evidence authorizes neither replay nor removal. */
+    fun observeDefaultImport(operation: String, requireCurrent: () -> Unit = {},
+        nodeIdentity: (Path, BasicFileAttributes) -> Any = { _, attrs ->
+            attrs.fileKey() ?: throw IOException("The private import file cannot be identified")
+        },
+    ): DefaultLibraryImportIntent? {
+        requireOpaqueId(operation)
+        fun unresolved(): Nothing = throw IOException("The retained Default import attempt could not be verified")
+        val intentParent = rootPath.resolve(DEFAULT_IMPORT_INTENTS)
+        val stageParent = rootPath.resolve(DEFAULT_IMPORT_STAGES)
+        val intentAttempt = intentParent.resolve(operation)
+        val stageAttempt = stageParent.resolve(operation)
+        val intent = intentAttempt.resolve("intent")
+        val catalog = stageAttempt.resolve("candidate.sqlite")
+        fun node(path: Path, directory: Boolean): MergeNode? {
+            val attrs = try { Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }
+            catch (_: NoSuchFileException) { return null }
+            if ((if (directory) !attrs.isDirectory else !attrs.isRegularFile) || path.toRealPath() != path) unresolved()
+            return MergeNode(nodeIdentity(path, attrs) to attrs.lastModifiedTime().takeUnless { directory }, if (directory) 0L else attrs.size())
+        }
+        fun leaf(attempt: Path, expected: Path): MergeNode {
+            try {
+                Files.newDirectoryStream(attempt).use {
+                    if (it.asSequence().take(2).toList() != listOf(expected)) unresolved()
+                }
+            } catch (_: DirectoryIteratorException) { unresolved() }
+            return node(expected, directory = false) ?: unresolved()
+        }
+        data class Evidence(val directories: List<MergeNode?>, val intent: MergeNode?, val catalog: MergeNode?)
+        fun evidence(): Evidence {
+            // Probe the canonical root first, then descend only through a confirmed directory. A redirected ancestor is not absence.
+            val root = node(rootPath, true) ?: unresolved()
+            val intentNamespace = node(intentParent, true)
+            val stageNamespace = node(stageParent, true)
+            val intentDirectory = intentNamespace?.let { node(intentAttempt, true) }
+            val stageDirectory = stageNamespace?.let { node(stageAttempt, true) }
+            return Evidence(listOf(root, intentNamespace, stageNamespace, intentDirectory, stageDirectory),
+                intentDirectory?.let { leaf(intentAttempt, intent) }, stageDirectory?.let { leaf(stageAttempt, catalog) })
+        }
+        requireCurrent()
+        val before = evidence()
+        val intentNode = before.intent
+        val catalogNode = before.catalog
+        val observed = if (intentNode == null && catalogNode == null) null else {
+            if (intentNode == null || catalogNode == null || intentNode.byteCount !in 1..DefaultLibraryImportIntent.MAX_BYTES.toLong()) unresolved()
+            val bytes = ByteArray(intentNode.byteCount.toInt())
+            DataInputStream(Files.newInputStream(intent, READ, NOFOLLOW_LINKS)).use {
+                it.readFully(bytes)
+                if (it.read() != -1) unresolved()
+            }
+            val parsed = DefaultLibraryImportIntent.read(bytes)
+            if (parsed.binding.operationId != operation || parsed.binding.candidate.byteCount != catalogNode.byteCount ||
+                fingerprintClosedLibraryCatalog(catalog.toFile(), requireCurrent) != parsed.binding.candidate) unresolved()
+            parsed
+        }
+        requireCurrent()
+        if (evidence() != before) unresolved()
+        // An authority callback may observe a changed owner after the first readback. Do not deliver its old file proof.
+        requireCurrent()
+        if (evidence() != before) unresolved()
+        return observed
     }
 
     /** An attempt directory is permanently spent on creation, even if its intent did not become positively durable. */
     fun beginDefaultImportIntent(operation: String, bytes: ByteArray, requireCurrent: () -> Unit) {
         requireOpaqueId(operation)
         require(bytes.size in 1..DefaultLibraryImportIntent.MAX_BYTES)
-        val journal = paths.beneath("library-default-import-intents")
-        val attempt = readPath("library-default-import-intents/$operation")
+        val journal = paths.beneath(DEFAULT_IMPORT_INTENTS)
+        val attempt = readPath("$DEFAULT_IMPORT_INTENTS/$operation")
         requireCurrent()
         paths.createDirectories(journal, ::forceDirectory)
         admitPrivateSupportStage(journal.toPath())
         requireCurrent()
         Files.createDirectory(attempt)
         forceDirectory(journal)
-        val record = "library-default-import-intents/$operation/intent"
+        val record = "$DEFAULT_IMPORT_INTENTS/$operation/intent"
         create(record, beforeStage = requireCurrent, beforeLink = requireCurrent) { it.write(bytes) }
         requireCurrent()
         val retained = open(record) ?: throw IOException("The private import intent is missing")
@@ -478,8 +544,8 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
     /** Keep a same-inode catalog anchor before publishing an intent naming its bytes. A partial attempt is retained, never replaced. */
     fun retainDefaultImportCatalog(operation: String, stage: Path, requireCurrent: () -> Unit) {
         requireOpaqueId(operation)
-        val directory = paths.beneath("library-default-import-stages")
-        val exactAttempt = readPath("library-default-import-stages/$operation")
+        val directory = paths.beneath(DEFAULT_IMPORT_STAGES)
+        val exactAttempt = readPath("$DEFAULT_IMPORT_STAGES/$operation")
         val catalog = exactAttempt.resolve("candidate.sqlite")
         requireCurrent()
         paths.createDirectories(directory, ::forceDirectory)
