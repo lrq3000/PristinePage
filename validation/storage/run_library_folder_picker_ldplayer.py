@@ -988,6 +988,45 @@ def verify_selected_append_records(intent, completion, baseline_marker, incoming
     return fields.groups()
 
 
+def verify_move_recovery_records(*, move, merge, completion, source_marker, destination_marker, child_marker,
+                                 source_uri, destination_uri, boot, operation, issuing_pointer, adopted_pointer):
+    """Reconstruct the exact canonical evidence independently of the Android decoder and pointer reader."""
+    error = "The selected Move receipt or pointer does not match its exact confirmation"
+    need(type(boot) is int and 0 < boot <= 2**31 - 1 and re.fullmatch(UUID_TEXT, operation) and source_uri != destination_uri, error)
+    marker_pattern = (rf"pristinepage-library-v1\n({UUID_TEXT})\n({UUID_TEXT})\n({UUID_TEXT}|-)\n8\n"
+                      r"([1-9][0-9]{0,6})\n([a-f0-9]{64})\n")
+    source, dest, child = [re.fullmatch(marker_pattern, value) for value in (source_marker, destination_marker, child_marker)]
+    need(all(match is not None and 512 <= int(match[4]) <= 2 * 1024 * 1024 and int(match[4]) % 512 == 0
+             for match in (source, dest, child)), error)
+    need(source[1] != dest[1] and child[1] == dest[1] and child[2] == operation and child[3] == dest[2] and
+         operation not in {source[2], source[3], dest[2], dest[3]}, error)
+    dest_root, source_root = verify_selected_append_records(merge, None, destination_marker, source_marker, child_marker)
+    pointer_pattern = rf"pristinepage-active-library-v2\n({UUID_TEXT})\n([1-9][0-9]{{0,18}})\n({UUID_TEXT})\n({UUID_TEXT})\n[a-f0-9]{{64}}\n[a-f0-9]{{64}}\n"
+    prior, adopted = [re.fullmatch(pointer_pattern, value) for value in (issuing_pointer, adopted_pointer)]
+    need(prior is not None and adopted is not None and prior[2] == "2" and adopted[2] == "3" and prior[3] != adopted[3], error)
+
+    def checked(body):
+        return body + sha256(body.encode("ascii")).hexdigest() + "\n"
+
+    def grant(grant_id, uri):
+        prefix = "content://com.android.externalstorage.documents/tree/"
+        need(uri.startswith(prefix) and len(uri) <= 4096 and re.fullmatch(r"[!-\x7e]+", uri[len(prefix):]) and
+             not any(bad in uri[len(prefix):] for bad in "/?#"), error)
+        return checked(f"pristinepage-library-grant-v1\n{grant_id}\n3\n{uri}\n")
+
+    def pointer(marker, observed, binding):
+        digest = sha256((binding + marker).encode("ascii")).hexdigest()
+        fields = marker.splitlines()
+        return checked(f"pristinepage-active-library-v2\n{fields[1]}\n{observed[2]}\n{observed[3]}\n{fields[2]}\n{digest}\n")
+
+    left, right = grant(prior[3], source_uri), grant(adopted[3], destination_uri)
+    move_body = (f"pristinepage-selected-move-intent-v2\n{boot}\n{operation}\n2\n{source_root}\n{dest_root}\n" +
+                 left + right + source_marker + destination_marker)
+    need(move == checked(move_body) and completion == "pristinepage-selected-move-complete-v1\n" + merge + move and
+         issuing_pointer == pointer(source_marker, prior, left) and adopted_pointer == pointer(child_marker, adopted, right), error)
+    return sha256(completion.encode("ascii")).hexdigest()
+
+
 def exercise_selected_repeat(run, adb, ns, raw, guest_root, folder, files, received, hashes, operation, repeat, missing, missing_bytes):
     left, right = (f"{guest_root}/{name}" for name in independent_fixture_children(folder))
     scope = f"library-selected-repeat-{operation}"
