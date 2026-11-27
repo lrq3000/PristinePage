@@ -1,4 +1,5 @@
 from hashlib import sha256
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -19,6 +20,27 @@ BOUNDARY = (f"INSTRUMENTATION_STATUS: moveDeathOperation={OPERATION}\n"
             f"INSTRUMENTATION_STATUS: moveDeathGrantInventory={GRANTS}\n"
             "INSTRUMENTATION_STATUS_CODE: 74\n")
 CRASH = "INSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0\n"
+
+
+def private_transport(root, read=lambda path, content: content):
+    """Implement just the read-only guest commands against real local test files."""
+    def run(program, *args):
+        path = root / args[-1]
+        if program == "stat":
+            info = path.stat(follow_symlinks=False)
+            label = "directory" if path.is_dir() else "regular file"
+            node = f"{label}:{info.st_dev}:{info.st_ino}"
+            if args[1] == "%F:%d:%i:%s:%Y:%Z":
+                node += f":{info.st_size}:1:2"
+            return node + "\n"
+        if program == "head":
+            return read(path, path.read_bytes()[:int(args[1])]).decode("ascii")
+        if program == "ls":
+            return "".join(f"{item.name}\n" for item in sorted(path.iterdir()))
+        if program == "sha256sum":
+            return f"{sha256(path.read_bytes()).hexdigest()}  {args[-1]}\n"
+        raise AssertionError(f"Unexpected private transport command: {program}")
+    return run
 
 
 class SelectedMoveDeathEvidenceTest(unittest.TestCase):
@@ -58,7 +80,7 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
             self.assertFalse((base / "invalid").exists())
 
     def test_move_receipt_and_both_pointers_bind_exact_independent_evidence(self):
-        from run_library_folder_picker_ldplayer import verify_move_recovery_records, verify_pending_move_records
+        from run_library_folder_picker_ldplayer import verify_move_recovery_records, verify_pending_move_private, verify_pending_move_records
 
         def checked(body):
             return body + sha256(body.encode("ascii")).hexdigest() + "\n"
@@ -91,6 +113,12 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
         digest = sha256(completion.encode("ascii")).hexdigest()
         pending = verify_pending_move_records(**evidence)
         self.assertEqual((digest, adopted), pending)
+        record_fields = {"move", "merge", "completion", "source_grant", "destination_grant", "source_verification", "destination_verification"}
+        observed = {"active": prior, "pending": adopted, "records": {key: evidence[key] for key in record_fields}}
+        fixture = {key: value for key, value in evidence.items() if key not in record_fields | {"issuing_pointer"}}
+        self.assertEqual(pending, verify_pending_move_private(observed, **fixture))
+        with self.assertRaises(RuntimeError):
+            verify_pending_move_private(observed | {"pending": prior}, **fixture)
         self.assertEqual(digest, verify_move_recovery_records(pending, adopted_pointer=adopted, observed_completion_sha256=digest))
         changed_right = checked(right.rsplit("\n", 2)[0].replace(target_grant, source_generation) + "\n")
         changed_move = checked(move_body.replace(right, changed_right))
@@ -122,6 +150,114 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
             verify_pending_move_records(**(evidence | dict(source_marker=self_linked, source_verification=self_linked,
                 merge=impossible_merge, move=impossible_move, completion="pristinepage-selected-move-complete-v1\n" + impossible_merge + impossible_move,
                 issuing_pointer=impossible_pointer, issuing_pointer_sha256=sha256(impossible_pointer.encode("ascii")).hexdigest())))
+
+    def test_private_move_paths_capture_only_explained_and_preserved_evidence(self):
+        from run_library_folder_picker_ldplayer import observe_move_private, verify_move_private_transition
+
+        folder = "PristinePage-tree-0123456789ab"
+        sg, dg = "c3000000-0000-4000-8000-000000000001", "c3000000-0000-4000-8000-000000000002"
+        catalog = b"m" * 512
+        digest = sha256(catalog).hexdigest()
+        with TemporaryDirectory(prefix="pristinepage-move-private-") as temporary:
+            root = Path(temporary)
+            scope = root / "files" / f"library-move-death-{folder}"
+            settings = scope / "library-settings"
+            attempt = scope / "library-selected-merge-v1" / "merge-stages" / OPERATION
+            intent = "\n".join(["pristinepage-selected-move-intent-v2", "42", OPERATION, "2", "c" * 64, "d" * 64,
+                               "pristinepage-library-grant-v1", sg, "3", "source-uri", "e" * 64,
+                               "pristinepage-library-grant-v1", dg, "3", "destination-uri", "f" * 64, ""])
+            paths = {
+                attempt / "catalog.sqlite": catalog,
+                attempt / "move.intent": intent.encode("ascii"),
+                attempt / "merge.intent": b"merge\n",
+                attempt / "selected-merge.complete": b"completed\n",
+                settings / "active-library": b"old pointer\n",
+                settings / ".active-library-123.pending": b"new pointer\n",
+                settings / "folder-grants" / sg: b"source grant\n",
+                settings / "folder-grants" / dg: b"destination grant\n",
+                settings / "folder-verifications" / f"{sg}-{SOURCE}": b"source marker\n",
+                settings / "folder-verifications" / f"{dg}-{OPERATION}": b"destination marker\n",
+                settings / "default-origin": b"retained origin\n",
+                scope / "library-selected-merge-v1.lock": b"",
+            }
+            payloads = {f"catalogs/{OPERATION}.sqlite": (len(catalog), digest),
+                        f"generations/{OPERATION}.complete": (128, "b" * 64), f"objects/{'c' * 64}": (32, "c" * 64)}
+            for leaf, (size, proof) in payloads.items():
+                key = sha256(leaf.encode("ascii")).hexdigest()
+                paths[attempt / f"{key}.spent"] = f"pristinepage-library-move-spent-v1\n{key}\n{'a' * 64}\n1:4\n{proof}\n{size}\n".encode("ascii")
+            for path, content in paths.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+            residue = scope / "scratch" / "library-pair-123"
+            residue.mkdir(parents=True)
+
+            def observe():
+                return observe_move_private(private_transport(root), folder, OPERATION, SOURCE, payloads)
+
+            before = observe()
+            self.assertEqual("old pointer\n", before["active"])
+            self.assertEqual("new pointer\n", before["pending"])
+            completion_sha = sha256(b"completed\n").hexdigest()
+            active = settings / "active-library"
+            active.write_bytes(b"new pointer\n")
+            with self.assertRaises(RuntimeError):
+                verify_move_private_transition(before, observe(), (completion_sha, "new pointer\n"))
+            active.rename(settings / "retained-old-inode")
+            os.link(settings / ".active-library-123.pending", active)
+            (settings / "retained-old-inode").rename(root / "retained-old-inode")
+            with self.assertRaises(RuntimeError):
+                verify_move_private_transition(before, observe(), (completion_sha, "new pointer\n"))
+            (settings / "cold-stage").write_bytes(b"new pointer\n")
+            (settings / "cold-stage").replace(active)
+            verify_move_private_transition(before, observe(), (completion_sha, "new pointer\n"))
+            extra = residue.parent / "library-pair-456"
+            extra.mkdir()
+            with self.assertRaises(RuntimeError):
+                observe()
+            self.assertTrue(extra.is_dir())
+            extra.rename(root / "retained-extra-scratch")
+            (settings / "folder-grants" / sg).write_bytes(b"Changed\n")
+            with self.assertRaises(RuntimeError):
+                verify_move_private_transition(before, observe(), (completion_sha, "new pointer\n"))
+            alien = attempt / ".unexplained"
+            alien.write_bytes(b"preserve")
+            with self.assertRaises(RuntimeError):
+                observe()
+            self.assertEqual(b"preserve", alien.read_bytes())
+
+    def test_private_move_record_read_rejects_same_byte_replacement_and_nonregular_leaf(self):
+        from run_library_folder_picker_ldplayer import read_stable_move_leaf
+
+        with TemporaryDirectory(prefix="pristinepage-move-private-") as temporary:
+            root = Path(temporary)
+            payload = b"synthetic exact evidence\n"
+            (root / "receipt").write_bytes(payload)
+            replace_on_read = False
+
+            def read(path, content):
+                if replace_on_read:
+                    path.rename(root / "retained-receipt")
+                    path.write_bytes(content)
+                return content
+
+            private = private_transport(root, read)
+
+            record, identity = read_stable_move_leaf(private, "receipt", 64)
+            self.assertEqual(payload.decode("ascii"), record)
+            self.assertEqual(sha256(payload).hexdigest(), identity["sha256"])
+            (root / "receipt").write_bytes(payload.replace(b"\n", b"\r\n"))
+            with self.assertRaises(RuntimeError):
+                read_stable_move_leaf(private_transport(root, lambda _, data: data.replace(b"\r\n", b"\n")), "receipt", 64)
+            (root / "receipt").write_bytes(payload)
+            replace_on_read = True
+            with self.assertRaises(RuntimeError):
+                read_stable_move_leaf(private, "receipt", 64)
+            self.assertEqual(payload, (root / "retained-receipt").read_bytes())
+            self.assertEqual(payload, (root / "receipt").read_bytes())
+            (root / "receipt").rename(root / "replacement")
+            (root / "receipt").mkdir()
+            with self.assertRaises(RuntimeError):
+                read_stable_move_leaf(private, "receipt", 64)
 
 
 if __name__ == "__main__":
