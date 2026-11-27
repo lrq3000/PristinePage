@@ -66,6 +66,13 @@ def selected_settings_export_command(source, destination):
             "-e", "libraryFixtureFolder", destination, "-e", "librarySelectedBackupSourceFolder", source, checks.RUNNER)
 
 
+def require_source_grant_delta(prior, current, wanted_uri):
+    new_grants = set(current) - set(prior)
+    checks.need(set(prior).issubset(current) and len(new_grants) == 1 and
+                next(iter(new_grants))[:4] == (wanted_uri, True, "com.android.externalstorage", 3),
+                "The exact source grant was not retained or destination access was persisted")
+
+
 def observe_backup_child(adb, destination, receipt):
     """Verify one newly published child, its closed marker/catalog and every projected original in the admitted guest."""
     library, generation, extent, catalog_hash = receipt
@@ -229,11 +236,7 @@ def exercise_selected_settings_export(run, adb, refresh_target, storage, fixture
                 checks.sha(original) == inventory[catalog_leaf], "The selected catalog changed across the host readback")
     verify_saved_projection(original, copied, child["originals"])
     grants = checks.read_app_persisted_grants(adb, with_created=True)
-    new_grant = set(grants) - set(prior_grants)
-    wanted_uri = grant.splitlines()[3]
-    checks.need(set(prior_grants).issubset(grants) and len(new_grant) == 1 and
-                next(iter(new_grant))[:4] == (wanted_uri, True, "com.android.externalstorage.documents", 3),
-                "The exact source grant was not retained or destination access was persisted")
+    require_source_grant_delta(prior_grants, grants, grant.splitlines()[3])
     checks.need(source_nodes() == baseline and observe_backup_child(adb, destination, receipt) == child,
                 "The independently verified source or backup changed during final readback")
     run.save(run.path("selected-export-outcome.json"),
