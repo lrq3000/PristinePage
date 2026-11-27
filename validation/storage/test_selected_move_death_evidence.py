@@ -381,6 +381,20 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 read_stable_move_leaf(private, "receipt", 64)
 
+    def test_move_lock_accepts_the_android_empty_regular_file_label_only_for_zero_bytes(self):
+        from run_library_folder_picker_ldplayer import read_stable_move_leaf
+
+        path = "files/library-selected-merge-v1.lock"
+        def transport(kind, size):
+            return lambda verb, *_: (f"{kind}:2066:1050398:{size}:1795790535:1795790535\n" if verb == "stat"
+                                    else f"{sha256(b'').hexdigest()}  {path}\n")
+
+        _, identity = read_stable_move_leaf(transport("regular empty file", 0), path, 0, text=False)
+        self.assertEqual(("2066", "1050398", "0", "1795790535", "1795790535"), identity["node"])
+        for kind, size, cap in (("directory", 0, 0), ("symbolic link", 0, 0), ("regular empty file", 1, 1), ("regular empty file", 0, 1)):
+            with self.subTest(kind=kind, size=size, cap=cap), self.assertRaises(RuntimeError):
+                read_stable_move_leaf(transport(kind, size), path, cap, text=False)
+
     def test_move_folders_preserve_source_predecessor_and_unowned_originals(self):
         from make_library_folder_picker_fixture import GENERATION, make_fixture, synthetic_scan
         from run_library_folder_picker_ldplayer import observe_move_folders

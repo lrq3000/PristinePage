@@ -942,6 +942,8 @@ The interlock regression reached the expected missing-method compilation failure
 
 The [first ordinary Settings Move attempt](../../validation/storage/library-folder-android.md#first-ordinary-settings-move-attempt) reached the source Files result but failed the witness's early Open visibility assertion. No Move confirmation was executed, no native pass was recorded, and the released guest retains the failure. Use the named one-shot continuation only after the read-only check of the unchanged initial pointer, grants and all retained fixtures; it must use a new fixture and preserve the original spend. The correction changes the test and host verification, not app behavior.
 
+The test-only continuation passed the actual ordinary Settings Move on API 28, with the production APK unchanged. The independent host verifier authenticated the destination's published inventory, but stopped while interpreting the zero-byte writer lock (`regular empty file`). The published Move is spent. Finish only independent readback of that same retained pointer, acknowledgment, closed catalog, original bytes and grants with the [read-only continuation](../../validation/storage/run_settings_move_readback_ldplayer.py); do not launch the app, reinstall or stage another Move for this verifier failure. Settings recovery, source retirement and other destination types are distinct gates.
+
 ### Current coordination: transition to `main`
 
 - [x] Operator approved the local fast-forward and `main`-based PR/handoff cadence; see [operational authority](OPERATIONAL_PLAN.md) and [queue rules](PARALLEL_EXECUTION_PLAN.md#coordination). Earlier branch/base references below describe their historical claims.
