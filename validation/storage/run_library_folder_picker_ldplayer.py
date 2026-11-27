@@ -2332,6 +2332,40 @@ def require_selected_cold_process(adb, writer_pid):
     need(reply == f"selected-processes-absent:{claimed}\n", "Could not establish exact selected process absence" + detail)
 
 
+def observe_selected_writer_processes(adb, writer_pid):
+    """Diagnostic only: record the armed PID's presence and scoped package rows without relaxing cold admission."""
+    error = "Could not classify the scoped processes after the writer crash"
+    need(re.fullmatch(r"[1-9][0-9]{0,8}", writer_pid), error)
+    script = (
+        'refuse() { printf "selected-process-observation-refused\\n"; exit 71; }; '
+        'rows=$(ps -A -o PID,NAME 2>&1) || refuse; '
+        'printf "%s\\n" "$rows" | (read -r first second && [ "$first $second" = "PID NAME" ] || refuse; '
+        'observer=0; writer=absent; scoped=0; while read -r pid name; do '
+        'case "$pid" in ""|*[!0-9]*) refuse ;; esac; [ -n "$name" ] || refuse; '
+        '[ "$pid" != "$$" ] || observer=1; '
+        f'[ "$pid" != "{writer_pid}" ] || writer=present; '
+        f'case "$name" in {APP}|{APP}:*|{TEST}|{TEST}:*) '
+        'scoped=$((scoped+1)); [ "$scoped" -le 8 ] || refuse; '
+        'printf "selected-process:%s:%s\\n" "$pid" "$name" ;; esac; done; '
+        f'[ "$observer" = 1 ] || refuse; printf "selected-process-observed:{writer_pid}:%s\\n" "$writer")'
+    )
+    observed = adb("shell", script, allowed=(0, 71))
+    lines = observed.splitlines()
+    need(len(observed) <= 2048 and observed.endswith("\n") and 1 <= len(lines) <= 9, error)
+    summary = re.fullmatch(rf"selected-process-observed:{writer_pid}:(absent|present)", lines[-1])
+    need(summary is not None, error)
+    package_pattern = rf"(?:{re.escape(APP)}|{re.escape(TEST)})(?::[a-zA-Z0-9_\.]{{1,128}})?"
+    package_processes = []
+    seen = set()
+    for line in lines[:-1]:
+        process = re.fullmatch(rf"selected-process:([1-9][0-9]{{0,8}}):({package_pattern})", line)
+        need(process is not None and process[1] not in seen, error)
+        need(process[1] != writer_pid or summary[1] == "present", error)
+        seen.add(process[1])
+        package_processes.append(dict(pid=int(process[1]), name=process[2]))
+    return dict(writerPid=int(writer_pid), writerPresent=summary[1] == "present", packageProcesses=package_processes)
+
+
 def finish_pre_marker_outcome(outcome, preservation_checks, record, *, label="Pre-marker backup"):
     failures = []
     for check in preservation_checks:
