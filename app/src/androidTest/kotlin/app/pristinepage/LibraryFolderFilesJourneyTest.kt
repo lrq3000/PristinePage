@@ -2669,6 +2669,30 @@ class LibraryFolderFilesJourneyTest {
                         val publication = reconnectPublication(app.contentResolver, destination, status.operation)
                         val writes = provider.counts()
                         assertTrue(writes.all { it > 0 })
+                        val originalIdentity = Os.stat(original.path).let { it.st_dev to it.st_ino }
+                        java.io.RandomAccessFile(original, "rw").use { file ->
+                            assertEquals(image.size.toLong(), file.length())
+                            assertEquals(image[0].toInt() and 255, file.readUnsignedByte())
+                            try {
+                                file.seek(0)
+                                file.writeByte(image[0].toInt().xor(1))
+                                file.fd.sync()
+                                // A closed destination is not permission to adopt after the issuing original's bytes change.
+                                val refusal = runCatching { services.recoverSelectedMove(issuing, status.operation) }.exceptionOrNull()
+                                assertTrue(refusal is IOException)
+                                assertArrayEquals(before, pointer.readBytes())
+                                assertEquals(writes, provider.counts())
+                                assertEquals(publication, reconnectPublication(app.contentResolver, destination, status.operation))
+                                assertEquals(parent, reconnectPublication(app.contentResolver, destination, predecessor))
+                                assertEquals(expectedGrants, LibraryIndependentRootGrants.inventory(app))
+                            } finally {
+                                file.seek(0)
+                                file.writeByte(image[0].toInt())
+                                file.fd.sync()
+                            }
+                        }
+                        assertEquals(originalIdentity, Os.stat(original.path).let { it.st_dev to it.st_ino })
+                        assertArrayEquals(image, original.readBytes())
                         val adopted = checkNotNull(services.recoverSelectedMove(issuing, status.operation))
                         assertEquals(issuing.number + 1, adopted.number)
                         assertTrue(issuing.libraryId != adopted.libraryId)
