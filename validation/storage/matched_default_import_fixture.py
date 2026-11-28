@@ -16,6 +16,19 @@ PRODUCER = "53cb80f3-4d57-46cb-becc-40da329ea70f"
 MAX_CATALOG = 2 * 1024 * 1024
 
 
+def verify_match_intent(intent, operation, library, expected_marker):
+    """A matched confirmation can append history but must not authorize any original copy."""
+    rows = intent.splitlines(keepends=True)
+    if not (len(rows) == 16 and rows[0] == "pristinepage-default-import-intent-v1\n" and
+            re.fullmatch(r"[a-f0-9]{64}\n", rows[1]) and rows[2] == "0\n" and
+            rows[3:7] == ["pristinepage-default-import-complete-v1\n", operation + "\n", library + "\n", "5\n"] and
+            all(re.fullmatch(UUID, token) for token in (operation, library)) and
+            re.fullmatch(r"[1-9][0-9]{0,6}\n", rows[7]) and int(rows[7]) <= MAX_CATALOG and
+            re.fullmatch(r"[a-f0-9]{64}\n", rows[8]) and "".join(rows[9:]) == expected_marker):
+        raise RuntimeError("The confirmed matched Import does not name the exact owner, source and zero new originals")
+    return int(rows[7]), rows[8][:-1]
+
+
 def make_matched_import_fixture(destination: Path, closed: Path, expected: str, original: bytes, library: str, generation: str):
     """Keep the exact page/source/recipe rows, omit the synthetic incoming Undo window and add one bound OCR result."""
     def need(condition):
