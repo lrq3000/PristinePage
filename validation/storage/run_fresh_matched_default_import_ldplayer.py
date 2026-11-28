@@ -36,6 +36,7 @@ MIN_FREE = 23 * 1024**3  # 16 GiB provisioning floor plus up to 7 GiB for this r
 HEX = r"[a-f0-9]{64}"
 PHASES = ("provision", "install", "stage-baseline", "seed-and-export", "stage-source", "two-confirmations", "withhold-delivery",
           "read-settings", "stage-picker", "two-picker-no-writer")
+THROUGH_SEED = frozenset(PHASES[:4])
 
 
 class NativePhases:
@@ -89,23 +90,30 @@ def read_play_installer(result):
     error = "An active installer cannot be attributed to the unrelated Play services update"
     c.need(len(result) <= 256 * 1024 and match and all(result.count(f"{name} install sessions:") == 1
            for name in ("Active", "Historical", "Legacy")), error)
-    block = " ".join(match[1].split())
-    if not block:
-        return None
-    state = re.fullmatch(
-        r"Session ([1-9][0-9]{0,9}): userId=0 mOriginalInstallerUid=(10[0-9]{3}) mInstallerPackageName=com\.android\.vending mInstallerUid=\2"
-        r" createdMillis=([1-9][0-9]{12}) stageDir=/data/app/vmdl\1\.tmp stageCid=null"
-        r" mode=1 installFlags=0x4012 installLocation=1 sizeBytes=-1 appPackageName=com\.google\.android\.gms appIcon=false"
-        r" appLabel=[^=]{1,100} originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null"
-        r" volumeUuid=null grantedRuntimePermissions=null installerPackageName=null"
-        r" mClientProgress=(0(?:\.[0-9]{1,10})?|1\.0) mProgress=(?:0(?:\.[0-9]{1,10})?|1\.0)"
-        r" (mSealed=false mPermissionsManuallyAccepted=false mRelinquished=false mDestroyed=false mFds=[0-9]{1,3} mBridges=[0-9]{1,3}"
-        r"|mSealed=true mPermissionsManuallyAccepted=false mRelinquished=true mDestroyed=false mFds=0 mBridges=[14])"
-        r" mFinalStatus=0 mFinalMessage=null", block)
-    c.need(state, error)
-    committing = state[5].startswith("mSealed=true")
-    c.need(not committing or (state[2], state[4]) == ("10031", "1.0"), error)
-    return state.groups()[:3], committing
+    active = match[1].strip()
+    blocks = re.split(r"\n  (?=Session )", active) if active else []
+    c.need(len(blocks) <= 2, error)
+    sessions = {}
+    for block in blocks:
+        state = re.fullmatch(
+            r"Session ([1-9][0-9]{0,9}): userId=0 mOriginalInstallerUid=(10[0-9]{3}) mInstallerPackageName=com\.android\.vending mInstallerUid=\2"
+            r" createdMillis=([1-9][0-9]{12}) stageDir=/data/app/vmdl\1\.tmp stageCid=null"
+            r" mode=1 installFlags=(0x4012|0xc012) installLocation=1 sizeBytes=-1 appPackageName=(com\.google\.android\.gms|com\.android\.vending) appIcon=false"
+            r" appLabel=[^=]{1,100} originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null"
+            r" volumeUuid=null grantedRuntimePermissions=null installerPackageName=null"
+            r" mClientProgress=(0(?:\.[0-9]{1,10})?|1\.0) mProgress=(?:0(?:\.[0-9]{1,10})?|1\.0)"
+            r" (mSealed=false mPermissionsManuallyAccepted=false mRelinquished=false mDestroyed=false mFds=[0-9]{1,3} mBridges=[0-9]{1,3}"
+            r"|mSealed=true mPermissionsManuallyAccepted=false mRelinquished=true mDestroyed=false mFds=0 mBridges=[14])"
+            r" mFinalStatus=0 mFinalMessage=null", " ".join(block.split()))
+        c.need(state, error)
+        session, uid, created, flags, package, progress, status = state.groups()
+        committing = status.startswith("mSealed=true")
+        c.need(package not in sessions and all(key[0] != session for key, _ in sessions.values()) and
+               (flags, package) in {("0x4012", "com.google.android.gms"), ("0xc012", "com.android.vending")} and
+               (package != "com.android.vending" or committing) and
+               (not committing or (uid, progress) == ("10031", "1.0")), error)
+        sessions[package] = ((session, uid, created), committing)
+    return sessions
 
 
 def require_no_candidate_install(adb, current=lambda: None, *, pause=time.sleep):
@@ -116,17 +124,27 @@ def require_no_candidate_install(adb, current=lambda: None, *, pause=time.sleep)
         return
     except RuntimeError:
         pass
-    session, committing = read_play_installer(result)
-    if not committing:
+    sessions = read_play_installer(result)
+    if not any(committing for _, committing in sessions.values()):
         return
     for _ in range(8):
         pause(2)
         current()
         observed = read_play_installer(adb(*INSTALLER_PROBE))
-        if observed is None:
+        c.need(all(package in sessions and key == sessions[package][0] and (not sessions[package][1] or committing)
+                   for package, (key, committing) in observed.items()), "The exact committing Play update set changed")
+        if not any(committing for _, committing in observed.values()):
             return
-        c.need(observed == (session, True), "The exact committing Play services session changed")
+        sessions = observed
     raise RuntimeError("The exact unrelated installer did not close during the scoped wait")
+
+
+def require_seed_continuation(spent, seed, boot):
+    c.need(spent == THROUGH_SEED and seed["instrumentSucceeded"] is True and seed["processAbsent"] is True and
+           type(seed["pid"]) is int and 1 <= seed["pid"] < 10**9 and
+           all(re.fullmatch(r"[1-9][0-9]{0,9}", value) and int(value) < 2**31 for value in (boot, seed["boot"])) and
+           int(boot) > int(seed["boot"]), "The exact ended seed, unspent Import suffix or later boot is not verified")
+    return boot
 
 
 def owned_scratch_is_empty(private, *, allow_absent=False):
@@ -204,13 +222,15 @@ def qualify(storage, review, head):
     return apks, proof
 
 
-def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks, *, preinstalled=False):
+def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks, *, preinstalled=False, seeded=None):
     target = (ns["ADB"], "-s", run.serial)
     adb = lambda *args, **kw: run.command([*target, *args], **kw)
     private = lambda *args: adb("shell", "run-as", c.APP, *args)
     boot = adb("shell", "settings", "get", "global", "boot_count").strip()
     c.need(run.owned()["api"] == 28 and re.fullmatch(r"[1-9][0-9]{0,9}", boot) and int(boot) < 2**31,
            "The exact API 28 boot is unavailable")
+    if seeded is not None:
+        c.need(preinstalled and boot == seeded, "The retained seed is not on the exact admitted boot")
     pair = {name: digest for name, (_, digest) in apks.items()}
     starts, pids = [], set()
 
@@ -264,19 +284,23 @@ def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks, *, pre
         phases.end("install")
     c.need(adb("shell", "pm", "list", "instrumentation", c.APP).strip() == f"instrumentation:{c.RUNNER} (target={c.APP})" and
            c.read_app_persisted_grants(adb, with_created=True) == (), "Expected the exact grant-free first installation")
-    require_fresh_default(adb)
     backup_parent = f"/sdcard/Documents/{backup_folder}"
-    if preinstalled:
+    if seeded is not None:
+        documents = require_guest_documents(adb)
+    elif preinstalled:
+        require_fresh_default(adb)
         documents = require_guest_documents(adb)
         c.need(not adb("shell", "ls", "-A", "-1", backup_parent).strip(), "The admitted backup parent is not empty")
     else:
+        require_fresh_default(adb)
         phases.start("stage-baseline", boot)
         documents = ensure_guest_documents(adb)
         adb("shell", "mkdir", backup_parent)
         c.need(require_guest_documents(adb) == documents and not adb("shell", "ls", "-A", "-1", backup_parent).strip(),
                "The new Settings backup parent is not empty")
         phases.end("stage-baseline")
-    instrument("seed-and-export", SEED_CASE, "-e", "libraryFixtureFolder", backup_folder)
+    if seeded is None:
+        instrument("seed-and-export", SEED_CASE, "-e", "libraryFixtureFolder", backup_folder)
     pointer_path = "files/library-settings/active-library"
     pointer = c.read_stable_move_leaf(private, pointer_path, 320)
     c.require_initial_settings_pointer(pointer[0], private("ls", "-A", "-1", "files/library-settings").splitlines())
