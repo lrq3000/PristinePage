@@ -12,6 +12,7 @@ import time
 from urllib.parse import quote
 from uuid import uuid4
 
+from retain_test_apk import retain_apk
 from run_settings_reconnect_ldplayer import checks as c, import_recipe_history, require_guest_documents, verify_selected_edits
 
 
@@ -634,9 +635,7 @@ def main():
     retained = {}
     for package, (apk, digest) in data.items():
         target = raw / f"{package}.apk"
-        with apk.open("rb") as input_file, target.open("xb") as output_file:
-            shutil.copyfileobj(input_file, output_file)
-        c.need(c.sha(target) == digest, "Copied APK changed")
+        retain_apk(apk, target, digest)
         retained[package] = target
     fixture = raw / "synthetic-library"
     inventory = c.make_fixture(fixture, with_scan=True)
@@ -856,9 +855,7 @@ def run_headless_pair(receipt, expected_receipt, manifest):
     raw.mkdir()
     # The app APK already has a retained, released witness; retain only the new test APK here.
     test = raw / f"{c.TEST}.apk"
-    with paths[c.TEST].open("rb") as input_file, test.open("xb") as output:
-        shutil.copyfileobj(input_file, output)
-    c.need(c.sha(test) == pair[c.TEST], "The retained test APK copy changed")
+    retain_apk(paths[c.TEST], test, pair[c.TEST])
     fixture = raw / "synthetic-library"
     inventory = c.make_fixture(fixture, with_scan=True, library=str(uuid4()))
     move_fixtures = []

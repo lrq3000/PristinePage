@@ -8,6 +8,7 @@ import shutil
 import sys
 from uuid import uuid4
 
+from retain_test_apk import retain_apk
 from run_default_settings_import_ldplayer import CASE as PRIOR_CASE, PURPOSE, c, observe_source, write_inputs
 from run_selected_recipe_death_ldplayer import INSTALLER_PROBE, require_idle_installer, require_local_transport, require_released_slot
 from run_settings_move_interlock_ldplayer import check_successor, install_successor
@@ -264,9 +265,7 @@ def main(args):
     retained = {}
     for name, path in inputs.items():
         retained[name] = raw / f"{name}.apk"
-        with path.open("rb") as origin, retained[name].open("xb") as copy:
-            shutil.copyfileobj(origin, copy)
-        c.need(c.sha(retained[name]) == pair[name], "The exact checked APK changed before retention")
+        retain_apk(path, retained[name], pair[name])
     write_inputs(raw, label, dict(priorRelease=RELEASE, installedSha256=installed, proof=inspection,
                                  review=reviewed, reviewSha256=seal_digest,
                                  preinstallRefusal=INSTALLER_RELEASE if continue_installer else PREINSTALL_RELEASE if continue_preinstall else None))

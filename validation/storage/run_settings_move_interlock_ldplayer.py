@@ -8,6 +8,7 @@ import subprocess
 import sys
 from uuid import uuid4
 
+from retain_test_apk import retain_apk
 from run_recipe_process_diagnostic_ldplayer import READBACK_RELEASE, reconciled_grant_inventory
 from run_selected_recipe_death_ldplayer import INSTALLER_PROBE, await_writer_exit, require_build_receipt, require_idle_installer
 from run_settings_move_cold_handoff import (
@@ -1009,9 +1010,7 @@ def main():
         pair, files, inspection, candidate_review = candidate
         for name, path in files.items():
             sealed[name] = raw / f"{name}.apk"
-            with path.open("rb") as source, sealed[name].open("xb") as result:
-                shutil.copyfileobj(source, result)
-            c.need(c.sha(sealed[name]) == pair[name], "The retained interlock candidate changed")
+            retain_apk(path, sealed[name], pair[name])
         installed_input.update(successorSha256=pair, proof=inspection, receiptSha256=(build_receipt or cold_receipt)[1],
                                independentReview=candidate_review)
     with (raw / f"{label}-artifacts.json").open("x", encoding="ascii") as inputs:

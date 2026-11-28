@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+from retain_test_apk import retain_apk
 import sqlite3
 from tempfile import TemporaryDirectory
 import uuid
@@ -465,8 +466,7 @@ def run(args):
     saved = {p: raw / f"{p}.apk" for p in paths}
     if not readback_only:
         for package, path in paths.items():
-            shutil.copyfile(path, saved[package])
-            c.need(c.sha(saved[package]) == pair[package], "The retained APK changed")
+            retain_apk(path, saved[package], pair[package])
     (raw / f"{prefix}-artifacts.json").write_text(json.dumps(dict(guest=guest, previous=previous, proof=proof, source=args.source_sha,
         immediateRelease=release, protected=protected, applyReadback=prior, bridgeSource=args.bridge_sha), indent=2), encoding="utf-8")
     ns = c.load_allocator(root, guest, raw, "pristinepage-tree-" + os.environ["OPENCODE_SESSION_ID"])

@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -14,6 +13,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "validation/providers"))
+from retain_test_apk import retain_apk
 from run_local_ocr_airplane import LOCAL_ADB_OVERRIDES, verify_target
 from run_local_ocr_guest import RUNNER, SIGNER, TEST, load_allocator, need, run_type, sha
 
@@ -237,9 +237,7 @@ def main():
     raw = ROOT / "validation/raw/storage" / prefix
     raw.mkdir(parents=True)
     retained = raw / "data-library-test.apk"
-    with apk.open("rb") as incoming, retained.open("xb") as copy:
-        shutil.copyfileobj(incoming, copy)
-    need(sha(retained) == digest, "Retained test APK changed")
+    retain_apk(apk, retained, digest)
     (raw / f"{prefix}-artifacts.json").write_text(json.dumps(dict(proof, source=commit, guest=guest, driver=sha(Path(__file__)))), encoding="utf-8")
     ns = load_allocator(ROOT, guest, raw, "pristinepage-library-" + os.environ["OPENCODE_SESSION_ID"])
     options = dict(purpose="pristinepage-library-restore", operation="PristinePage library restore fixture",
