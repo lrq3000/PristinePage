@@ -19,7 +19,7 @@ from run_matched_default_import_ldplayer import MATCH_CASE, ORIGINAL, READ_CASE,
 from run_ordinary_default_move_ldplayer import c, default_move_source_identity, require_add_registration, require_fresh_default
 from run_retained_default_move_ldplayer import last_event, package_starts, require_next_instrumentation_start
 from run_selected_recipe_death_ldplayer import (
-    await_writer_exit_with_evidence, ensure_guest_documents, install_exact_absent_pair, require_build_receipt, require_headless_test_successor,
+    INSTALLER_PROBE, await_writer_exit_with_evidence, ensure_guest_documents, install_exact_absent_pair, require_build_receipt, require_headless_test_successor,
     require_guest_documents, require_idle_installer, require_released_slot,
 )
 from run_settings_move_cold_handoff import require_isolated_files_manifest
@@ -53,6 +53,31 @@ class NativePhases:
 def require_empty_pool(guest, current, reviewed, disk_dirs):
     c.need(re.fullmatch(r"agent-pristinepage-tree-[0-9a-f]{12}", guest) and current == reviewed == [] and not disk_dirs,
            "The reviewed empty pool or its guest disk inventory changed")
+
+
+def require_no_candidate_install(adb):
+    """After both exact installs ended, allow only the positively identified system-image Play services update."""
+    result = adb(*INSTALLER_PROBE)
+    try:
+        require_idle_installer(lambda *_: result)
+        return
+    except RuntimeError:
+        pass
+    match = re.fullmatch(r"\s*Active install sessions:[ \t]*\n(.*?)^Historical install sessions:[ \t]*\n.*?"
+                         r"^Legacy install sessions:[ \t]*\n[ \t]*\{\}[ \t]*\s*", result, re.MULTILINE | re.DOTALL)
+    error = "An active installer cannot be attributed to the unrelated Play services update"
+    c.need(len(result) <= 256 * 1024 and match and all(result.count(f"{name} install sessions:") == 1
+           for name in ("Active", "Historical", "Legacy")), error)
+    block = " ".join(match[1].split())
+    c.need(re.fullmatch(
+        r"Session ([1-9][0-9]{0,9}): userId=0 mOriginalInstallerUid=(10[0-9]{3}) mInstallerPackageName=com\.android\.vending mInstallerUid=\2"
+        r" createdMillis=[1-9][0-9]{12} stageDir=/data/app/vmdl\1\.tmp stageCid=null"
+        r" mode=1 installFlags=0x4012 installLocation=1 sizeBytes=-1 appPackageName=com\.google\.android\.gms appIcon=false"
+        r" appLabel=[^=]{1,100} originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null"
+        r" volumeUuid=null grantedRuntimePermissions=null installerPackageName=null"
+        r" mClientProgress=(?:0(?:\.[0-9]+)?|1\.0) mProgress=(?:0(?:\.[0-9]+)?|1\.0)"
+        r" mSealed=false mPermissionsManuallyAccepted=false mRelinquished=false"
+        r" mDestroyed=false mFds=[0-9]{1,3} mBridges=[0-9]{1,3} mFinalStatus=0 mFinalMessage=null", block), error)
 
 
 def owned_scratch_is_empty(private, *, allow_absent=False):
@@ -130,7 +155,7 @@ def qualify(storage, review, head):
     return apks, proof
 
 
-def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks):
+def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks, *, preinstalled=False):
     target = (ns["ADB"], "-s", run.serial)
     adb = lambda *args, **kw: run.command([*target, *args], **kw)
     private = lambda *args: adb("shell", "run-as", c.APP, *args)
@@ -144,9 +169,11 @@ def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks):
         c.recheck_target(run, ns)
         c.need(adb("shell", "settings", "get", "global", "boot_count").strip() == boot, "The exact Android boot changed")
 
+    post_install = preinstalled
+
     def quiet():
         current()
-        require_idle_installer(adb)
+        (require_no_candidate_install if post_install else require_idle_installer)(adb)
         c.require_selected_cold_process(adb, None)
         c.need(package_starts(adb, anchor) == starts, "An unexpected app or test process started")
 
@@ -173,23 +200,30 @@ def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks):
         c.need(result == ([case], []), f"{phase} did not pass; do not replay it")
 
     current()
-    require_idle_installer(adb)
     anchor = last_event(adb)
     quiet()
-    phases.start("install", boot)
-    install_exact_absent_pair(adb, run.installed_hash, apks, current)
-    quiet()
-    phases.end("install")
+    if preinstalled:
+        c.need({name: run.installed_hash(name) for name in pair} == pair, "Do not reinstall or change the exact retained first-install pair")
+    else:
+        phases.start("install", boot)
+        install_exact_absent_pair(adb, run.installed_hash, apks, current)
+        post_install = True
+        quiet()
+        phases.end("install")
     c.need(adb("shell", "pm", "list", "instrumentation", c.APP).strip() == f"instrumentation:{c.RUNNER} (target={c.APP})" and
            c.read_app_persisted_grants(adb, with_created=True) == (), "Expected the exact grant-free first installation")
     require_fresh_default(adb)
-    phases.start("stage-baseline", boot)
-    documents = ensure_guest_documents(adb)
     backup_parent = f"/sdcard/Documents/{backup_folder}"
-    adb("shell", "mkdir", backup_parent)
-    c.need(require_guest_documents(adb) == documents and not adb("shell", "ls", "-A", "-1", backup_parent).strip(),
-           "The new Settings backup parent is not empty")
-    phases.end("stage-baseline")
+    if preinstalled:
+        documents = require_guest_documents(adb)
+        c.need(not adb("shell", "ls", "-A", "-1", backup_parent).strip(), "The admitted backup parent is not empty")
+    else:
+        phases.start("stage-baseline", boot)
+        documents = ensure_guest_documents(adb)
+        adb("shell", "mkdir", backup_parent)
+        c.need(require_guest_documents(adb) == documents and not adb("shell", "ls", "-A", "-1", backup_parent).strip(),
+               "The new Settings backup parent is not empty")
+        phases.end("stage-baseline")
     instrument("seed-and-export", SEED_CASE, "-e", "libraryFixtureFolder", backup_folder)
     pointer_path = "files/library-settings/active-library"
     pointer = c.read_stable_move_leaf(private, pointer_path, 320)
@@ -426,7 +460,7 @@ def close(run, ns, phases):
 
     def absent():
         c.recheck_target(run, ns)
-        require_idle_installer(adb)
+        require_no_candidate_install(adb)
         c.require_selected_cold_process(adb, None)
 
     closing_matched_guest(absent, lambda: run.save(run.path("cleanup-pending.json"),
