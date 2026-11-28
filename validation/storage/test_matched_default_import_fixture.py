@@ -29,6 +29,19 @@ class MatchedDefaultImportResumeTest(unittest.TestCase):
         closing_matched_guest(lambda: calls.append("absent"), blocked, lambda: calls.append("quit"))
         self.assertEqual(["absent", "quit"], calls)
 
+    def test_shutdown_lock_contention_does_not_retry_with_stale_absence(self):
+        from run_matched_default_import_ldplayer import closing_matched_guest
+
+        calls = []
+
+        def contend():
+            calls.append("lock attempt")
+            raise FileExistsError("allocator busy")
+
+        with self.assertRaisesRegex(FileExistsError, "allocator busy"):
+            closing_matched_guest(lambda: calls.append("absent"), lambda: calls.append("cleanup obligation"), contend)
+        self.assertEqual(["absent", "lock attempt", "cleanup obligation"], calls)
+
     def test_resume_admits_only_exact_completed_pair_with_no_delivery_spend(self):
         from run_matched_default_import_ldplayer import CLAIM, INSTALL, RESTORE, MATCH, RESUME_CLAIM, WITHHOLD, READ, require_resume_spends
 
