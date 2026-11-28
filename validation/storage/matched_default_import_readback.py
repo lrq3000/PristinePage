@@ -1,6 +1,7 @@
 """Independent exact record, same slot and appended history checks for matched Default imports."""
 from contextlib import closing
 from hashlib import sha256
+import os
 from pathlib import Path
 import re
 import shutil
@@ -102,7 +103,13 @@ def verify_matched_history(catalog, baseline_rows, baseline_objects, confirmatio
                wire.decode("ascii").split("\0") == ["pristinepage-ocr-page-v2", first[1], first[2], first[12], str(revision), second[11],
                    first[14], str(generation), "fixture-ocr", "1", "SPARSE_TEXT", "1", "eng", "e" * 64], error)
     sql = "PRAGMA integrity_check; PRAGMA foreign_key_check; SELECT hex(verbatimText) FROM OcrResult JOIN OcrResultFts ON OcrResult.rowid=OcrResultFts.docid WHERE OcrResultFts MATCH 'archive';"
-    result = subprocess.run([shutil.which("sqlite3"), "-batch", "-bail", "-readonly", catalog, sql],
-                            capture_output=True, encoding="utf-8", check=True, timeout=15)
+    database = str(catalog)
+    vfs = []
+    if os.name == "nt":
+        # The external CLI needs both the long-path VFS and a verbatim path; a relative path still resolves to the same overlong name. Query the original read-only, without staging another catalog.
+        vfs = ["-vfs", "win32-longpath"]
+        database = "\\\\?\\UNC\\" + database[2:] if database.startswith("\\\\") else "\\\\?\\" + database
+    result = subprocess.run([shutil.which("sqlite3"), "-batch", "-bail", "-readonly", *vfs, database, sql],
+                             capture_output=True, encoding="utf-8", check=True, timeout=15)
     c.need(result.stdout.splitlines() == ["ok", VERBATIM.encode("utf-8").hex().upper()] and not result.stderr, error)
     return producer

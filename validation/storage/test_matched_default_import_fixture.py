@@ -9,6 +9,49 @@ import unittest
 from make_library_folder_picker_fixture import make_fixture, GENERATION
 
 
+class MatchedDefaultImportResumeTest(unittest.TestCase):
+    def test_shutdown_requires_fresh_process_absence_even_after_known_exit(self):
+        from run_matched_default_import_ldplayer import closing_matched_guest
+
+        calls = []
+
+        def busy():
+            calls.append("observed")
+            raise RuntimeError("unexpected app process")
+
+        def blocked():
+            calls.append("cleanup obligation")
+
+        with self.assertRaisesRegex(RuntimeError, "unexpected app process"):
+            closing_matched_guest(busy, blocked, lambda: calls.append("quit"))
+        self.assertEqual(["observed", "cleanup obligation"], calls)
+        calls.clear()
+        closing_matched_guest(lambda: calls.append("absent"), blocked, lambda: calls.append("quit"))
+        self.assertEqual(["absent", "quit"], calls)
+
+    def test_resume_admits_only_exact_completed_pair_with_no_delivery_spend(self):
+        from run_matched_default_import_ldplayer import CLAIM, INSTALL, RESTORE, MATCH, RESUME_CLAIM, WITHHOLD, READ, require_resume_spends
+
+        prior = "a" * 64
+        generation = "aaaaaaaa-aaaa-4aaa-8aaa-000000000080"
+        release = "aaaaaaaa-aaaa-4aaa-8aaa-000000000081"
+        folder = "PristinePage-tree-aaaaaaaaaaaa"
+        base = dict(generation=generation, review=prior, folder=folder)
+        spends = {CLAIM: dict(base, prior=release), INSTALL: dict(generation=generation, receiptSha256=prior),
+                  RESTORE: dict(base, boot="9"), MATCH: dict(base, boot="9")}
+        check = lambda observed: require_resume_spends(observed, prior, generation, release, folder, "9")
+        check(spends)
+        for phase in (RESUME_CLAIM, WITHHOLD, READ):
+            with self.subTest(spent=phase), self.assertRaises(RuntimeError):
+                check(dict(spends, **{phase: {}}))
+        for phase in (CLAIM, INSTALL, RESTORE, MATCH):
+            with self.subTest(missing=phase), self.assertRaises(RuntimeError):
+                check({key: value for key, value in spends.items() if key != phase})
+        for changed in (dict(spends[MATCH], boot="8"), dict(spends[MATCH], folder="PristinePage-tree-bbbbbbbbbbbb")):
+            with self.subTest(wrong=changed), self.assertRaises(RuntimeError):
+                check(dict(spends, **{MATCH: changed}))
+
+
 @unittest.skipUnless(shutil.which("sqlite3"), "The existing FTS4 SQLite CLI is required")
 class MatchedDefaultImportFixtureTest(unittest.TestCase):
     def test_readback_rejects_a_match_with_any_new_original_or_wrong_activation(self):
@@ -120,6 +163,14 @@ COMMIT;
                 return verify_matched_history(candidate, rows, objects, 1, retained_undo, now)
 
             self.assertEqual(PRODUCER, verify())
+            # The actual runner's nested worktree and receipt name can exceed SQLite's default Windows VFS limit.
+            long_path = root / ("readback-" + "x" * 120) / ("candidate-" + "y" * 130 + ".sqlite")
+            long_path.parent.mkdir()
+            shutil.copyfile(candidate, long_path)
+            self.assertGreater(len(str(long_path.resolve())), 260)
+            self.assertEqual(PRODUCER, verify_matched_history(long_path, rows, objects, 1, retained_undo, expiry - 1))
+            self.assertEqual(candidate.read_bytes(), long_path.read_bytes())
+            self.assertEqual([long_path], list(long_path.parent.iterdir()))
             execute("UPDATE UndoEntry SET afterState=beforeState;")
             with self.assertRaises(RuntimeError):
                 verify()
