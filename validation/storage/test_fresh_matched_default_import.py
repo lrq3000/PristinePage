@@ -1,4 +1,6 @@
 import unittest
+from hashlib import sha256
+import json
 from unittest.mock import Mock, patch
 
 
@@ -135,6 +137,28 @@ class FreshMatchedDefaultImportTest(unittest.TestCase):
         for rows, disks in (([unrelated], set()), ([], {"leidian0"})):
             with self.subTest(rows=rows, disks=disks), self.assertRaisesRegex(RuntimeError, "pool"):
                 require_empty_pool(guest, rows, [], disks)
+
+    def test_replacement_preserves_the_exact_stopped_guest_and_rejects_live_or_changed_state(self):
+        from run_fresh_matched_default_import_ldplayer import require_replacement_pool
+
+        guest = "agent-pristinepage-tree-bc972b6a7d4e"
+        preserved = "agent-pristinepage-tree-6aefa5ab06fd"
+        generation = "a" * 32
+        row = ["0", preserved, "0", "0", "0", "-1", "-1"]
+        record = dict(name=preserved, index=0, state="stopped-released", shutdown_verified=True, consumers=[],
+                      owner=None, keep_running=False, handoff_to=None, generation=generation, claim_generation=generation,
+                      cleanup_attempt=dict(state="completed", generation=generation), shutdown_processes=[[10, 20], [30, 40]])
+        raw = json.dumps(record).encode()
+        review = dict(pool=[row], preservedRecordSha256=sha256(raw).hexdigest())
+        require_replacement_pool(guest, [row], review, {"leidian0"}, raw, lambda _: None)
+        for rows, payload, disks, live in (
+            ([row], raw, {"leidian0"}, lambda pid: dict(start=20, running=True) if pid == 10 else None),
+            ([row], json.dumps(dict(record, owner="another session")).encode(), {"leidian0"}, lambda _: None),
+            ([row, ["1", "unknown", "0", "0", "0", "-1", "-1"]], raw, {"leidian0"}, lambda _: None),
+            ([row], raw, {"leidian0", "leidian1"}, lambda _: None),
+        ):
+            with self.subTest(rows=rows, disks=disks), self.assertRaises(RuntimeError):
+                require_replacement_pool(guest, rows, review, disks, payload, live)
 
     def test_backup_witness_must_name_exact_initial_pointer_and_generation(self):
         from run_fresh_matched_default_import_ldplayer import baseline_fields

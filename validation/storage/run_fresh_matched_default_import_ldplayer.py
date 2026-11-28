@@ -28,6 +28,8 @@ from selected_import_picker_diagnostic import CASE as PICKER_CASE, run_picker_re
 
 LANE = "fresh-matched-default-v1"
 REVIEW = f"{LANE}-review.json"
+REPLACEMENT_LANE = "fresh-matched-default-v2"
+REPLACEMENT_REVIEW = f"{REPLACEMENT_LANE}-review.json"
 SEED_CASE = f"{TEST_CLASS}#settingsExportsTheFreshMatchedDefaultBaseline"
 MIN_FREE = 23 * 1024**3  # 16 GiB provisioning floor plus up to 7 GiB for this run's single new guest.
 HEX = r"[a-f0-9]{64}"
@@ -53,6 +55,31 @@ class NativePhases:
 def require_empty_pool(guest, current, reviewed, disk_dirs):
     c.need(re.fullmatch(r"agent-pristinepage-tree-[0-9a-f]{12}", guest) and current == reviewed == [] and not disk_dirs,
            "The reviewed empty pool or its guest disk inventory changed")
+
+
+def require_replacement_pool(guest, current, review, disk_dirs, raw_record, process):
+    """Treat the old released guest as a protected bystander, never the target."""
+    error = "The exact protected stopped guest or fresh replacement slot changed"
+    c.need(current == review["pool"] and len(current) == 1 and
+           sha256(raw_record).hexdigest() == review["preservedRecordSha256"], error)
+    index, preserved, *fields = current[0]
+    c.need(re.fullmatch(r"(?:0|[1-9][0-9]*)", index) and fields[2:5] == ["0", "-1", "-1"] and
+           all(re.fullmatch(r"agent-pristinepage-tree-[a-f0-9]{12}", label) for label in (preserved, guest)) and
+           preserved != guest and disk_dirs == {f"leidian{index}"}, error)
+    record = json.loads(raw_record)
+    generation = record["generation"]
+    cleanup = record["cleanup_attempt"]
+    ended = record["shutdown_processes"]
+    c.need(record["name"] == preserved and record["index"] == int(index) and record["state"] == "stopped-released" and
+           record["owner"] is None and record["consumers"] == [] and record["shutdown_verified"] is True and
+           record["keep_running"] is False and record["handoff_to"] is None and not record.get("reservedKiB") and
+           re.fullmatch(rf"(?:{c.UUID_TEXT}|[a-f0-9]{{32}})", generation) and
+           generation == record["claim_generation"] == cleanup["generation"] and cleanup["state"] == "completed" and
+           len(ended) == 2 and ended[0][0] != ended[1][0] and
+           all(type(value) is int and value > 0 for identity in ended for value in identity), error)
+    for pid, started in ended:
+        observed = process(pid)
+        c.need(observed is None or observed["start"] != started or observed["running"] is False, error)
 
 
 def require_no_candidate_install(adb):
@@ -346,13 +373,16 @@ def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks, *, pre
 
 
 def main(args):
-    c.need(__debug__ and Path.cwd().resolve() == c.ROOT and len(args) == 1 and re.fullmatch(HEX, args[0]) and
+    replacing = len(args) == 2 and args[0] == "--replacement"
+    c.need(__debug__ and Path.cwd().resolve() == c.ROOT and (len(args) == 1 or replacing) and re.fullmatch(HEX, args[-1]) and
            not any(os.environ.get(key) for key in c.LOCAL_ADB_OVERRIDES) and shutil.which("sqlite3"),
            "Require the sealed fresh local run and the retained SQLite CLI")
     storage = c.ROOT / "validation/raw/storage"
-    seal = storage / REVIEW
+    lane, review_name = (REPLACEMENT_LANE, REPLACEMENT_REVIEW) if replacing else (LANE, REVIEW)
+    seal = storage / review_name
+    digest = args[-1]
     raw_review = seal.read_bytes()
-    c.need(0 < len(raw_review) <= 4096 and sha256(raw_review).hexdigest() == args[0], "The fresh native review changed")
+    c.need(0 < len(raw_review) <= 4096 and sha256(raw_review).hexdigest() == digest, "The fresh native review changed")
     review = json.loads(raw_review)
     guest = review["guest"]
     apks, proof = qualify(storage, review, review["harness"])
@@ -360,26 +390,33 @@ def main(args):
     raw = storage / label
     ns = c.load_allocator(c.ROOT, guest, raw, "pristinepage-fresh-matched-" + os.environ["OPENCODE_SESSION_ID"])
     vms = ns["CONSOLE"].parent / "vms"
-    context = dict(guest=guest, review=args[0])
-    spend_keys = tuple(f"{LANE}-{phase}" for phase in PHASES)
+    context = dict(guest=guest, review=digest)
+    spend_keys = tuple(f"{lane}-{phase}" for phase in PHASES)
 
     def resources():
         c.need(not any((storage / f"settings-retry-spent-{key}.json").exists() for key in spend_keys) and
                min(shutil.disk_usage(path).free for path in (c.ROOT, vms)) >= MIN_FREE,
                "The fresh admission is spent or lacks its 16 GiB floor plus guest growth reserve")
 
-    def validate_pool(rows):
+    def validate_pool(rows, process):
         require_released_slot(ns["COORD"])
         slot = json.loads((ns["COORD"] / "allocation-owner.json").read_bytes())
         c.need(slot["generation"] == review["allocatorGeneration"] and re.fullmatch(c.UUID_TEXT, slot["generation"]),
                "The exact reviewed allocator release changed")
-        require_empty_pool(guest, rows, review["pool"], {path.name for path in vms.glob("leidian*")})
+        disks = {path.name for path in vms.glob("leidian*")}
+        if replacing:
+            c.need(len(rows) == 1 and re.fullmatch(r"agent-pristinepage-tree-[a-f0-9]{12}", rows[0][1]),
+                   "Unknown bystander registration")
+            record = (ns["COORD"] / f"{rows[0][1]}.json").read_bytes()
+            require_replacement_pool(guest, rows, review, disks, record, process)
+        else:
+            require_empty_pool(guest, rows, review["pool"], disks)
 
     def before_claim(generation):
         resources()
         c.spend_settings_retry(storage, spend_keys[0], dict(context, generation=generation))
 
-    class Run(c.run_type(ns, purpose=LANE, operation="PristinePage fresh matched Default", fresh_disk_floor_gib=23,
+    class Run(c.run_type(ns, purpose=lane, operation="PristinePage fresh matched Default", fresh_disk_floor_gib=23,
                          add_statuses=range(256), before_claim=before_claim)):
         seen_initial = False
         add_status = None
@@ -388,10 +425,10 @@ def main(args):
             rows = super().inventory()
             if not self.seen_initial:
                 resources()
-                validate_pool(rows)
+                validate_pool(rows, self.process)
                 self.seen_initial = True
             elif self.add_status is not None:
-                require_add_registration([], rows, guest, self.add_status)
+                require_add_registration(review["pool"], rows, guest, self.add_status)
                 self.add_status = None
             return rows
 
@@ -416,7 +453,7 @@ def main(args):
     run = Run(label, None, 0)
 
     def admit(phase, boot):
-        c.spend_settings_retry(storage, f"{LANE}-{phase}", dict(context, generation=run.generation, boot=boot))
+        c.spend_settings_retry(storage, f"{lane}-{phase}", dict(context, generation=run.generation, boot=boot))
 
     phases = NativePhases(admit)
 
