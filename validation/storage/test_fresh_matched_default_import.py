@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import Mock, patch
 
 
 class FreshMatchedDefaultImportTest(unittest.TestCase):
@@ -76,6 +77,54 @@ class FreshMatchedDefaultImportTest(unittest.TestCase):
         active.end("install")
         self.assertIsNone(active.pending)
         self.assertEqual("install", active.last)
+
+    def test_ready_guest_needs_positive_process_absence_even_before_seed(self):
+        from run_fresh_matched_default_import_ldplayer import INSTALLER_PROBE, NativePhases, c, close
+
+        for observation in ("selected-processes-refused:package-present\n", "selected-processes-absent:package\n"):
+            with self.subTest(observation=observation):
+                run = Mock(generation="new-generation", serial="emulator-5554")
+                run.owned.return_value = {"state": "running"}
+                run.path.return_value = "cleanup-pending.json"
+
+                def command(argv, **kwargs):
+                    self.assertEqual(["scoped-adb", "-s", run.serial], argv[:3])
+                    if argv[3:] == INSTALLER_PROBE:
+                        return "Active install sessions:\n\nHistorical install sessions:\n\nLegacy install sessions:\n  {}\n"
+                    self.assertEqual("shell", argv[3])
+                    self.assertEqual((0, 71), kwargs["allowed"])
+                    return observation
+
+                run.command.side_effect = command
+                phases = NativePhases(lambda *_: self.fail("No phase should spend"))
+                host = {"ADB": "scoped-adb"}
+                with patch.object(c, "recheck_target"), patch.object(c, "close_owned") as host_close, \
+                        patch("run_library_restore_ldplayer.release_proof") as proof:
+                    if "refused" in observation:
+                        with self.assertRaisesRegex(RuntimeError, "package-present"):
+                            close(run, host, phases)
+                        run.close_owned.assert_not_called()
+                        proof.assert_not_called()
+                        run.save.assert_called_once_with("cleanup-pending.json", {
+                            "generation": "new-generation", "phase": None,
+                            "reason": "process-absence-or-shutdown-lock-not-verified",
+                        }, durable=True)
+                    else:
+                        close(run, host, phases)
+                        run.close_owned.assert_called_once_with()
+                        proof.assert_called_once_with(run)
+                        run.save.assert_not_called()
+                    host_close.assert_not_called()
+
+    def test_partial_boot_closes_through_allocator_without_adb(self):
+        from run_fresh_matched_default_import_ldplayer import NativePhases, c, close
+
+        run = Mock()
+        run.owned.return_value = {"state": "launching"}
+        with patch.object(c, "close_owned") as host_close:
+            close(run, {}, NativePhases(lambda *_: self.fail("No phase should spend")))
+            host_close.assert_called_once_with(run)
+        run.command.assert_not_called()
 
     def test_pool_does_not_treat_a_stopped_registration_as_fresh(self):
         from run_fresh_matched_default_import_ldplayer import require_empty_pool
