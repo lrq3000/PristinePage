@@ -62,6 +62,33 @@ class OrdinaryDefaultMoveAdmissionTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "originals"):
             catalog_originals(proof)
 
+    def test_default_source_proof_requires_physical_directory_and_database_identity(self):
+        from hashlib import sha256
+        from run_ordinary_default_move_ldplayer import default_move_source_identity
+
+        package = "app.pristinepage.debug"
+        canonical = f"/data/data/{package}/files/store"
+        database = "regular file:2066:7932\n"
+        directory = "directory:2066:4812\n"
+        rows = {
+            ("sh", "-c", "'cd files/store && pwd -P'"): canonical + "\n",
+            ("stat", "-c", "%F:%d:%i", "files/store"): directory,
+            ("stat", "-c", "%F:%d:%i", canonical): directory,
+            ("stat", "-c", "%F:%d:%i", "databases/pristinepage.db"): database,
+            ("stat", "-c", "%F:%d:%i", f"/data/data/{package}/databases/pristinepage.db"): database,
+        }
+        root = sha256(f"2066\n4812\n{canonical}".encode("ascii")).hexdigest()
+        expected = sha256(f"pristinepage-default-move-source-v1\n{root}\n2066\n7932\n".encode("ascii")).hexdigest()
+        self.assertEqual(expected, default_move_source_identity(lambda *argv: rows[argv])["sourceKey"])
+        for command, result in (
+            (("sh", "-c", "'cd files/store && pwd -P'"), f"/sdcard/Android/data/{package}/files/store\n"),
+            (("stat", "-c", "%F:%d:%i", "files/store"), "symbolic link:2066:4812\n"),
+            (("stat", "-c", "%F:%d:%i", canonical), "directory:2066:4813\n"),
+            (("stat", "-c", "%F:%d:%i", "databases/pristinepage.db"), "regular file:2066:7933\n"),
+        ):
+            with self.subTest(command=command), self.assertRaises(RuntimeError):
+                default_move_source_identity(lambda *argv: (rows | {command: result})[argv])
+
     def test_retained_command_is_a_different_case_and_refuses_the_spent_folder(self):
         from default_populated_move_readback import CASE, retained_default_move_command, retained_default_picker_close_command
 

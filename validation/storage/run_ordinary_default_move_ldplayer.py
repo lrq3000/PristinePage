@@ -96,6 +96,26 @@ def require_fresh_default(adb):
            "The installed app already has private state; Default is not a fresh baseline")
 
 
+def default_move_source_identity(private):
+    # Android's readlink -f can refuse the relative run-as path. Resolve from inside the actual directory and bind both names to the same nonlinked nodes.
+    canonical = private("sh", "-c", "'cd files/store && pwd -P'").strip()
+    c.need(canonical in {f"/data/{parent}/{c.APP}/files/store" for parent in ("user/0", "data")},
+           "The canonical Default storage path is not independently established")
+    stat = lambda path: private("stat", "-c", "%F:%d:%i", path).strip()
+    directory = stat("files/store")
+    database = stat("databases/pristinepage.db")
+    store_node = re.fullmatch(r"directory:([0-9]+):([1-9][0-9]*)", directory)
+    db_node = re.fullmatch(r"regular file:([0-9]+):([1-9][0-9]*)", database)
+    c.need(store_node is not None and db_node is not None and stat(canonical) == directory and
+           stat(f"{canonical.removesuffix('/files/store')}/databases/pristinepage.db") == database,
+           "The retained Default physical storage is not identified")
+    dev, inode = store_node.groups()
+    store_key = c.sha256(f"{dev}\n{inode}\n{canonical}".encode("ascii")).hexdigest()
+    dev, inode = db_node.groups()
+    source_key = c.sha256(f"pristinepage-default-move-source-v1\n{store_key}\n{dev}\n{inode}\n".encode("ascii")).hexdigest()
+    return dict(canonical=canonical, directory=directory, database=database, sourceKey=source_key)
+
+
 def observe_success(run, adb, private, target, boot, folder, inventory, before, fixture):
     after = observe_destination(adb, folder, inventory, before=before)
     payload = after["payload"]
@@ -148,18 +168,8 @@ def observe_success(run, adb, private, target, boot, folder, inventory, before, 
     _, original_proof = c.read_stable_move_leaf(private, original, 81, text=False)
     c.need((original_proof["sha256"], int(original_proof["node"][2])) == ISOLATED_ORIGINAL,
            "The exact old Default original is not retained")
-    canonical = private("readlink", "-f", "files/store").strip()
-    c.need(canonical in {f"/data/{parent}/{c.APP}/files/store" for parent in ("user/0", "data")},
-           "The canonical Default storage path is not independently established")
-    store_node = re.fullmatch(r"directory:([0-9]+):([1-9][0-9]*)", private("stat", "-c", "%F:%d:%i", "files/store").strip())
-    db_node = re.fullmatch(r"regular file:([0-9]+):([1-9][0-9]*)",
-                           private("stat", "-c", "%F:%d:%i", "databases/pristinepage.db").strip())
-    c.need(store_node is not None and db_node is not None, "The retained Default physical storage is not identified")
-    dev, inode = store_node.groups()
-    store_key = c.sha256(f"{dev}\n{inode}\n{canonical}".encode("ascii")).hexdigest()
-    dev, inode = db_node.groups()
-    source_key = c.sha256(f"pristinepage-default-move-source-v1\n{store_key}\n{dev}\n{inode}\n".encode("ascii")).hexdigest()
-    c.need(private_attempt["intent"].splitlines()[11] == source_key,
+    physical = default_move_source_identity(private)
+    c.need(private_attempt["intent"].splitlines()[11] == physical["sourceKey"],
            "The Default Move intent is not bound to the retained Default root and database")
     for catalog, expected_proof in ((source, private_attempt["source_catalog"]), (merged, candidate)):
         result = subprocess.run([shutil.which("sqlite3"), "-batch", "-bail", "-readonly", catalog,
@@ -171,13 +181,11 @@ def observe_success(run, adb, private, target, boot, folder, inventory, before, 
            observe_destination(adb, folder, inventory, before=before) == after and
            all(c.read_stable_move_leaf(private, leaf, bound, text=False)[1] == observed[leaf][1] for leaf, bound in roots.items()) and
            c.read_stable_move_leaf(private, original, 81, text=False)[1] == original_proof and
-           private("readlink", "-f", "files/store").strip() == canonical and
-           private("stat", "-c", "%F:%d:%i", "files/store").strip() == store_node[0] and
-           private("stat", "-c", "%F:%d:%i", "databases/pristinepage.db").strip() == db_node[0] and
+           default_move_source_identity(private) == physical and
            private("ls", "-A", "-1", "files/library-working-scratch").splitlines() == [],
            "The rechecked Default Move evidence or private scratch changed")
-    return dict(operation=operation, pointer=pointer_after, grants=grants, original=original_proof, private=private_attempt,
-                publication=after, replayPermitted=False)
+    return dict(operation=operation, pointer=pointer_after, grants=grants, original=original_proof, originalPath=original, private=private_attempt,
+                 publication=after, replayPermitted=False)
 
 
 def sealed_tree(grant):
