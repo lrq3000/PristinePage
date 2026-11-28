@@ -1,9 +1,44 @@
 """Host controls for the separate, never-replay Selected backup acknowledgment."""
+import subprocess
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 class SelectedSettingsExportAcknowledgmentTest(unittest.TestCase):
+    def test_lost_ack_result_does_not_release_or_read_back_without_same_boot_process_absence(self):
+        import run_selected_settings_export_ack_ldplayer as ack
+
+        command = ack.acknowledgment_command("PristinePage-tree-abcdef012345", "12345678-1234-4abc-8abc-123456789abc", "a" * 64)
+        for outcome in ("same-boot-absent", "still-running", "boot-changed"):
+            with self.subTest(outcome=outcome):
+                run = Mock()
+                run.writer_may_be_active = False
+                events = []
+
+                def adb(*args, **options):
+                    if args == ("shell", "settings", "get", "global", "boot_count"):
+                        return "3\n" if outcome == "boot-changed" and events else "2\n"
+                    self.assertEqual(command, args)
+                    self.assertTrue(run.writer_may_be_active)
+                    events.append("dispatch")
+                    raise subprocess.TimeoutExpired(args, options["timeout"])
+
+                def process_probe(_run, _adb, pid, require_boot, evidence):
+                    self.assertIsNone(pid)
+                    self.assertEqual("selected-ack-writer-process-refusal.json", evidence)
+                    require_boot()
+                    events.append("process-probe")
+                    if outcome == "still-running":
+                        raise RuntimeError("The exact package is still running")
+
+                with patch("selected_settings_export_readback.await_writer_exit_with_evidence", side_effect=process_probe), \
+                        self.assertRaises(subprocess.TimeoutExpired):
+                    ack.run_selected_ack_witness(run, adb, lambda: None, command, lambda: events.append("preserve"))
+                self.assertEqual(outcome != "same-boot-absent", run.writer_may_be_active)
+                self.assertEqual(["dispatch"] + (["process-probe"] if outcome != "boot-changed" else []) +
+                                 (["preserve"] if outcome == "same-boot-absent" else []), events)
+                self.assertTrue(any(call.args[1].get("replayPermitted") is False for call in run.save.call_args_list))
+
     def test_launch_requires_the_exact_operation_and_intent_without_export_arguments(self):
         from run_selected_settings_export_ack_ldplayer import acknowledgment_command
 
