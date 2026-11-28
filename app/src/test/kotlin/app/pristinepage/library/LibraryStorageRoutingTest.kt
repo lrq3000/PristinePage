@@ -110,6 +110,21 @@ class LibraryStorageRoutingTest {
         assertEquals(DefaultImportStatus.Unavailable, state.value.defaultImportStatus)
     }
 
+    @Test fun aSuccessfulLocationRefreshClearsOnlyItsOwnEarlierFailure() = runTest {
+        val location = AndroidLibraryStartup.Location(active, null, false)
+        val pending = LibraryStorageViewModel.PendingDefaultImport(active, "aaaaaaaa-aaaa-4aaa-8aaa-000000000002")
+        for (mutationError in listOf(false, true)) {
+            val state = MutableStateFlow(LibraryStorageViewModel.State(error = mutationError, pendingDefaultImport = pending))
+            refreshStorageLocation(state) { throw java.io.IOException("The first-use pointer is not ready") }
+            assertTrue(state.value.locationRefreshFailed)
+            refreshStorageLocation(state) { location }
+            assertFalse(state.value.locationRefreshFailed)
+            assertEquals(mutationError, state.value.error)
+            assertEquals(pending, state.value.pendingDefaultImport)
+            assertEquals(location, state.value.location)
+        }
+    }
+
     @Test fun retainedDefaultImportStatusAllowsNewConsentOnlyWithNoUnresolvedEvidence() {
         assertTrue(DefaultImportStatus.Clear.permitsAnotherImport)
         assertTrue(DefaultImportStatus.Retained(1, 0).permitsAnotherImport)
