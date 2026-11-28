@@ -242,6 +242,13 @@ Legacy install sessions:
                          ("0.60998976", "2.0")):
             with self.subTest(field=old), self.assertRaises(RuntimeError):
                 require_unrelated_installer_or_idle(lambda *_: active.replace(old, new), **args)
+        unknown_target = active.replace("10031", "1000").replace("com.android.vending", "com.android.coreservice").replace(
+            "installFlags=0x4012 installLocation=1 sizeBytes=-1 appPackageName=com.google.android.gms",
+            "installFlags=0x12 installLocation=1 sizeBytes=12698527 appPackageName=null").replace(
+            "appIcon=false\n    appLabel=Services Google Play", "appIcon=false appLabel=null\n   ").replace(
+            "mSealed=false", "mSealed=true").replace("mRelinquished=false", "mRelinquished=true").replace("mFds=0 mBridges=0", "mFds=1 mBridges=1")
+        with self.assertRaises(RuntimeError):
+            require_unrelated_installer_or_idle(lambda *_: unknown_target, **args)
 
     def test_terminal_observation_cannot_clear_partial_destination_or_private_uncertainty(self):
         import json
