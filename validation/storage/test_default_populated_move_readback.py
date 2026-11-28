@@ -1,0 +1,147 @@
+"""Independent host controls for the exact populated Default Move receipt."""
+from contextlib import closing
+from hashlib import sha256
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+import unittest
+
+from default_populated_move_readback import (
+    CASE, checks, default_populated_move_command, require_owned_move_catalog, verify_default_move_scan_history,
+    verify_default_populated_move,
+)
+
+
+class DefaultPopulatedMoveReadbackTest(unittest.TestCase):
+    default = "aaaaaaaa-aaaa-4aaa-8aaa-000000000001"
+    incoming = "aaaaaaaa-aaaa-4aaa-8aaa-000000000002"
+    library = "aaaaaaaa-aaaa-4aaa-8aaa-000000000003"
+    predecessor = "aaaaaaaa-aaaa-4aaa-8aaa-000000000004"
+    operation = "aaaaaaaa-aaaa-4aaa-8aaa-000000000005"
+    folder = "/sdcard/Documents/PristinePage-tree-123456abcdef/Library-Left"
+    uri = "content://com.android.externalstorage.documents/tree/home%3APristinePage-tree-123456abcdef%2FLibrary-Left"
+
+    @staticmethod
+    def digest(text):
+        return sha256(text.encode("ascii")).hexdigest()
+
+    def sealed(self, body):
+        return body + self.digest(body) + "\n"
+
+    def evidence(self):
+        source = f"pristinepage-library-v1\n{self.default}\n{self.incoming}\n-\n8\n4096\n{'1' * 64}\n"
+        predecessor = f"pristinepage-library-v1\n{self.library}\n{self.predecessor}\n-\n8\n8192\n{'2' * 64}\n"
+        child = f"pristinepage-library-v1\n{self.library}\n{self.operation}\n{self.predecessor}\n8\n16384\n{'3' * 64}\n"
+        grant = self.sealed(f"pristinepage-library-grant-v1\n{self.operation}\n3\n{self.uri}\n")
+        merge = f"pristinepage-library-copy-intent-v1\n{'4' * 64}\n{'5' * 64}\n" + predecessor + source + child
+        intent = self.sealed(f"pristinepage-default-populated-move-intent-v1\n{self.default}\n1\n24\n" + grant + merge)
+        completion = f"pristinepage-default-populated-move-complete-v1\n{self.operation}\n{self.digest(intent)}\n"
+        ack = f"pristinepage-default-populated-move-adopted-v1\n{self.digest(completion)}\n2\n"
+        pointer = self.sealed(f"pristinepage-active-library-v2\n{self.library}\n2\n{self.operation}\n"
+                              f"{self.operation}\n{self.digest(grant + child)}\n")
+        return dict(before_pointer=self.sealed(f"pristinepage-active-library-v1\n{self.default}\n1\n-\n-\n"),
+                    after_pointer=pointer, destination=self.folder, tree=self.uri, boot=24, operation=self.operation,
+                    predecessor_marker=predecessor, child_marker=child, source_catalog=(4096, "1" * 64),
+                    intent=intent, completion=completion, acknowledgment=ack)
+
+    def test_binds_independent_catalogs_and_exact_adopted_pointer(self):
+        self.assertEqual(self.operation, verify_default_populated_move(**self.evidence()))
+
+    def test_invokes_only_the_exact_synthetic_settings_journey(self):
+        folder = "PristinePage-tree-123456abcdef"
+        self.assertEqual(("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", CASE,
+                          "-e", "libraryFixtureFolder", folder, "-e", "libraryDestinationPredecessor", self.predecessor,
+                          "-e", "libraryDefaultPopulatedMoveFixture", "fresh-synthetic", checks.RUNNER),
+                         default_populated_move_command(folder, self.predecessor))
+        for name, generation in ((folder + "/Library-Left", self.predecessor), (folder, self.predecessor + "\n")):
+            with self.subTest(name=name, generation=generation), self.assertRaises(RuntimeError):
+                default_populated_move_command(name, generation)
+
+    def test_byte_identical_catalog_replacement_is_not_a_private_owner(self):
+        before = {"node": ("22", "31", "8192", "2", "3"), "sha256": "2" * 64}
+        replacement = before | {"node": ("22", "32", "8192", "2", "3")}
+        self.assertEqual((8192, "2" * 64), require_owned_move_catalog(before, before, ("22:31:2", "22:31:2")))
+        for anchor, stats in ((replacement, ("22:31:2", "22:32:2")), (before, ("22:31:1", "22:31:2")),
+                              (before, ("22:32:2", "22:32:2"))):
+            with self.subTest(stats=stats), self.assertRaisesRegex(RuntimeError, "owner"):
+                require_owned_move_catalog(before, anchor, stats)
+
+    def test_refuses_wrong_boot_physical_locator_and_private_catalog_observation(self):
+        for fields in ({"boot": 25}, {"destination": self.folder.replace("Left", "Right")},
+                       {"source_catalog": (4096, "a" * 64)}, {"source_catalog": (4097, "1" * 64)},
+                       {"operation": self.incoming}):
+            with self.subTest(fields=fields), self.assertRaises(RuntimeError):
+                verify_default_populated_move(**(self.evidence() | fields))
+
+    def test_fully_resealed_receipt_cannot_use_an_existing_ancestor_id_as_the_source(self):
+        evidence = self.evidence()
+        predecessor = evidence["predecessor_marker"].replace(f"{self.predecessor}\n-\n", f"{self.predecessor}\n{self.incoming}\n")
+        body = "".join(evidence["intent"].splitlines(keepends=True)[:-1]).replace(evidence["predecessor_marker"], predecessor)
+        intent = self.sealed(body)
+        complete = f"pristinepage-default-populated-move-complete-v1\n{self.operation}\n{self.digest(intent)}\n"
+        ack = f"pristinepage-default-populated-move-adopted-v1\n{self.digest(complete)}\n2\n"
+        with self.assertRaisesRegex(RuntimeError, "receipt"):
+            verify_default_populated_move(**(evidence | dict(predecessor_marker=predecessor, intent=intent,
+                                                           completion=complete, acknowledgment=ack)))
+
+    def test_refuses_completion_without_exact_ack_or_pointer_and_retains_the_predecessor_requirement(self):
+        evidence = self.evidence()
+        for fields in ({"acknowledgment": ""}, {"acknowledgment": evidence["acknowledgment"][:-2] + "3\n"},
+                       {"after_pointer": evidence["before_pointer"]}, {"completion": evidence["completion"] + "\n"},
+                       {"predecessor_marker": evidence["predecessor_marker"].replace("8192", "4096")},
+                       {"child_marker": evidence["child_marker"].replace("16384", "32768")}):
+            with self.subTest(fields=list(fields)), self.assertRaises(RuntimeError):
+                verify_default_populated_move(**(evidence | fields))
+
+    def test_reopened_catalog_cannot_drop_a_predecessor_recipe_or_rebind_the_default_original(self):
+        with TemporaryDirectory(prefix="pristinepage-populated-move-oracle-") as scratch:
+            root = Path(scratch)
+            source, retained, child = (root / name for name in ("source.sqlite", "prior.sqlite", "child.sqlite"))
+            first = ("Synthetic folder test", self.predecessor, self.incoming, "Synthetic.png", "2" * 64, 70106)
+            second = ("Synthetic Settings backup", self.default, self.operation, "Default.png", "3" * 64, 81)
+            self.write_catalog(source, [second])
+            self.write_catalog(retained, [first])
+            originals = {"2" * 64: 70106, "3" * 64: 81}
+            self.write_catalog(child, [first, second])
+            verify_default_move_scan_history(source, retained, child, originals)
+            self.write_catalog(child, [first, (*second[:4], "4" * 64, 81)])
+            with self.assertRaisesRegex(RuntimeError, "reopened"):
+                verify_default_move_scan_history(source, retained, child, originals)
+            self.write_catalog(child, [first, second], drop_predecessor_recipe=True)
+            with self.assertRaisesRegex(RuntimeError, "reopened"):
+                verify_default_move_scan_history(source, retained, child, originals)
+            self.write_catalog(child, [first, second], rebind_predecessor_recipe=True)
+            with self.assertRaisesRegex(RuntimeError, "reopened"):
+                verify_default_move_scan_history(source, retained, child, originals)
+            self.write_catalog(child, [first, second])
+            with closing(sqlite3.connect(child)) as db, db:
+                db.execute("INSERT INTO RecipeRevision VALUES (?,?,3,2,?,?)", (first[2], second[2], b"extra", "e" * 64))
+            with self.assertRaisesRegex(RuntimeError, "reopened"):
+                verify_default_move_scan_history(source, retained, child, originals)
+        self.assertFalse(root.exists())
+
+    @staticmethod
+    def write_catalog(path, scans, *, drop_predecessor_recipe=False, rebind_predecessor_recipe=False):
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript("""
+                PRAGMA user_version=8;
+                CREATE TABLE IF NOT EXISTS Document(documentId TEXT, title TEXT);
+                CREATE TABLE IF NOT EXISTS Page(pageId TEXT, documentId TEXT, sourceId TEXT, ordinal INT, currentRecipeRevision INT);
+                CREATE TABLE IF NOT EXISTS LibraryScanName(pageId TEXT, filename TEXT);
+                CREATE TABLE IF NOT EXISTS Source(sourceId TEXT, sourceBlobId TEXT);
+                CREATE TABLE IF NOT EXISTS SourceBlob(sourceBlobId TEXT, byteSha256 TEXT, byteCount INT);
+                CREATE TABLE IF NOT EXISTS RecipeRevision(pageId TEXT, sourceId TEXT, recipeRevision INT, parentRevision INT,
+                    canonicalRecipe BLOB, recipeSha256 TEXT);
+                DELETE FROM Document; DELETE FROM Page; DELETE FROM LibraryScanName;
+                DELETE FROM Source; DELETE FROM SourceBlob; DELETE FROM RecipeRevision;
+            """)
+            for title, album, page, name, digest, extent in scans:
+                db.execute("INSERT INTO Document VALUES (?,?)", (album, title))
+                db.execute("INSERT INTO Page VALUES (?,?,?,0,2)", (page, album, page))
+                db.execute("INSERT INTO LibraryScanName VALUES (?,?)", (page, name))
+                db.execute("INSERT INTO Source VALUES (?,?)", (page, page))
+                db.execute("INSERT INTO SourceBlob VALUES (?,?,?)", (page, digest, extent))
+                producing_source = scans[1][2] if rebind_predecessor_recipe and title == "Synthetic folder test" else page
+                db.execute("INSERT INTO RecipeRevision VALUES (?,?,2,1,?,?)", (page, producing_source, b"turn once", "c" * 64))
+                if not (drop_predecessor_recipe and title == "Synthetic folder test"):
+                    db.execute("INSERT INTO RecipeRevision VALUES (?,?,1,NULL,?,?)", (page, page, b"zero turns", "d" * 64))
