@@ -150,6 +150,7 @@ class LibraryFolderFilesJourneyTest {
     private val ownedPicker = AndroidComposeTestRule(RunnerOwnedLibraryActivity(LibraryInterruptionPickerActivity::class.java)) { it.activity }
     private fun runnerOwnsMoveActivity() = InstrumentationRegistry.getArguments().getString("runnerOwnsMoveActivity") == "1"
     private val pickerDeathControl = "endsProcessAfterRealFilesCancellationWithoutAWrite"
+    private val isolatedImportRecovery = "reconnectAdoptsACompletedSelectedImportWithoutReplayingTheWriter"
     private val defaultReadback = "settingsShowsTheRetainedDefaultImportWithoutReplayingIt"
     private val selectedBackupAcknowledgment = "settingsAcknowledgesTheRetainedSelectedBackupWithoutProviderAccess"
     private val coldMoveMutations = TestRule { next, description ->
@@ -184,7 +185,7 @@ class LibraryFolderFilesJourneyTest {
             }
     }
     private val chooseHost = TestRule { next, description ->
-        if (description.methodName == "runnerOwnedFilesCancelsWithoutSelection" || description.methodName == pickerDeathControl) {
+        if (description.methodName in setOf("runnerOwnedFilesCancelsWithoutSelection", pickerDeathControl, isolatedImportRecovery)) {
             return@TestRule if (runnerOwnsMoveActivity()) ownedPicker.apply(next, description) else object : Statement() {
                 override fun evaluate() = org.junit.Assume.assumeTrue("Requires the exact runner-owned Files qualification", false)
             }
@@ -208,7 +209,6 @@ class LibraryFolderFilesJourneyTest {
                    "selectedRecipeAdvancesOnlyTheVerifiedDirectSuccessor", "selectedRecipeSettlesTwoEditsWithoutRetainingCatalogStages",
                     "selectedRecipeDoesNotReclaimOrWriteAgainAfterLosingWriteAuthority",
                     "opensSelectedAlbumGridAndVerifiedOriginalWhileBrowsing",
-                    "reconnectAdoptsACompletedSelectedImportWithoutReplayingTheWriter",
                     "moveToEmptySelectedFolderRecoversWithoutPublishingAgain",
                     "defaultMoveToAnEmptyFilesFolderReopensTheSavedScanAndPreservesTheDefaultCopy",
                     "defaultMoveToPopulatedFilesFolderRecoversWithoutReplayingTheWriter",
@@ -2434,8 +2434,13 @@ class LibraryFolderFilesJourneyTest {
     }
 
     @Test fun reconnectAdoptsACompletedSelectedImportWithoutReplayingTheWriter() {
-        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, verifiedTouchResult = true) { app, folder, trees, before ->
+        val challenge = checkNotNull(InstrumentationRegistry.getArguments().getString("libraryImportChallenge"))
+        check(UUID.fromString(challenge).toString() == challenge)
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, verifiedTouchResult = true,
+            pickerCompose = ownedPicker) { app, folder, trees, before ->
             val (destination, source) = trees
+            // Refuse before any writer if the exact picker cannot finish without AndroidX Test's companion Activity.
+            ownedPicker.activityRule.finishAndAwaitDestruction()
             val files = File(app.filesDir.canonicalFile, "library-import-cutover-$folder").apply { check(mkdir()) }
             val scope = isolatedFolderDeathContext(app, files)
             val scratch = File(files, "scratch").apply { check(mkdir()) }
@@ -2449,6 +2454,8 @@ class LibraryFolderFilesJourneyTest {
                 val previousPublication = reconnectPublication(app.contentResolver, destination, previous)
                 val incoming = AndroidLibraryTreeRead(scope, scratch).verify(source).generationId
                 val incomingPublication = reconnectPublication(app.contentResolver, source, incoming)
+                val sourceRoot = importProofRoot(app, source)
+                val destinationRoot = importProofRoot(app, destination)
                 fun retainedAttempt(operation: String): Map<String, String> {
                     val leaves = checkNotNull(File(journal, operation).listFiles())
                     assertTrue(leaves.size in 5..8 && leaves.any { it.name == "selected-merge.complete" })
@@ -2499,7 +2506,74 @@ class LibraryFolderFilesJourneyTest {
                 assertEquals(previousPublication, reconnectPublication(app.contentResolver, destination, previous))
                 assertEquals(retained, retainedAttempt(operation))
                 assertEquals(grants, LibraryIndependentRootGrants.inventory(app))
+                // Collect descriptor evidence only after verifying that the recovery itself performed no extra mutations.
+                val incomingObject = checkNotNull(InstrumentationRegistry.getArguments().getString("libraryIncomingObject"))
+                check(incomingObject.matches(Regex("[a-f0-9]{64}")))
+                val proof = importPublicationProof(app, destination, operation, incomingObject, destinationRoot)
+                File(files, "import-descriptor-proof.txt").writeText(
+                    listOf("import-descriptor-v1", source.toString(), sourceRoot, destination.toString(), destinationRoot, *proof.toTypedArray())
+                        .joinToString("\n", postfix = "\n"), Charsets.US_ASCII)
+                File(files, "import-process-proof.txt").writeText("$challenge\n${Process.myPid()}\n", Charsets.US_ASCII)
             } }
+        }
+    }
+
+    private fun importProofRoot(app: Context, tree: Uri): String =
+        openImportProofDescriptor(app, tree, "").use { importDescriptorDirectory(it) }
+
+    private fun openImportProofDescriptor(app: Context, tree: Uri, suffix: String): ParcelFileDescriptor {
+        val document = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree) + suffix)
+        return checkNotNull(app.contentResolver.openFileDescriptor(document, "r"))
+    }
+
+    private fun importDescriptorDirectory(held: ParcelFileDescriptor): String {
+        val stat = Os.fstat(held.fileDescriptor)
+        check(OsConstants.S_ISDIR(stat.st_mode) && stat.st_dev >= 0 && stat.st_ino > 0 && stat.st_nlink > 0)
+        val info = ByteArray(1025)
+        val size = File("/proc/self/fdinfo/${held.fd}").inputStream().use { stream ->
+            var used = 0
+            while (used < info.size) {
+                val count = stream.read(info, used, info.size - used)
+                if (count == -1) break
+                check(count > 0)
+                used += count
+            }
+            used
+        }
+        check(size in 1..1024 && info[size - 1] == '\n'.code.toByte())
+        val mount = String(info, 0, size, Charsets.US_ASCII).lineSequence().single { it.startsWith("mnt_id:") }
+            .substringAfter(':').trim().toLong()
+        check(mount > 0)
+        return "$mount:${stat.st_dev}:${stat.st_ino}"
+    }
+
+    private fun importPublicationProof(app: Context, tree: Uri, operation: String, incoming: String, root: String): List<String> {
+        check(UUID.fromString(operation).toString() == operation)
+        fun assertNamed(parent: ParcelFileDescriptor, name: String, child: ParcelFileDescriptor, directory: Boolean) {
+            val nameStat = Os.lstat("/proc/self/fd/${parent.fd}/$name")
+            val heldStat = Os.fstat(child.fileDescriptor)
+            check((if (directory) OsConstants.S_ISDIR(nameStat.st_mode) else OsConstants.S_ISREG(nameStat.st_mode)) &&
+                nameStat.st_dev == heldStat.st_dev && nameStat.st_ino == heldStat.st_ino &&
+                nameStat.st_ino > 0 && (directory || heldStat.st_nlink == 1L))
+        }
+        return openImportProofDescriptor(app, tree, "").use { heldRoot ->
+            check(importDescriptorDirectory(heldRoot) == root)
+            val stage = "merge-staging-$operation"
+            openImportProofDescriptor(app, tree, "/$stage").use { stageDescriptor ->
+                assertNamed(heldRoot, stage, stageDescriptor, true)
+                listOf(importDescriptorDirectory(stageDescriptor)) +
+                    listOf("catalogs/$operation.sqlite", "generations/$operation.complete", "objects/$incoming").map { leaf ->
+                        val name = leaf.substringBefore('/')
+                        openImportProofDescriptor(app, tree, "/$name").use { parent ->
+                            assertNamed(heldRoot, name, parent, true)
+                            openImportProofDescriptor(app, tree, "/$leaf").use { file ->
+                                assertNamed(parent, leaf.substringAfter('/'), file, false)
+                                val node = Os.fstat(file.fileDescriptor)
+                                "$leaf\t${importDescriptorDirectory(parent)}\t${node.st_dev}:${node.st_ino}"
+                            }
+                        }
+                    }
+            }
         }
     }
 
