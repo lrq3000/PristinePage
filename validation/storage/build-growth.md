@@ -1,5 +1,11 @@
 # Measure build-output growth
 
+## Prevention design
+
+The producer owns its disposable scratch; the evidence directory owns receipts, not a new physical copy of every test package. Continue using each run's existing APK path and exact digest; back new paths with one verified, closed blob per SHA-256 in the same worktree. Never hard-link a mutable build output or rewrite a historical receipt. A manifest-only migration would break path-bound recovery, and report-only tracking would still allow every launched run to make a full copy. Keep legacy copies out of the migration and count them conservatively until individually reviewed.
+
+Before a heavy batch: check live volume headroom, establish a baseline and enforce the 1 GiB unpinned retained-APK budget. For each new retention: serialize the admission and refuse an over-budget blob before copying it; a pin must identify exact bytes, an owner, a current reason and a review date. After a batch: compare the same roots, account for temp and intermediates, and verify teardown. The report never deletes PR evidence, clears shared caches, prunes Git worktrees, or changes host settings. A hard stop calls for reconciliation, not an automatic eviction or a weakened recovery test.
+
 For a heavy or repeated test run, take a snapshot of the relevant output roots before launching it. Compare against the same roots in the same worktree after success or failure; use a report path outside the scanned roots. For example, from this worktree in Bash:
 
 ```bash
