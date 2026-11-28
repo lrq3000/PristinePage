@@ -1,0 +1,293 @@
+"""Admit one corrected ordinary Settings Move on the exact released synthetic Default store."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from uuid import uuid4
+
+from default_populated_move_readback import (RETAINED_CASE, RETAINED_CLOSE_CASE, retained_default_move_command,
+                                             retained_default_picker_close_command)
+from make_library_folder_picker_fixture import GENERATION
+from run_default_settings_import_ldplayer import write_inputs
+from run_isolated_default_move_recovery_ldplayer import destination_snapshot, observe_destination, record_failed_destination
+from run_ordinary_default_move_ldplayer import (CASE, GUEST, HEX, ISOLATED_ORIGINAL, PROVISION, PURPOSE, WRITE, c, observe_success, retained_pair)
+from run_selected_recipe_death_ldplayer import (await_writer_exit_with_evidence, require_build_receipt, require_guest_documents,
+                                               require_idle_installer, require_local_transport, require_released_slot)
+from run_isolated_selected_import_recovery_ldplayer import last_event, package_starts, require_instrumentation_start
+from run_settings_move_cold_handoff import require_isolated_files_manifest
+from run_settings_move_interlock_ldplayer import install_successor
+from run_settings_move_ldplayer import require_clean_working_scratch
+
+
+REVIEW = "ordinary-default-populated-move-retained-review.json"
+LAUNCH = "ordinary-default-populated-move-retained-claim-v1"
+INSTALL = "ordinary-default-populated-move-retained-install-v1"
+PICKER = "ordinary-default-populated-move-retained-picker-close-v1"
+CONFIRM = "ordinary-default-populated-move-retained-confirm-v1"
+ABSENT_JOURNALS = {"library-empty-move-v1", "library-default-populated-move-v1", "library-selected-merge-v1"}
+
+
+def require_retained_release(claim, stopped, manifest, snapshot):
+    c.need(snapshot.get("owner") == claim["owner"], "The sealed shutdown snapshot has a different owner")
+    c.verify_bound_recipe_release(claim, stopped, manifest, snapshot)
+
+
+def require_next_instrumentation_start(before, after):
+    prefix_size = len(before)
+    c.need(after[:prefix_size] == before, "The exact diagnostic process-start prefix was lost or changed")
+    return require_instrumentation_start(after[prefix_size:])
+
+
+def require_retained_baseline(private, adb, folder, phase):
+    old_path = f"files/library-default-populated-move-witness-{folder}"
+    pointer, proof = c.read_stable_move_leaf(private, "files/library-settings/active-library", 320)
+    prior, _ = c.read_stable_move_leaf(private, old_path, 320)
+    origin, _ = c.read_stable_move_leaf(private, "files/library-settings/default-origin", 320)
+    c.need(pointer == prior == origin and c.default_settings_pointer_id(pointer, 1) is not None and
+           proof == dict(phase["pointerIdentity"], node=tuple(phase["pointerIdentity"]["node"])),
+           "The unchanged one-activation Default pointer is not independently established")
+    names = private("ls", "-A", "-1", "files").splitlines()
+    c.need(len(names) <= 32 and not ABSENT_JOURNALS.intersection(names) and "library-default-import-native-seed-spent" in names and
+           c.read_app_persisted_grants(adb, with_created=True) == (), "Default source is not grant-free with an empty Move journal")
+    sources = private("ls", "-A", "-1", "files/store/sources").splitlines()
+    c.need(len(sources) == 1 and re.fullmatch(c.UUID_TEXT, sources[0]), "Expected exactly one retained seeded source")
+    path = f"files/store/sources/{sources[0]}/original.bin"
+    _, original = c.read_stable_move_leaf(private, path, 81, text=False)
+    c.need(original == dict(phase["original"], node=tuple(phase["original"]["node"])) and
+           (original["sha256"], int(original["node"][2])) == ISOLATED_ORIGINAL, "The retained Default original changed")
+    return path, original
+
+
+def record_terminal_failure(run, private, adb, quiescent, preserve, source, phase, old_folder, folder, inventory, before):
+    # Record known observations even when the attempt cannot be classified. No failure label authorizes replay.
+    result = dict(replayPermitted=False, reconciled=False)
+    try:
+        record_failed_destination(run, adb, quiescent, folder, inventory, before)
+        result["destination"] = json.loads(run.path("isolated-move-terminal-failure.json").read_bytes())["state"]
+        result["pointer"], result["pointerProof"] = c.read_stable_move_leaf(private, "files/library-settings/active-library", 320)
+        result["grants"] = c.read_app_persisted_grants(adb, with_created=True)
+        result["privateFiles"] = private("ls", "-A", "-1", "files").splitlines()
+        c.need(len(result["privateFiles"]) <= 32, "Unexpected private terminal inventory")
+        result["original"] = c.read_stable_move_leaf(private, source[0], 81, text=False)[1]
+        preserve()
+        result["spentDestinationPreserved"] = True
+        unchanged = result["destination"] == "unchanged" and result["original"] == source[1] and not result["grants"] and \
+            not ABSENT_JOURNALS.intersection(result["privateFiles"])
+        try:
+            require_clean_working_scratch(private)
+            result["workingScratchVerified"] = True
+        except (RuntimeError, subprocess.TimeoutExpired):
+            result["workingScratchVerified"] = False
+        exact = unchanged and result["workingScratchVerified"] and require_retained_baseline(private, adb, old_folder, phase) == source
+        quiescent()
+        result["reconciled"] = exact
+        return exact
+    finally:
+        run.save(run.path("ordinary-move-terminal-failure.json"), result, durable=True)
+
+
+def staged_review(storage, seal):
+    review = json.loads(seal.read_bytes())
+    head = subprocess.check_output(["git", "--no-optional-locks", "rev-parse", "HEAD"], text=True).strip()
+    guest, source, pair = (review[k] for k in ("guest", "source", "sha256"))
+    c.need(head == review["harness"] and re.fullmatch(GUEST, guest) and re.fullmatch(r"[0-9a-f]{40}", source) and
+           set(pair) == {c.APP, c.TEST} and all(re.fullmatch(HEX, p) for p in pair.values()) and
+           not subprocess.check_output(["git", "--no-optional-locks", "status", "--porcelain"]) and
+           subprocess.run(["git", "diff", "--quiet", source, head, "--", *c.INPUTS], check=False).returncode == 0,
+           "The reviewed exact harness and APK source no longer match")
+    old_name, readback_name, apk_name = (review[k] for k in ("failedRun", "readbackRun", "apkRun"))
+    for name, prefix in ((old_name, "ordinary-default-move"), (readback_name, "default-move-no-launch-readback"), (apk_name, "apk-qualification")):
+        c.need(re.fullmatch(rf"picker-adapter-{prefix}-[a-z0-9]{{8,12}}", name), "Unexpected retained receipt location")
+    old = storage / old_name
+    old_inputs = old / f"{old_name}-artifacts.json"
+    old_snapshot = old / f"{old_name}-ordinary-move-before.json"
+    original = old / f"{old_name}-ordinary-move-instrumentation.txt"
+    c.need(all(c.sha(p) == review[key] for p, key in
+          ((old_inputs, "failedInputsSha256"), (old_snapshot, "failedSnapshotSha256"), (original, "failedTranscriptSha256"))) and
+          c.read_results(original.read_text(encoding="utf-8"), (CASE,)) == ([], [CASE]), "The exact spent native refusal is not preserved")
+    inputs = json.loads(old_inputs.read_bytes())
+    before = destination_snapshot(json.loads(old_snapshot.read_bytes()))
+    prior_folder = inputs["folder"]
+    manifest = storage / readback_name / f"{readback_name}-final-manifest.json"
+    anchor = c.settings_run_anchors(manifest.parent, review["readbackManifestSha256"])
+    release_snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
+    observations = {k: json.loads(anchor(f"{k}.json")) for k in ("artifacts", "claim", "shutdown", "phase")}
+    no_launch, claim, shutdown, phase = (observations[k] for k in ("artifacts", "claim", "shutdown", "phase"))
+    previous = inputs["review"]["sha256"]
+    spends = [json.loads((storage / f"settings-retry-spent-{key}.json").read_bytes()) for key in (PROVISION, WRITE)]
+    c.need(all(row["guest"] == guest and row["generation"] == no_launch["previous"] for row in spends) and
+           spends[1]["folder"] == prior_folder and spends[1]["boot"] == phase["oldBoot"] and
+           no_launch["original"] == old_name and no_launch["sha256"] == previous and no_launch["readbackOnly"] is True and
+           guest == claim["name"] and shutdown["generation"] == claim["generation"] and
+           shutdown["ownedShutdownVerified"] is True and shutdown["storageDeleted"] is False and
+           shutdown["originalProcesses"] == claim["runtime_processes"] and
+           phase["packagesLaunched"] is False and phase["replayPermitted"] is False and phase["originalPointerMatches"] is True and
+           phase["private"] == {"exists": False, "attempts": {}} and phase["grants"] == [] and
+           re.fullmatch(r"[1-9][0-9]{0,9}", phase["newBoot"]) and int(phase["newBoot"]) > int(phase["oldBoot"]),
+           "The exact retained no-launch proof does not authenticate the original spent guest")
+    c.need(all(c.sha(path) == checksum for path, checksum in retained_pair(storage, inputs["review"]).values()),
+           "A transitive predecessor APK needed by the retained guest is missing or changed")
+    catalog = storage / apk_name
+    receipt = catalog / "build-receipt.json"
+    c.need(c.sha(receipt) == review["buildReceiptSha256"], "The successor build receipt changed")
+    require_build_receipt(receipt.read_bytes(), source, pair)
+    binaries = {name: catalog / f"{name}.apk" for name in pair}
+    inspection = {name: c.exact_apk(path, pair[name], c.ROOT / "validation/raw/providers/ocr-app-standard-full", name == c.TEST)
+                  for name, path in binaries.items()}
+    c.require_independent_manifests(inspection.values())
+    require_isolated_files_manifest(inspection[c.TEST]["manifest"])
+    return review, previous, binaries, inspection, inputs, before, claim, phase, manifest, release_snapshot
+
+
+def main(args):
+    c.need(__debug__ and not args and Path.cwd().resolve() == c.ROOT and not any(os.environ.get(k) for k in c.LOCAL_ADB_OVERRIDES)
+           and shutil.which("sqlite3"), "Require the exact local reviewed Settings Move continuation")
+    storage = c.ROOT / "validation/raw/storage"
+    seal = storage / REVIEW
+    c.need(0 < seal.stat().st_size <= 8192, "No retained Settings Move review")
+    seal_digest = c.sha(seal)
+    review, previous, binaries, inspection, prior, old_snapshot, claim, phase, manifest, release_snapshot = staged_review(storage, seal)
+    floor = 13 * 1024**3
+    pair = review["sha256"]
+    label = "picker-adapter-retained-default-move-" + uuid4().hex[:12]
+    raw = storage / label
+    ns = c.load_allocator(c.ROOT, review["guest"], raw, "pristinepage-retained-default-move-" + os.environ["OPENCODE_SESSION_ID"])
+
+    def resources():
+        c.need(c.sha(seal) == seal_digest and not any((storage / f"settings-retry-spent-{a}.json").exists()
+               for a in (LAUNCH, INSTALL, PICKER, CONFIRM)) and all(shutil.disk_usage(p).free >= floor for p in (c.ROOT, ns["CONSOLE"].parent / "vms")),
+               "A retained continuation admission is spent, changed, or lacks workspace headroom")
+
+    def admit(record):
+        c.need(c.sha(manifest) == review["readbackManifestSha256"], "The exact no-launch manifest changed")
+        require_retained_release(claim, record, manifest, release_snapshot)
+        require_local_transport(record)
+
+    def before_claim(generation):
+        resources()
+        c.spend_settings_retry(storage, LAUNCH, dict(generation=generation, predecessor=claim["generation"], review=seal_digest))
+
+    require_released_slot(ns["COORD"])
+    resources()
+    raw.mkdir()
+    folder = "PristinePage-tree-" + uuid4().hex[:12]
+    old_folder = prior["folder"]
+    command = retained_default_move_command(folder, GENERATION, old_folder)
+    layout = raw / "synthetic-predecessor"
+    inventory = c.make_fixture(layout, with_scan=True, library=str(uuid4()))
+    write_inputs(raw, label, dict(review=review, sdkProof=inspection, folder=folder, inventory=inventory))
+    Run = c.run_type(ns, purpose=PURPOSE, operation="PristinePage distinct retained Default Settings Move",
+                     admit_released=admit, before_claim=before_claim)
+    run = Run(label, None, 0)
+    uncertain = None
+    try:
+        c.wait_for_allocator(run, lambda: run.prepare(False, None, False), before_claim=True)
+        target = ns["ADB"], "-s", run.serial
+        adb = lambda *argv, **kw: run.command([*target, *argv], **kw)
+        private = lambda *argv: adb("shell", "run-as", c.APP, *argv)
+        boot = adb("shell", "settings", "get", "global", "boot_count").strip()
+
+        def current():
+            c.recheck_target(run, ns)
+            c.need(run.owned()["api"] == 28 and re.fullmatch(r"[1-9][0-9]{0,9}", boot) and
+                   int(phase["newBoot"]) < int(boot) < 2**31 and adb("shell", "settings", "get", "global", "boot_count").strip() == boot,
+                   "The retained claim is not on the positively verified new API 28 boot")
+
+        def preserve():
+            c.need(observe_destination(adb, old_folder, prior["inventory"]) == old_snapshot,
+                   "The spent destination does not match its anchored retained snapshot")
+
+        current()
+        c.require_selected_cold_process(adb, None)
+        anchor = last_event(adb)
+        source = require_retained_baseline(private, adb, old_folder, phase)
+        preserve()
+        uncertain = "install"
+        try:
+            install_successor(run, adb, current, previous, pair, binaries, seal_digest, (), admission=INSTALL,
+                              require_installer=require_idle_installer)
+            require_idle_installer(adb)
+        except BaseException:
+            if not (storage / f"settings-retry-spent-{INSTALL}.json").exists():
+                uncertain = None
+            raise
+        uncertain = None
+        parent = f"/sdcard/Documents/{folder}"
+        documents = require_guest_documents(adb)
+        left, _ = c.independent_fixture_children(folder)
+        adb("shell", "mkdir", parent)
+        c.stage_synthetic_files(adb, layout, f"{parent}/{left}", inventory)
+        before = observe_destination(adb, folder, inventory)
+        run.save(run.path("ordinary-move-before.json"), before, durable=True)
+        def exact_before():
+            preserve()
+            require_clean_working_scratch(private)
+            c.need(require_retained_baseline(private, adb, old_folder, phase) == source and
+                   observe_destination(adb, folder, inventory) == before and require_guest_documents(adb) == documents,
+                   "The retained source or new Files destination changed")
+
+        def run_observed(args, case, prefix, prior_starts):
+            output = adb(*args, timeout=260, allowed=(0, 1))
+            run.path(f"{prefix}-instrumentation.txt").write_text(output, encoding="utf8")
+            result = c.read_results(output, (case,))
+            current()
+            starts = package_starts(adb, anchor)
+            pid = str(require_next_instrumentation_start(prior_starts, starts))
+            await_writer_exit_with_evidence(run, adb, pid, current, f"{prefix}-process-refusal.json")
+            current()
+            c.need(package_starts(adb, anchor) == starts, "A package restarted before native readback")
+            run.save(run.path(f"{prefix}-package-starts.json"), dict(starts=starts, writerPid=pid, boot=boot), durable=True)
+            return result, starts
+
+        def before_spend(admission, expected_starts):
+            c.require_selected_cold_process(adb, None)
+            current()
+            c.need(package_starts(adb, anchor) == expected_starts, "Unexpected package history before exact native admission")
+            c.spend_settings_retry(storage, admission, dict(guest=review["guest"], generation=run.generation, folder=folder, boot=boot))
+
+        exact_before()
+        before_spend(PICKER, [])
+        uncertain = "picker-closure"
+        picker, picker_starts = run_observed(retained_default_picker_close_command(folder), RETAINED_CLOSE_CASE, "ordinary-move-picker-close", [])
+        exact_before()
+        c.require_selected_cold_process(adb, None)
+        c.need(package_starts(adb, anchor) == picker_starts, "A package restarted after the no-writer Files diagnostic")
+        uncertain = None
+        c.need(picker == ([RETAINED_CLOSE_CASE], []), "The no-writer Files lifecycle did not qualify; do not dispatch Move")
+        # Keep the pre-install event anchor: a start that ends between the two phases must remain observable.
+        before_spend(CONFIRM, picker_starts)
+        uncertain = "confirmation"
+        result, starts = run_observed(command, RETAINED_CASE, "ordinary-move", picker_starts)
+
+        def quiescent():
+            current()
+            c.require_selected_cold_process(adb, None)
+            c.need(package_starts(adb, anchor) == starts, "A package restarted during native readback")
+
+        if result == ([], [RETAINED_CASE]):
+            if record_terminal_failure(run, private, adb, quiescent, preserve, source, phase, old_folder, folder, inventory, before):
+                uncertain = None
+            raise RuntimeError("The distinct retained Settings Move failed; do not replay")
+        c.need(result == ([RETAINED_CASE], []) and require_guest_documents(adb) == documents, "Unexpected native result")
+        observed = observe_success(run, adb, private, target, int(boot), folder, inventory, before, layout)
+        preserve()
+        c.need(observed["original"] == source[1] and c.read_stable_move_leaf(private, source[0], 81, text=False)[1] == source[1] and
+               all(run.installed_hash(name) == pair[name] for name in pair), "The old source or installed pair changed")
+        quiescent()
+        run.save(run.path("ordinary-move-outcome.json"), observed, durable=True)
+        uncertain = None
+    finally:
+        if run.claimed:
+            if uncertain:
+                run.save(run.path("ordinary-move-uncertain.json"),
+                         dict(generation=run.generation, phase=uncertain, replayPermitted=False), durable=True)
+            else:
+                c.close_owned(run)
+    print("Verified a distinct ordinary Default Settings Move while retaining the exact prior source and spent destination.")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
