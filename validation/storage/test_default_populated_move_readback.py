@@ -1,6 +1,7 @@
 """Independent host controls for the exact populated Default Move receipt."""
 from contextlib import closing
 from hashlib import sha256
+import json
 from pathlib import Path
 import os
 import sqlite3
@@ -23,6 +24,25 @@ class DefaultPopulatedMoveReadbackTest(unittest.TestCase):
     operation = "aaaaaaaa-aaaa-4aaa-8aaa-000000000005"
     folder = "/sdcard/Documents/PristinePage-tree-123456abcdef/Library-Left"
     uri = "content://com.android.externalstorage.documents/tree/home%3APristinePage-tree-123456abcdef%2FLibrary-Left"
+
+    def test_terminal_destination_compares_json_snapshots_without_ignoring_node_changes(self):
+        from run_isolated_default_move_recovery_ldplayer import record_failed_destination
+
+        folder = "PristinePage-tree-123456abcdef"
+        leaf = "catalogs/synthetic.sqlite"
+        exact = {"marker": "exact marker\n", "directories": {"catalogs": "directory:1:2"},
+                 "proofs": {leaf: {"node": ("1", "3", "8", "9", "9"), "sha256": "a" * 64}}, "payload": None}
+        stored = json.loads(json.dumps(exact))
+        replaced = dict(exact, proofs={leaf: dict(exact["proofs"][leaf], node=("1", "4", "8", "9", "9"))})
+
+        for observed, expected in ((exact, "unchanged"), (replaced, "partial-or-unverified")):
+            with self.subTest(expected=expected), patch("run_isolated_default_move_recovery_ldplayer.observe_destination",
+                    return_value=observed, side_effect=[observed, RuntimeError("no direct child")]):
+                run = Mock()
+                record_failed_destination(run, lambda *_a, **_kw: "", lambda: None, folder, {}, stored)
+                result = run.save.call_args.args[1]
+                self.assertEqual(expected, result["state"])
+                self.assertFalse(result["replayPermitted"])
 
     def test_witness_captures_failure_inventory_only_after_a_matched_terminal_result(self):
         from selected_settings_export_readback import run_selected_export_witness
