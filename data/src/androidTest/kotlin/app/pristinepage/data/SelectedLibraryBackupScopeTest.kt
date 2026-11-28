@@ -70,7 +70,7 @@ class SelectedLibraryBackupScopeTest {
                 val original = fixture.files.finalFile(blob.sourceBlobId)
                 val before = original.readBytes()
                 val closed = File(root, "catalog.sqlite")
-                val input = RoomLibraryExportInput.prepareSelected(context, snapshot, closed) {}
+                val input = RoomLibraryExportInput.prepareSelected(context, snapshot, closed, checkpoint = {})
                 input.verifyCatalog(closed)
                 assertTrue(input.requirements.all { it.openIncoming == null })
                 fun unopened(id: ObjectId) = Requirement(id) { error("Inventory admission must not open an original") }
