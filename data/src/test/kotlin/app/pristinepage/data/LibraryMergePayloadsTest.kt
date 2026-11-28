@@ -11,6 +11,7 @@ import app.pristinepage.data.library.RoomLibrarySavedCatalog.Snapshot
 import java.io.File
 import java.io.FilterInputStream
 import java.io.IOException
+import java.nio.file.Files
 import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Rule
@@ -18,7 +19,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class LibraryMergePayloadsTest {
-    @get:Rule val temporary = TemporaryFolder()
+    @get:Rule val temporary = TemporaryFolder.builder().assureDeletion().build()
     private val abc = ObjectId("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", 3)
     private val hello = ObjectId("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", 5)
 
@@ -63,6 +64,57 @@ class LibraryMergePayloadsTest {
         }
         assertEquals("abc", local.open(abc)?.use { it.readBytes().decodeToString() })
         assertEquals("xyz", backup.open(abc)?.use { it.readBytes().decodeToString() })
+    }
+
+    @Test fun matchingDigestCannotHideChangedBytesAtASecondPrivateIncomingLocator() {
+        val destination = folder("destination", abc to "abc")
+        val prior = blob(1, abc)
+        val first = blob(2, abc)
+        val second = blob(3, abc)
+        val plan = candidate(listOf(prior, second), listOf(match(1, 2)), mapOf(id(3) to id(3)))
+        val one = temporary.newFile("first-original").apply { writeText("abc") }
+        val two = temporary.newFile("second-original").apply { writeText("xyz") }
+        val privateFiles = mapOf(first.sourceBlobId to one, second.sourceBlobId to two)
+        var opened = 0
+        fun prepare(available: Long, reads: Long = 18) =
+            LibraryMergePayloads.prepareFromPrivateOriginals(plan, listOf(prior), listOf(first, second), destination, {
+                opened++
+                Files.newInputStream(checkNotNull(privateFiles[it]).toPath())
+            }, requireSeparate = {}, catalogAndJournalBytes = 10, availableBytes = available, maximumIncomingReadBytes = reads,
+                published = false, checkpoint = {})
+        assertThrows(IOException::class.java) { prepare(10, reads = 17) }
+        assertEquals(0, opened)
+        assertThrows(IOException::class.java) { prepare(10) }
+        assertEquals("xyz", two.readText())
+        assertEquals("abc", destination.open(abc)?.use { it.readBytes().decodeToString() })
+        two.writeText("abc")
+        val admitted = prepare(10)
+        assertEquals(0L, admitted.missingBytes)
+        two.writeText("xyz")
+        assertThrows(IOException::class.java) { admitted.copyAndVerify() }
+        assertEquals("abc", destination.open(abc)?.use { it.readBytes().decodeToString() })
+    }
+
+    @Test fun missingDigestCopiesOnceButChargesAllSixReadsForTwoPrivateLocators() {
+        val destination = LocalLibraryDirectory(temporary.newFolder("destination").canonicalFile, DirectorySync { true })
+        val first = blob(1, abc)
+        val second = blob(2, abc)
+        val plan = candidate(listOf(first, second), incoming = mapOf(id(1) to id(1), id(2) to id(2)))
+        val files = mapOf(id(1) to temporary.newFile("first").apply { writeText("abc") },
+            id(2) to temporary.newFile("second").apply { writeText("abc") })
+        val counts = mutableMapOf<String, Int>()
+        val payload = LibraryMergePayloads.prepareFromPrivateOriginals(plan, emptyList(), listOf(first, second), destination, {
+            counts[it] = counts.getOrDefault(it, 0) + 1
+            Files.newInputStream(checkNotNull(files[it]).toPath())
+        }, requireSeparate = {}, catalogAndJournalBytes = 10, availableBytes = 13, maximumIncomingReadBytes = 18,
+            published = false, checkpoint = {})
+        assertEquals(3L, payload.missingBytes)
+        assertNull(destination.open(abc))
+        payload.copyAndVerify()
+        assertEquals(6, counts.values.sum())
+        assertEquals("abc", destination.open(abc)?.use { it.readBytes().decodeToString() })
+        assertThrows(IOException::class.java) { payload.copyAndVerify() }
+        assertEquals(6, counts.values.sum())
     }
 
     @Test fun readOnlyPortsCompareMatchedBytesAndEstimateMissingObjectsWithoutAWriter() {
