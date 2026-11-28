@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 
 class SelectedSettingsExportAcknowledgmentTest(unittest.TestCase):
-    def test_lost_ack_result_does_not_release_or_read_back_without_same_boot_process_absence(self):
+    def test_lost_ack_result_stays_fenced_even_when_a_same_boot_process_snapshot_is_empty(self):
         import run_selected_settings_export_ack_ldplayer as ack
 
         command = ack.acknowledgment_command("PristinePage-tree-abcdef012345", "12345678-1234-4abc-8abc-123456789abc", "a" * 64)
@@ -34,9 +34,8 @@ class SelectedSettingsExportAcknowledgmentTest(unittest.TestCase):
                 with patch("selected_settings_export_readback.await_writer_exit_with_evidence", side_effect=process_probe), \
                         self.assertRaises(subprocess.TimeoutExpired):
                     ack.run_selected_ack_witness(run, adb, lambda: None, command, lambda: events.append("preserve"))
-                self.assertEqual(outcome != "same-boot-absent", run.writer_may_be_active)
-                self.assertEqual(["dispatch"] + (["process-probe"] if outcome != "boot-changed" else []) +
-                                 (["preserve"] if outcome == "same-boot-absent" else []), events)
+                self.assertTrue(run.writer_may_be_active)
+                self.assertEqual(["dispatch"] + (["process-probe"] if outcome != "boot-changed" else []), events)
                 self.assertTrue(any(call.args[1].get("replayPermitted") is False for call in run.save.call_args_list))
 
     def test_launch_requires_the_exact_operation_and_intent_without_export_arguments(self):
