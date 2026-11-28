@@ -131,6 +131,7 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
 
         fun requireNoUnsettledMove(files: Path, current: LocalSelectedLibraryAuthority.Selected.Folder, checkpoint: () -> Unit) {
             LocalMoveToEmptyAttempts(files, identity = ::androidPrivateLibraryNode).requireClear(current, checkpoint)
+            requireNoUnsettledDefaultPopulatedMove(files, current, checkpoint)
             LocalSelectedMergeAttempts(files.resolve(STORAGE)) { journal(it, files) }.requireNoUnsettledMove(current, checkpoint)
         }
 

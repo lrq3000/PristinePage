@@ -11,6 +11,12 @@ import java.io.OutputStream
 internal object LibraryMergePayloads {
     data class Estimate(val missingBytes: Long, val requiredBytes: Long)
 
+    /** Shared or unproven backing must fit two private stages, one published catalog and one closed private readback. */
+    fun defaultMoveSharedMetadataBudget(maximumCatalogBytes: Long, journalBytes: Long): Long {
+        require(maximumCatalogBytes > 0 && journalBytes >= 0)
+        return Math.addExact(Math.multiplyExact(maximumCatalogBytes, 4L), journalBytes)
+    }
+
     interface Destination {
         /** Return null only for positively known absence under this exact root. */
         fun open(id: ObjectId): InputStream?

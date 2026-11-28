@@ -61,6 +61,14 @@ internal class LibraryBackupRead(
         checkpoint()
     }
 
+    fun requireCurrentAfterRebind(generation: LibraryGeneration, retainedPredecessor: LibraryGeneration, rebind: () -> Unit) {
+        rebind()
+        requireCurrent(generation, retainedPredecessor, verifyRetainedCatalog = true)
+        // A late catalog open can itself yield to the provider; recheck both marker records and the exact tip.
+        checkTip(generation, retainedPredecessor)
+        checkpoint()
+    }
+
     /** The caller derives [objectId] from an already admitted snapshot and owns disposable output. Failure can leave output bytes but never authorizes their use. */
     fun copyExactOriginal(generation: LibraryGeneration, objectId: ObjectId, output: OutputStream) {
         verifyScratch()

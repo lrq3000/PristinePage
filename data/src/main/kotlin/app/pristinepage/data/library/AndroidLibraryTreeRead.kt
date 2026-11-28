@@ -385,6 +385,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
 
     internal suspend fun requireCurrentWritableTip(
         tree: Uri, generation: LibraryGeneration, expectedRootKey: String, requireAuthority: () -> Unit,
+        retainedPredecessor: LibraryGeneration? = null,
     ) =
         withReadBackend(tree, scratchDirectory, requireOwner = requireAuthority, bindAcrossChecks = true) { backend, read, _ ->
             backend.requireWritableAccess()
@@ -393,11 +394,14 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                 if (selectedMergeRootKey(tree, root) != expectedRootKey) {
                     throw LibraryTreeUnavailable("The confirmed Move destination changed before delivery")
                 }
-                read.requireCurrentAfterRebind(generation) {
+                val requireRoot = {
                     backend.requireWritableAccess()
                     backend.rebindRoot(root)
                     requireAuthority()
                 }
+                if (retainedPredecessor == null) read.requireCurrentAfterRebind(generation, requireRoot)
+                else read.requireCurrentAfterRebind(generation, retainedPredecessor, requireRoot)
+                requireAuthority()
             }
             requireAuthority()
         }
@@ -409,24 +413,28 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         val source = move.issuer as? LocalSelectedLibraryAuthority.Selected.Folder
         if (source != null) return withMoveAcknowledgmentRoots(Uri.parse(source.grant.exactUri), target,
             move.sourceRootKey, move.destinationRootKey, requireAuthority, finalRootCheck = false, acknowledge = acknowledge)
-        return withReadBackend(target, scratchDirectory, requireOwner = requireAuthority, bindAcrossChecks = true) { backend, read, checkpoint ->
-            backend.requireWritableAccess()
-            backend.openRootDirectory().use { held ->
-                val root = AndroidLibraryDescriptorAncestry.observe(held)
-                if (selectedMergeRootKey(target, root) != move.destinationRootKey) {
-                    throw LibraryTreeUnavailable("The confirmed Move destination changed before acknowledgment")
-                }
-                fun requireRoots() {
-                    checkpoint()
-                    requireAuthority()
-                    backend.requireWritableAccess()
-                    backend.rebindRoot(root)
-                    requireAuthority()
-                }
-                requireRoots()
-                // The last catalog check already rebinds these roots. Do not run a later provider query without catalog proof.
-                acknowledge(read, ::requireRoots).also { requireAuthority() }
+        return withWritableMoveAcknowledgmentRoot(target, move.destinationRootKey, requireAuthority, acknowledge)
+    }
+
+    internal suspend fun <T : Any> withWritableMoveAcknowledgmentRoot(target: Uri, expectedRoot: String, requireAuthority: () -> Unit,
+        acknowledge: (LibraryBackupRead, () -> Unit) -> T,
+    ): T = withReadBackend(target, scratchDirectory, requireOwner = requireAuthority, bindAcrossChecks = true) { backend, read, checkpoint ->
+        backend.requireWritableAccess()
+        backend.openRootDirectory().use { held ->
+            val root = AndroidLibraryDescriptorAncestry.observe(held)
+            if (selectedMergeRootKey(target, root) != expectedRoot) {
+                throw LibraryTreeUnavailable("The confirmed Move destination changed before acknowledgment")
             }
+            fun requireRoots() {
+                checkpoint()
+                requireAuthority()
+                backend.requireWritableAccess()
+                backend.rebindRoot(root)
+                requireAuthority()
+            }
+            requireRoots()
+            // The last catalog check already rebinds these roots. Do not run a later provider query without catalog proof.
+            acknowledge(read, ::requireRoots).also { requireAuthority() }
         }
     }
 

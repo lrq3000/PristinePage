@@ -23,6 +23,18 @@ class LibraryMergePayloadsTest {
     private val abc = ObjectId("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", 3)
     private val hello = ObjectId("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", 5)
 
+    @Test fun defaultMovePreflightReservesBothPrivateCatalogsAndExternalReadbackOnSharedStorage() {
+        val metadata = LibraryMergePayloads.defaultMoveSharedMetadataBudget(maximumCatalogBytes = 512, journalBytes = 10)
+        val destination = folder("destination")
+        val row = blob(1, abc)
+        val plan = candidate(listOf(row), incoming = mapOf(row.sourceBlobId to row.sourceBlobId))
+        fun admit(available: Long) = LibraryMergePayloads.prepareFromPrivateOriginals(plan, emptyList(), listOf(row), destination,
+            { "abc".byteInputStream() }, {}, metadata, available, 9, published = false, checkpoint = {})
+        assertThrows(IOException::class.java) { admit(2_060) }
+        assertEquals(2_061L, admit(2_061).requiredBytes)
+        assertNull(destination.open(abc))
+    }
+
     @Test fun readOnlyPreflightDoesNotCloneObjectsAndCountsOnlyOneMissingPayload() {
         val local = folder("destination", abc to "abc")
         val backup = folder("incoming", abc to "abc", hello to "hello")

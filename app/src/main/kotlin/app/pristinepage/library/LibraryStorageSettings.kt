@@ -58,12 +58,16 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
         data class ImportFolder(val preview: AndroidLibraryStartup.SelectedImportPreview) : Prepared
         data class DefaultImportFolder(val preview: DefaultFolderImportPreview) : Prepared
         data class MoveFolder(val preview: AndroidLibraryStartup.SelectedMovePreview) : Prepared
+        data class DefaultMoveToPopulated(val preview: AndroidLibraryStartup.DefaultPopulatedMovePreview) : Prepared
         data class MoveToEmpty(val preview: AndroidLibraryStartup.FolderPreview.Empty) : Prepared
     }
     class Review(val issuing: LibraryActivation, val active: String?, val picked: String, val prepared: Prepared,
         private val grant: LibraryFolderGrantHandoff.PreviewGrant) : AutoCloseable {
         fun asMove(preview: AndroidLibraryStartup.SelectedMovePreview) =
             Review(issuing, active, picked, Prepared.MoveFolder(preview), grant)
+
+        fun asDefaultPopulatedMove(preview: AndroidLibraryStartup.DefaultPopulatedMovePreview) =
+            Review(issuing, active, picked, Prepared.DefaultMoveToPopulated(preview), grant)
         fun asMoveToEmpty(preview: AndroidLibraryStartup.FolderPreview.Empty) =
             Review(issuing, active, picked, Prepared.MoveToEmpty(preview), grant)
         fun retainGrant() = grant.retain()
@@ -246,6 +250,13 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
                         review.retainGrant()
                         cutoverMayHaveWritten.set(true)
                     }
+                    is Prepared.DefaultMoveToPopulated -> {
+                        services.confirmDefaultPopulatedMove(prepared.preview, retainDestination = {
+                            review.retainGrant()
+                            cutoverMayHaveWritten.set(true)
+                        }) { publish(it, it.activation) }
+                        return@launch
+                    }
                     is Prepared.MoveToEmpty -> {
                         services.confirmEmptyMove(review.issuing, prepared.preview, retainDestination = {
                             review.retainGrant()
@@ -300,9 +311,11 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
         viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             var transferred = false
             try {
-                val preview = services.inspectSelectedMove((target as AndroidLibraryStartup.FolderPreview.Existing).token)
+                val existing = (target as AndroidLibraryStartup.FolderPreview.Existing).token
+                val next = if (review.active == null) review.asDefaultPopulatedMove(services.inspectDefaultPopulatedMove(existing))
+                    else review.asMove(services.inspectSelectedMove(existing))
                 currentCoroutineContext().ensureActive()
-                current.value = current.value.copy(review = review.asMove(preview))
+                current.value = current.value.copy(review = next)
                 transferred = true
             } catch (canceled: CancellationException) { throw canceled }
             catch (_: Exception) { current.value = current.value.copy(error = true, moveStatus = SelectedMoveStatus.Unavailable) }
@@ -411,10 +424,9 @@ private fun LibraryStorageViewModel.State.canReviewMove(review: LibraryStorageVi
     !busy && moveStatus == SelectedMoveStatus.Clear && location?.let { location ->
         location.activation == review.issuing && !location.needsReconnect &&
             when ((review.prepared as? LibraryStorageViewModel.Prepared.ChangeFolder)?.preview) {
-                is AndroidLibraryStartup.FolderPreview.Empty -> if (location.folderLabel == null) {
+                is AndroidLibraryStartup.FolderPreview.Empty, is AndroidLibraryStartup.FolderPreview.Existing -> if (location.folderLabel == null) {
                     !defaultImportUnconfirmed && defaultImportStatus.permitsAnotherImport
                 } else location.selectedRecipeWritable
-                is AndroidLibraryStartup.FolderPreview.Existing -> location.selectedRecipeWritable
                 null -> false
             }
     } == true
@@ -634,7 +646,8 @@ private fun SelectedMoveStatus.defaultMoveToKeep(): String? = when (this) {
         }
         val isImport = importIntoPopulated != null
         val toEmpty = review.prepared is LibraryStorageViewModel.Prepared.MoveToEmpty
-        val isMove = toEmpty || review.prepared is LibraryStorageViewModel.Prepared.MoveFolder
+        val defaultToPopulated = review.prepared is LibraryStorageViewModel.Prepared.DefaultMoveToPopulated
+        val isMove = toEmpty || defaultToPopulated || review.prepared is LibraryStorageViewModel.Prepared.MoveFolder
         val existing = (review.prepared as? LibraryStorageViewModel.Prepared.ChangeFolder)?.preview is AndroidLibraryStartup.FolderPreview.Existing
         val action = when {
             toEmpty -> R.string.library_move
@@ -646,6 +659,7 @@ private fun SelectedMoveStatus.defaultMoveToKeep(): String? = when (this) {
         }
         val message = when {
             toEmpty -> R.string.library_move_to_empty_confirm
+            defaultToPopulated -> R.string.library_move_from_default_confirm
             isMove -> R.string.library_move_confirm
             isImport -> R.string.library_copy_confirm
             existing -> R.string.library_open_folder_confirm

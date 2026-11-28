@@ -169,6 +169,21 @@ class LocalDefaultPopulatedMoveJournalTest {
         assertArrayEquals(sourceBytes, Files.readAllBytes(stage.source))
     }
 
+    @Test fun repeatedDefinitePreflightRefusalsDoNotConsumeAnyRetainedAttemptSlots() {
+        val f = Fixture()
+        val journal = f.journal()
+        val parent = f.path.parent
+        for (i in 10..14) {
+            val refused = IOException("The destination does not support the append")
+            assertSame(refused, assertThrows(IOException::class.java) {
+                runBlocking { journal.allocateAfterPreflight(id(i), {}) { throw refused } }
+            })
+        }
+        assertEquals(listOf(f.path), Files.list(parent).use { it.toList() })
+        val accepted = runBlocking { journal.allocateAfterPreflight(id(20), {}) {} }
+        assertEquals(parent, accepted.source.parent.parent)
+    }
+
     @Test fun pendingDiscoveryOnlyRecognizesTheExactIssuingOrAdoptedBinding() {
         val f = Fixture()
         val journal = f.journal()
@@ -187,6 +202,8 @@ class LocalDefaultPopulatedMoveJournalTest {
         val journal = f.journal()
         val writer = f.stage.start(move)
         val completed = writer.complete(f.publish(writer)) {}
+        assertEquals(move, completed.requirePendingReconnect(move.adopted))
+        assertThrows(IOException::class.java) { completed.requirePendingReconnect(move.issuer) }
         val expected = f.path.resolve("move-default-populated.ack")
         assertThrows(IOException::class.java) { journal.acknowledge(completed, move.issuer, {}, {}) }
         assertFalse(Files.exists(expected))
@@ -198,6 +215,7 @@ class LocalDefaultPopulatedMoveJournalTest {
 
         journal.acknowledge(completed, move.adopted, {}, {})
         assertTrue(Files.isRegularFile(expected))
+        assertNull(checkNotNull(journal.inspect(child.id) {}).requirePendingReconnect(move.adopted))
         assertNull(journal.pending(move.adopted) {})
         assertThrows(IOException::class.java) { journal.pending(move.issuer) {} }
     }
@@ -211,6 +229,8 @@ class LocalDefaultPopulatedMoveJournalTest {
         assertThrows(IOException::class.java) { journal.keepDefault(completed, move.adopted) {} }
         journal.keepDefault(completed, move.issuer) {}
         assertTrue(Files.isRegularFile(f.path.resolve("move-default-populated.keep-default")))
+        val independentlyOpened = move.adopted.copy(selection = move.adopted.selection.copy(identity = Identity(child.libraryId, 5)))
+        assertNull(checkNotNull(journal.inspect(child.id) {}).requirePendingReconnect(independentlyOpened))
         assertNull(journal.pending(move.issuer) {})
         assertThrows(IOException::class.java) { journal.pending(move.adopted) {} }
         assertArrayEquals(childBytes, Files.readAllBytes(f.childFile))

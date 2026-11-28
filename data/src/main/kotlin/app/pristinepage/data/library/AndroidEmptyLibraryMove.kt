@@ -154,12 +154,18 @@ internal class AndroidEmptyLibraryMove(private val app: Context, scratch: File, 
     }
 
     private fun defaultKey(root: Path): String {
-        val db = app.getDatabasePath("pristinepage.db").absoluteFile.toPath()
-        if (!Files.isRegularFile(db, NOFOLLOW_LINKS) || db.toRealPath() != db) {
-            throw IOException("The Default Move database is unavailable")
-        }
-        val (device, inode) = androidPrivateLibraryNode(db)
-        val source = if (Files.notExists(root, NOFOLLOW_LINKS)) "absent:${localLibraryRootKey(files)}" else localLibraryRootKey(root)
-        return backupSha256("pristinepage-default-move-source-v1\n$source\n$device\n$inode\n".toByteArray(Charsets.US_ASCII))
+        check(root == defaultRoot())
+        return defaultMoveSourceRootKey(app, files)
     }
+}
+
+internal fun defaultMoveSourceRootKey(app: Context, files: Path): String {
+    val db = app.getDatabasePath("pristinepage.db").absoluteFile.toPath()
+    if (!Files.isRegularFile(db, NOFOLLOW_LINKS) || db.toRealPath() != db) {
+        throw IOException("The Default Move database is unavailable")
+    }
+    val root = files.resolve("store")
+    val (device, inode) = androidPrivateLibraryNode(db)
+    val source = if (Files.notExists(root, NOFOLLOW_LINKS)) "absent:${localLibraryRootKey(files)}" else localLibraryRootKey(root)
+    return backupSha256("pristinepage-default-move-source-v1\n$source\n$device\n$inode\n".toByteArray(Charsets.US_ASCII))
 }
