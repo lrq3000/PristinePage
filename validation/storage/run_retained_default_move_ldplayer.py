@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from uuid import uuid4
 
 from default_populated_move_readback import (RETAINED_CASE, RETAINED_CLOSE_CASE, retained_default_move_command,
@@ -17,7 +18,7 @@ from run_default_settings_import_readback import require_unrelated_installer_or_
 from run_isolated_default_move_recovery_ldplayer import destination_snapshot, observe_destination, record_failed_destination
 from run_ordinary_default_move_ldplayer import (CASE, GUEST, HEX, ISOLATED_ORIGINAL, PROVISION, PURPOSE, WRITE, c, observe_success, retained_pair)
 from run_selected_recipe_death_ldplayer import (await_writer_exit_with_evidence, require_build_receipt, require_guest_documents,
-                                                INSTALLER_PROBE, require_idle_installer, require_local_transport, require_released_slot)
+                                                INSTALLER_PROBE, require_local_transport, require_released_slot)
 from run_isolated_selected_import_recovery_ldplayer import last_event, package_starts, require_instrumentation_start
 from run_settings_move_cold_handoff import require_isolated_files_manifest
 from run_settings_move_interlock_ldplayer import install_successor
@@ -29,8 +30,10 @@ PRIOR_LAUNCH = "ordinary-default-populated-move-retained-claim-v1"
 PRIOR_UNSPENT = tuple(f"ordinary-default-populated-move-retained-{step}-v1" for step in ("install", "picker-close", "confirm"))
 ORIGIN_REVIEW = "ordinary-default-populated-move-retained-origin-review.json"
 ORIGIN_LAUNCH = "ordinary-default-populated-move-retained-claim-v2"
-REVIEW = "ordinary-default-populated-move-retained-installer-review.json"
-LAUNCH = "ordinary-default-populated-move-retained-claim-v3"
+STAGED_INSTALLER_REVIEW = "ordinary-default-populated-move-retained-installer-review.json"
+STAGED_INSTALLER_LAUNCH = "ordinary-default-populated-move-retained-claim-v3"
+REVIEW = "ordinary-default-populated-move-retained-idle-install-review.json"
+LAUNCH = "ordinary-default-populated-move-retained-claim-v4"
 INSTALL = "ordinary-default-populated-move-retained-install-v2"
 PICKER = "ordinary-default-populated-move-retained-picker-close-v2"
 CONFIRM = "ordinary-default-populated-move-retained-confirm-v2"
@@ -157,17 +160,32 @@ def require_next_instrumentation_start(before, after):
     return require_instrumentation_start(after[prefix_size:])
 
 
-def admit_installer_refusal(storage, review, preceding, phase, prior_folder, old_snapshot, inventory, previous):
-    name = review["installerRefusalRun"]
+def await_idle_move_installer(adb, session, current, *, pause=time.sleep, checks=20):
+    """Read-only progress check within the current claim. An observed unrelated active session does not admit an install."""
+    for turn in range(checks):
+        current()
+        observed = require_unrelated_installer_or_idle(adb, play_session=session, allow_progress=True, observe_commit=True)
+        if observed == "idle":
+            return
+        if turn + 1 < checks:
+            pause(3)
+    raise RuntimeError("The exact unrelated installer did not close during the scoped wait; no install admitted")
+
+
+def admit_installer_refusal(storage, review, preceding, phase, prior_folder, old_snapshot, inventory, previous, *, committing=False):
+    kind, prior_review, prior_launch, expected = (
+        ("committingInstallerRefusal", STAGED_INSTALLER_REVIEW, STAGED_INSTALLER_LAUNCH, "committing") if committing else
+        ("installerRefusal", ORIGIN_REVIEW, ORIGIN_LAUNCH, "staged"))
+    name = review[f"{kind}Run"]
     c.need(re.fullmatch(r"picker-adapter-retained-default-move-[a-f0-9]{12}", name), "Unexpected installer refusal receipt")
     raw = storage / name
     manifest = raw / f"{name}-final-manifest.json"
-    anchor = c.settings_run_anchors(raw, review["installerRefusalManifestSha256"])
+    anchor = c.settings_run_anchors(raw, review[f"{kind}ManifestSha256"])
     proof = json.loads(manifest.read_bytes())
     inputs, claim, shutdown = (json.loads(anchor(f"{key}.json")) for key in ("artifacts", "claim", "shutdown"))
     earlier, earlier_manifest, _, earlier_boot = preceding
-    original = storage / ORIGIN_REVIEW
-    spend = json.loads((storage / f"settings-retry-spent-{ORIGIN_LAUNCH}.json").read_bytes())
+    original = storage / prior_review
+    spend = json.loads((storage / f"settings-retry-spent-{prior_launch}.json").read_bytes())
     prev_review = inputs["review"]
     c.need(json.loads(original.read_bytes()) == prev_review and
            set(prev_review) <= set(review) and all(review[key] == prev_review[key] for key in prev_review if key != "harness") and
@@ -216,12 +234,10 @@ def admit_installer_refusal(storage, review, preceding, phase, prior_folder, old
                    row["stdout"].split() == [digest, path] for row in scoped) for path in paths),
                "The previously installed APKs were not matched before the installer refusal")
     result = scoped[-1]["stdout"]
-    require_unrelated_installer_or_idle(lambda *_: result, play_session=tuple(review["playUpdate"]), allow_progress=True)
-    try:
-        require_idle_installer(lambda *_: result)
-    except RuntimeError:
-        return claim, manifest, proof["recordSnapshot"], int(boot_reads[0])
-    raise RuntimeError("The retained refusal is not the distinct observed Play installer state")
+    observed = require_unrelated_installer_or_idle(lambda *_: result, play_session=tuple(review["playUpdate"]),
+                                                   allow_progress=True, observe_commit=committing)
+    c.need(observed == expected, "The retained refusal is not the distinct observed Play installer state")
+    return claim, manifest, proof["recordSnapshot"], int(boot_reads[0])
 
 
 def require_retained_baseline(private, adb, folder, phase):
@@ -318,8 +334,10 @@ def staged_review(storage, seal):
     c.need(all(c.sha(path) == checksum for path, checksum in retained_pair(storage, inputs["review"]).values()),
            "A transitive predecessor APK needed by the retained guest is missing or changed")
     origin = admit_preinstall_refusal(storage, review, claim, phase, prior_folder)
-    latest_claim, latest_manifest, release_snapshot, latest_boot = admit_installer_refusal(
+    blocked = admit_installer_refusal(
         storage, review, origin, phase, prior_folder, before, inputs["inventory"], previous)
+    latest_claim, latest_manifest, release_snapshot, latest_boot = admit_installer_refusal(
+        storage, review, blocked, phase, prior_folder, before, inputs["inventory"], previous, committing=True)
     catalog = storage / apk_name
     receipt = catalog / "build-receipt.json"
     c.need(c.sha(receipt) == review["buildReceiptSha256"], "The successor build receipt changed")
@@ -352,7 +370,7 @@ def main(args):
                "A retained continuation admission is spent, changed, or lacks workspace headroom")
 
     def admit(record):
-        c.need(c.sha(manifest) == review["installerRefusalManifestSha256"], "The exact installer refusal manifest changed")
+        c.need(c.sha(manifest) == review["committingInstallerRefusalManifestSha256"], "The exact installer refusal manifest changed")
         require_retained_release(claim, record, manifest, release_snapshot)
         require_local_transport(record)
 
@@ -398,7 +416,7 @@ def main(args):
         uncertain = "install"
         try:
             def installer(probe):
-                require_unrelated_installer_or_idle(probe, play_session=tuple(review["playUpdate"]), allow_progress=True)
+                await_idle_move_installer(probe, tuple(review["playUpdate"]), current)
             install_successor(run, adb, current, previous, pair, binaries, seal_digest, (), admission=INSTALL,
                               require_installer=installer)
             installer(adb)
