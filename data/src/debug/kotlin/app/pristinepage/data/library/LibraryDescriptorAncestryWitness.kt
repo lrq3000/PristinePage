@@ -129,6 +129,47 @@ object LibraryDescriptorAncestryWitness {
     suspend fun recoverInterruptedRecipeSuccessor(context: Context, scratch: File, issuedAt: LibraryActivation): LibraryActivation? =
         AndroidLibraryTreeRead(context, scratch).recoverInterruptedRecipeSuccessor(issuedAt)
 
+    /** The native witness can interrupt one real Move at the final private swap, without adding a production kill hook. */
+    suspend fun moveBeforePointerReplacement(
+        context: Context, scratch: File, issuing: LibraryActivation, destination: Uri, interrupt: (String, String) -> Nothing,
+    ): LibraryActivation {
+        val startup = AndroidLibraryStartup(context)
+        val target = startup.prepareOpenExistingFolder(scratch, issuing, destination)
+        val move = startup.prepareSelectedMove(scratch, target)
+        return startup.moveToSelectedFolder(scratch, move) { interrupt(move.operation, target.verified.libraryId) }
+    }
+
+    suspend fun recoverSelectedMove(context: Context, scratch: File, operation: String): LibraryActivation? =
+        AndroidLibraryStartup(context).recoverSelectedMove(scratch, operation)
+
+    suspend fun interruptSelectedImportBeforePointer(context: Context, scratch: File, issued: LibraryActivation, source: Uri,
+        interrupt: (String) -> Nothing,
+    ): LibraryActivation {
+        val startup = AndroidLibraryStartup(context)
+        val preview = startup.prepareSelectedImport(scratch, issued, source)
+        return startup.importIntoSelectedBound(scratch, preview, beforePointerReplace = { interrupt(preview.operation) })
+    }
+
+    suspend fun observeSelectedMovePointer(context: Context, scratch: File, issuing: LibraryActivation, destination: Uri,
+        onPointerVerified: (LibraryActivation) -> Unit,
+    ): LibraryActivation {
+        val startup = AndroidLibraryStartup(context)
+        val target = startup.prepareOpenExistingFolder(scratch, issuing, destination)
+        val move = startup.prepareSelectedMove(scratch, target)
+        return startup.moveToSelectedFolder(scratch, move, acknowledge = true, onPointerVerified = onPointerVerified)
+    }
+
+    suspend fun interruptSelectedMove(context: Context, scratch: File, issuing: LibraryActivation, destination: Uri,
+        afterSwitch: Boolean, interrupt: () -> Nothing,
+    ): LibraryActivation {
+        val startup = AndroidLibraryStartup(context)
+        val target = startup.prepareOpenExistingFolder(scratch, issuing, destination)
+        val move = startup.prepareSelectedMove(scratch, target)
+        return startup.moveToSelectedFolder(scratch, move, acknowledge = true,
+            onPointerVerified = { if (afterSwitch) interrupt() },
+            beforePointerReplace = { if (!afterSwitch) interrupt() })
+    }
+
     suspend fun saveAndAdvanceSelectedRecipe(
         context: Context, scratch: File, issuedAt: LibraryActivation, operation: String, document: DocumentId, page: PageId,
         expectedRevision: Long, turns: Int, requireSettled: Boolean = false,

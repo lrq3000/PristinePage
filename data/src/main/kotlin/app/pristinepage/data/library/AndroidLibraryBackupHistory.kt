@@ -29,7 +29,9 @@ class AndroidLibraryBackupHistory(context: Context) {
         }
         val journal = openJournal(files, attempt) { coroutineContext.ensureActive() }
         val observed = journal.reopen(operationId)
-        if (observed != null && observed.intent.issuedAt != issuedAt) throw IOException("The backup belongs to another activation")
+        if (observed != null && !backupReceiptOwner(issuedAt, null)(observed.intent)) {
+            throw IOException("The backup belongs to another library or activation")
+        }
         requireSelection(files, issuedAt)
         observed.backupState()
     }
@@ -48,7 +50,7 @@ class AndroidLibraryBackupHistory(context: Context) {
             ?: throw IOException("This backup has no retained receipt")
         val journal = openJournal(files, attempt) { coroutineContext.ensureActive() }
         val observed = journal.reopen(receipt.operationId) ?: throw IOException("This backup has no retained receipt")
-        if (!backupReceiptOwner(issuedAt, origin)(observed.intent.issuedAt) || observed.intent.backupReceipt() != receipt) {
+        if (!backupReceiptOwner(issuedAt, origin)(observed.intent) || observed.intent.backupReceipt() != receipt) {
             throw IOException("The observed backup receipt does not match the requested acknowledgment")
         }
         if (historyOrigin(files, issuedAt) != origin) throw IOException("The default library backup history changed")
@@ -63,6 +65,74 @@ class AndroidLibraryBackupHistory(context: Context) {
         if (historyOrigin(files, issuedAt) != origin) throw IOException("The default library backup history changed")
         archived
     }
+
+    /** Settings can deliver completed Selected receipts across a later cutover without reopening either folder. */
+    suspend fun discoverForSettings(active: LibraryActivation): LibraryBackupDiscovery = withLane { files ->
+        val owners = settingsOwners(files, active)
+        LocalLibraryBackupAttempts(files) { coroutineContext.ensureActive() }.discoverWithOwners(owners::admits)
+            .also { owners.requireCurrent() }
+    }
+
+    /** Only the exact current presentation can inspect delivery for its just-issued chooser. */
+    suspend fun inspectForSettings(operationId: String, active: LibraryActivation): LibraryFolderExportState = withLane { files ->
+        val owners = settingsOwners(files, active)
+        val checkpoint = { coroutineContext.ensureActive() }
+        val attempt = LocalLibraryBackupAttempts(files, checkpoint = checkpoint).find(operationId)
+        val observed = attempt?.let { openJournal(files, it, checkpoint).reopen(operationId) }
+        if (observed != null && (observed.intent.issuedAt != active || !owners.admits(observed.intent))) {
+            throw IOException("The backup belongs to another library or activation")
+        }
+        owners.requireCurrent()
+        if (attempt == null) LibraryFolderExportState.NotStarted else observed.backupState()
+    }
+
+    suspend fun acknowledgeForSettings(active: LibraryActivation, receipt: LibraryFolderExportReceipt) =
+        withSettingsWrite(active) { files, owners, checkpoint ->
+            val attempt = LocalLibraryBackupAttempts(files, checkpoint = checkpoint).find(receipt.operationId)
+                ?: throw IOException("This backup has no retained receipt")
+            val journal = openJournal(files, attempt, checkpoint)
+            val observed = journal.reopen(receipt.operationId) ?: throw IOException("This backup has no retained receipt")
+            fun requireOwner() {
+                owners.requireCurrent()
+                if (!owners.admits(observed.intent) || observed.intent.backupReceipt() != receipt) {
+                    throw IOException("The observed backup receipt does not match the requested acknowledgment")
+                }
+            }
+            requireOwner()
+            journal.acknowledge(observed.intent, { path, _ -> androidPrivateLibraryNode(path) }, ::requireOwner)
+            requireOwner()
+        }
+
+    suspend fun archiveForSettings(operationId: String, active: LibraryActivation): Boolean =
+        withSettingsWrite(active) { files, owners, checkpoint ->
+            LocalLibraryBackupAttempts(files, checkpoint = checkpoint).archiveWithOwner(operationId) {
+                owners.requireCurrent()
+                owners.admits(it)
+            }
+        }
+
+    /** Match the lock order of Selected publication when clearing or archiving private scratch. Discovery takes no writer lease. */
+    private suspend fun <T> withSettingsWrite(active: LibraryActivation, block: (Path, LocalLibraryBackupOwners, () -> Unit) -> T): T =
+        withContext(Dispatchers.IO) {
+            val files = app.filesDir.toPath().toRealPath()
+            withSelectedLibraryWriteLane(files) { lease ->
+                withLane { backupFiles ->
+                    if (files != backupFiles) throw IOException("The private backup owner changed")
+                    fun checkpoint() {
+                        coroutineContext.ensureActive()
+                        lease.requireCurrent(files)
+                    }
+                    checkpoint()
+                    val owners = settingsOwners(files, active)
+                    block(files, owners, ::checkpoint).also { owners.requireCurrent(); checkpoint() }
+                }
+            }
+        }
+
+    private fun settingsOwners(files: Path, active: LibraryActivation) = LocalLibraryBackupOwners(
+        LocalLibrarySettingsBootstrap(files.toFile()).openExisting() ?: throw IOException("The active library selection is unavailable"),
+        active,
+    )
 
     private fun historyOrigin(files: Path, issuedAt: LibraryActivation): LibraryActivation? =
         withDefaultSelection(files, issuedAt) { authority, selected -> authority.verifiedDefaultOrigin(selected) }
@@ -88,7 +158,7 @@ class AndroidLibraryBackupHistory(context: Context) {
         LocalLibraryFolderExportJournal(canonicalLibraryDirectory(attempt.toFile(), files).toFile(), checkpoint = checkpoint)
 
     internal suspend fun <T> withLane(block: suspend CoroutineScope.(Path) -> T): T = withContext(Dispatchers.IO) {
-        if (!exportLane.tryLock()) throw IOException("A default library export operation is already in progress")
+        if (!exportLane.tryLock()) throw IOException("A library export operation is already in progress")
         try {
             coroutineContext.ensureActive()
             block(app.filesDir.canonicalFile.toPath())
@@ -102,3 +172,28 @@ class AndroidLibraryBackupHistory(context: Context) {
 
 internal fun LibraryFolderExportRecords.Intent.backupReceipt() =
     LibraryFolderExportReceipt(operationId, backupName, generation.libraryId, generation.id)
+
+/** A Default origin authenticates only an older Default receipt, never a Selected receipt or the exact current Default. */
+internal class LocalLibraryBackupOwners(private val authority: LocalSelectedLibraryAuthority, private val active: LibraryActivation) {
+    private val current = authority.read()?.takeIf {
+        it.selection.identity == ActiveLibraryFence.Identity(active.libraryId, active.number)
+    } ?: throw IOException("The backup no longer belongs to the active presentation")
+
+    fun requireCurrent() {
+        if (authority.read() != current) throw IOException("The library backup history changed")
+    }
+
+    fun admits(intent: LibraryFolderExportRecords.Intent): Boolean {
+        requireCurrent()
+        if (intent.selectedSource != null) {
+            if (authority.admitsSelectedBackupIssuer(current, intent)) return true
+            throw IOException("The retained Selected backup owner could not be verified")
+        }
+        if (current !is LocalSelectedLibraryAuthority.Selected.Default) {
+            // These attempts still consume shared quota. Count them anonymously until Default is explicitly selected.
+            throw IOException("Earlier Default backups can only be verified in Default app storage")
+        }
+        if (intent.issuedAt.libraryId != active.libraryId || intent.issuedAt.number > active.number) return false
+        return intent.issuedAt == active || backupReceiptOwner(active, authority.verifiedDefaultOrigin(current))(intent)
+    }
+}

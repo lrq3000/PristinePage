@@ -8,6 +8,7 @@ import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.core.recipe.SourceBinding
 import app.pristinepage.data.db.DocumentRow
 import app.pristinepage.data.db.LibraryScanNameRow
+import app.pristinepage.data.db.OcrPageWorkRow
 import app.pristinepage.data.db.PageRow
 import app.pristinepage.data.db.PristineDatabase
 import app.pristinepage.data.db.RecipeRevisionRow
@@ -51,7 +52,12 @@ internal class RoomLibrarySavedCatalog(private val database: PristineDatabase) {
 
     suspend fun capture(): Snapshot = withContext(Dispatchers.IO) {
         val checkpoint = { coroutineContext.ensureActive() }
-        metadata.transaction {
+        metadata.transaction { captureInTransaction(checkpoint) }
+    }
+
+    internal fun captureInTransaction(checkpoint: () -> Unit): Snapshot {
+        check(database.inTransaction())
+        return run {
             val sql = database.openHelper.readableDatabase
             LibrarySnapshotAdmission.verifyInTransaction(sql, checkpoint)
             val originals = LinkedHashMap<String, SourceBlobRow>()
@@ -137,58 +143,132 @@ internal class RoomLibrarySavedCatalog(private val database: PristineDatabase) {
             if (hasRow(sql, NONEMPTY_STAGE)) {
                 throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT, false, "library_stage_not_empty", null))
             }
-            val ingest = database.ingestCompletion()
-            val sourceCounts = snapshot.sources.groupingBy { it.sourceBlobId }.eachCount()
-            for (original in snapshot.originals) {
-                checkpoint()
-                ingest.insertSourceBlob(original.copy(sourceCount = sourceCounts.getValue(original.sourceBlobId).toLong()))
-            }
-            snapshot.days.forEach { ingest.insertCaptureDay(it) }
-            val refCounts = HashMap<String, Long>()
-            for (album in snapshot.albums) {
-                for (page in album.pages) refCounts.merge(page.row.sourceId, 1L + page.revisionCount, Long::plus)
-                for (entry in album.undo) for (source in entry.pinnedSources) refCounts.merge(source, 1L, Long::plus)
-            }
-            for (source in snapshot.sources) {
-                checkpoint()
-                ingest.insertSource(source.copy(refCount = refCounts.getValue(source.sourceId)))
-            }
-            val savedOcr = RoomLibrarySavedOcr(database)
-            for (album in snapshot.albums) {
-                checkpoint()
-                requireAlbumTitle(album.row.title)
-                val row = album.row
-                // Android's UTF-16 SQLite text binding can consume a leading byte-order mark. Bind verified UTF-8 and explicitly store it as TEXT instead.
-                sql.execSQL(INSERT_DOCUMENT_EXACT, arrayOf<Any?>(row.documentId, row.title.encodeToByteArray(), row.documentRevision,
-                    row.lifecycle, row.createdAt, row.updatedAt, row.deletedAt))
-                for (page in album.pages) {
-                    checkpoint()
-                    val row = page.row
-                    catalog.insertPage(row)
-                    names.insert(LibraryScanNameRow(row.pageId, row.documentId, page.filename, LibraryScanName.comparisonKey(page.filename)))
-                    if (catalog.insertReference(SourceReferenceRow("PAGE", row.pageId, row.sourceId, row.createdAt)) <= 0) invalid()
-                    for (revision in page.revisions) {
-                        checkpoint()
-                        catalog.insertRecipe(revision)
-                        if (catalog.insertReference(SourceReferenceRow("RECIPE_HISTORY", "recipe-v1/${row.pageId}/${revision.recipeRevision}", row.sourceId, revision.createdAt)) <= 0) invalid()
-                    }
-                    page.savedOcr?.let(savedOcr::restoreInTransaction)
-                }
-                for (entry in album.undo) {
-                    checkpoint()
-                    catalog.insertUndo(entry.row)
-                    for (source in entry.pinnedSources) {
-                        // Pins are rebuilt from the admitted pair, not copied from an input counter or unrelated owner.
-                        if (catalog.insertReference(SourceReferenceRow("UNDO", entry.id, source, 0)) <= 0) invalid()
-                    }
-                }
-            }
-            for ((source, count) in refCounts) if (catalog.countSourceReferences(source) != count) invalid()
-            // FTS4 requires a write connection for this integrity command. Run it only on the app-built stage, never on incoming SQLite pages.
-            sql.execSQL("INSERT INTO OcrResultFts(OcrResultFts) VALUES('integrity-check')")
-            sql.query("PRAGMA foreign_key_check").use { if (it.moveToFirst()) invalid() }
-            checkpoint()
+            insertNewAlbumsInTransaction(snapshot, checkpoint)
         }
+    }
+
+    /** Insert a disjoint set of admitted albums and their wholly new sources. Never assign projected counts to an existing source. */
+    internal fun insertNewAlbumsInTransaction(snapshot: Snapshot, checkpoint: () -> Unit) {
+        writeRowsInTransaction(snapshot, emptyList(), emptyList(), emptyMap(), checkpoint)
+        verifyWrittenIntegrityInTransaction(checkpoint)
+    }
+
+    internal fun applyDefaultImportInTransaction(delta: DefaultImportDelta, expectedOcr: Map<String, OcrPageWorkRow?>,
+        checkpoint: () -> Unit,
+    ): Map<String, Long> = writeRowsInTransaction(delta.newRows, delta.patches, delta.retainedDays, expectedOcr, checkpoint)
+
+    private fun writeRowsInTransaction(snapshot: Snapshot, patches: List<DefaultImportDelta.AlbumPatch>,
+        retainedDays: List<SourceCaptureDayRow>, expectedOcr: Map<String, OcrPageWorkRow?>, checkpoint: () -> Unit,
+    ): Map<String, Long> {
+        check(database.inTransaction())
+        val sql = database.openHelper.writableDatabase
+        val ingest = database.ingestCompletion()
+        val newSourceIds = snapshot.sources.mapTo(HashSet(), SourceRow::sourceId)
+        val refCounts = HashMap<String, Long>()
+        fun countPage(page: Page) { refCounts.merge(page.row.sourceId, 1L + page.revisionCount, Long::plus) }
+        fun countUndo(undo: List<PortableUndoEntry>) {
+            for (entry in undo) for (source in entry.pinnedSources) refCounts.merge(source, 1L, Long::plus)
+        }
+        for (album in snapshot.albums) {
+            checkpoint()
+            album.pages.forEach(::countPage)
+            countUndo(album.undo)
+        }
+        for (patch in patches) {
+            checkpoint()
+            patch.appended.forEach(::countPage)
+            for (page in patch.edits) refCounts.merge(page.row.sourceId, page.revisions.size.toLong(), Long::plus)
+            countUndo(patch.undo)
+        }
+        // Existing originals may have private export, job and other pins absent from the portable projection.
+        for (id in refCounts.keys) if (id !in newSourceIds) {
+            checkpoint()
+            val source = catalog.source(id)?.takeIf { it.state == "READY" } ?: invalid()
+            val live = catalog.countSourceReferences(id)
+            if (source.refCount != live) invalid()
+            refCounts[id] = Math.addExact(live, refCounts.getValue(id))
+        }
+
+        val sourceCounts = snapshot.sources.groupingBy { it.sourceBlobId }.eachCount()
+        for (original in snapshot.originals) {
+            checkpoint()
+            ingest.insertSourceBlob(original.copy(sourceCount = sourceCounts.getValue(original.sourceBlobId).toLong()))
+        }
+        snapshot.days.forEach { ingest.insertCaptureDay(it) }
+        retainedDays.forEach { ingest.insertCaptureDay(it) }
+        for (source in snapshot.sources) {
+            checkpoint()
+            ingest.insertSource(source.copy(refCount = refCounts.getValue(source.sourceId)))
+        }
+        val savedOcr = RoomLibrarySavedOcr(database)
+        fun insertRecipe(revision: RecipeRevisionRow) {
+            checkpoint()
+            catalog.insertRecipe(revision)
+            if (catalog.insertReference(SourceReferenceRow("RECIPE_HISTORY",
+                    "recipe-v1/${revision.pageId}/${revision.recipeRevision}", revision.sourceId, revision.createdAt)) <= 0
+            ) invalid()
+        }
+        fun insertPage(page: Page) {
+            checkpoint()
+            val row = page.row
+            catalog.insertPage(row)
+            names.insert(LibraryScanNameRow(row.pageId, row.documentId, page.filename, LibraryScanName.comparisonKey(page.filename)))
+            if (catalog.insertReference(SourceReferenceRow("PAGE", row.pageId, row.sourceId, row.createdAt)) <= 0) invalid()
+            page.revisions.forEach(::insertRecipe)
+            page.savedOcr?.let(savedOcr::restoreInTransaction)
+        }
+        fun insertUndo(undo: List<PortableUndoEntry>) {
+            for (entry in undo) {
+                checkpoint()
+                catalog.insertUndo(entry.row)
+                for (source in entry.pinnedSources) {
+                    // Pins are rebuilt from the admitted pair, not copied from an input counter or unrelated owner.
+                    if (catalog.insertReference(SourceReferenceRow("UNDO", entry.id, source, 0)) <= 0) invalid()
+                }
+            }
+        }
+        for (album in snapshot.albums) {
+            checkpoint()
+            requireAlbumTitle(album.row.title)
+            val row = album.row
+            // Android's UTF-16 SQLite text binding can consume a leading byte-order mark. Bind verified UTF-8 and explicitly store it as TEXT instead.
+            sql.execSQL(INSERT_DOCUMENT_EXACT, arrayOf<Any?>(row.documentId, row.title.encodeToByteArray(), row.documentRevision,
+                row.lifecycle, row.createdAt, row.updatedAt, row.deletedAt))
+            album.pages.forEach(::insertPage)
+            insertUndo(album.undo)
+        }
+        for (patch in patches) {
+            val row = patch.target
+            if (catalog.advanceDocumentRevision(row.documentId, patch.original.documentRevision, row.documentRevision, row.updatedAt) != 1) invalid()
+            patch.appended.forEach(::insertPage)
+            for (edit in patch.edits) {
+                checkpoint()
+                edit.revisions.forEach(::insertRecipe)
+                if (catalog.updatePage(edit.row) != 1) invalid()
+                edit.importedOcr?.let { imported ->
+                    val page = edit.row.pageId
+                    if (page !in expectedOcr) invalid()
+                    savedOcr.replaceInTransaction(imported, expectedOcr[page])
+                }
+            }
+            insertUndo(patch.undo)
+        }
+        for ((source, count) in refCounts) {
+            checkpoint()
+            if (catalog.countSourceReferences(source) != count) invalid()
+            if (source !in newSourceIds && catalog.setSourceRefCount(source, count) != 1) invalid()
+        }
+        return refCounts
+    }
+
+    internal fun verifyWrittenIntegrityInTransaction(checkpoint: () -> Unit) {
+        check(database.inTransaction())
+        checkpoint()
+        val sql = database.openHelper.writableDatabase
+        // FTS4 requires a write connection for this integrity command. Use it only on app-owned Room storage, never on incoming SQLite pages.
+        sql.execSQL("INSERT INTO OcrResultFts(OcrResultFts) VALUES('integrity-check')")
+        sql.query("PRAGMA foreign_key_check").use { if (it.moveToFirst()) invalid() }
+        checkpoint()
     }
 
     private fun removedPages(sql: SupportSQLiteDatabase, document: String, remaining: Int): List<PageRow> {

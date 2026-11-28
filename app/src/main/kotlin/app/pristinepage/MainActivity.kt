@@ -154,7 +154,7 @@ class MainActivity : ComponentActivity() {
         val storage = ViewModelProvider(this, object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST") override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 require(modelClass == LibraryStorageViewModel::class.java)
-                return LibraryStorageViewModel(applicationContext, services) as T
+                return LibraryStorageViewModel(applicationContext, services, app::onDefaultMoveSettled) as T
             }
         })[LibraryStorageViewModel::class.java]
         val acquisition = ViewModelProvider(this, object : ViewModelProvider.Factory {
@@ -211,8 +211,8 @@ class MainActivity : ComponentActivity() {
                      storage.acknowledge(change)
                  }
              }
-               LaunchedEffect(library.activation, library.selectedFolder) {
-                   backup.show(library.activation.takeUnless { library.selectedFolder })
+                LaunchedEffect(library.activation) {
+                    backup.show(library.activation)
                   textSave.show(library.activation)
                   exportOwner.show(library.activation)
               }

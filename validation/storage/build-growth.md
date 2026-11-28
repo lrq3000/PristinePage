@@ -1,15 +1,45 @@
 # Measure build-output growth
 
-For a heavy or repeated test run, take a snapshot of the relevant output roots before launching it. Compare against the same roots in the same worktree after success or failure; use a report path outside the scanned roots. For example, from this worktree in Bash:
+## Prevention design
 
-```bash
-report="$(mktemp "${TMPDIR:-${TEMP:-/tmp}}/pristinepage-build-before-XXXXXX")"
-python -B validation/storage/report_build_growth.py data/build app/build > "$report"
-# Run the build here.
-python -B validation/storage/report_build_growth.py --baseline "$report" data/build app/build
+The producer owns its disposable scratch; the evidence directory owns receipts, not a new physical copy of every test package. Continue using each run's existing APK path and exact digest; back new paths with one verified, closed blob per SHA-256 in the same worktree. Never hard-link a mutable build output or rewrite a historical receipt. A manifest-only migration would break path-bound recovery, and report-only tracking would still allow every launched run to make a full copy. Keep legacy copies out of the migration and count them conservatively until individually reviewed.
+
+Before a heavy batch: check live volume headroom, establish a baseline and enforce the 1 GiB unpinned retained-APK budget. For each new retention: serialize the admission and refuse an over-budget blob before copying it; a pin must identify exact bytes, an owner, a current reason and a review date. After a batch: compare the same roots, account for temp and intermediates, and verify teardown. The report never deletes PR evidence, clears shared caches, prunes Git worktrees, or changes host settings. A hard stop calls for reconciliation, not an automatic eviction or a weakened recovery test.
+
+## Per-batch check
+
+For a heavy or repeated test run, take a local snapshot before launching and compare the same paths after success, failure or ordinary cancellation. Keep reports outside the scanned roots. In PowerShell, from the assigned worktree, pass exact paths as arguments (add `--external` for each task-owned scratch/cache/output root, including the actual temporary root configured for the child process, not the whole OS temp directory):
+
+```powershell
+$report = Join-Path $env:TEMP ("pristinepage-growth-" + [guid]::NewGuid() + ".json")
+$scope = @("app/build/outputs", "app/build/intermediates", "app/build/generated", "data/build/outputs",
+           "data/build/test-results", "data/build/test-owned-scratch", "data/build/tmp",
+           "--apk-budget-bytes", "1073741824")
+python -B validation/storage/report_build_growth.py @scope --min-free-bytes $requiredBytes > $report
+if ($LASTEXITCODE -ne 0) { throw "Storage preflight refused; inspect $report before building." }
+# Run the separately admitted pinned build/test command, preserving its exit status.
+python -B validation/storage/report_build_growth.py @scope --baseline $report --min-free-bytes 8589934592
+if ($LASTEXITCODE -ne 0) { throw "Storage needs reconciliation before the next batch." }
 ```
 
-The report shows current free bytes on the worktree volume and logical file sizes/deltas grouped by the first child of each selected root. It skips links and junctions; hard-linked files are counted only once across the selected roots, attributed to the first path visited. The report is read-only; logical growth is not an estimate of space reclaimable on a compressed volume. Check the separate Gradle and SDK volumes if they differ, and reserve enough capacity for known scratch and build outputs above the project's free-space floor before running a large test. Prefer small targeted reports at the end of high-growth runs or when handing off a checkout; there is no scheduled job or new acceptance gate.
+Set `$requiredBytes` to the approved preflight for that exact workload before running the example. Reserve the 8 GiB project floor **plus** expected peak workspace/cache/scratch growth; exact offline packaging and retained/fresh LDPlayer runs have separate higher preflights. If volumes have different floors or forecasts, check them separately rather than applying a single number blindly. Use `--external <absolute-path>` for each separately scoped output or disposable root, including on other volumes; a missing scratch root can be measured before creation or after checked teardown. External paths must not overlap the checkout or each other; use a relative output argument for roots inside the checkout.
+
+Adapt the small scope above to actual writers. Include generated assets, JVM/Kotlin/KSP work, app and test APKs, trace dumps and logs where the actual command writes them. For evidence growth beyond the separately checked APKs, add the exact run/receipt directory under `validation/raw/storage`, not the entire historical tree on every build. Reported sizes and deltas are logical bytes, grouped by each selected root's first child; the ten largest files, counts of directories and file paths, and skipped links are shown per scope. Path counts expose leaked empty scratch roots; hard-linked bytes are counted once across scanned roots. The separate retained APK subtotal overlaps any scanned APK paths; do not add it to those sizes. Compression, allocation, and unrelated writers can make volume free-space deltas disagree with logical growth. Without a baseline, current use is known but growth is not.
+
+Exit 1 means a report exists and a budget, floor or retention health check failed; exit 2 means invalid scope or an unreadable report input. Inspect the report rather than retrying with weaker limits. Record the workload's terminal state and any surviving writer independently of these exit codes. Preserve both the result and growth report on a failed batch.
+
+## Retained portability test APKs
+
+- The portability runners use [`retain_test_apk.py`](retain_test_apk.py). New run paths are ordinary hard links to closed SHA-256-addressed files under `validation/raw/storage/apk-by-sha256`. The store is local to this worktree. Treat **both** the store and its run aliases as immutable: never sign, patch, or overwrite in place. The mutable Gradle output is a separate file. The runner refuses if verified hard links are unsupported; it does not quietly copy again. Existing historical run files and receipts are neither moved nor relinked. The budget counts their physical identities conservatively, even if their content matches another retained APK.
+- The **1 GiB unpinned cap** applies to retained `picker-adapter-*/*.apk`, store blobs and incomplete stages, not to Gradle output APKs, which remain in the growth report. APKs outside this namespace need their own scoped inventory. A `.apk-retention.lock` or `.stage-*.part` left by a killed writer blocks reentry; reconcile the exact attempt and consumers before any separately authorized cleanup. Retention is per package: if the second package refuses, the first may remain in the unfinished run. No install or test can count that as an admitted pair.
+- Pin only exact bytes needed for a live claim, an unresolved attempt, an accepted release, or a named recovery test. Use the ignored `validation/raw/storage/apk-pins.json`, keyed by `path` (relative to `validation/raw/storage`, using `/`), with `sha256` (lowercase), `owner`, `reason` and `review_by` (`YYYY-MM-DD`). Historical copies with the same hash but different consumers can name separate paths. Verify the owning receipt and exact consumer before adding a pin. A due pin blocks the next retaining run/preflight for review; it never authorizes deletion. Renew only while the reason remains active. Before ending the last pin, check *all* run aliases and exact predecessor/successor admissions; keep receipts even when approved binary cleanup is safe.
+- Count links before estimating recovery. Unlinking one run alias does not free the blob while another alias exists. Trace every pending recovery runner through its full historical receipt chain before marking an APK obsolete: a superseded package may still be rehashed at a fixed historical path even though it is no longer installed. Record those exact path-and-digest dependencies and fail closed if the full chain cannot be checked. Check consumers, identity, hashes, exact allowlist and inactivity immediately before a separately approved cleanup; record actual free space and preserved evidence afterward. Do not delete pins, binaries, or old worktrees just to pass a gate.
+
+## Other worktrees and host temporary roots
+
+Use `git worktree list --porcelain` for a report-only inventory. For another checkout, measure only approved generated roots and keep its branch/commit and ownership separate; independently check ignored files, pins, unfinished work, live processes and dependencies. Old or prunable entries do not establish abandonment. Removing a worktree or a Git ref is a separate operation from cleaning its verified outputs. Output-only cleanup can reduce disk usage without losing the checkout, but will make the next affected build colder.
+
+For OS/harness temporary folders, use the recorded producer, command environment, unique root and process/run evidence; a temporary location or a matching filename is not ownership. Run-scoped teardown should cover assertion failure with bounded diagnostics left elsewhere. After an interruption, check whether process workers are still live before touching their files. Never wipe `%TEMP%`, wrapper distributions, pinned Gradle/SDK/OCR inputs, emulator disks, or other worktrees as a response to unexplained growth. Prefer incremental tasks over `clean`, `--rerun-tasks` and repeated packing, and inspect the exact shell argument list before passing dotted Gradle options through PowerShell.
 
 ## Test scratch ownership
 

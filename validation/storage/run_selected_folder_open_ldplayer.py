@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+from retain_test_apk import retain_apk
 import subprocess
 import uuid
 
@@ -238,8 +239,7 @@ def run_open(commit, app_sha, test_sha, build_receipt, *, after_contention=False
     saved = paths if only_unlaunched_cutover else {package: raw / f"{package}.apk" for package in paths}
     if not only_unlaunched_cutover:
         for package, path in paths.items():
-            shutil.copyfile(path, saved[package])
-            checks.need(checks.sha(saved[package]) == pair[package], "Candidate changed during evidence retention")
+            retain_apk(path, saved[package], pair[package])
     (raw / f"{prefix}-artifacts.json").write_text(
         json.dumps(dict(source=commit, proof=proof, previous=previous,
                          predecessor=predecessor, guest=guest, reusedReadFixture=reuse_folders,

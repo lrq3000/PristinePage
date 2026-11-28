@@ -28,11 +28,14 @@ class BuildGrowthReportTest(unittest.TestCase):
             baseline.write_text(before.stdout, encoding="utf-8")
             (scratch / "spill.bin").write_bytes(b"1")
             (scratch.parent / "metadata").write_bytes(b"abcd")
+            (scratch / "leaked-empty-root").mkdir()
             after = self.run_report(root, "--baseline", str(baseline), "data/build")
             self.assertEqual(0, after.returncode, after.stderr)
             report = json.loads(after.stdout)
             self.assertEqual({"data/build/metadata": 4, "data/build/test-scratch": -2}, report["delta_bytes"])
             self.assertEqual({"data/build/metadata": 4, "data/build/test-scratch": 1}, report["logical_bytes"])
+            self.assertEqual(1, report["delta_counts"]["files"])
+            self.assertEqual(1, report["delta_counts"]["directories"])
             self.assertGreaterEqual(report["volume_free_bytes"], 0)
             self.assertEqual({"metadata", "test-scratch"}, {path.name for path in scratch.parent.iterdir()})
 
@@ -62,3 +65,21 @@ class BuildGrowthReportTest(unittest.TestCase):
             self.assertEqual({}, report["logical_bytes"])
             self.assertEqual(["data/build/linked.bin"], report["skipped_links"])
             self.assertTrue(link.is_symlink())
+
+    def test_reports_external_scratch_and_gates_retained_apks_without_deleting(self):
+        with TemporaryDirectory() as place:
+            parent = Path(place)
+            checkout = parent / "checkout"
+            external = parent / "one-run-temp"
+            external.mkdir()
+            (external / "unclosed.part").write_bytes(b"12345")
+            run = checkout / "validation/raw/storage/picker-adapter-example"
+            run.mkdir(parents=True)
+            apk = run / "app.pristinepage.debug.apk"
+            apk.write_bytes(b"123")
+            result = self.run_report(checkout, "--apk-budget-bytes", "2", "--external", str(external), "app/build")
+            self.assertEqual(1, result.returncode, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(3, report["retained_apks"]["unpinned_bytes"])
+            self.assertEqual(5, report["external"][external.resolve().as_posix()]["total_logical_bytes"])
+            self.assertEqual(b"123", apk.read_bytes())

@@ -14,8 +14,11 @@ import app.pristinepage.data.db.LibraryScanNameMigration
 import app.pristinepage.data.files.DerivedFiles
 import app.pristinepage.data.files.SourceFiles
 import app.pristinepage.data.files.SourceInspector
-import app.pristinepage.data.library.LibraryFolderExportReceipt
 import app.pristinepage.data.library.AndroidLibraryBackupHistory
+import app.pristinepage.data.library.AndroidLibraryStartup
+import app.pristinepage.data.library.DefaultImportStatus
+import app.pristinepage.data.library.LibraryFolderExportReceipt
+import app.pristinepage.data.library.RoomDefaultImportHistory
 import app.pristinepage.data.library.RoomLibraryFolderExport
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryFolderExportRequest
@@ -28,6 +31,8 @@ import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.OrdinaryExportProfile
 import app.pristinepage.data.model.RepositoryFailure
 import java.io.File
+import java.io.IOException
+import java.nio.file.Path
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -38,6 +43,8 @@ class PrivateImportStore private constructor(
     private val context: Context,
     private val database: PristineDatabase,
     private val root: File,
+    private val privateFiles: Path,
+    private val defaultImportHistory: RoomDefaultImportHistory,
     private val owners: FileOperationOwners,
     private val terminalPngVerification: RoomTerminalPngReads.AcquiredSetVerification?,
     val documents: DocumentRepository,
@@ -60,6 +67,21 @@ class PrivateImportStore private constructor(
 
     override fun close() = exportLifetime.close()
 
+    /** Observe the existing owner only, without reopening Room or obtaining a file or provider write lane. */
+    suspend fun defaultFolderImportStatus(activation: LibraryActivation, operation: String?): DefaultImportStatus =
+        exportLifetime.retainLibraryBackup {
+            withContext(Dispatchers.IO) {
+                val startup = AndroidLibraryStartup(context)
+                val checkpoint = { coroutineContext.ensureActive() }
+                checkpoint()
+                val origin = startup.observeDefaultImportOrigin(privateFiles, activation)
+                defaultImportHistory.discoverOnIo(activation, operation, origin, checkpoint) {
+                    checkpoint()
+                    if (startup.observeDefaultImportOrigin(privateFiles, activation) != origin) throw IOException("The Default library history owner changed")
+                }
+            }
+        }
+
     /** Refuse an unfinished draft/import under the old graph's cutover fence. This reads existing rows and does not retire anything. */
     suspend fun requireNoUnfinishedLibraryWork() = withContext(Dispatchers.IO) {
         val checkpoint = { coroutineContext.ensureActive() }
@@ -67,6 +89,40 @@ class PrivateImportStore private constructor(
             LibrarySnapshotAdmission.verifyInTransaction(database.openHelper.readableDatabase, checkpoint)
         }
     }
+
+    /** The caller holds the issuing Default graph exclusively through publication, adoption and graph retirement. */
+    suspend fun moveDefaultToEmptyFolder(scratch: File, preview: app.pristinepage.data.library.AndroidLibraryStartup.FolderPreview.Empty,
+        retainDestination: () -> Unit, beforePointerReplace: () -> Unit = {},
+    ): app.pristinepage.data.library.LibraryActivation =
+        app.pristinepage.data.library.AndroidLibraryStartup(context).confirmEmptyMove(scratch, preview, retainDestination, beforePointerReplace,
+            app.pristinepage.data.library.DefaultEmptyMoveSource(context, database, root))
+
+    suspend fun recoverDefaultMoveToEmptyFolder(scratch: File, activation: app.pristinepage.data.library.LibraryActivation, operation: String):
+        app.pristinepage.data.library.LibraryActivation? =
+        app.pristinepage.data.library.AndroidLibraryStartup(context).recoverEmptyMove(scratch, activation, operation,
+            app.pristinepage.data.library.DefaultEmptyMoveSource(context, database, root))
+
+    /** The application must keep the exact Default graph exclusively borrowed throughout this live cutover. */
+    suspend fun moveDefaultToPopulatedFolder(scratch: File, preview: AndroidLibraryStartup.DefaultPopulatedMovePreview,
+        retainDestination: () -> Unit, beforePointerReplace: () -> Unit = {},
+    ): app.pristinepage.data.library.LibraryActivation =
+        AndroidLibraryStartup(context).confirmDefaultPopulatedMove(scratch, preview,
+            app.pristinepage.data.library.DefaultPopulatedMoveSource(context, database, root), retainDestination, beforePointerReplace)
+
+    suspend fun recoverDefaultMoveToPopulatedFolder(scratch: File, activation: app.pristinepage.data.library.LibraryActivation, operation: String):
+        app.pristinepage.data.library.LibraryActivation? =
+        AndroidLibraryStartup(context).recoverDefaultPopulatedMove(scratch, activation, operation,
+            app.pristinepage.data.library.DefaultPopulatedMoveSource(context, database, root))
+
+    /** A detached review of the current Default graph and the exact read-only Files source. */
+    suspend fun inspectDefaultFolderImport(activation: app.pristinepage.data.library.LibraryActivation, source: android.net.Uri, scratch: File):
+        app.pristinepage.data.library.DefaultFolderImportPreview =
+        app.pristinepage.data.library.RoomDefaultFolderImport(context, database, root, scratch, defaultImportHistory).prepare(activation, source)
+
+    /** Application retains the exclusive Default graph loan; this does not replace or close that graph. */
+    suspend fun importIntoDefaultFolder(preview: app.pristinepage.data.library.DefaultFolderImportPreview, scratch: File,
+        beforeIntent: () -> Unit,
+    ) = app.pristinepage.data.library.RoomDefaultFolderImport(context, database, root, scratch, defaultImportHistory).confirm(preview, beforeIntent)
 
     /** Caller must have obtained the exact writable Files capability for an explicit backup. Does not change the active location. */
     suspend fun exportLibraryTo(request: LibraryFolderExportRequest): LibraryFolderExportReceipt =
@@ -173,8 +229,9 @@ class PrivateImportStore private constructor(
                      .addMigrations(AtelierDraftMigration, OcrIndexMigration, OcrWorkMigration, SourceCaptureDayMigration,
                           OcrTextPublicationMigration, OcrTextPublicationRetryMigration, LibraryScanNameMigration).build()
                     opened = database
-                    database.openHelper.writableDatabase
-                    val root = File(context.applicationContext.filesDir, "store").canonicalFile
+                     val sql = database.openHelper.writableDatabase
+                     val privateFiles = context.applicationContext.filesDir.canonicalFile.toPath()
+                     val root = privateFiles.resolve("store").toFile().canonicalFile
                     val files = SourceFiles(root)
                     val owners = FileOperationOwners(root)
                     val metadata = RoomMetadataAccess(database)
@@ -189,7 +246,8 @@ class PrivateImportStore private constructor(
                     val drafts = database.atelierDrafts()
                     val draftOwner = RoomAtelierDrafts(metadata, drafts, sessions)
                     val editable = RoomEditablePages(metadata, database.catalog())
-                     PrivateImportStore(context.applicationContext, database, root, owners, verification, documents, sessions, sessions, sessions, sources,
+                      PrivateImportStore(context.applicationContext, database, root, privateFiles, RoomDefaultImportHistory(sql, privateFiles, root),
+                         owners, verification, documents, sessions, sessions, sessions, sources,
                         RoomCommittedSources(metadata, database.catalog(), files),
                         RoomDocumentCatalog(metadata, database.catalog()),
                         editable, draftOwner, AtelierAcquisition(draftOwner, drafts, editable, documents))

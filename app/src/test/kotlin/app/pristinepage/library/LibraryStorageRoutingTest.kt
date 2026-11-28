@@ -1,6 +1,8 @@
 package app.pristinepage.library
 
 import app.pristinepage.data.library.AndroidLibraryStartup
+import app.pristinepage.data.library.AndroidLibraryStartup.SelectedMoveStatus
+import app.pristinepage.data.library.DefaultImportStatus
 import app.pristinepage.data.library.LibraryActivation
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -38,5 +40,143 @@ class LibraryStorageRoutingTest {
         held.complete(original)
         refresh.join()
         assertEquals(successor, state.value.location)
+    }
+
+    @Test fun aLateMoveStatusCannotSupplyRecoveryForAnotherActivation() = runTest {
+        val old = AndroidLibraryStartup.Location(active, "First location", false)
+        val next = AndroidLibraryStartup.Location(active.copy(number = 3), "Second location", false)
+        val state = MutableStateFlow(LibraryStorageViewModel.State(location = old))
+        val held = CompletableDeferred<SelectedMoveStatus>()
+        val operation = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        val refresh = launch(start = CoroutineStart.UNDISPATCHED) {
+            refreshStorageLocation(state, readMove = { issued ->
+                assertEquals(old.activation, issued)
+                held.await()
+            }) { old }
+        }
+        state.value = state.value.copy(location = next, moveStatus = SelectedMoveStatus.Clear)
+        held.complete(SelectedMoveStatus.Recoverable(operation))
+        refresh.join()
+        assertEquals(next, state.value.location)
+        assertEquals(SelectedMoveStatus.Clear, state.value.moveStatus)
+    }
+
+    @Test fun failedMoveStatusReadNeverReusesAnEarlierClearResult() = runTest {
+        val old = AndroidLibraryStartup.Location(active, "Selected location", false)
+        val state = MutableStateFlow(LibraryStorageViewModel.State(location = old, moveStatus = SelectedMoveStatus.Clear))
+        refreshStorageLocation(state, readMove = { throw java.io.IOException("Private Move status could not be established") }) { old }
+        assertEquals(SelectedMoveStatus.Unavailable, state.value.moveStatus)
+        assertEquals(old, state.value.location)
+    }
+
+    @Test fun unknownPrivateAttemptsAllowOnlyAnExactSameBindingReconnectWithRetainedAccess() = runTest {
+        for (read: suspend () -> SelectedMoveStatus in listOf(
+            suspend { throw java.io.IOException("An unexplained private stage exists") },
+            suspend { SelectedMoveStatus.Unavailable },
+        )) {
+            val policy = selectedReconnectGrantPolicy(read)
+            assertTrue(policy.retainedOnly)
+            assertFalse(policy.allowSuccessor)
+        }
+        val import = selectedReconnectGrantPolicy { SelectedMoveStatus.ImportInterrupted }
+        assertTrue(import.retainedOnly)
+        assertTrue(import.allowSuccessor)
+        assertFalse(selectedReconnectGrantPolicy { SelectedMoveStatus.Clear }.retainedOnly)
+    }
+
+    @Test fun defaultLocationShowsRecoverableEmptyDestinationMoveForItsOwnActivation() = runTest {
+        val state = MutableStateFlow(LibraryStorageViewModel.State())
+        val location = AndroidLibraryStartup.Location(active, null, false)
+        var reads = 0
+        val pending = SelectedMoveStatus.Recoverable("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+        refreshStorageLocation(state, readMove = { issued ->
+            assertEquals(active, issued)
+            reads++
+            pending
+        }) { location }
+        assertEquals(location, state.value.location)
+        assertEquals(1, reads)
+        assertEquals(pending, state.value.moveStatus)
+    }
+
+    @Test fun aDismissedDefaultMoveConfirmationCannotBeReusedByANewReviewOfTheSameMove() = runTest {
+        val operation = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        val original = LibraryStorageViewModel.KeepDefaultReview(active, operation)
+        val replacement = LibraryStorageViewModel.KeepDefaultReview(active, operation)
+        val location = AndroidLibraryStartup.Location(active, null, false)
+        val state = MutableStateFlow(LibraryStorageViewModel.State(location = location,
+            moveStatus = SelectedMoveStatus.DefaultRetained(operation), keepDefaultReview = replacement))
+        assertFalse(state.value.canConfirmKeepDefault(original))
+        assertTrue(state.value.canConfirmKeepDefault(replacement))
+        refreshStorageLocation(state, readMove = { SelectedMoveStatus.Clear }) { location }
+        assertFalse(state.value.canConfirmKeepDefault(replacement))
+        assertEquals(null, state.value.keepDefaultReview)
+    }
+
+    @Test fun lateDefaultImportStatusCannotHideAnUnconfirmedCopyOrReplaceASwitchedLibrary() = runTest {
+        val default = AndroidLibraryStartup.Location(active, null, false)
+        val next = AndroidLibraryStartup.Location(active.copy(number = active.number + 1), "Another library", false)
+        val state = MutableStateFlow(LibraryStorageViewModel.State(location = default))
+        val held = CompletableDeferred<DefaultImportStatus>()
+        val refresh = launch(start = CoroutineStart.UNDISPATCHED) {
+            refreshStorageLocation(state, readDefaultImport = { issued, _ ->
+                assertEquals(default.activation, issued)
+                held.await()
+            }) { default }
+        }
+        state.value = state.value.copy(location = next, defaultImportStatus = DefaultImportStatus.Unavailable,
+            pendingDefaultImport = LibraryStorageViewModel.PendingDefaultImport(active, "aaaaaaaa-aaaa-4aaa-8aaa-000000000003"))
+        held.complete(DefaultImportStatus.Clear)
+        refresh.join()
+        assertEquals(next, state.value.location)
+        assertEquals(DefaultImportStatus.Unavailable, state.value.defaultImportStatus)
+        assertTrue(state.value.defaultImportUnconfirmed)
+    }
+
+    @Test fun aFailedDefaultImportReadCannotReuseAnEarlierClearResult() = runTest {
+        val location = AndroidLibraryStartup.Location(active, null, false)
+        val state = MutableStateFlow(LibraryStorageViewModel.State(location = location, defaultImportStatus = DefaultImportStatus.Clear))
+        refreshStorageLocation(state, readDefaultImport = { _, _ -> throw java.io.IOException("Import receipt unavailable") }) { location }
+        assertEquals(location, state.value.location)
+        assertEquals(DefaultImportStatus.Unavailable, state.value.defaultImportStatus)
+    }
+
+    @Test fun aSuccessfulLocationRefreshClearsOnlyItsOwnEarlierFailure() = runTest {
+        val location = AndroidLibraryStartup.Location(active, null, false)
+        val pending = LibraryStorageViewModel.PendingDefaultImport(active, "aaaaaaaa-aaaa-4aaa-8aaa-000000000002")
+        for (mutationError in listOf(false, true)) {
+            val state = MutableStateFlow(LibraryStorageViewModel.State(error = mutationError, pendingDefaultImport = pending))
+            refreshStorageLocation(state) { throw java.io.IOException("The first-use pointer is not ready") }
+            assertTrue(state.value.locationRefreshFailed)
+            refreshStorageLocation(state) { location }
+            assertFalse(state.value.locationRefreshFailed)
+            assertEquals(mutationError, state.value.error)
+            assertEquals(pending, state.value.pendingDefaultImport)
+            assertEquals(location, state.value.location)
+        }
+    }
+
+    @Test fun retainedDefaultImportStatusAllowsNewConsentOnlyWithNoUnresolvedEvidence() {
+        assertTrue(DefaultImportStatus.Clear.permitsAnotherImport)
+        assertTrue(DefaultImportStatus.Retained(1, 0).permitsAnotherImport)
+        assertFalse(DefaultImportStatus.Retained(1, 1).permitsAnotherImport)
+        assertFalse(DefaultImportStatus.Unavailable.permitsAnotherImport)
+    }
+
+    @Test fun onlyAnExactPendingOperationReceiptCanResolveTheLiveWarning() = runTest {
+        val location = AndroidLibraryStartup.Location(active, null, false)
+        val pending = LibraryStorageViewModel.PendingDefaultImport(active, "aaaaaaaa-aaaa-4aaa-8aaa-000000000002")
+        val state = MutableStateFlow(LibraryStorageViewModel.State(location = location, pendingDefaultImport = pending))
+        refreshDefaultImportStatus(state) { issued, challenge ->
+            assertEquals(active, issued)
+            assertEquals(pending.operation, challenge)
+            DefaultImportStatus.Retained(1, 0, "aaaaaaaa-aaaa-4aaa-8aaa-000000000003")
+        }
+        assertTrue(state.value.defaultImportUnconfirmed)
+        refreshDefaultImportStatus(state) { _, _ -> DefaultImportStatus.Clear }
+        assertTrue(state.value.defaultImportUnconfirmed)
+        refreshDefaultImportStatus(state) { _, _ -> DefaultImportStatus.Retained(1, 0, pending.operation) }
+        assertFalse(state.value.defaultImportUnconfirmed)
+        assertEquals(location, state.value.location)
     }
 }

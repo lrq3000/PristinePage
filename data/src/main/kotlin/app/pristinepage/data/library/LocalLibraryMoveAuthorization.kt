@@ -21,10 +21,13 @@ internal class LocalLibraryMoveAuthorization(directory: File, private val sync: 
     private val root = directory.absoluteFile.toPath()
 
     /** A spend neither proves that the move ran nor authorizes replay. On write/force failure preserve any visible record. */
-    fun consume(leaf: String, parents: String, proof: FileProof) {
+    fun consume(leaf: String, parents: String, proof: FileProof) = consume(leaf, parents, proof) {}
+
+    fun consume(leaf: String, parents: String, proof: FileProof, requireOwner: () -> Unit) {
         val path = record(leaf)
         val expected = encode(leaf, parents, proof)
         forceRoot()
+        requireOwner()
         FileChannel.open(path, CREATE_NEW, WRITE, NOFOLLOW_LINKS).use { channel ->
             val bytes = ByteBuffer.wrap(expected)
             while (bytes.hasRemaining()) {
@@ -33,6 +36,7 @@ internal class LocalLibraryMoveAuthorization(directory: File, private val sync: 
             channel.force(true)
         }
         forceRoot()
+        requireOwner()
         requireExact(path, expected)
     }
 
@@ -80,5 +84,31 @@ internal class LocalLibraryMoveAuthorization(directory: File, private val sync: 
 
     private fun forceRoot() {
         if (!sync.sync(root.toFile())) throw IOException("Library publication authorization is not durable")
+    }
+
+    companion object {
+        /** Verify only the closed record envelope. A syntactically valid spend still proves no provider move. */
+        fun isCanonicalAndroidRecord(path: Path, leaf: String): Boolean {
+            val bytes = ByteArray(513)
+            val size = FileChannel.open(path, READ, NOFOLLOW_LINKS).use { channel ->
+                val buffer = ByteBuffer.wrap(bytes)
+                while (buffer.hasRemaining()) {
+                    val count = channel.read(buffer)
+                    if (count < 0) break
+                    if (count == 0) throw IOException("The retained backup spend could not be read")
+                }
+                buffer.position()
+            }
+            if (size !in 1..512) return false
+            val value = String(bytes, 0, size, Charsets.US_ASCII)
+            val fields = value.split('\n', limit = 8)
+            return fields.size == 7 && fields.last().isEmpty() && fields[0] == "pristinepage-library-move-spent-v1" &&
+                fields[1] == leaf && HEX.matches(fields[2]) && fields[3].split(':', limit = 3).let { id ->
+                    id.size == 2 && id[0].toLongOrNull()?.let { it >= 0 && it.toString() == id[0] } == true &&
+                        id[1].toLongOrNull()?.let { it > 0 && it.toString() == id[1] } == true
+                } && HEX.matches(fields[4]) && fields[5].toLongOrNull()?.let { it > 0 && it.toString() == fields[5] } == true
+        }
+
+        private val HEX = Regex("[0-9a-f]{64}")
     }
 }

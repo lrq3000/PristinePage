@@ -8,6 +8,7 @@ import app.pristinepage.data.library.ActiveLibraryFence.Selection
 import java.io.File
 import java.io.IOException
 import java.nio.file.FileAlreadyExistsException
+import java.nio.file.Path
 import java.security.MessageDigest
 
 /** Verify the private pointer and its supporting immutable records. The caller owns the cooperative settings lane and must admit the real graph independently. */
@@ -61,6 +62,29 @@ internal class LocalSelectedLibraryAuthority(root: File, sync: DirectorySync = P
         return origin?.identity?.let { LibraryActivation(it.libraryId, it.activation) }
     }
 
+    /** Private receipt authority, not an Android grant check or a way to recreate a once-active pointer. */
+    fun admitsSelectedBackupIssuer(current: Selected, intent: LibraryFolderExportRecords.Intent): Boolean {
+        if (read() != current) throw IOException("The active library changed during backup history admission")
+        val source = intent.selectedSource ?: return false
+        val present = current.selection.identity
+        val issued = intent.issuedAt
+        if (issued.number < 2L || issued.number > present.activation) return false
+        val admitted = if (issued.number == present.activation) {
+            val folder = current as? Selected.Folder ?: return false
+            val location = folder.selection.location as Location.Folder
+            issued.libraryId == present.libraryId && folder.grant.grantId == source.grantId &&
+                folder.expectedGeneration.id == source.generationId && location.verificationSha256 == source.verificationSha256
+        } else {
+            val grant = grants.readVerified(source.grantId) ?: return false
+            val location = Location.Folder(source.grantId, source.generationId)
+            val generation = readVerifiedGeneration(location) ?: return false
+            generation.libraryId == issued.libraryId && digest(grant, generation) == source.verificationSha256 &&
+                grants.readVerified(source.grantId) == grant
+        }
+        if (read() != current) throw IOException("The active library changed during backup history admission")
+        return admitted
+    }
+
     /** Explicit return only. A missing or inconsistent private origin can never mint a new default library. */
     fun returnToDefault(expected: Selection, requireCurrent: () -> Unit): Selected.Default {
         if (expected.location !is Location.Folder || read()?.selection != expected) throw IOException("The folder is no longer selected")
@@ -68,7 +92,7 @@ internal class LocalSelectedLibraryAuthority(root: File, sync: DirectorySync = P
         val next = origin.copy(identity = origin.identity.copy(activation = Math.addExact(expected.identity.activation, 1L)))
         val confirmed = Selected.Default(next)
         try {
-            if (!pointer.replace(expected, next, requireCurrent)) throw IOException("The default library was not selected")
+            if (!pointer.replace(expected, next, checkpoint = requireCurrent)) throw IOException("The default library was not selected")
         } catch (failure: IOException) {
             if (read() != confirmed) throw failure
         }
@@ -136,6 +160,29 @@ internal class LocalSelectedLibraryAuthority(root: File, sync: DirectorySync = P
         readAdvancedFolderGeneration(expected, successor) ?: throw failure
     }
 
+    /** Switch libraries after the caller verifies the destination under its live lease. The source records are not retired. */
+    fun switchVerifiedFolder(
+        source: Selected.Folder, grant: LibraryFolderGrantRecord, generation: LibraryGeneration,
+        stageIdentity: (Path) -> Any, beforePointerReplace: () -> Unit = {}, requireCurrent: () -> Unit,
+    ): Selected.Folder {
+        if (grant.returnedModes != 3 || grant.grantId == source.grant.grantId || grant.exactUri == source.grant.exactUri ||
+            source.selection.identity.activation == Long.MAX_VALUE || read() != source
+        ) throw IOException("The confirmed folder switch is no longer admissible")
+        val next = Selection(Location.Folder(grant.grantId, generation.id), Identity(generation.libraryId, source.selection.identity.activation + 1))
+        val bound = Selected.Folder(boundSelection(next, grant, generation), grant, generation)
+        try {
+            chooseFolder(source.selection, bound.selection, grant, generation, beforePointerReplace, stageIdentity) {
+                if (read() != source) throw IOException("The source selection changed during cutover")
+                requireCurrent()
+            }
+        } catch (failure: IOException) {
+            // If the atomic switch ran before acknowledgment failed, read back only; do not reenter publication.
+            if (read() != bound) throw failure
+        }
+        if (read() != bound) throw IOException("The destination selection could not be acknowledged")
+        return bound
+    }
+
     private fun advancedFolderSelection(expected: Selected.Folder, successor: LibraryGeneration): Selection? {
         val previous = expected.expectedGeneration
         val identity = expected.selection.identity
@@ -149,6 +196,7 @@ internal class LocalSelectedLibraryAuthority(root: File, sync: DirectorySync = P
     /** Called only after verifying the exact next folder and candidate graph. Stage records before publishing the pointer; never delete an old binding on refusal. */
     fun chooseFolder(expected: Selection, next: Selection, grant: LibraryFolderGrantRecord, generation: LibraryGeneration,
         beforePointerReplace: () -> Unit = {},
+        stageIdentity: ((Path) -> Any)? = null,
         checkpoint: () -> Unit = {},
     ): Selection {
         val location = next.location as? Location.Folder ?: throw IOException("Expected a verified folder selection")
@@ -173,11 +221,10 @@ internal class LocalSelectedLibraryAuthority(root: File, sync: DirectorySync = P
             catch (_: FileAlreadyExistsException) { /* Require an exact durable immutable match below. */ }
         }
         if (readVerifiedGeneration(location) != generation) throw IOException("The folder generation verification conflicts")
-        if (!pointer.replace(expected, bound) {
-                checkpoint()
-                // No provider work or cancellation point may separate the grant handoff from attempting the atomic pointer move.
-                beforePointerReplace()
-            }) throw IOException("The selected folder was not published")
+        // No provider work or cancellation point may separate the grant handoff from attempting the atomic pointer move.
+        if (!pointer.replace(expected, bound, stageIdentity, beforePointerReplace, checkpoint)) {
+            throw IOException("The selected folder was not published")
+        }
         return bound
     }
 

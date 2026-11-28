@@ -24,7 +24,7 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
         requireAuthority: () -> Unit,
         beforeDelivery: (suspend (LibraryGeneration) -> Nothing)? = null,
     ): LibraryGeneration = withContext(Dispatchers.IO) {
-        val published = appendAndAdopt(operationId, destination, incoming, requireAuthority) { generation, _ -> generation }
+        val published = appendAndAdopt(operationId, destination, incoming, requireAuthority) { generation, _, _ -> generation }
         // A per-invocation instrumentation observation only. Never arm this from a chooser, disk state, or a recovered intent.
         beforeDelivery?.invoke(published)
         published
@@ -32,8 +32,10 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
 
     /** An active merge consumes the one live result under the exact lane. No cold inspection can enter this continuation. */
     suspend fun <T> appendAndAdopt(operationId: String, destination: AndroidLibraryTreeRead.PairInput, incoming: AndroidLibraryTreeRead.PairInput,
-        requireAuthority: () -> Unit, prepare: suspend (SelectedLibraryWriteLease) -> Unit = {},
-        adopt: suspend (LibraryGeneration, () -> Unit) -> T,
+        requireAuthority: () -> Unit, prepare: suspend (SelectedLibraryWriteLease) -> Unit = {}, move: SelectedLibraryMoveIntent? = null,
+        importIssuer: LocalSelectedLibraryAuthority.Selected.Folder? = null,
+        beforeFirstMutation: () -> Unit = {},
+        adopt: suspend (LibraryGeneration, () -> Unit, LocalLibraryMergeJournal.CompletedSelected) -> T,
     ): T = withContext(Dispatchers.IO) {
         requireOpaqueId(operationId)
         if (destination.expected == null || incoming.expected == null) throw IOException("The selected write needs both exact input generations")
@@ -50,15 +52,16 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
             requireLane()
             prepare(lane)
             requireLane()
-            val published = appendOwned(operationId, destination, incoming, files, checkpoint, ::requireLane)
+            val published = appendOwned(operationId, destination, incoming, files, checkpoint, ::requireLane, move, importIssuer, beforeFirstMutation)
             requireLane()
-            adopt(published) { checkpoint(); lane.requireCurrent(files) }
+            adopt(published.first, { checkpoint(); lane.requireCurrent(files) }, published.second)
         }
     }
 
     private suspend fun appendOwned(operationId: String, destination: AndroidLibraryTreeRead.PairInput, incoming: AndroidLibraryTreeRead.PairInput,
-        files: Path, checkpoint: () -> Unit, requireAuthority: () -> Unit,
-    ): LibraryGeneration {
+        files: Path, checkpoint: () -> Unit, requireAuthority: () -> Unit, move: SelectedLibraryMoveIntent?,
+        importIssuer: LocalSelectedLibraryAuthority.Selected.Folder?, beforeFirstMutation: () -> Unit,
+    ): Pair<LibraryGeneration, LocalLibraryMergeJournal.CompletedSelected> {
         val storage = files.resolve(STORAGE)
         val attempts = LocalSelectedMergeAttempts(storage) { journal(it, files) }
         attempts.requireUnused(operationId)
@@ -90,7 +93,8 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
         if (fingerprintClosedLibraryCatalog(file, ::requireOwner) != proof) throw IOException("The private selected library catalog changed")
         val baseline = checkNotNull(plan.destination.expected)
         val child = LibraryGeneration(baseline.libraryId, operationId, baseline.id, schema, proof)
-        val published = reader.appendMerge(plan, child, attempt, journal, LocalLibraryMoveAuthorization(attempt.toFile()), ::requireOwner) {
+        val published = reader.appendMerge(plan, child, attempt, journal, LocalLibraryMoveAuthorization(attempt.toFile()), ::requireOwner,
+            move, importIssuer, beforeFirstMutation) {
             verifier.verifyStagedProjection(it, plan.candidate.catalog, ::requireOwner)
         }
         // The paired reader, writer, and scratch owners have all unwound. A late I/O failure or canceled result before this boundary leaves only intent.
@@ -98,8 +102,7 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
         Files.newDirectoryStream(attempt, "library-catalog-*").use { verification ->
             if (verification.iterator().hasNext()) throw IOException("The selected library readback scratch was not retired")
         }
-        published.completion.recordCompletion(published.generation, checkpoint, ::requireOwner)
-        return published.generation
+        return published.generation to published.completion.recordCompletion(published.generation, checkpoint, ::requireOwner)
     }
 
     companion object {
@@ -109,6 +112,33 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
             try { Os.lstat(path.toString()).let { it.st_dev to it.st_ino } }
             catch (failure: ErrnoException) { throw IOException("The private selected merge evidence cannot be identified", failure) }
         })
+
+        fun inspectCompletedMove(files: Path, operationId: String, checkpoint: () -> Unit): LocalLibraryMergeJournal.SelectedState? =
+            LocalSelectedMergeAttempts(files.resolve(STORAGE)) { journal(it, files) }.inspectCompletedMove(operationId, checkpoint)
+
+        fun discoverMove(files: Path, current: LocalSelectedLibraryAuthority.Selected.Folder,
+            checkpoint: () -> Unit,
+        ): LocalLibraryMergeJournal.SelectedState? =
+            LocalSelectedMergeAttempts(files.resolve(STORAGE)) { journal(it, files) }.discoverMove(current, checkpoint = checkpoint)
+
+        fun inspectCompletedImport(files: Path, operation: String, issuer: LocalSelectedLibraryAuthority.Selected.Folder,
+            checkpoint: () -> Unit,
+        ) = LocalSelectedMergeAttempts(files.resolve(STORAGE)) { journal(it, files) }.inspectCompletedImport(operation, issuer, checkpoint)
+
+        fun requireImportRecoveryScope(files: Path, issuer: LocalSelectedLibraryAuthority.Selected.Folder,
+            receipt: LocalSelectedMergeAttempts.CompletedImport, checkpoint: () -> Unit,
+        ) = LocalSelectedMergeAttempts(files.resolve(STORAGE)) { journal(it, files) }.requireImportRecoveryScope(issuer, receipt, checkpoint)
+
+        fun requireNoUnsettledMove(files: Path, current: LocalSelectedLibraryAuthority.Selected.Folder, checkpoint: () -> Unit) {
+            LocalMoveToEmptyAttempts(files, identity = ::androidPrivateLibraryNode).requireClear(current, checkpoint)
+            requireNoUnsettledDefaultPopulatedMove(files, current, checkpoint)
+            LocalSelectedMergeAttempts(files.resolve(STORAGE)) { journal(it, files) }.requireNoUnsettledMove(current, checkpoint)
+        }
+
+        fun acknowledgeMove(files: Path, receipt: LocalLibraryMergeJournal.SelectedState,
+            adopted: LocalSelectedLibraryAuthority.Selected.Folder, checkpoint: () -> Unit, requireCurrent: () -> Unit,
+        ) = LocalSelectedMergeAttempts(files.resolve(STORAGE)) { journal(it, files) }
+            .acknowledgeMove(receipt, adopted, checkpoint, requireCurrent)
 
         /** Inspect one retained private attempt. A completion is historical, not proof the external folder is still accessible. */
         suspend fun inspect(context: Context, operationId: String): LocalLibraryMergeJournal.SelectedState? = withContext(Dispatchers.IO) {

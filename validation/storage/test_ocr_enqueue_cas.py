@@ -50,6 +50,34 @@ class OcrEnqueueCasTest(unittest.TestCase):
         self.assertEqual((work.NEXT, 2, "f" * 64, 431, work.CURRENT, 1), self.read())
         self.assertEqual(0, self.swap())
 
+    def test_result_replacement_requires_the_exact_previous_producer_after_the_current_pointer_cas(self):
+        publish, = fixture.literals(
+            DAO, r'@Query\("""((?:(?!""").)*)"""\)\s*abstract fun publishResult\(',
+        )
+        self.db.execute("INSERT INTO SourceReference VALUES ('JOB',?,?,0)", (work.CURRENT, fixture.SOURCE))
+        self.db.commit()
+        def owners():
+            return self.db.execute("SELECT ownerType,ownerId,sourceId FROM SourceReference").fetchall()
+
+        old, old_owners = self.read(), owners()
+        args = dict(page=fixture.PAGE, job=work.NEXT, generation=2, digest="f" * 64, extent=431,
+                    previousJob=work.CURRENT, previousVersion=1, version=1)
+        self.db.execute("BEGIN")
+        self.assertEqual(1, self.swap())
+        self.assertEqual(0, self.db.execute(publish, dict(args, previousJob=work.NEXT)).rowcount)
+        self.db.rollback()
+        self.assertEqual(old, self.read())
+        self.assertEqual(old_owners, owners())
+
+        self.db.execute("BEGIN")
+        self.assertEqual(1, self.swap())
+        self.assertEqual(1, self.db.execute(publish, args).rowcount)
+        self.assertEqual(0, self.db.execute(publish, args).rowcount)
+        self.db.commit()
+        self.assertEqual((work.NEXT, 2, "f" * 64, 431, work.NEXT, 1), self.read())
+        self.assertEqual(old_owners, owners())
+        self.assertEqual(2, self.db.execute("SELECT count(*) FROM Job").fetchone()[0])
+
     def test_pointer_trigger_cannot_hide_a_stale_count_behind_an_exact_job_pin(self):
         # A matched UPDATE changed a row; it did not prove the counter after the later pointer mutation.
         guards = re.findall(r'@Query\("""((?:(?!""").)*)"""\)\s*abstract fun sourcePinCountMatches\(',

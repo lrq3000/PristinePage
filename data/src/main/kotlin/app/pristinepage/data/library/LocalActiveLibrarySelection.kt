@@ -12,6 +12,7 @@ import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.NoSuchFileException
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption.READ
@@ -34,6 +35,19 @@ internal class LocalActiveLibrarySelection(root: File, private val directorySync
         return first
     }
 
+    /** Advisory read in a graph that already passed startup. It cannot acknowledge pointer durability. */
+    fun observe(): Selection? = observeRecord(pointer)
+
+    fun observeDefaultOrigin(): Selection? = observeRecord(defaultOrigin)?.also {
+        if (it.location != Location.Default || it.identity.activation != 1L) invalid()
+    }
+
+    private fun observeRecord(path: Path): Selection? {
+        val first = readExact(path)
+        if (readExact(path) != first) throw IOException("Private library evidence changed during observation")
+        return first
+    }
+
     fun readDefaultOrigin(): Selection? {
         val first = readExact(defaultOrigin)
         forceDirectory()
@@ -47,7 +61,9 @@ internal class LocalActiveLibrarySelection(root: File, private val directorySync
     }
 
     /** False does not change an authoritative expected selection. A missing or different non-null predecessor must be reconciled, not treated as a refused switch. */
-    fun replace(expected: Selection?, next: Selection, checkpoint: () -> Unit = {}): Boolean {
+    fun replace(expected: Selection?, next: Selection, stageIdentity: ((Path) -> Any)? = null,
+        beforeMove: () -> Unit = {}, checkpoint: () -> Unit = {},
+    ): Boolean {
         val previous = readVerified()
         if (previous != expected) {
             if (expected == null) return false
@@ -61,7 +77,9 @@ internal class LocalActiveLibrarySelection(root: File, private val directorySync
         Files.newDirectoryStream(parent, ".active-library-*.pending").use {
             if (it.asSequence().take(4).count() == 4) throw IOException("Retained active library stages need attention")
         }
+        val parentIdentity = stageIdentity?.invoke(parent)
         val stage = Files.createTempFile(parent, ".active-library-", ".pending")
+        val owned = stageIdentity?.invoke(stage)
         FileChannel.open(stage, WRITE, NOFOLLOW_LINKS).use { channel ->
             val bytes = ByteBuffer.wrap(encode(next))
             while (bytes.hasRemaining()) {
@@ -70,7 +88,26 @@ internal class LocalActiveLibrarySelection(root: File, private val directorySync
             channel.force(true)
         }
         // No in-place rewrite and no copy/delete fallback. The old pointer remains until the atomic replacement.
-        checkpoint()
+        fun requireOwnedStage() {
+            val identify = stageIdentity ?: return
+            if (identify(parent) != parentIdentity || identify(stage) != owned || readExact(stage) != next ||
+                identify(parent) != parentIdentity || identify(stage) != owned
+            ) throw IOException("The exact unpublished Move pointer stage changed")
+        }
+        try {
+            checkpoint()
+            requireOwnedStage()
+            beforeMove()
+        } catch (failure: Exception) {
+            if (stageIdentity != null) try {
+                // The atomic move has not been invoked. Reclaim only this attempt's positively identified closed stage.
+                requireOwnedStage()
+                Files.delete(stage)
+                forceDirectory()
+                if (!Files.notExists(stage, NOFOLLOW_LINKS)) throw IOException("The refused Move pointer stage remains")
+            } catch (cleanup: Exception) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
+            throw failure
+        }
         Files.move(stage, pointer, ATOMIC_MOVE, REPLACE_EXISTING)
         if (readVerified() != next) throw IOException("Published active library selection changed")
         return true

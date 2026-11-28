@@ -10,6 +10,7 @@ plugins {
 
 val minimumApi = libs.versions.minSdk.get().toInt()
 val bundledOcr = rootProject.layout.projectDirectory.dir("validation/raw/providers/ocr-app-standard-full")
+val coldFilesWitness = providers.gradleProperty("pristinepageColdFilesWitness").map { it == "true" }.orElse(false)
 
 android {
     namespace = "app.pristinepage"
@@ -33,6 +34,10 @@ android {
     // Pure validation-only scope checks execute identically in host regressions and instrumentation, never in either production or debug application artifacts.
     sourceSets.getByName("test").java.srcDir("src/sharedTest/kotlin")
     sourceSets.getByName("androidTest").java.srcDir("src/sharedTest/kotlin")
+    if (coldFilesWitness.get()) {
+        // Real Files still uses Android's external-storage provider. Do not package an unrelated fixture root that DocumentsUI can start independently.
+        sourceSets.getByName("androidTest").manifest.srcFile("src/androidTestColdFiles/AndroidManifest.xml")
+    }
     val localDevelopmentSigning = signingConfigs.create("localDevelopment") {
         // S-01 approves this disposable local identity only. Never fall back to Android's global debug key or apply this configuration to release.
         storeFile = rootProject.file(".local-signing/debug.keystore")

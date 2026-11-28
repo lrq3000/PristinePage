@@ -22,6 +22,370 @@ from run_local_ocr_guest import read_boot_serial
 
 
 class LibraryFolderPickerRunnerTest(unittest.TestCase):
+    def test_recipe_death_admits_only_the_exact_armed_writer_and_its_cold_bindings(self):
+        from run_library_folder_picker_ldplayer import read_recipe_writer_death
+
+        operation = "ab4f3c96-1172-4232-a8a7-15c137d4301c"
+        pointer, grants = "a" * 64, "b" * 64
+        start = ("INSTRUMENTATION_STATUS: class=app.pristinepage.LibraryFolderFilesJourneyTest\n"
+                 "INSTRUMENTATION_STATUS: test=endsProcessAfterSelectedRecipeCompletionBeforeAdoption\n"
+                 "INSTRUMENTATION_STATUS_CODE: 1\n")
+        checkpoint = (f"INSTRUMENTATION_STATUS: recipeDeathOperation={operation}\n"
+                      f"INSTRUMENTATION_STATUS: recipeDeathPointer={pointer}\n"
+                      f"INSTRUMENTATION_STATUS: recipeDeathGrantInventory={grants}\n"
+                      "INSTRUMENTATION_STATUS: recipeDeathPid=2441\n"
+                      "INSTRUMENTATION_STATUS_CODE: 73\n")
+        crash = "INSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0\n"
+        self.assertEqual(("2441", pointer, grants), read_recipe_writer_death(start + checkpoint + crash, operation))
+        for output in (
+            start + crash,
+            start + checkpoint.replace("2441", "0") + crash,
+            start + checkpoint.replace(pointer, "abc") + crash,
+            start + checkpoint.replace(operation, "5058bf7a-6cc4-489e-9ee4-29c2915a098f") + crash,
+            start + checkpoint.replace("CODE: 73", "CODE: 72") + crash,
+            start + checkpoint + checkpoint + crash,
+            start + checkpoint + crash.replace("Process crashed.", "Assertion failed."),
+        ):
+            with self.subTest(output=output), self.assertRaises(RuntimeError):
+                read_recipe_writer_death(output, operation)
+
+    def test_recipe_death_refuses_cold_launch_when_writer_pid_is_still_present(self):
+        from run_selected_recipe_death_ldplayer import exercise
+        from run_library_folder_picker_ldplayer import RECIPE_DEATH_CASE
+
+        op, folder = "ab4f3c96-1172-4232-a8a7-15c137d4301c", "PristinePage-tree-123456abc123"
+        commands = []
+        def adb(*args, **kwargs):
+            commands.append(args)
+            if args[:4] == ("shell", "stat", "-c", "%d:%i:%s:%Y:%Z"):
+                return "7:12:28:100:101\n"
+            if args[:2] == ("shell", "pidof") or args[:4] == ("shell", "run-as", "app.pristinepage.debug", "ls"):
+                return ""
+            if args[1:3] == ("am", "instrument"):
+                self.assertIn(RECIPE_DEATH_CASE, args)
+                return ("INSTRUMENTATION_STATUS: class=app.pristinepage.LibraryFolderFilesJourneyTest\n"
+                        "INSTRUMENTATION_STATUS: test=endsProcessAfterSelectedRecipeCompletionBeforeAdoption\n"
+                        "INSTRUMENTATION_STATUS_CODE: 1\n"
+                        f"INSTRUMENTATION_STATUS: recipeDeathOperation={op}\n"
+                        f"INSTRUMENTATION_STATUS: recipeDeathPointer={'a' * 64}\n"
+                        "INSTRUMENTATION_STATUS: recipeDeathGrantInventory=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n"
+                        "INSTRUMENTATION_STATUS: recipeDeathPid=2441\n"
+                        "INSTRUMENTATION_STATUS_CODE: 73\n"
+                        "INSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0\n")
+            if args[0] == "shell" and "ps -A" in args[1]:
+                return "selected-processes-refused:writer-pid-present\n"
+            self.fail(f"Unexpected Android action: {args}")
+
+        with (TemporaryDirectory(prefix="pristinepage-recipe-death-test-") as tmp,
+              patch("run_selected_recipe_death_ldplayer.time.monotonic", side_effect=(0, 0, 12)),
+              patch("run_selected_recipe_death_ldplayer.require_guest_documents", return_value="1:2"),
+              patch("run_library_folder_picker_ldplayer.stage_independent_fixture_pair"),
+              patch("run_library_folder_picker_ldplayer.recheck_target"),
+              patch("run_library_folder_picker_ldplayer.read_app_persisted_grants", return_value=())):
+            class Run:
+                raw = Path(tmp) / "run"
+                generation = "39254b9e-5687-4fdc-b4ab-1ec6080104bd"
+
+                def path(self, name):
+                    return self.raw / name
+
+                def save(self, path, record, *, durable):
+                    path.write_text(json.dumps(record), encoding="utf8")
+
+            run = Run()
+            run.raw.mkdir()
+            fixture = Path(tmp) / "fixture"
+            (fixture / "generations").mkdir(parents=True)
+            leaf = f"generations/{op}.complete"
+            (fixture / leaf).write_text("synthetic preexisting marker", encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, "writer-pid-present"):
+                exercise(run, None, fixture, {leaf: "b" * 64}, folder, op, adb)
+            self.assertTrue((run.raw.parent / "settings-retry-spent-recipe-writer-death-v1.json").is_file())
+            self.assertTrue(run.path("recipe-death-instrumentation.txt").is_file())
+        self.assertEqual(1, sum("instrument" in call for call in commands))
+        self.assertFalse(any("force-stop" in call for call in commands))
+
+    def test_recipe_death_rechecks_only_the_known_teardown_race(self):
+        from run_selected_recipe_death_ldplayer import await_writer_exit
+
+        for first, expected in (("package-present", 2), ("header", 1)):
+            with self.subTest(first=first):
+                responses = iter((f"selected-processes-refused:{first}\n", "selected-processes-absent:2441\n"))
+                calls = []
+
+                def adb(verb, script, *, allowed, timeout):
+                    self.assertEqual("shell", verb)
+                    self.assertIn("ps -A", script)
+                    self.assertIn("2441", script)
+                    self.assertEqual((0, 71), allowed)
+                    self.assertLessEqual(timeout, 3)
+                    calls.append(script)
+                    return next(responses)
+
+                with (patch("run_selected_recipe_death_ldplayer.time.monotonic", return_value=0),
+                      patch("run_selected_recipe_death_ldplayer.time.sleep")):
+                    if expected == 1:
+                        with self.assertRaisesRegex(RuntimeError, "header"):
+                            await_writer_exit(adb, "2441")
+                    else:
+                        await_writer_exit(adb, "2441")
+                self.assertEqual(expected, len(calls))
+
+    def test_recipe_death_never_starts_a_probe_after_the_deadline(self):
+        from run_selected_recipe_death_ldplayer import await_writer_exit
+
+        with patch("run_selected_recipe_death_ldplayer.time.monotonic", side_effect=(0, 12)):
+            with self.assertRaisesRegex(RuntimeError, "read-only continuation"):
+                await_writer_exit(lambda *args, **kw: self.fail("Process probe started past its deadline"), "2441")
+
+    def test_package_absence_can_be_checked_without_matching_a_pid_from_an_older_boot(self):
+        from run_library_folder_picker_ldplayer import require_selected_cold_process
+
+        def adb(verb, command, *, allowed):
+            self.assertEqual("shell", verb)
+            self.assertIn("ps -A", command)
+            self.assertIn("app.pristinepage.debug", command)
+            self.assertNotIn("writer-pid-present", command)
+            return "selected-processes-absent:package\n"
+
+        require_selected_cold_process(adb, None)
+        with self.assertRaisesRegex(RuntimeError, "package-present"):
+            require_selected_cold_process(lambda *a, **kw: "selected-processes-refused:package-present\n", None)
+
+    def test_post_crash_observation_distinguishes_writer_absence_from_a_replacement_package_process(self):
+        from run_library_folder_picker_ldplayer import observe_selected_writer_processes
+
+        def adb(verb, command, *, allowed):
+            self.assertEqual("shell", verb)
+            self.assertIn("ps -A -o PID,NAME", command)
+            self.assertIn("2441", command)
+            self.assertEqual((0, 71), allowed)
+            return ("selected-process:2874:app.pristinepage.debug\n"
+                    "selected-process:2993:app.pristinepage.debug.test:worker\n"
+                    "selected-process-observed:2441:absent\n")
+
+        self.assertEqual({"writerPid": 2441, "writerPresent": False, "packageProcesses": [
+            {"pid": 2874, "name": "app.pristinepage.debug"}, {"pid": 2993, "name": "app.pristinepage.debug.test:worker"},
+        ]}, observe_selected_writer_processes(adb, "2441"))
+
+    def test_post_crash_observation_refuses_truncated_conflicting_or_unrelated_process_rows(self):
+        from run_library_folder_picker_ldplayer import observe_selected_writer_processes
+
+        for reply in ("", "selected-process-observed:2442:absent\n",
+                      "selected-process:2441:app.pristinepage.debug\nselected-process-observed:2441:absent\n",
+                      "selected-process:2447:android\nselected-process-observed:2441:absent\n",
+                      "selected-process:2447:app.pristinepage.debug\nselected-process:2447:app.pristinepage.debug.test\n"
+                      "selected-process-observed:2441:absent\n", "selected-process-observed:2441:present\ntrailing\n"):
+            with self.subTest(reply=reply):
+                with self.assertRaises(RuntimeError):
+                    observe_selected_writer_processes(lambda *a, **kw: reply, "2441")
+
+    def test_cold_admission_remains_refused_even_if_the_later_diagnostic_sees_no_process(self):
+        from run_selected_recipe_death_ldplayer import await_writer_exit_with_evidence
+
+        class Evidence:
+            saved = None
+
+            def path(self, label):
+                return label
+
+            def save(self, path, observed, *, durable):
+                self.saved = (path, observed, durable)
+
+        run = Evidence()
+        boots = []
+        with patch("run_selected_recipe_death_ldplayer.await_writer_exit", side_effect=RuntimeError("No cold admission")):
+            with self.assertRaisesRegex(RuntimeError, "No cold admission"):
+                await_writer_exit_with_evidence(run, lambda *a, **kw: "selected-process-observed:2441:absent\n", "2441",
+                                               lambda: boots.append(3), "refusal.json")
+        self.assertEqual([3, 3], boots)
+        self.assertEqual(("refusal.json", {"writerPid": 2441, "writerPresent": False, "packageProcesses": [],
+                                          "coldLaunchAdmitted": False}, True), run.saved)
+
+    def test_a_headless_process_diagnostic_requires_the_exact_challenge_and_death(self):
+        from run_selected_recipe_death_ldplayer import read_headless_diagnostic_death
+
+        challenge = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        test = "endsInstrumentedProcessWithoutOpeningTheLibrary"
+        witness = ("INSTRUMENTATION_STATUS: class=app.pristinepage.LibraryFolderFilesJourneyTest\n"
+                   f"INSTRUMENTATION_STATUS: test={test}\n"
+                   "INSTRUMENTATION_STATUS_CODE: 1\n"
+                   f"INSTRUMENTATION_STATUS: diagnosticChallenge={challenge}\n"
+                   "INSTRUMENTATION_STATUS: diagnosticPid=2441\n"
+                   "INSTRUMENTATION_STATUS_CODE: 75\n"
+                   "INSTRUMENTATION_RESULT: shortMsg=Process crashed.\n"
+                   "INSTRUMENTATION_CODE: 0\n")
+        self.assertEqual("2441", read_headless_diagnostic_death(witness, challenge))
+        for wrong in (witness.replace(challenge, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+                      witness.replace("75\n", "73\n"),
+                      witness.replace("Process crashed.", "No diagnostic death"),
+                      witness.replace("diagnosticPid=2441", "diagnosticPid=0")):
+            with self.assertRaises(RuntimeError):
+                read_headless_diagnostic_death(wrong, challenge)
+
+    def test_a_no_library_diagnostic_binds_both_readback_grant_observations(self):
+        from run_recipe_process_diagnostic_ldplayer import reconciled_grant_inventory
+
+        # The real permission parser is covered separately; this gate joins both records from the anchored readback.
+        header = "ACTIVITY MANAGER URI PERMISSIONS (dumpsys activity permissions)"
+        responses = [{"exit": 0, "stdout": header + f"\n{n}"} for n in (1, 2)]
+        same = (("content://one", True, "com.android.externalstorage", 3),
+                ("content://two", True, "com.android.externalstorage", 3))
+        with patch("run_recipe_process_diagnostic_ldplayer.c.parse_app_persisted_grants", side_effect=[same, same]):
+            self.assertEqual(same, reconciled_grant_inventory(responses))
+        with patch("run_recipe_process_diagnostic_ldplayer.c.parse_app_persisted_grants", side_effect=[same, same[:1]]):
+            with self.assertRaises(RuntimeError):
+                reconciled_grant_inventory(responses)
+        with patch("run_recipe_process_diagnostic_ldplayer.c.parse_app_persisted_grants", return_value=same):
+            with self.assertRaises(RuntimeError):
+                reconciled_grant_inventory(responses[:1])
+
+    def test_recipe_death_admission_binds_both_build_artifacts_and_release_state(self):
+        from run_selected_recipe_death_ldplayer import require_build_receipt, require_released_slot
+
+        source = "a" * 40
+        pair = {"app.pristinepage.debug": "b" * 64, "app.pristinepage.debug.test": "c" * 64}
+        exact = json.dumps({"source": source, "sha256": pair}).encode("ascii")
+        require_build_receipt(exact, source, pair)
+        for payload, commit in ((exact, "f" * 40), (exact.replace(b"c" * 64, b"d" * 64), source)):
+            with self.assertRaisesRegex(RuntimeError, "source and APK pair"):
+                require_build_receipt(payload, commit, pair)
+        with TemporaryDirectory(prefix="pristinepage-recipe-admission-test-") as temporary:
+            history = Path(temporary)
+            slot = history / "allocation-owner.json"
+            slot.write_text('{"state":"released-with-unresolved-shutdown"}', encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, "not released"):
+                require_released_slot(history)
+            slot.write_text('{"state":"released"}', encoding="ascii")
+            blocker = history / "unrelated-guest.json"
+            blocker.write_text('{"state":"shutdown_failed"}', encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, "unresolved shared claim"):
+                require_released_slot(history)
+            blocker.write_text('{"state":"stopped-released"}', encoding="ascii")
+            require_released_slot(history)
+
+    def test_recipe_death_retry_reconciles_packages_before_using_nonstreaming(self):
+        from run_selected_recipe_death_ldplayer import install_exact_absent_pair
+
+        with TemporaryDirectory(prefix="pristinepage-install-test-") as temporary:
+            artifacts = {}
+            for package in ("app.pristinepage.debug", "app.pristinepage.debug.test"):
+                path = Path(temporary) / f"{package}.apk"
+                path.write_bytes(package.encode("ascii"))
+                artifacts[package] = (path, sha256(path.read_bytes()).hexdigest())
+            app, test = artifacts
+            for before, expected in (({}, [app, test]), ({app: artifacts[app][1]}, [test]),
+                                     ({app: "0" * 64}, None), ({test: artifacts[test][1]}, None)):
+                with self.subTest(before=before):
+                    installed, writes = dict(before), []
+
+                    def adb(*args, **kwargs):
+                        if args[:4] == ("shell", "pm", "list", "packages"):
+                            return "".join(f"package:{name}\n" for name in installed)
+                        self.assertEqual("install", args[0])
+                        self.assertIn("--no-streaming", args)
+                        self.assertIn("-R", args)
+                        self.assertNotIn("-r", args)
+                        package = args[-1].stem
+                        self.assertEqual(package == test, "-t" in args)
+                        self.assertNotIn(package, installed)
+                        writes.append(package)
+                        installed[package] = sha256(args[-1].read_bytes()).hexdigest()
+                        return "Performing Push Install\nSuccess\n"
+
+                    if expected is None:
+                        with self.assertRaises(RuntimeError):
+                            install_exact_absent_pair(adb, installed.__getitem__, artifacts, lambda: None, reconcile=True)
+                        self.assertEqual([], writes)
+                    else:
+                        install_exact_absent_pair(adb, installed.__getitem__, artifacts, lambda: None, reconcile=True)
+                        self.assertEqual(expected, writes)
+
+    def test_recipe_install_resume_demands_positive_empty_session_inventory(self):
+        from run_selected_recipe_death_ldplayer import require_idle_installer
+
+        complete = "Active install sessions:\n\nHistorical install sessions:\n\nLegacy install sessions:\n  {}\n"
+        require_idle_installer(lambda *args, **kw: complete)
+        system = ("  Session 1829126036:\n"
+                  "    userId=0 mOriginalInstallerUid=1000 mInstallerPackageName=com.android.coreservice mInstallerUid=1000 \n"
+                  "    createdMillis=1795777943978 stageDir=/data/app/vmdl1829126036.tmp stageCid=null \n"
+                  "    mode=1 installFlags=0x12 installLocation=1 sizeBytes=12698527 appPackageName=null appIcon=false appLabel=null \n"
+                  "    mDestroyed=false mFds=0 mBridges=1 mFinalStatus=0 mFinalMessage=null \n")
+        def dump(rows):
+            return complete.replace("\n\nHistorical", f"\n{rows}\nHistorical")
+        require_idle_installer(lambda *args, **kw: dump(system))
+        for output in ("", "Active install sessions:\n", complete.replace("\n\nHistorical", "\n  Session 7:\n\nHistorical"),
+                       complete.replace("  {}", "  {7=true}"), complete + "DUMP TIMEOUT\n",
+                       dump(system.replace("com.android.coreservice", "com.android.shell")),
+                       dump(system.replace("mInstallerUid=1000", "mInstallerUid=2000")),
+                       dump(system.replace("appPackageName=null", "appPackageName=app.pristinepage.debug")),
+                       dump(system.replace("sizeBytes=12698527", "sizeBytes=218798095")),
+                       dump(system + "  Session 7:\n    unidentified\n")):
+            with self.subTest(output=output), self.assertRaises(RuntimeError):
+                require_idle_installer(lambda *args, **kw: output)
+
+    def test_recipe_install_accepts_the_api28_help_exit_only_with_exact_no_replace_support(self):
+        from run_selected_recipe_death_ldplayer import require_no_replace_install
+
+        def sdk_help(*argv, allowed):
+            self.assertEqual(("shell", "cmd", "package", "help"), argv)
+            self.assertIn(255, allowed)
+            return "Package manager (package) commands:\n      -R: disallow replacement of existing application\n"
+
+        require_no_replace_install(sdk_help)
+        with self.assertRaisesRegex(RuntimeError, "no-replace"):
+            require_no_replace_install(lambda *args, **kw: "-R: replace existing application\n")
+
+    def test_recipe_death_retry_accepts_only_the_first_uncertain_install_not_a_writer(self):
+        from run_selected_recipe_death_ldplayer import require_initial_install_timeout
+
+        adb = "C:/test/adb.exe"
+        serial = "emulator-5556"
+        app = "app.pristinepage.debug"
+        retained = Path("synthetic") / f"{app}.apk"
+        prefix = [adb, "-s", serial]
+        probe = {"argv": [*prefix, "shell", "pm", "list", "packages", app], "exit": 0, "stdout": ""}
+        install = {"argv": [*prefix, "install", str(retained)], "exit": None, "timeout": 120}
+        require_initial_install_timeout([probe, install], prefix, retained)
+        for trace in ([install], [probe, dict(install, exit=0)], [probe, install, install],
+                      [probe, install, {"argv": [*prefix, "shell", "am", "instrument"]}],
+                      [dict(probe, stdout=f"package:{app}"), install]):
+            with self.subTest(trace=trace), self.assertRaises(RuntimeError):
+                require_initial_install_timeout(trace, prefix, retained)
+
+    def test_recipe_recovery_continuation_refuses_any_prior_cold_launch(self):
+        from run_selected_recipe_death_ldplayer import require_recipe_death_handoff, c
+
+        apk = [r"C:\LDPlayer\LDPlayer9\adb.exe", "-s", "emulator-5560"]
+        output = "exact already authenticated writer transcript"
+        writer = {"argv": [*apk, "shell", "am", "instrument", "-e", "class", c.RECIPE_DEATH_CASE], "exit": 0, "stdout": output}
+        self.assertIsNone(require_recipe_death_handoff([writer], apk, output))
+        for trace in ([writer, writer], [writer, {"argv": [*apk, "shell", "am", "instrument", c.RECIPE_COLD_CASE]}],
+                      [dict(writer, stdout="unrelated crash")], [writer, {"argv": [*apk, "shell", "rm", "something"]}]):
+            with self.subTest(trace=trace), self.assertRaises(RuntimeError):
+                require_recipe_death_handoff(trace, apk, output)
+
+    def test_recipe_reconnect_fingerprint_preserves_every_exact_starting_grant(self):
+        from run_selected_recipe_death_ldplayer import grant_fingerprint
+
+        read = ("content://com.android.externalstorage.documents/tree/home%3AOld", True, "com.android.externalstorage", 1)
+        write = ("content://com.android.externalstorage.documents/tree/home%3AElse", True, "com.android.externalstorage", 3)
+        self.assertEqual("badc91eb2b878a7fe58c5316db6054961065ecda5b3f012f0a669e1b875f5fe2",
+                         grant_fingerprint((read, write)))
+        self.assertEqual(sha256(b"").hexdigest(), grant_fingerprint(()))
+        with self.assertRaises(RuntimeError):
+            grant_fingerprint((read, read))
+
+    def test_headless_writer_admission_accepts_only_a_new_test_apk_on_the_exact_prior_app(self):
+        from run_selected_recipe_death_ldplayer import require_headless_test_successor
+        from run_library_folder_picker_ldplayer import APP, TEST
+
+        prior = {APP: "a" * 64, TEST: "b" * 64}
+        require_headless_test_successor(prior, {APP: "a" * 64, TEST: "c" * 64})
+        for candidate in (prior, {APP: "c" * 64, TEST: "d" * 64}, {TEST: "c" * 64}):
+            with self.subTest(candidate=candidate), self.assertRaises(RuntimeError):
+                require_headless_test_successor(prior, candidate)
+
     def test_main_settings_open_admits_only_a_standalone_fresh_graph(self):
         from run_library_folder_picker_ldplayer import MAIN_SETTINGS_OPEN_CASE, select_main_settings_open
         exact = Namespace(settings_open=True, fresh=True, previous=None, settings_backup=False, probe_write=False)
@@ -529,6 +893,37 @@ class LibraryFolderPickerRunnerTest(unittest.TestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "selected append"):
                 verify_selected_append_records(wrong_intent, wrong_receipt, baseline, incoming, wrong_child)
+
+    def test_selected_settings_import_completion_binds_the_issuing_pointer_and_cannot_use_the_detached_format(self):
+        from run_library_folder_picker_ldplayer import move_pointer, verify_settings_import_records
+
+        def marker(library, generation, predecessor="-"):
+            return (f"pristinepage-library-v1\n{self._uuid(library)}\n{self._uuid(generation)}\n{predecessor}\n"
+                    f"8\n512\n{'c' * 64}\n")
+
+        baseline = marker(99, 1)
+        incoming = marker(98, 2)
+        child = marker(99, 3, self._uuid(1))
+        grant_body = ("pristinepage-library-grant-v1\n" + self._uuid(4) +
+                      "\n3\ncontent://com.android.externalstorage.documents/tree/primary%3ADocuments%2FTarget\n")
+        grant = grant_body + sha256(grant_body.encode("ascii")).hexdigest() + "\n"
+        issuing = move_pointer(baseline, 13, grant)
+        parsed = issuing.splitlines()
+        header = "pristinepage-selected-library-import-intent-v1\n"
+        completed = "pristinepage-selected-import-complete-v1\n"
+        roots = ("a" * 64, "b" * 64)
+        intent = header + "\n".join((*roots, "13", parsed[5])) + "\n" + baseline + incoming + child
+        self.assertEqual(roots, verify_settings_import_records(intent, completed + intent, baseline, incoming, child, grant, issuing))
+        detached = "pristinepage-library-copy-intent-v1\n" + "\n".join(roots) + "\n" + baseline + incoming + child
+        for candidate, receipt, prior in (
+            (detached, "pristinepage-selected-merge-complete-v1\n" + detached, issuing),
+            (intent, "pristinepage-selected-merge-complete-v1\n" + intent, issuing),
+            (intent, completed + intent, move_pointer(baseline, 14, grant)),
+            (intent, completed + intent, move_pointer(child, 13, grant)),
+            (intent, completed + intent, issuing.replace(parsed[5], "e" * 64)),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Settings Import"):
+                verify_settings_import_records(candidate, receipt, baseline, incoming, child, grant, prior)
 
     def test_selected_history_reads_no_unbounded_record(self):
         from run_library_folder_picker_ldplayer import read_selected_history_record

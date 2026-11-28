@@ -4,6 +4,7 @@ import app.pristinepage.data.files.DirectorySync
 import app.pristinepage.data.files.PlatformDirectorySync
 import app.pristinepage.data.files.PrivateStorePaths
 import app.pristinepage.data.model.requireOpaqueId
+import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -21,6 +22,8 @@ import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
 
 private const val CATALOG_REVISION_SPEND_HEADER = "pristinepage-catalog-revision-spent-v1\n"
+private const val DEFAULT_IMPORT_INTENTS = "library-default-import-intents"
+private const val DEFAULT_IMPORT_STAGES = "library-default-import-stages"
 
 /** Local filesystem only. The caller owns a stable, exclusively controlled app-managed directory; provider URIs cannot be translated into this capability. */
 internal class LocalLibraryDirectory(root: File, private val directorySync: DirectorySync = PlatformDirectorySync) :
@@ -133,8 +136,59 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
     fun createSelectedMergeCompletion(generation: String, bytes: ByteArray, beforeLink: () -> Unit) =
         create(mergeStagePath(generation) + "/selected-merge.complete", beforeLink = beforeLink) { it.write(bytes) }
 
+    fun openSelectedMoveIntent(generation: String) = open(mergeStagePath(generation) + "/move.intent")
+
+    enum class SelectedMergeRecord(val leaf: String) {
+        MOVE_INTENT("move.intent"), MERGE_INTENT("merge.intent"), COMPLETION("selected-merge.complete"), ADOPTED("move.ack"),
+    }
+
+    fun openSelectedMoveAcknowledgment(generation: String) = open(mergeStagePath(generation) + "/" + SelectedMergeRecord.ADOPTED.leaf)
+
+    fun createBoundMoveAcknowledgment(generation: String, bytes: ByteArray, identity: (Path, BasicFileAttributes) -> Any,
+        requireOwner: (Path?) -> Unit,
+    ): MergeNode {
+        fun node(path: Path): MergeNode {
+            val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+            if (!attrs.isDirectory && (!attrs.isRegularFile || attrs.size() != bytes.size.toLong())) {
+                throw IOException("The selected Move acknowledgment node changed")
+            }
+            return MergeNode(identity(path, attrs), if (attrs.isDirectory) 0 else attrs.size())
+        }
+        var published: MergeNode? = null
+        create(mergeStagePath(generation) + "/" + SelectedMergeRecord.ADOPTED.leaf, beforeStage = { requireOwner(null) },
+            recordIdentity = ::node, verifyRecordLink = { stage ->
+                val expected = node(stage)
+                requireOwner(stage)
+                // A same-inode, same-size write does not change the stage identity. Authenticate all forced bytes after the owner barriers.
+                Files.newInputStream(stage, READ, NOFOLLOW_LINKS).buffered(bytes.size + 1).use { input ->
+                    for (byte in bytes) {
+                        if (input.read() != (byte.toInt() and 255)) throw IOException("The forced Move acknowledgment bytes changed")
+                    }
+                    if (input.read() != -1 || node(stage) != expected) throw IOException("The forced Move acknowledgment bytes changed")
+                }
+            }, discardDefiniteRefusal = true,
+            onVerifiedLink = { published = it as MergeNode }) { it.write(bytes) }
+        return published ?: throw IOException("The selected Move acknowledgment was not published")
+    }
+
+    fun createBoundMergeRecord(generation: String, record: SelectedMergeRecord, bytes: ByteArray,
+        identity: (Path, BasicFileAttributes) -> Any, beforeLink: () -> Unit,
+    ): MergeNode {
+        var published: MergeNode? = null
+        create(mergeStagePath(generation) + "/" + record.leaf, beforeLink = beforeLink,
+            // A same-inode, same-extent change during the owner check must not gain a final name.
+            verifyRecordLink = { requireExactStageBytes(it, bytes, "The forced selected merge record bytes changed") },
+            recordIdentity = { path ->
+                val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                if (!attrs.isRegularFile || attrs.size() != bytes.size.toLong()) throw IOException("The selected merge record extent changed")
+                MergeNode(identity(path, attrs), attrs.size())
+            }, onVerifiedLink = { published = it as MergeNode }) { it.write(bytes) }
+        return published ?: throw IOException("The closed merge record did not publish its exact forced file")
+    }
+
     data class MergeNode(val identity: Any, val byteCount: Long)
-    data class SelectedMergeEvidence(val attempt: Any, val catalog: MergeNode?, val intent: MergeNode?, val completion: MergeNode?)
+    data class SelectedMergeEvidence(val attempt: Any, val catalog: MergeNode?, val intent: MergeNode?, val completion: MergeNode?,
+        val move: MergeNode?, val acknowledgment: MergeNode?)
 
     /** Pin the exact observed nodes across the directory barrier; an unexplained SQLite sidecar invalidates the closed-stage proof. */
     fun selectedMergeEvidence(generation: String, identity: (Path, BasicFileAttributes) -> Any): SelectedMergeEvidence? {
@@ -154,7 +208,8 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         for (suffix in listOf("-wal", "-shm", "-journal")) {
             if (attributes(readPath("$relative/catalog.sqlite$suffix")) != null) throw IOException("The selected merge catalog is not closed")
         }
-        return SelectedMergeEvidence(identity(attempt, parent), file("catalog.sqlite"), file("merge.intent"), file("selected-merge.complete"))
+        return SelectedMergeEvidence(identity(attempt, parent), file("catalog.sqlite"), file("merge.intent"), file("selected-merge.complete"),
+            file("move.intent"), file(SelectedMergeRecord.ADOPTED.leaf))
     }
 
     enum class ExportRecord(val nameOnDisk: String) {
@@ -166,40 +221,120 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
     fun createExportRecord(record: ExportRecord, bytes: ByteArray, beforeLink: () -> Unit) =
         create(record.nameOnDisk, beforeLink = beforeLink) { it.write(bytes) }
 
+    enum class EmptyMoveRecord(val leaf: String) {
+        INTENT("move-empty.intent"), COMPLETE("move-empty.complete"), ACKNOWLEDGED("move-empty.ack"),
+        KEPT_DEFAULT("move-empty.keep-default"),
+    }
+
+    fun openEmptyMoveRecord(record: EmptyMoveRecord) = open(record.leaf)
+
+    fun createEmptyMoveRecord(record: EmptyMoveRecord, bytes: ByteArray, identity: (Path) -> Any,
+        onLinked: (Any) -> Unit = {}, beforeLink: (Path) -> Unit,
+    ) {
+        val discardRefusal = record == EmptyMoveRecord.ACKNOWLEDGED || record == EmptyMoveRecord.KEPT_DEFAULT
+        fun verify(stage: Path) = requireExactStageBytes(stage, bytes, "The forced Move record changed")
+        create(record.leaf, recordIdentity = identity, verifyRecordLink = { staged ->
+            beforeLink(staged)
+            verify(staged)
+        }, onVerifiedLink = onLinked, discardDefiniteRefusal = discardRefusal,
+            stagePrefix = if (record == EmptyMoveRecord.KEPT_DEFAULT) ".pristinepage-keep-default-" else ".pristinepage-",
+            verifyRefusedStage = if (discardRefusal) ::verify else null) { it.write(bytes) }
+    }
+
+    enum class DefaultPopulatedMoveLeaf(val nameOnDisk: String) {
+        SOURCE("source.sqlite"), CANDIDATE("catalog.sqlite"),
+        SOURCE_OWNER("move-default-populated.source-owner"), CANDIDATE_OWNER("move-default-populated.candidate-owner"),
+        INTENT("move-default-populated.intent"), COMPLETION("move-default-populated.complete"),
+        ACKNOWLEDGED("move-default-populated.ack"), KEPT_DEFAULT("move-default-populated.keep-default"),
+    }
+
+    fun openDefaultPopulatedMoveLeaf(leaf: DefaultPopulatedMoveLeaf) = open(leaf.nameOnDisk)
+
+    fun createDefaultPopulatedMoveRecord(leaf: DefaultPopulatedMoveLeaf, bytes: ByteArray, identity: (Path) -> Any,
+        beforeLink: (Path) -> Unit,
+    ): Any {
+        val terminal = leaf == DefaultPopulatedMoveLeaf.ACKNOWLEDGED || leaf == DefaultPopulatedMoveLeaf.KEPT_DEFAULT
+        require(terminal || leaf == DefaultPopulatedMoveLeaf.INTENT || leaf == DefaultPopulatedMoveLeaf.COMPLETION)
+        var linked: Any? = null
+        fun verify(stage: Path) = requireExactStageBytes(stage, bytes, "The forced Default Move record changed")
+        create(leaf.nameOnDisk, recordIdentity = identity, verifyRecordLink = { staged ->
+            beforeLink(staged)
+            verify(staged)
+        }, onVerifiedLink = { linked = it }, discardDefiniteRefusal = terminal,
+            verifyRefusedStage = if (terminal) ::verify else null) { it.write(bytes) }
+        return linked ?: throw IOException("The Default Move record was not linked")
+    }
+
+    /** A positively refused ACK has not linked. Retire only its exact forced scratch in the same attempt. */
+    fun createGuardedExportAcknowledgment(bytes: ByteArray, identity: (Path, BasicFileAttributes) -> Any, beforeLink: () -> Unit) {
+        fun node(path: Path): MergeNode {
+            val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+            if (attrs.isDirectory) return MergeNode(identity(path, attrs), 0)
+            if (!attrs.isRegularFile || attrs.size() != bytes.size.toLong()) {
+                throw IOException("The private backup acknowledgment changed")
+            }
+            return MergeNode(identity(path, attrs), attrs.size())
+        }
+        create(ExportRecord.ACKNOWLEDGED.nameOnDisk, recordIdentity = ::node, verifyRecordLink = { stage ->
+            val expected = node(stage)
+            beforeLink()
+            requireExactStageBytes(stage, bytes)
+            if (node(stage) != expected) throw IOException("The forced backup acknowledgment node changed")
+        }, discardDefiniteRefusal = true, verifyRefusedStage = { requireExactStageBytes(it, bytes) }) { it.write(bytes) }
+    }
+
     fun requireAndForceExportStage(generation: LibraryGeneration, checkpoint: () -> Unit) =
         requireAndForceClosedCatalog(generation, checkpoint)
 
-    fun requireAndForceClosedCatalog(generation: LibraryGeneration, checkpoint: () -> Unit) {
-        val stage = readPath("catalog.sqlite")
+    fun requireAndForceClosedCatalog(generation: LibraryGeneration, checkpoint: () -> Unit) =
+        requireAndForceCatalog("catalog.sqlite", generation, checkpoint)
+
+    fun requireAndForceDefaultMoveSource(generation: LibraryGeneration, checkpoint: () -> Unit) =
+        requireAndForceCatalog(DefaultPopulatedMoveLeaf.SOURCE.nameOnDisk, generation, checkpoint)
+
+    private fun requireAndForceCatalog(leaf: String, generation: LibraryGeneration, checkpoint: () -> Unit) {
+        val stage = readPath(leaf)
         if (!presentRegularFile(stage)) throw IOException("Private closed catalog is missing")
         FileChannel.open(stage, READ, WRITE, NOFOLLOW_LINKS).use {
             generation.verifyCatalog(Channels.newInputStream(it), checkpoint)
             it.force(true)
         }
         forceExportJournal()
-        verifyExportStage(generation, checkpoint)
+        verifyClosedCatalog(leaf, generation, checkpoint)
     }
 
     fun verifyExportStage(generation: LibraryGeneration, checkpoint: () -> Unit) =
-        (open("catalog.sqlite") ?: throw IOException("Private backup catalog is missing"))
+        verifyClosedCatalog("catalog.sqlite", generation, checkpoint)
+
+    private fun verifyClosedCatalog(leaf: String, generation: LibraryGeneration, checkpoint: () -> Unit) =
+        (open(leaf) ?: throw IOException("Private backup catalog is missing"))
             .use { generation.verifyCatalog(it, checkpoint) }
 
     /** The private owner name starts as an exclusive hard link to the actual staged inode, not a second catalog copy. */
     fun anchorExportStage() = anchorClosedCatalog("export.catalog.owner")
 
-    fun anchorClosedCatalog(ownerLeaf: String) {
-        val stage = readPath("catalog.sqlite")
+    fun anchorClosedCatalog(ownerLeaf: String) = anchorCatalog("catalog.sqlite", ownerLeaf)
+
+    fun anchorDefaultMoveCatalogs() {
+        anchorCatalog(DefaultPopulatedMoveLeaf.SOURCE.nameOnDisk, DefaultPopulatedMoveLeaf.SOURCE_OWNER.nameOnDisk)
+        anchorCatalog(DefaultPopulatedMoveLeaf.CANDIDATE.nameOnDisk, DefaultPopulatedMoveLeaf.CANDIDATE_OWNER.nameOnDisk)
+    }
+
+    private fun anchorCatalog(stageLeaf: String, ownerLeaf: String) {
+        val stage = readPath(stageLeaf)
         val owner = readPath(ownerLeaf)
         if (!presentRegularFile(stage)) throw IOException("Private closed catalog is missing")
         Files.createLink(owner, stage)
         forceExportJournal()
-        requireClosedCatalogOwner(ownerLeaf)
+        requireCatalogOwner(stageLeaf, ownerLeaf)
     }
 
     fun requireExportStageOwner() = requireClosedCatalogOwner("export.catalog.owner")
 
-    fun requireClosedCatalogOwner(ownerLeaf: String) {
-        val stage = readPath("catalog.sqlite")
+    fun requireClosedCatalogOwner(ownerLeaf: String) = requireCatalogOwner("catalog.sqlite", ownerLeaf)
+
+    private fun requireCatalogOwner(stageLeaf: String, ownerLeaf: String) {
+        val stage = readPath(stageLeaf)
         val owner = readPath(ownerLeaf)
         if (!presentRegularFile(stage) || !presentRegularFile(owner) || !Files.isSameFile(stage, owner)) {
             throw IOException("The closed catalog has no exact attempt owner")
@@ -358,10 +493,219 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         }
     }
 
-    /** Only for a fresh private restore: opaque blob IDs, never source-row paths or logical filenames. */
+    /** Opaque app-private blob IDs, never source-row paths or logical filenames. */
     fun openPrivateOriginal(blob: String): InputStream? = open(privateOriginalPath(blob))
 
     fun createPrivateOriginal(blob: String, write: (OutputStream) -> Unit) = create(privateOriginalPath(blob), write = write)
+
+    fun createImportedPrivateOriginal(blob: String, requireCurrent: () -> Unit, write: (OutputStream) -> Unit) {
+        claimAbsentPrivateOriginalDirectory(blob, requireCurrent)
+        create(privateOriginalPath(blob), beforeStage = requireCurrent, beforeLink = requireCurrent, write = write)
+    }
+
+    fun requireAbsentPrivateOriginal(blob: String) {
+        if (!Files.notExists(readPath(privateOriginalPath(blob)).parent, NOFOLLOW_LINKS)) {
+            throw IOException("The private import original locator is not absent")
+        }
+    }
+
+    private fun claimAbsentPrivateOriginalDirectory(blob: String, requireCurrent: () -> Unit) {
+        val node = readPath(privateOriginalPath(blob)).parent
+        requireCurrent()
+        paths.createDirectories(node.parent.toFile(), ::forceDirectory)
+        requireCurrent()
+        // A failed copy can leave a stage without a final original. An existing blob directory is never this import's namespace.
+        Files.createDirectory(node)
+        forceDirectory(node.parent.toFile())
+        requireCurrent()
+    }
+
+    fun requireSamePrivateOriginal(primary: String, alias: String) {
+        val before = readPath(privateOriginalPath(primary))
+        val after = readPath(privateOriginalPath(alias))
+        if (!presentRegularFile(before) || !presentRegularFile(after) || !Files.isSameFile(before, after)) {
+            throw IOException("The linked private import original changed")
+        }
+    }
+
+    /** Neither intent nor stage may already belong to this ID. Called under the same writer lane, before the first anchor side effect. */
+    fun requireUnusedDefaultImport(operation: String) {
+        requireOpaqueId(operation)
+        if (!Files.notExists(readPath("$DEFAULT_IMPORT_INTENTS/$operation"), NOFOLLOW_LINKS) ||
+            !Files.notExists(readPath("$DEFAULT_IMPORT_STAGES/$operation"), NOFOLLOW_LINKS)) {
+            throw IOException("The private library import operation is already retained")
+        }
+    }
+
+    /** A bounded union for later exact inspection. One-sided entries stay visible and an unknown entry is not treated as absence. */
+    fun retainedDefaultImportIds(limit: Int, requireCurrent: () -> Unit,
+        nodeIdentity: (Path, BasicFileAttributes) -> Any,
+    ): Set<String> = withRetainedDefaultImportIds(limit, requireCurrent, nodeIdentity) { it }
+
+    fun <T> withRetainedDefaultImportIds(limit: Int, requireCurrent: () -> Unit,
+        nodeIdentity: (Path, BasicFileAttributes) -> Any, inspect: (Set<String>) -> T,
+    ): T {
+        require(limit in 1..128)
+        data class Inventory(val root: MergeNode, val namespaces: List<MergeNode?>, val attempts: List<Map<String, MergeNode>>)
+        fun read(): Inventory {
+            val root = defaultImportNode(rootPath, true, nodeIdentity) ?: unverifiableDefaultImport()
+            val namespaces = ArrayList<MergeNode?>(2)
+            val attempts = ArrayList<Map<String, MergeNode>>(2)
+            val union = HashSet<String>()
+            for (namespace in listOf(DEFAULT_IMPORT_INTENTS, DEFAULT_IMPORT_STAGES)) {
+                val directory = rootPath.resolve(namespace)
+                val parent = defaultImportNode(directory, true, nodeIdentity)
+                namespaces += parent
+                val observed = LinkedHashMap<String, MergeNode>()
+                if (parent != null) try {
+                    Files.newDirectoryStream(directory).use { entries ->
+                        for (entry in entries) {
+                            requireCurrent()
+                            val id = entry.fileName.toString()
+                            try { requireOpaqueId(id) } catch (_: IllegalArgumentException) { unverifiableDefaultImport() }
+                            if (union.add(id) && union.size > limit) throw IOException("Retained library imports need attention")
+                            val node = defaultImportNode(entry, true, nodeIdentity) ?: unverifiableDefaultImport()
+                            if (observed.putIfAbsent(id, node) != null) unverifiableDefaultImport()
+                        }
+                    }
+                } catch (_: DirectoryIteratorException) { unverifiableDefaultImport() }
+                attempts += observed
+            }
+            return Inventory(root, namespaces, attempts)
+        }
+        requireCurrent()
+        val observed = read()
+        val ids = buildSet { observed.attempts.forEach { addAll(it.keys) } }
+        requireCurrent()
+        val result = inspect(ids)
+        requireCurrent()
+        if (read() != observed) unverifiableDefaultImport()
+        requireCurrent()
+        return result
+    }
+
+    /** Authenticate one retained copy attempt, not its Room outcome. Missing, malformed or changed evidence authorizes neither replay nor removal. */
+    fun observeDefaultImport(operation: String, requireCurrent: () -> Unit = {},
+        nodeIdentity: (Path, BasicFileAttributes) -> Any = { _, attrs ->
+            attrs.fileKey() ?: throw IOException("The private import file cannot be identified")
+        },
+    ): DefaultLibraryImportIntent? = withObservedDefaultImport(operation, requireCurrent, nodeIdentity) { it }
+
+    /** Keep a read-only metadata lookup inside the file identity proof without hashing the catalog again. */
+    fun <T> withObservedDefaultImport(operation: String, requireCurrent: () -> Unit,
+        nodeIdentity: (Path, BasicFileAttributes) -> Any, admitBytes: (Long) -> Unit = {},
+        hashCheckpoint: () -> Unit = requireCurrent,
+        read: (DefaultLibraryImportIntent?) -> T,
+    ): T {
+        requireOpaqueId(operation)
+        fun unresolved(): Nothing = unverifiableDefaultImport()
+        val intentParent = rootPath.resolve(DEFAULT_IMPORT_INTENTS)
+        val stageParent = rootPath.resolve(DEFAULT_IMPORT_STAGES)
+        val intentAttempt = intentParent.resolve(operation)
+        val stageAttempt = stageParent.resolve(operation)
+        val intent = intentAttempt.resolve("intent")
+        val catalog = stageAttempt.resolve("candidate.sqlite")
+        fun node(path: Path, directory: Boolean): MergeNode? = defaultImportNode(path, directory, nodeIdentity)
+        fun leaf(attempt: Path, expected: Path): MergeNode {
+            try {
+                Files.newDirectoryStream(attempt).use {
+                    if (it.asSequence().take(2).toList() != listOf(expected)) unresolved()
+                }
+            } catch (_: DirectoryIteratorException) { unresolved() }
+            return node(expected, directory = false) ?: unresolved()
+        }
+        data class Evidence(val directories: List<MergeNode?>, val intent: MergeNode?, val catalog: MergeNode?)
+        fun evidence(): Evidence {
+            // Probe the canonical root first, then descend only through a confirmed directory. A redirected ancestor is not absence.
+            val root = node(rootPath, true) ?: unresolved()
+            val intentNamespace = node(intentParent, true)
+            val stageNamespace = node(stageParent, true)
+            val intentDirectory = intentNamespace?.let { node(intentAttempt, true) }
+            val stageDirectory = stageNamespace?.let { node(stageAttempt, true) }
+            return Evidence(listOf(root, intentNamespace, stageNamespace, intentDirectory, stageDirectory),
+                intentDirectory?.let { leaf(intentAttempt, intent) }, stageDirectory?.let { leaf(stageAttempt, catalog) })
+        }
+        requireCurrent()
+        val before = evidence()
+        val intentNode = before.intent
+        val catalogNode = before.catalog
+        val observed = if (intentNode == null && catalogNode == null) null else {
+            if (intentNode == null || catalogNode == null || intentNode.byteCount !in 1..DefaultLibraryImportIntent.MAX_BYTES.toLong() ||
+                catalogNode.byteCount !in 1..RoomLibraryCatalogReader.MAX_PORTABLE_BYTES) unresolved()
+            admitBytes(intentNode.byteCount + catalogNode.byteCount)
+            val bytes = ByteArray(intentNode.byteCount.toInt())
+            DataInputStream(Files.newInputStream(intent, READ, NOFOLLOW_LINKS)).use {
+                it.readFully(bytes)
+                if (it.read() != -1) unresolved()
+            }
+            val parsed = DefaultLibraryImportIntent.read(bytes)
+            if (parsed.binding.operationId != operation || parsed.binding.candidate.byteCount != catalogNode.byteCount ||
+                fingerprintClosedLibraryCatalog(catalog.toFile(), catalogNode.byteCount, hashCheckpoint) != parsed.binding.candidate) unresolved()
+            parsed
+        }
+        requireCurrent()
+        if (evidence() != before) unresolved()
+        val result = read(observed)
+        // An authority callback may observe a changed owner after the first readback. Do not deliver its old file proof.
+        requireCurrent()
+        if (evidence() != before) unresolved()
+        requireCurrent()
+        return result
+    }
+
+    private fun defaultImportNode(path: Path, directory: Boolean,
+        identity: (Path, BasicFileAttributes) -> Any,
+    ): MergeNode? {
+        val attrs = try { Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }
+        catch (_: NoSuchFileException) { return null }
+        if ((if (directory) !attrs.isDirectory else !attrs.isRegularFile) || path.toRealPath() != path) unverifiableDefaultImport()
+        return MergeNode(identity(path, attrs) to attrs.lastModifiedTime().takeUnless { directory }, if (directory) 0L else attrs.size())
+    }
+
+    private fun unverifiableDefaultImport(): Nothing = throw IOException("The retained Default import attempt could not be verified")
+
+    /** An attempt directory is permanently spent on creation, even if its intent did not become positively durable. */
+    fun beginDefaultImportIntent(operation: String, bytes: ByteArray, requireCurrent: () -> Unit) {
+        requireOpaqueId(operation)
+        require(bytes.size in 1..DefaultLibraryImportIntent.MAX_BYTES)
+        val journal = paths.beneath(DEFAULT_IMPORT_INTENTS)
+        val attempt = readPath("$DEFAULT_IMPORT_INTENTS/$operation")
+        requireCurrent()
+        paths.createDirectories(journal, ::forceDirectory)
+        admitPrivateSupportStage(journal.toPath())
+        requireCurrent()
+        Files.createDirectory(attempt)
+        forceDirectory(journal)
+        val record = "$DEFAULT_IMPORT_INTENTS/$operation/intent"
+        create(record, beforeStage = requireCurrent, beforeLink = requireCurrent) { it.write(bytes) }
+        requireCurrent()
+        val retained = open(record) ?: throw IOException("The private import intent is missing")
+        retained.buffered().use {
+            for (byte in bytes) if (it.read() != byte.toInt().and(255)) throw IOException("The private import intent changed")
+            if (it.read() != -1) throw IOException("The private import intent changed")
+        }
+        requireCurrent()
+    }
+
+    /** Keep a same-inode catalog anchor before publishing an intent naming its bytes. A partial attempt is retained, never replaced. */
+    fun retainDefaultImportCatalog(operation: String, stage: Path, requireCurrent: () -> Unit) {
+        requireOpaqueId(operation)
+        val directory = paths.beneath(DEFAULT_IMPORT_STAGES)
+        val exactAttempt = readPath("$DEFAULT_IMPORT_STAGES/$operation")
+        val catalog = exactAttempt.resolve("candidate.sqlite")
+        requireCurrent()
+        paths.createDirectories(directory, ::forceDirectory)
+        admitPrivateSupportStage(directory.toPath())
+        requireCurrent()
+        Files.createDirectory(exactAttempt)
+        forceDirectory(directory)
+        FileChannel.open(stage, WRITE, NOFOLLOW_LINKS).use { it.force(true) }
+        requireCurrent()
+        Files.createLink(catalog, stage)
+        forceDirectory(exactAttempt.toFile())
+        if (!presentRegularFile(catalog) || !Files.isSameFile(catalog, stage)) throw IOException("The retained import catalog changed")
+        requireCurrent()
+    }
 
     fun publishRestoreReceipt(expected: ByteArray) {
         val path = "catalog.ready"
@@ -374,12 +718,19 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
     }
 
     /** Duplicate destination locators can share their already verified immutable inode; never link back to the backup. */
-    fun linkPrivateOriginal(existing: String, duplicate: String) {
+    fun linkPrivateOriginal(existing: String, duplicate: String) = linkPrivateOriginal(existing, duplicate, claimNew = false) {}
+
+    fun linkImportedPrivateOriginal(existing: String, duplicate: String, requireCurrent: () -> Unit) =
+        linkPrivateOriginal(existing, duplicate, claimNew = true, requireCurrent)
+
+    private fun linkPrivateOriginal(existing: String, duplicate: String, claimNew: Boolean, requireCurrent: () -> Unit) {
+        requireCurrent()
         val source = readPath(privateOriginalPath(existing))
         if (!presentRegularFile(source)) throw IOException("Primary restored original is missing")
         val target = paths.beneath(privateOriginalPath(duplicate))
         val parent = checkNotNull(target.parentFile)
-        paths.createDirectories(parent, ::forceDirectory)
+        if (claimNew) claimAbsentPrivateOriginalDirectory(duplicate, requireCurrent) else paths.createDirectories(parent, ::forceDirectory)
+        requireCurrent()
         Files.createLink(target.toPath(), source)
         forceDirectory(parent)
     }
@@ -465,7 +816,8 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
     private fun create(relativePath: String, privateSupport: Boolean = false, beforeLink: () -> Unit = {},
         beforeStage: () -> Unit = {}, recordIdentity: ((Path) -> Any)? = null,
         verifyRecordLink: ((Path) -> Unit)? = null, onVerifiedLink: (Any) -> Unit = {},
-        discardDefiniteRefusal: Boolean = false, write: (OutputStream) -> Unit,
+        discardDefiniteRefusal: Boolean = false, verifyRefusedStage: ((Path) -> Unit)? = null, stagePrefix: String = ".pristinepage-",
+        write: (OutputStream) -> Unit,
     ) {
         val file = paths.beneath(relativePath)
         val destination = file.toPath()
@@ -474,9 +826,10 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         paths.createDirectories(parent, ::forceDirectory)
         if (privateSupport) admitPrivateSupportStage(parent.toPath())
         forceDirectory(parent)
-        val prelinkOwner = if (discardDefiniteRefusal) recordIdentity?.invoke(parent.toPath()) else null
+        val parentPath = parent.toPath()
+        val prelinkOwner = if (discardDefiniteRefusal) recordIdentity?.invoke(parentPath) else null
         beforeStage()
-        val stage = Files.createTempFile(parent.toPath(), ".pristinepage-", ".part")
+        val stage = Files.createTempFile(parent.toPath(), stagePrefix, ".part")
         FileChannel.open(stage, WRITE, NOFOLLOW_LINKS).use { channel ->
             write(Channels.newOutputStream(channel))
             channel.force(true)
@@ -486,15 +839,22 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         try {
             beforeLink()
             verifyRecordLink?.invoke(stage)
+            if (verifyRefusedStage != null && recordIdentity?.invoke(parentPath) != prelinkOwner) {
+                throw IOException("The private publication directory changed before linking")
+            }
         } catch (refused: Exception) {
-            if (prelinkOwner != null && forced != null && recordIdentity != null) {
+            if (prelinkOwner != null && forced != null) {
                 try {
                     // The publisher has not called createLink. Only discard the exact temporary record inside its original private directory.
-                    if (recordIdentity(parent.toPath()) == prelinkOwner && Files.notExists(destination, NOFOLLOW_LINKS) &&
+                    if (recordIdentity(parentPath) == prelinkOwner && Files.notExists(destination, NOFOLLOW_LINKS) &&
                         recordIdentity(stage) == forced) {
-                        Files.delete(stage)
-                        forceDirectory(parent)
-                        if (!Files.notExists(stage, NOFOLLOW_LINKS)) throw IOException("The refused private stage remains")
+                        verifyRefusedStage?.invoke(stage)
+                        if (verifyRefusedStage == null || (recordIdentity(parentPath) == prelinkOwner &&
+                                recordIdentity(stage) == forced && Files.notExists(destination, NOFOLLOW_LINKS))) {
+                            Files.delete(stage)
+                            forceDirectory(parent)
+                            if (!Files.notExists(stage, NOFOLLOW_LINKS)) throw IOException("The refused private stage remains")
+                        }
                     }
                 } catch (cleanup: Exception) { if (cleanup !== refused) refused.addSuppressed(cleanup) }
             }
@@ -506,11 +866,21 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         Files.createLink(destination, stage)
         forceDirectory(parent)
         if (recordIdentity != null &&
-            (recordIdentity(stage) != forced || recordIdentity(destination) != forced || !Files.isSameFile(stage, destination))
+            (verifyRefusedStage != null && recordIdentity(parentPath) != prelinkOwner ||
+                recordIdentity(stage) != forced || recordIdentity(destination) != forced || !Files.isSameFile(stage, destination))
         ) throw IOException("The durable private record no longer names its forced inode")
         forced?.let(onVerifiedLink)
         // A failed write, close or sync keeps its exact stage as recovery evidence. Once durable, unlink only this attempt's temporary name; never remove the final name.
         try { Files.deleteIfExists(stage) } catch (_: IOException) { /* The verified object remains usable. */ }
+    }
+
+    private fun requireExactStageBytes(stage: Path, bytes: ByteArray, message: String = "The forced private acknowledgment bytes changed") {
+        Files.newInputStream(stage, READ, NOFOLLOW_LINKS).buffered(bytes.size + 1).use { input ->
+            for (byte in bytes) {
+                if (input.read() != (byte.toInt() and 255)) throw IOException(message)
+            }
+            if (input.read() != -1) throw IOException(message)
+        }
     }
 
     private fun admitPrivateSupportStage(directory: Path) {

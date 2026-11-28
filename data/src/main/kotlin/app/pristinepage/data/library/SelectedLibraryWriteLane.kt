@@ -13,6 +13,8 @@ import kotlinx.coroutines.sync.Mutex
 private const val SELECTED_LIBRARY_WRITE_LOCK = "library-selected-merge-v1.lock"
 private val selectedLibraryProcessLane = Mutex()
 
+internal class SelectedLibraryWriteLaneBusy(message: String) : IOException(message)
+
 internal class SelectedLibraryWriteLease(private val owner: Path, private val check: () -> Unit) {
     fun requireCurrent(files: Path) {
         if (files != owner) throw IOException("The selected library write lease belongs to another private owner")
@@ -22,12 +24,12 @@ internal class SelectedLibraryWriteLease(private val owner: Path, private val ch
 
 /** Selected publication and settings-pointer mutations share the exact canonical app-files owner. Refuse same-process contention before opening another lock descriptor. */
 internal inline fun <T> withSelectedLibraryWriteLane(files: Path, block: (SelectedLibraryWriteLease) -> T): T {
-    if (!selectedLibraryProcessLane.tryLock()) throw IOException("Another selected library publication owns the write lane")
+    if (!selectedLibraryProcessLane.tryLock()) throw SelectedLibraryWriteLaneBusy("Another selected library publication owns the write lane")
     try {
         requireSelectedPrivateWriteRoot(files)
         FileChannel.open(files.resolve(SELECTED_LIBRARY_WRITE_LOCK), CREATE, WRITE, NOFOLLOW_LINKS).use { channel ->
             val lock = try { channel.tryLock() } catch (_: OverlappingFileLockException) { null }
-                ?: throw IOException("Another process owns the selected library write lane")
+                ?: throw SelectedLibraryWriteLaneBusy("Another process owns the selected library write lane")
             return lock.use {
                 block(SelectedLibraryWriteLease(files) {
                     requireSelectedPrivateWriteRoot(files)

@@ -15,6 +15,7 @@ from urllib.parse import quote, unquote
 import uuid
 
 from make_library_folder_picker_fixture import make_fixture, synthetic_scan
+from retain_test_apk import retain_apk
 from run_library_restore_ldplayer import close_owned, inspect_prior_pid, read_results, wait_for_allocator
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -158,8 +159,10 @@ INPUTS = ("app", "data", "core", "image-android", "test-fixtures", "gradle",
           "settings.gradle.kts", "build.gradle.kts", "gradle.properties", "gradlew", "gradlew.bat", "buildSrc", "build-logic")
 
 
-def recheck_target(run, ns):
+def recheck_target(run, ns, *, retry_empty_serial=False):
     """Retry a deadlined identity read once; reject any observed mismatching identity immediately."""
+    if retry_empty_serial:
+        return verify_target(run, ns, retry_empty_serial=True)
     try:
         verify_target(run, ns)
     except subprocess.TimeoutExpired:
@@ -190,6 +193,48 @@ def read_selected_delivery_death(output, operation):
          checkpoint["selectedAppendDeathOperation"] == operation and re.fullmatch(r"[1-9][0-9]{0,8}", checkpoint["selectedAppendDeathPid"]) and
          re.fullmatch(r"[a-f0-9]{64}", checkpoint["selectedAppendDeathGrantInventory"]), error)
     return checkpoint["selectedAppendDeathPid"], checkpoint["selectedAppendDeathGrantInventory"]
+
+
+RECIPE_DEATH_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#endsProcessAfterSelectedRecipeCompletionBeforeAdoption"
+RECIPE_COLD_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#coldProcessReconnectsTheCompletedRecipeWithoutRepublishing"
+MOVE_DEATH_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#endsProcessAfterSelectedMoveCompletionBeforePointerReplacement"
+MOVE_COLD_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#coldProcessAdoptsTheCompletedMoveWithoutRepublishing"
+SETTINGS_MOVE_DEATH_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#endsProcessWithAnUnacknowledgedSettingsMove"
+
+
+def read_recipe_writer_death(output, operation):
+    """Admit only this recipe writer's armed boundary, not an unrelated crash or selected append."""
+    error = "Missing exact selected recipe checkpoint and ensuing Android process crash"
+    fields = read_deliberate_process_death(output, RECIPE_DEATH_CASE, "73", error)
+    need(re.fullmatch(UUID_TEXT, operation) and
+         set(fields) == {"recipeDeathOperation", "recipeDeathPid", "recipeDeathPointer", "recipeDeathGrantInventory"} and
+         fields["recipeDeathOperation"] == operation and re.fullmatch(r"[1-9][0-9]{0,8}", fields["recipeDeathPid"]) and
+         all(re.fullmatch(r"[a-f0-9]{64}", fields[key]) for key in ("recipeDeathPointer", "recipeDeathGrantInventory")), error)
+    return fields["recipeDeathPid"], fields["recipeDeathPointer"], fields["recipeDeathGrantInventory"]
+
+
+def read_move_writer_death(output, source, destination):
+    """The authenticated process transcript nominates readback only; the host must still prove process absence and exact evidence."""
+    error = "Missing exact selected Move checkpoint and ensuing Android process crash"
+    fields = read_deliberate_process_death(output, MOVE_DEATH_CASE, "74", error)
+    return verify_move_death_fields(fields, source, destination, error)
+
+
+def read_settings_move_writer_death(output, source, destination):
+    error = "Missing exact Settings Move checkpoint, positive provider counts, or ensuing process crash"
+    fields = read_deliberate_process_death(output, SETTINGS_MOVE_DEATH_CASE, "74", error)
+    counts = fields.pop("moveDeathProviderCalls", "")
+    need(re.fullmatch(r"[1-9][0-9]{0,4}(?:,[1-9][0-9]{0,4}){2}", counts), error)
+    return (*verify_move_death_fields(fields, source, destination, error), tuple(map(int, counts.split(","))))
+
+
+def verify_move_death_fields(fields, source, destination, error):
+    need(all(re.fullmatch(UUID_TEXT, value) for value in (source, destination)) and source != destination and
+         set(fields) == {"moveDeathOperation", "moveDeathPid", "moveDeathPointer", "moveDeathDestination", "moveDeathGrantInventory"} and
+         fields["moveDeathDestination"] == destination and re.fullmatch(UUID_TEXT, fields["moveDeathOperation"]) and
+         fields["moveDeathOperation"] not in (source, destination) and re.fullmatch(r"[1-9][0-9]{0,8}", fields["moveDeathPid"]) and
+         all(re.fullmatch(r"[a-f0-9]{64}", fields[key]) for key in ("moveDeathPointer", "moveDeathGrantInventory")), error)
+    return fields["moveDeathOperation"], fields["moveDeathPid"], fields["moveDeathPointer"], fields["moveDeathGrantInventory"]
 
 
 def read_deliberate_process_death(output, case, status, error):
@@ -959,6 +1004,100 @@ def verify_selected_append_records(intent, completion, baseline_marker, incoming
     return fields.groups()
 
 
+def verify_settings_import_records(intent, completion, baseline_marker, incoming_marker, successor_marker, grant, issuing_pointer):
+    error = "The private Settings Import receipt does not bind its exact issuing pointer and successor"
+    baseline, _, child = map(parse_move_fixture_marker, (baseline_marker, incoming_marker, successor_marker))
+    need(child[1] == baseline[1] and child[3] == baseline[2] and child[2] not in {baseline[2], baseline[3]}, error)
+    access = re.fullmatch(rf"(pristinepage-library-grant-v1\n{UUID_TEXT}\n3\n"
+                          r"content://com\.android\.externalstorage\.documents/tree/[!-~]{1,4096}\n)([a-f0-9]{64})\n", grant)
+    need(access is not None and sha256(access[1].encode("ascii")).hexdigest() == access[2], error)
+    fields = issuing_pointer.splitlines()
+    need(len(fields) == 7 and re.fullmatch(r"[1-9][0-9]{0,18}", fields[2]) is not None, error)
+    activation = int(fields[2])
+    need(2 <= activation < 2**63 - 1 and issuing_pointer == move_pointer(baseline_marker, activation, grant), error)
+
+    markers = baseline_marker + incoming_marker + successor_marker
+    header = "pristinepage-selected-library-import-intent-v1\n"
+    proof = sha256((grant + baseline_marker).encode("ascii")).hexdigest()
+    roots = re.fullmatch(rf"([a-f0-9]{{64}})\n([a-f0-9]{{64}})\n{activation}\n{proof}\n",
+                         intent[len(header):-len(markers)])
+    need(intent.startswith(header) and intent.endswith(markers) and roots is not None and roots[1] != roots[2]
+         and completion == "pristinepage-selected-import-complete-v1\n" + intent, error)
+    return roots.groups()
+
+
+def parse_move_fixture_marker(value):
+    pattern = (rf"pristinepage-library-v1\n({UUID_TEXT})\n({UUID_TEXT})\n({UUID_TEXT}|-)\n8\n"
+               r"([1-9][0-9]{0,6})\n([a-f0-9]{64})\n")
+    match = re.fullmatch(pattern, value)
+    # The cap is for the known synthetic witness, not a limit on user libraries.
+    need(match is not None and match[2] != match[3] and 512 <= int(match[4]) <= 2 * 1024 * 1024 and int(match[4]) % 512 == 0,
+         "The synthetic Move generation marker is invalid")
+    return match
+
+
+def verify_pending_move_records(*, move, merge, completion, source_marker, destination_marker, child_marker,
+                                source_uri, destination_uri, boot, operation, issuing_pointer, issuing_pointer_sha256,
+                                source_grant, destination_grant, source_verification, destination_verification, issuing_activation=2):
+    """Authenticate the pre-swap readback and derive the only acceptable successor pointer."""
+    error = "The selected Move receipt or pointer does not match its exact confirmation"
+    need(type(boot) is int and 0 < boot <= 2**31 - 1 and re.fullmatch(UUID_TEXT, operation) and source_uri != destination_uri, error)
+    need(type(issuing_activation) is int and 0 < issuing_activation < 2**63 - 1, error)
+    source, dest, child = [parse_move_fixture_marker(value) for value in (source_marker, destination_marker, child_marker)]
+    need(source[1] != dest[1] and child[1] == dest[1] and child[2] == operation and child[3] == dest[2] and
+         operation not in {source[2], source[3], dest[2], dest[3]}, error)
+    dest_root, source_root = verify_selected_append_records(merge, None, destination_marker, source_marker, child_marker)
+    grant_pattern = rf"pristinepage-library-grant-v1\n({UUID_TEXT})\n3\n[!-~]{{1,4096}}\n[a-f0-9]{{64}}\n"
+    left, right = [re.fullmatch(grant_pattern, record) for record in (source_grant, destination_grant)]
+    need(left is not None and right is not None and left[1] != right[1], error)
+
+    def checked(body):
+        return body + sha256(body.encode("ascii")).hexdigest() + "\n"
+
+    def grant(grant_id, uri):
+        prefix = "content://com.android.externalstorage.documents/tree/"
+        need(uri.startswith(prefix) and len(uri) <= 4096 and re.fullmatch(r"[!-\x7e]+", uri[len(prefix):]) and
+             not any(bad in uri[len(prefix):] for bad in "/?#"), error)
+        return checked(f"pristinepage-library-grant-v1\n{grant_id}\n3\n{uri}\n")
+
+    need(source_grant == grant(left[1], source_uri) and destination_grant == grant(right[1], destination_uri) and
+         source_verification == source_marker and destination_verification == child_marker, error)
+    move_body = (f"pristinepage-selected-move-intent-v2\n{boot}\n{operation}\n{issuing_activation}\n{source_root}\n{dest_root}\n" +
+                 source_grant + destination_grant + source_marker + destination_marker)
+    need(move == checked(move_body) and completion == "pristinepage-selected-move-complete-v1\n" + merge + move and
+         issuing_pointer == move_pointer(source_marker, issuing_activation, source_grant) and
+         sha256(issuing_pointer.encode("ascii")).hexdigest() == issuing_pointer_sha256, error)
+    return sha256(completion.encode("ascii")).hexdigest(), move_pointer(child_marker, issuing_activation + 1, destination_grant)
+
+
+def move_pointer(marker, activation, grant):
+    marker_fields = marker.splitlines()
+    digest = sha256((grant + marker).encode("ascii")).hexdigest()
+    body = f"pristinepage-active-library-v2\n{marker_fields[1]}\n{activation}\n{grant.splitlines()[1]}\n{marker_fields[2]}\n{digest}\n"
+    return body + sha256(body.encode("ascii")).hexdigest() + "\n"
+
+
+def verify_move_recovery_records(pending, *, adopted_pointer, observed_completion_sha256):
+    """Compare against evidence pinned before the cold launch, not a new parse of mutable support records."""
+    digest, expected = pending
+    need(adopted_pointer == expected and observed_completion_sha256 == digest,
+         "The recovered Move pointer or completion does not match the pre-launch proof")
+    return digest
+
+
+def verify_move_acknowledgment(pending, adopted_pointer, completion, acknowledgment):
+    """Bind the observed acknowledgment to authenticated completion bytes and the exact adopted pointer."""
+    digest = verify_move_recovery_records(pending, adopted_pointer=adopted_pointer,
+                                          observed_completion_sha256=sha256(completion.encode("ascii")).hexdigest())
+    fields = adopted_pointer.splitlines()
+    error = "The selected Move acknowledgment does not match the exact adoption"
+    need(len(fields) == 7 and fields[0] == "pristinepage-active-library-v2" and
+         re.fullmatch(r"[1-9][0-9]{0,18}", fields[2]) and re.fullmatch(r"[a-f0-9]{64}", fields[5]), error)
+    expected = f"pristinepage-selected-move-adopted-v1\n{digest}\n{fields[2]}\n{fields[5]}\n"
+    need(acknowledgment == expected, error)
+    return sha256(acknowledgment.encode("ascii")).hexdigest()
+
+
 def exercise_selected_repeat(run, adb, ns, raw, guest_root, folder, files, received, hashes, operation, repeat, missing, missing_bytes):
     left, right = (f"{guest_root}/{name}" for name in independent_fixture_children(folder))
     scope = f"library-selected-repeat-{operation}"
@@ -1058,7 +1197,7 @@ def select_selected_death(enabled, *, selected_append, repeat, reassigned, faile
     return enabled
 
 
-def parse_app_persisted_grants(text):
+def parse_app_persisted_grants(text, *, with_created=False):
     """Decode only the Android 9 package-filtered grant section, never a global dump."""
     refused = "Could not establish the package-scoped persisted grant inventory"
     rows = text.strip().splitlines()
@@ -1068,42 +1207,48 @@ def parse_app_persisted_grants(text):
     if [row.strip() for row in body] == ["(nothing)"]:
         return ()
     need(len(body) >= 5 and body[0] == "  Granted Uri Permissions:" and re.fullmatch(r"  \* UID [1-9][0-9]{0,4} holds:", body[1]), refused)
-    result = set()
+    result = {}
     index = 2
     while index < len(body):
         need(index + 2 < len(body), refused)
         uri, package, modes = body[index:index + 3]
         locator = re.fullmatch(r"    UriPermission\{[a-f0-9]+ (content://\S+) \[user (0)\]( \[prefix\])?\}", uri)
         parties = re.fullmatch(rf"      targetUserId=0 sourcePkg=([a-zA-Z0-9._]+) targetPkg={re.escape(APP)}", package)
-        bits = re.fullmatch(r"      mode=0x[0-3] owned=0x[0-3] global=0x[0-3] persistable=0x[0-3] persisted=0x([0-3])(?: persistedCreate=[0-9]+)?", modes)
+        bits = re.fullmatch(r"      mode=0x[0-3] owned=0x[0-3] global=0x[0-3] persistable=0x[0-3] persisted=0x([0-3])(?: persistedCreate=([0-9]+))?", modes)
         need(locator is not None and parties is not None and bits is not None, refused)
         if bits[1] != "0":
             grant = (locator[1], bool(locator[3]), parties[1], int(bits[1]))
             need(grant not in result and len(result) < 8, refused)
-            result.add(grant)
+            if with_created:
+                need(bits[2] is not None and re.fullmatch(r"[1-9][0-9]{0,18}", bits[2]) and int(bits[2]) <= 2**63 - 1, refused)
+            result[grant] = int(bits[2]) if with_created else None
         index += 3
         while index < len(body) and re.fullmatch(r"      (?:readOwners:|writeOwners:|  \* .+)", body[index]):
             index += 1
-    return tuple(sorted(result))
+    return tuple((*grant, result[grant]) if with_created else grant for grant in sorted(result))
 
 
-def read_app_persisted_grants(adb):
-    # API 28's direct permissions subcommand ignores -p. The full -a -p branch passes it to the section; filter on-device so unrelated sections never reach ADB.
-    command = (f"set -o pipefail; dumpsys -t 10 activity -a -p {APP} | "
-               f"sed -n '/^{URI_PERMISSIONS_HEADER}$/,/^----------------/p'")
-    return parse_app_persisted_grants(adb("shell", command, timeout=20))
+# API 28's direct permissions subcommand ignores -p. Use the package-scoped branch and filter unrelated sections before they reach ADB.
+APP_PERSISTED_GRANTS_COMMAND = (f"set -o pipefail; dumpsys -t 10 activity -a -p {APP} | "
+                                f"sed -n '/^{URI_PERMISSIONS_HEADER}$/,/^----------------/p'")
+
+
+def read_app_persisted_grants(adb, *, with_created=False):
+    return parse_app_persisted_grants(adb("shell", APP_PERSISTED_GRANTS_COMMAND, timeout=20), with_created=with_created)
 
 
 def require_same_repeat_grants(expected, actual):
     need(actual == expected, "The package's persisted grant inventory changed")
 
 
-def verify_library_move_spend(text, key, size, digest):
+def verify_library_move_spend(text, key, size, digest, *, final_node=None):
     fields = text.splitlines()
     need(0 < len(text.encode("ascii")) <= 512 and text == "\n".join(fields) + "\n" and len(fields) == 6 and
          fields[:2] == ["pristinepage-library-move-spent-v1", key] and re.fullmatch(r"[a-f0-9]{64}", fields[2]) and
          re.fullmatch(r"[0-9]+:[1-9][0-9]*", fields[3]) and fields[4:] == [digest, str(size)],
          "The library move spend does not bind its exact payload")
+    if final_node is not None:
+        need(fields[3] == ":".join(final_node), "The library move spend does not bind the exact published file identity")
 
 
 def verify_library_move_spends(adb, stage, actual_names, payloads):
@@ -1128,6 +1273,241 @@ def read_selected_history_record(command, path, maximum):
     text = command("head", "-c", str(maximum + 1), path)
     need(len(text.encode("ascii")) == int(size), error)
     return text
+
+
+def move_leaf_metadata(command, path, maximum):
+    kind = r"regular (?:empty )?file" if maximum == 0 else "regular file"
+    observed = re.fullmatch(rf"{kind}:([0-9]+):([1-9][0-9]*):(0|[1-9][0-9]{{0,6}}):([0-9]+):([0-9]+)\n",
+                             command("stat", "-c", "%F:%d:%i:%s:%Y:%Z", path))
+    need(observed is not None and (1 <= int(observed[3]) <= maximum or maximum == int(observed[3]) == 0),
+         "The private Move leaf is not a bounded regular file")
+    return observed.groups()
+
+
+def read_stable_move_leaf(command, path, maximum, *, text=True):
+    """Read the exact bounded leaf, including a device-side digest to reject transport newline normalization."""
+    before = move_leaf_metadata(command, path, maximum)
+    record = command("head", "-c", str(maximum + 1), path) if text else None
+    fields = command("sha256sum", path).split()
+    need(len(fields) == 2 and fields[1] == path and re.fullmatch(r"[a-f0-9]{64}", fields[0]) and
+         (not text or (len(record.encode("ascii")) == int(before[2]) and sha256(record.encode("ascii")).hexdigest() == fields[0])) and
+         move_leaf_metadata(command, path, maximum) == before, "The private Move leaf changed during readback")
+    return record, {"node": before, "sha256": fields[0]}
+
+
+def observe_move_private(private, folder, operation, source_generation, payloads, *, settings_move=False, interlock=False,
+                         final_nodes=None, late_grant_loss=False):
+    """Capture an exact private Move attempt, without changing any guest file."""
+    independent_fixture_children(folder)
+    need(all(re.fullmatch(UUID_TEXT, item) for item in (operation, source_generation)) and operation != source_generation,
+         "Invalid synthetic Move generation")
+    need(not (settings_move and interlock) and (not late_grant_loss or interlock), "Move fixture modes are exclusive")
+    need((not interlock and final_nodes is None) or (final_nodes is not None and final_nodes.keys() == payloads.keys() and
+         all(len(node) == 2 and re.fullmatch(r"[0-9]+:[1-9][0-9]*", ":".join(node)) for node in final_nodes.values())),
+         "Missing exact published file identities")
+    scope = "files" if settings_move else f"files/library-move-{'interlock' if interlock else 'death'}-{folder}"
+    settings = f"{scope}/library-settings"
+    grants, verifications = (f"{settings}/{leaf}" for leaf in ("folder-grants", "folder-verifications"))
+    storage = f"{scope}/library-selected-merge-v1"
+    stages = f"{storage}/merge-stages"
+    attempt = f"{stages}/{operation}"
+    lane = "library-selected-merge-v1.lock"
+    scratch = f"{scope}/{'library-working-scratch' if settings_move else 'scratch'}"
+
+    def directory_nodes(paths):
+        observed = {path: private("stat", "-c", "%F:%d:%i", path) for path in paths}
+        need(all(re.fullmatch(r"directory:[0-9]+:[1-9][0-9]*\n", node) for node in observed.values()),
+             "Unexpected private Move directory identity")
+        return observed
+
+    def listing(path):
+        entries = private("ls", "-A", "-1", path).splitlines()
+        need(len(set(entries)) == len(entries), "Ambiguous private Move inventory")
+        return set(entries)
+
+    parents = directory_nodes(("files", scope, settings, grants, verifications, storage, stages, attempt, scratch))
+    residues = listing(scratch)
+    residue = None
+    if settings_move or interlock:
+        need(not residues, "The acknowledged Settings Move left private scratch")
+    else:
+        # Death occurs inside the final pair verification, after the two temporary catalog readers already closed.
+        need(len(residues) == 1 and all(re.fullmatch(r"library-pair-[0-9]+", leaf) for leaf in residues),
+             "Unexpected Move writer-death scratch inventory")
+        residue = f"{scratch}/{next(iter(residues))}"
+        parents.update(directory_nodes((residue,)))
+    stable = {}
+
+    def read(path, maximum, *, text=True):
+        record, stable[path] = read_stable_move_leaf(private, path, maximum, text=text)
+        return record
+
+    move = read(f"{attempt}/move.intent", 10 * 1024)
+    fields = move.split("\n", 13)
+    need(len(fields) == 14 and fields[0] == "pristinepage-selected-move-intent-v2" and fields[2] == operation and
+         all(re.fullmatch(UUID_TEXT, fields[index]) for index in (7, 12)) and fields[7] != fields[12],
+         "Move intent did not name two distinct private grant records")
+    source_id, destination_id = fields[7], fields[12]
+    source_name, destination_name = f"{source_id}-{source_generation}", f"{destination_id}-{operation}"
+    records = {
+        "move": move,
+        "merge": read(f"{attempt}/merge.intent", 1024),
+        "completion": read(f"{attempt}/selected-merge.complete", 12 * 1024),
+        "source_grant": read(f"{grants}/{source_id}", 4352),
+        "destination_grant": read(f"{grants}/{destination_id}", 4352),
+        "source_verification": read(f"{verifications}/{source_name}", 256),
+        "destination_verification": read(f"{verifications}/{destination_name}", 256),
+    }
+    origin = read(f"{settings}/default-origin", 320)
+    read(f"{scope}/{lane}", 0, text=False)
+    catalog = f"catalogs/{operation}.sqlite"
+    marker = f"generations/{operation}.complete"
+    need(len(payloads) == 3 and {catalog, marker} <= payloads.keys() and
+         all(re.fullmatch(r"objects/[a-f0-9]{64}", name) for name in payloads.keys() - {catalog, marker}),
+         "The fixture must publish exactly one catalog, marker, and new original")
+    read(f"{attempt}/catalog.sqlite", 2 * 1024 * 1024, text=False)
+    fingerprint = stable[f"{attempt}/catalog.sqlite"]
+    need((int(fingerprint["node"][2]), fingerprint["sha256"]) == payloads[catalog], "The retained Move catalog differs from the destination")
+    spent = {sha256(leaf.encode("ascii")).hexdigest(): leaf for leaf in payloads}
+    for key, leaf in spent.items():
+        verify_library_move_spend(read(f"{attempt}/{key}.spent", 512), key, *payloads[leaf],
+                                  final_node=None if final_nodes is None else final_nodes[leaf])
+    settings_entries = listing(settings)
+    known = {"active-library", "folder-grants", "folder-verifications", "default-origin"}
+    pending = settings_entries - known
+    active, active_node = read_stable_move_leaf(private, f"{settings}/active-library", 320)
+    attempt_records = {"catalog.sqlite", "merge.intent", "move.intent", "selected-merge.complete"} | {f"{key}.spent" for key in spent}
+    if settings_move or interlock:
+        need(not pending, "The acknowledged Settings Move has unexpected private pointer stages")
+        settlement = {"acknowledgment": None if late_grant_loss else read(f"{attempt}/move.ack", 256)}
+        if settings_move:
+            issuing_path = f"{scope}/library-settings-move-witness-{folder}"
+            settlement["issuing"] = read(issuing_path, 320)
+            need(active_node["node"][:2] != stable[issuing_path]["node"][:2], "The Settings Move pointer aliases the witness")
+        if not late_grant_loss:
+            attempt_records.add("move.ack")
+    else:
+        need(len(pending) == 1 and all(re.fullmatch(r"\.active-library-[0-9]+\.pending", item) for item in pending),
+             "The exact unpublished Move pointer stage was not retained")
+        pending_path = f"{settings}/{next(iter(pending))}"
+        settlement = {"pending": read(pending_path, 320)}
+        need(active_node["node"][:2] != stable[pending_path]["node"][:2], "The active Move pointer aliases the dead writer's pending file")
+    expected = {
+        settings: known | pending,
+        grants: {source_id, destination_id},
+        verifications: {source_name, destination_name},
+        storage: {"merge-stages"},
+        stages: {operation},
+        attempt: attempt_records,
+        scratch: residues,
+    }
+    if not settings_move:
+        expected[scope] = {"library-settings", "library-selected-merge-v1", lane, "scratch"}
+        if residue is not None:
+            expected[residue] = set()
+    need(all(listing(path) == entries for path, entries in expected.items()) and directory_nodes(parents) == parents,
+         "Unexpected retained private Move inventory")
+    return {"active": active, "activeNode": active_node, "origin": origin, **settlement, "records": records, "stable": stable, "parents": parents}
+
+
+def verify_move_private_transition(before, after, pending):
+    need(before["stable"] == after["stable"] and before["parents"] == after["parents"] and before["records"] == after["records"] and
+         before["active"] != pending[1] and before["pending"] == after["pending"] == pending[1] and
+         before["activeNode"]["node"][:2] != after["activeNode"]["node"][:2],
+         "The cold Move changed retained private evidence or did not replace the active pointer")
+    completion = sha256(after["records"]["completion"].encode("ascii")).hexdigest()
+    return verify_move_recovery_records(pending, adopted_pointer=after["active"], observed_completion_sha256=completion)
+
+
+def verify_pending_move_private(observed, **fixture):
+    pending = verify_pending_move_records(**observed["records"], issuing_pointer=observed["active"], **fixture)
+    need(observed["pending"] == pending[1], "The unpublished Move pointer does not match the sole confirmed successor")
+    return pending
+
+
+def observe_move_folders(adb, folder, source_files, destination_files, *, operation=None, baseline=None,
+                         destination_first=False):
+    """Observe both exact synthetic trees without staging, adopting, or changing grants."""
+    error = "The exact synthetic Move folder inventory changed"
+    need((operation is None and baseline is None) or (re.fullmatch(UUID_TEXT, operation or "") and baseline is not None), error)
+    left, right = independent_fixture_children(folder)
+    if destination_first:
+        left, right = right, left
+    parent = f"/sdcard/Documents/{folder}"
+    source, destination = f"{parent}/{left}", f"{parent}/{right}"
+    namespaces = {"catalogs", "generations", "objects"}
+    locator = rf"(?:catalogs/{UUID_TEXT}\.sqlite|generations/{UUID_TEXT}\.complete|objects/[a-f0-9]{{64}})"
+
+    def guest(*args):
+        return adb("shell", *args)
+
+    listings = {}
+
+    def observe_directory(path, entries):
+        node = guest("stat", "-c", "%F:%d:%i", path)
+        need(re.fullmatch(r"directory:[0-9]+:[1-9][0-9]*\n", node) and
+             sorted(guest("ls", "-A", "-1", path).splitlines()) == sorted(entries), error)
+        listings[path] = entries
+        return node
+
+    def starter(files):
+        need(len(files) == 4 and all(re.fullmatch(locator, leaf) and re.fullmatch(r"[a-f0-9]{64}", digest)
+                                    for leaf, digest in files.items()), error)
+        markers = [leaf for leaf in files if leaf.startswith("generations/")]
+        objects = [leaf for leaf in files if leaf.startswith("objects/")]
+        need(len(markers) == 1 and f"catalogs/{markers[0].split('/')[1].removesuffix('.complete')}.sqlite" in files and
+             len(objects) == 2 and all(leaf == f"objects/{files[leaf]}" for leaf in objects), error)
+        return markers[0]
+
+    start_source, start_destination = starter(source_files), starter(destination_files)
+    directories = {parent: observe_directory(parent, {left, right})}
+    merged = dict(destination_files)
+    child_marker, extras, payloads = None, set(), {}
+    if operation is not None:
+        stage = f"merge-staging-{operation}"
+        extras.add(stage)
+        directories[f"{destination}/{stage}"] = observe_directory(f"{destination}/{stage}", ())
+        marker, catalog = f"generations/{operation}.complete", f"catalogs/{operation}.sqlite"
+        missing = source_files.keys() - destination_files.keys()
+        missing = {leaf for leaf in missing if leaf.startswith("objects/")}
+        need(len(missing) == 1 and marker not in merged and catalog not in merged, error)
+        incoming, = missing
+        child_marker, marker_node = read_stable_move_leaf(guest, f"{destination}/{marker}", 256)
+        child, expected = (parse_move_fixture_marker(text) for text in (child_marker, baseline["destination_marker"]))
+        need(child[1] == expected[1] and child[2] == operation and child[3] == expected[2], error)
+        merged.update({incoming: source_files[incoming], marker: marker_node["sha256"], catalog: child[5]})
+        payloads = {marker: (int(marker_node["node"][2]), marker_node["sha256"]), catalog: (int(child[4]), child[5]),
+                    incoming: (int(baseline["nodes"][f"{source}/{incoming}"]["node"][2]), source_files[incoming])}
+
+    nodes, marker_texts = {}, {}
+    for root, files, additions in ((source, source_files, set()), (destination, merged, extras)):
+        directories[root] = observe_directory(root, namespaces | additions)
+        for namespace in sorted(namespaces):
+            entries = {leaf.split("/")[1] for leaf in files if leaf.startswith(namespace + "/")}
+            directories[f"{root}/{namespace}"] = observe_directory(f"{root}/{namespace}", entries)
+        for leaf, digest in sorted(files.items()):
+            path = f"{root}/{leaf}"
+            is_marker = leaf.startswith("generations/")
+            text, fingerprint = read_stable_move_leaf(guest, path, 256 if is_marker else 2 * 1024 * 1024, text=is_marker)
+            need(fingerprint["sha256"] == digest and
+                 (leaf not in payloads or root != destination or int(fingerprint["node"][2]) == payloads[leaf][0]), error)
+            nodes[path] = fingerprint
+            if is_marker:
+                marker_texts[path] = text
+    source_marker, destination_marker = marker_texts[f"{source}/{start_source}"], marker_texts[f"{destination}/{start_destination}"]
+    first, predecessor = (parse_move_fixture_marker(text) for text in (source_marker, destination_marker))
+    for root, name, record in ((source, start_source, first), (destination, start_destination, predecessor)):
+        catalog_node = nodes.get(f"{root}/catalogs/{record[2]}.sqlite")
+        need(name == f"generations/{record[2]}.complete" and record[3] == "-" and catalog_node and
+             (int(catalog_node["node"][2]), catalog_node["sha256"]) == (int(record[4]), record[5]), error)
+    need(directories[source] != directories[destination] and first[1] != predecessor[1], error)
+    if baseline is not None:
+        need(all(nodes.get(path) == proof for path, proof in baseline["nodes"].items()) and
+             all(directories.get(path) == node for path, node in baseline["directories"].items()) and
+             marker_texts[f"{destination}/{marker}"] == child_marker, error)
+    need(all(observe_directory(path, listings[path]) == node for path, node in directories.items()), error)
+    return dict(source_marker=source_marker, destination_marker=destination_marker, child_marker=child_marker,
+                payloads=payloads, directories=directories, nodes=nodes)
 
 
 def observe_selected_history(adb, folder, files, incoming, scope, operations, *, catalogs=None):
@@ -2018,8 +2398,9 @@ def require_cold_backup_app(adb):
     need(not adb("shell", "pidof", APP, TEST, allowed=(0, 1)).strip(), "The app and test process must be absent")
 
 
-def require_selected_cold_process(adb, writer_pid):
-    need(re.fullmatch(r"[1-9][0-9]{0,8}", writer_pid), "Invalid selected writer process identity")
+def selected_process_absence_command(writer_pid):
+    need(writer_pid is None or re.fullmatch(r"[1-9][0-9]{0,8}", writer_pid), "Invalid selected writer process identity")
+    claimed = writer_pid or "package"
     # Prove a successful guest process inventory that includes its own shell, and return only the package-scoped result.
     script = (
         'refuse() { printf "selected-processes-refused:%s\\n" "$1"; exit 71; }; '
@@ -2028,14 +2409,54 @@ def require_selected_cold_process(adb, writer_pid):
         'observer=0; while read -r pid name; do '
         'case "$pid" in ""|*[!0-9]*) refuse row ;; esac; '
         f'case "$name" in "") refuse row ;; {APP}|{APP}:*|{TEST}|{TEST}:*) refuse package-present ;; esac; '
-        f'[ "$pid" != "{writer_pid}" ] || refuse writer-pid-present; '
+        + (f'[ "$pid" != "{writer_pid}" ] || refuse writer-pid-present; ' if writer_pid else "") +
         '[ "$pid" != "$$" ] || observer=1; done; '
-        f'[ "$observer" = 1 ] || refuse observer; printf "selected-processes-absent:{writer_pid}\\n")'
+        f'[ "$observer" = 1 ] || refuse observer; printf "selected-processes-absent:{claimed}\\n")'
     )
-    reply = adb("shell", script, allowed=(0, 71))
+    return ("shell", script), claimed
+
+
+def require_selected_cold_process(adb, writer_pid):
+    command, claimed = selected_process_absence_command(writer_pid)
+    reply = adb(*command, allowed=(0, 71))
     diagnostic = re.fullmatch(r"selected-processes-refused:(unavailable|header|row|package-present|writer-pid-present|observer)\n", reply)
     detail = f" ({diagnostic[1]})" if diagnostic else ""
-    need(reply == f"selected-processes-absent:{writer_pid}\n", "Could not establish exact selected app and writer process absence" + detail)
+    need(reply == f"selected-processes-absent:{claimed}\n", "Could not establish exact selected process absence" + detail)
+
+
+def observe_selected_writer_processes(adb, writer_pid):
+    """Diagnostic only: classify scoped package rows and, when provided, the exact armed PID."""
+    error = "Could not classify the scoped PristinePage processes"
+    need(writer_pid is None or re.fullmatch(r"[1-9][0-9]{0,8}", writer_pid), error)
+    subject = writer_pid or "package"
+    script = (
+        'refuse() { printf "selected-process-observation-refused\\n"; exit 71; }; '
+        'rows=$(ps -A -o PID,NAME 2>&1) || refuse; '
+        'printf "%s\\n" "$rows" | (read -r first second && [ "$first $second" = "PID NAME" ] || refuse; '
+        'observer=0; writer=absent; scoped=0; while read -r pid name; do '
+        'case "$pid" in ""|*[!0-9]*) refuse ;; esac; [ -n "$name" ] || refuse; '
+        '[ "$pid" != "$$" ] || observer=1; ' +
+        (f'[ "$pid" != "{writer_pid}" ] || writer=present; ' if writer_pid else "") +
+        f'case "$name" in {APP}|{APP}:*|{TEST}|{TEST}:*) '
+        'scoped=$((scoped+1)); [ "$scoped" -le 8 ] || refuse; '
+        'printf "selected-process:%s:%s\\n" "$pid" "$name" ;; esac; done; '
+        f'[ "$observer" = 1 ] || refuse; printf "selected-process-observed:{subject}:%s\\n" "$writer")'
+    )
+    observed = adb("shell", script, allowed=(0, 71))
+    lines = observed.splitlines()
+    need(len(observed) <= 2048 and observed.endswith("\n") and 1 <= len(lines) <= 9, error)
+    summary = re.fullmatch(rf"selected-process-observed:{subject}:(absent|present)", lines[-1])
+    need(summary is not None and (writer_pid is not None or summary[1] == "absent"), error)
+    package_pattern = rf"(?:{re.escape(APP)}|{re.escape(TEST)})(?::[a-zA-Z0-9_\.]{{1,128}})?"
+    package_processes = []
+    seen = set()
+    for line in lines[:-1]:
+        process = re.fullmatch(rf"selected-process:([1-9][0-9]{{0,8}}):({package_pattern})", line)
+        need(process is not None and process[1] not in seen, error)
+        need(process[1] != writer_pid or summary[1] == "present", error)
+        seen.add(process[1])
+        package_processes.append(dict(pid=int(process[1]), name=process[2]))
+    return dict(writerPid=int(writer_pid) if writer_pid else None, writerPresent=summary[1] == "present", packageProcesses=package_processes)
 
 
 def finish_pre_marker_outcome(outcome, preservation_checks, record, *, label="Pre-marker backup"):
@@ -2814,9 +3235,7 @@ def run(args):
     retained = {}
     for package, path in built.items():
         saved = raw / f"{package}.apk"
-        with path.open("rb") as incoming, saved.open("xb") as outgoing:
-            shutil.copyfileobj(incoming, outgoing)
-        need(sha(saved) == hashes[package], "Retained candidate APK changed")
+        retain_apk(path, saved, hashes[package])
         retained[package] = saved
     fixture = raw / "synthetic-library"
     if apply_retry:

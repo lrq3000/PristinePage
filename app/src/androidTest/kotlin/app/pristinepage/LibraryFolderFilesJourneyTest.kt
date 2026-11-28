@@ -19,6 +19,7 @@ import android.os.Process
 import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.system.Os
+import android.system.OsConstants
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -36,15 +37,18 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performClick
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -57,7 +61,10 @@ import app.pristinepage.data.library.AndroidLibraryTreeRead
 import app.pristinepage.data.library.LibraryDescriptorAncestryWitness
 import app.pristinepage.data.library.AndroidLibraryStartup
 import app.pristinepage.data.library.AndroidLibraryWritableFolder
+import app.pristinepage.data.library.DefaultImportStatus
 import app.pristinepage.data.library.LibraryActivation
+import app.pristinepage.data.library.LibraryProviderMutationWitness
+import app.pristinepage.data.repository.SourceInput
 import app.pristinepage.data.library.LibraryBackupCapacityWitness
 import app.pristinepage.data.library.LibraryFolderExportState
 import app.pristinepage.data.model.DocumentId
@@ -78,6 +85,7 @@ import app.pristinepage.design.AtelierPreferences
 import app.pristinepage.image.decode.AndroidSourceInspector
 import app.pristinepage.image.decode.SourceDecoder
 import app.pristinepage.library.LibraryBackupConfirmation
+import app.pristinepage.library.LibraryBackupSession
 import app.pristinepage.library.LibraryBackupViewModel
 import app.pristinepage.library.LibraryFolderGrantHandoff
 import app.pristinepage.library.LibraryFolderPickerContract
@@ -98,6 +106,7 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -112,6 +121,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -123,6 +133,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.RuleChain
@@ -135,8 +146,29 @@ import org.junit.runners.model.Statement
 class LibraryFolderFilesJourneyTest {
     private val compose = createAndroidComposeRule<MainActivity>()
     private val interruptionCompose = createAndroidComposeRule<LibraryInterruptionPickerActivity>()
+    private val ownedMain = AndroidComposeTestRule(RunnerOwnedLibraryActivity(MainActivity::class.java)) { it.activity }
+    private val ownedPicker = AndroidComposeTestRule(RunnerOwnedLibraryActivity(LibraryInterruptionPickerActivity::class.java)) { it.activity }
+    private fun runnerOwnsMoveActivity() = InstrumentationRegistry.getArguments().getString("runnerOwnsMoveActivity") == "1"
+    private val pickerDeathControl = "endsProcessAfterRealFilesCancellationWithoutAWrite"
+    private val isolatedImportRecovery = "reconnectAdoptsACompletedSelectedImportWithoutReplayingTheWriter"
+    private val defaultReadback = "settingsShowsTheRetainedDefaultImportWithoutReplayingIt"
+    private val selectedBackupAcknowledgment = "settingsAcknowledgesTheRetainedSelectedBackupWithoutProviderAccess"
+    private val coldMoveMutations = TestRule { next, description ->
+        if (description.methodName !in setOf("coldSettingsRecoversTheExactCompletedMoveWithoutWriting", defaultReadback, selectedBackupAcknowledgment)) next else
+            object : Statement() {
+                override fun evaluate() {
+                    LibraryProviderMutationWitness.start().use { witness ->
+                        next.evaluate()
+                        assertEquals("Recovery must make no provider mutation calls",
+                            listOf(0, 0, 0), witness.counts())
+                        if (description.methodName in setOf(defaultReadback, selectedBackupAcknowledgment)) assertEquals(0, witness.readAttemptCount())
+                    }
+                }
+            }
+    }
     private val noColdRecoveryPicker = TestRule { next, description ->
-        if (description.methodName != "coldSettingsRecoversTheExactCompletedBackupWithoutWriting") next else
+        if (description.methodName !in setOf("coldSettingsRecoversTheExactCompletedBackupWithoutWriting",
+                "coldSettingsRecoversTheExactCompletedMoveWithoutWriting", defaultReadback, selectedBackupAcknowledgment)) next else
             object : Statement() {
                 override fun evaluate() {
                     val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -145,7 +177,7 @@ class LibraryFolderFilesJourneyTest {
                         Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null), true)
                     try {
                         next.evaluate()
-                        assertEquals("Cold backup recovery tried to open a folder chooser", 0, monitor.hits)
+                        assertEquals("Cold recovery tried to open a folder chooser", 0, monitor.hits)
                     } finally {
                         instrumentation.removeMonitor(monitor)
                     }
@@ -153,19 +185,61 @@ class LibraryFolderFilesJourneyTest {
             }
     }
     private val chooseHost = TestRule { next, description ->
+        if (description.methodName in setOf("runnerOwnedFilesCancelsWithoutSelection", pickerDeathControl, isolatedImportRecovery)) {
+            return@TestRule if (runnerOwnsMoveActivity()) ownedPicker.apply(next, description) else object : Statement() {
+                override fun evaluate() = org.junit.Assume.assumeTrue("Requires the exact runner-owned Files qualification", false)
+            }
+        }
+        if (runnerOwnsMoveActivity()) when (description.methodName) {
+            "endsProcessWithAnUnacknowledgedSettingsMove" -> return@TestRule ownedPicker.apply(next, description)
+            "coldSettingsRecoversTheExactCompletedMoveWithoutWriting" -> return@TestRule ownedMain.apply(next, description)
+        }
+        if (description.methodName in setOf("coldProcessReconnectsTheCompletedRecipeWithoutRepublishing",
+                "coldProcessAdoptsTheCompletedMoveWithoutRepublishing", "endsInstrumentedProcessWithoutOpeningTheLibrary",
+                selectedBackupAcknowledgment)) return@TestRule next
         val rule = if (description.methodName in setOf("endsProcessAfterPayloadBeforeTheCompletionMarker", "persistsIndependentFilesRootsAndAnchor",
                  "separatesIndependentlySelectedRootsWithoutAParentGrant", "selectedFilesMergeAppendsOnlyTheMissingOriginalAndKeepsItsPredecessor",
                  "selectedFilesMergeCanAppendTwiceWithoutReusingAnOlderStage", "endsProcessAfterSelectedAppendCompletionBeforeDelivery",
-                 "oneFilesSelectionPublishesOnlyAClosedEditedCatalog", "selectedRecipeReceiptBindsTheExactIssuingActivation",
+                  "oneFilesSelectionPublishesOnlyAClosedEditedCatalog", "selectedRecipeReceiptBindsTheExactIssuingActivation",
+                   "endsProcessAfterSelectedRecipeCompletionBeforeAdoption",
+                     "endsProcessAfterSelectedMoveCompletionBeforePointerReplacement",
+                     "endsProcessWithAnUnacknowledgedSettingsMove",
+                     "competingSelectedApplyCannotStrandAnInterruptedMove",
+                     "moveDoesNotAcknowledgeAfterLosingTheDestinationWriteGrant",
                    "selectedRecipeAdvancesOnlyTheVerifiedDirectSuccessor", "selectedRecipeSettlesTwoEditsWithoutRetainingCatalogStages",
-                   "selectedRecipeDoesNotReclaimOrWriteAgainAfterLosingWriteAuthority",
-                   "opensSelectedAlbumGridAndVerifiedOriginalWhileBrowsing",
-                 "startEmptyRefusesANestedStageOfTheCurrentFilesLibrary", "unconfirmedDefaultGraphCloseFencesBothSuccessorAndReturn",
+                    "selectedRecipeDoesNotReclaimOrWriteAgainAfterLosingWriteAuthority",
+                    "opensSelectedAlbumGridAndVerifiedOriginalWhileBrowsing",
+                    "moveToEmptySelectedFolderRecoversWithoutPublishingAgain",
+                    "defaultMoveToAnEmptyFilesFolderReopensTheSavedScanAndPreservesTheDefaultCopy",
+                    "defaultMoveToPopulatedFilesFolderRecoversWithoutReplayingTheWriter",
+                    "defaultEditAfterInterruptedMoveCanKeepBothCopiesWithoutReplayingTheWriter",
+                  "startEmptyRefusesANestedStageOfTheCurrentFilesLibrary", "unconfirmedDefaultGraphCloseFencesBothSuccessorAndReturn",
                  "selectedEditorDisplaysActualOriginalAndFrameWithoutWrite"))
             interruptionCompose else compose
-        rule.apply(next, description)
+        val finishOwnedHost = description.methodName in setOf("checksTheBackupDeathPickerRouteWithoutSelection",
+            "coldSettingsRecoversTheExactCompletedMoveWithoutWriting")
+        if (!finishOwnedHost) return@TestRule rule.apply(next, description)
+        rule.apply(object : Statement() {
+            override fun evaluate() {
+                try {
+                    next.evaluate()
+                } finally {
+                    finishColdWitnessActivity(rule.activityRule.scenario)
+                }
+            }
+        }, description)
     }
-    @get:Rule val rules: RuleChain = RuleChain.outerRule(noColdRecoveryPicker).around(chooseHost)
+    @get:Rule val rules: RuleChain = RuleChain.outerRule(coldMoveMutations).around(noColdRecoveryPicker).around(chooseHost)
+
+    private fun finishColdWitnessActivity(scenario: androidx.test.core.app.ActivityScenario<out Activity>) {
+        if (scenario.state == Lifecycle.State.DESTROYED) return
+        // ActivityScenario.close() on a live host starts AndroidX Test's EmptyActivity in the other package.
+        // Finish only the exact Activity owned by this witness. Let the rule unregister its observer after DESTROYED.
+        scenario.onActivity { it.finish() }
+        val deadline = SystemClock.uptimeMillis() + 8_000
+        while (scenario.state != Lifecycle.State.DESTROYED && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(25)
+        assertEquals(Lifecycle.State.DESTROYED, scenario.state)
+    }
 
     @Test fun actualFilesGrantReopensAfterActivityRecreationAndRevocationFailsClosed() = verifyJourney()
 
@@ -318,6 +392,7 @@ class LibraryFolderFilesJourneyTest {
             assertTrue(prepared.preview.hasAlbums)
             assertEquals(selected, review.issuing)
             assertArrayEquals(beforeCopy, manifest.readBytes())
+            Files.write(File(app.filesDir.canonicalFile, "library-settings-import-issuer-$parent").toPath(), beforeCopy, CREATE_NEW)
             val readGrant = (witness.inventory(app).keys - withTarget.keys).single()
             assertTrue(Uri.parse(readGrant) in witness.spellings(source))
             assertEquals(withTarget + (readGrant to (true to false)), witness.inventory(app))
@@ -349,6 +424,333 @@ class LibraryFolderFilesJourneyTest {
         }
         assertEquals(baseline, witness.inventory(app))
         witness.refuseParentAccess(app, parent)
+    }
+
+    @Test fun settingsCopiesIntoTheExistingDefaultRoomStoreWithoutSwitchingOrWritingTheSource() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        val folder = settingsFixtureFolder()
+        val arguments = InstrumentationRegistry.getArguments()
+        val incomingDigest = requireNotNull(arguments.getString("libraryFixtureOriginal")).also { require(it.matches(Regex("[0-9a-f]{64}"))) }
+        val incomingExtent = requireNotNull(arguments.getString("libraryFixtureOriginalBytes")?.toLongOrNull()).also { require(it > 0) }
+        val witness = LibraryIndependentRootGrants
+        val (source, _) = witness.paths(folder)
+        val grants = witness.inventory(app)
+        witness.refuseEffectiveWrite(app, witness.spellings(source))
+        witness.refuseParentAccess(app, folder)
+        val graph = runBlocking { app.services.imports() }
+        val issued = graph.activation
+        when (arguments.getString("libraryDefaultImportFreshSeed")) {
+            null -> Unit
+            "1" -> seedDefaultImportFixture(app, graph)
+            else -> error("Unknown Default Import fixture")
+        }
+        val local = runBlocking { graph.store.catalog.list(null, 2) }.single()
+        assertEquals("Synthetic Settings backup", local.title)
+        val beforeAlbum = runBlocking { graph.store.catalog.load(local.documentId) }
+        val localPage = beforeAlbum.pages.single()
+        val localRecipe = runBlocking { graph.store.editablePages.load(local.documentId, localPage.pageId) }
+        val localRecipeBytes = RecipeCodec.encode(localRecipe.recipe)
+        val existingSource = runBlocking { graph.store.committedSources.load(localPage.sourceId) }
+        val originalBytes = existingSource.file.readBytes()
+        val pointer = File(app.filesDir.canonicalFile, "library-settings/active-library")
+        val pointerBytes = pointer.readBytes()
+        val database = app.getDatabasePath("pristinepage.db")
+        fun identity(file: File) = Os.stat(file.path).let { it.st_dev to it.st_ino }
+        val pointerIdentity = identity(pointer)
+        val databaseIdentity = identity(database)
+        val owner = compose.runOnUiThread { ViewModelProvider(compose.activity)[LibraryStorageViewModel::class.java] }
+        val incoming = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000001")
+
+        LibraryProviderMutationWitness.start().use { mutations ->
+            compose.onNodeWithTag("atelier-settings").performClick()
+            compose.onNodeWithTag("settings-open-library_storage").performClick()
+            selectHintedSettingsFiles(instrumentation, app, owner, issued, source, select = true, action = LibraryStorageViewModel.Action.IMPORT)
+            compose.waitUntil(30_000) { owner.state.value.review != null || owner.state.value.error }
+            val review = checkNotNull(owner.state.value.review)
+            assertTrue(review.prepared is LibraryStorageViewModel.Prepared.DefaultImportFolder)
+            assertEquals(issued, review.issuing)
+            assertEquals(null, review.active)
+            val readGrant = (witness.inventory(app).keys - grants.keys).single()
+            assertTrue(Uri.parse(readGrant) in witness.spellings(source))
+            assertEquals(grants + (readGrant to (true to false)), witness.inventory(app))
+            assertEquals(listOf(local.documentId), runBlocking { graph.store.catalog.list(null, 2).map { it.documentId } })
+            assertArrayEquals(pointerBytes, pointer.readBytes())
+            compose.onNodeWithText(app.getString(R.string.library_copy_confirm, app.getString(R.string.library_default_location), review.picked))
+                .assertIsDisplayed()
+            compose.onNodeWithTag("library-storage-open").assertTextEquals(app.getString(R.string.library_copy_and_merge)).performClick()
+            compose.waitUntil(50_000) { owner.state.value.let { state ->
+                !state.busy && (state.error || state.defaultImportUnconfirmed ||
+                    runBlocking { graph.store.catalog.list(null, 3).any { it.documentId == incoming } })
+            } }
+            assertFalse("The ordinary success witness cannot count an unconfirmed delivery", owner.state.value.defaultImportUnconfirmed)
+            assertFalse("The ordinary success witness must not show a storage refusal", owner.state.value.error)
+            assertEquals(issued, runBlocking { app.services.storageLocation() }.activation)
+            assertEquals(null, runBlocking { app.services.storageLocation() }.folderLabel)
+            assertEquals(pointerIdentity, identity(pointer))
+            assertEquals(databaseIdentity, identity(database))
+            assertArrayEquals(pointerBytes, pointer.readBytes())
+            assertArrayEquals(originalBytes, existingSource.file.readBytes())
+            assertEquals(setOf(local.documentId, incoming), runBlocking { graph.store.catalog.list(null, 3).map { it.documentId }.toSet() })
+            assertEquals(beforeAlbum, runBlocking { graph.store.catalog.load(local.documentId) })
+            val reopenedRecipe = runBlocking { graph.store.editablePages.load(local.documentId, localPage.pageId) }
+            assertEquals(localRecipe.recipeRevision, reopenedRecipe.recipeRevision)
+            assertEquals(localRecipe.sourceId, reopenedRecipe.sourceId)
+            assertArrayEquals(localRecipeBytes, RecipeCodec.encode(reopenedRecipe.recipe))
+            val retainedSource = runBlocking { graph.store.committedSources.load(reopenedRecipe.sourceId) }
+            assertEquals(existingSource.inspection, retainedSource.inspection)
+            assertEquals(existingSource.sourceByteHash, retainedSource.sourceByteHash)
+            assertArrayEquals(originalBytes, retainedSource.file.readBytes())
+            val imported = runBlocking { graph.store.catalog.load(incoming) }.pages.single()
+            assertEquals(0, imported.ordinal)
+            assertEquals(2L, imported.recipeRevision)
+            assertEquals(1, runBlocking { graph.store.editablePages.load(incoming, imported.pageId) }.recipe.geometry.outputQuarterTurns)
+            val copied = runBlocking { graph.store.committedSources.load(imported.sourceId) }
+            assertEquals(incomingDigest, copied.sourceByteHash)
+            assertEquals(incomingExtent, copied.file.length())
+            assertEquals(incomingDigest, sha256(copied.file.readBytes()))
+            assertEquals(grants, witness.inventory(app))
+            assertEquals(listOf(0, 0, 0), mutations.counts())
+        }
+    }
+
+    /** Read the exact previous Default import via the ordinary Settings page without launching another picker or writer. */
+    @Test fun settingsShowsTheRetainedDefaultImportWithoutReplayingIt() {
+        val instrument = InstrumentationRegistry.getInstrumentation()
+        val app = instrument.targetContext.applicationContext as PristinePageApplication
+        val args = InstrumentationRegistry.getArguments()
+        val operation = requireNotNull(args.getString("libraryRetainedDefaultOperation"))
+        assertEquals(operation, UUID.fromString(operation).toString())
+        val expectedIntent = requireNotNull(args.getString("libraryRetainedDefaultIntent"))
+        val expectedCatalog = requireNotNull(args.getString("libraryRetainedDefaultCatalog"))
+        val originalDigest = requireNotNull(args.getString("libraryRetainedDefaultOriginal"))
+        val originalBytes = requireNotNull(args.getString("libraryRetainedDefaultOriginalBytes")?.toLongOrNull())
+        val graph = runBlocking { app.services.imports() }
+        assertEquals(1L, graph.activation.number)
+        // The real Settings journey has a normal graph. Separately, an uninitialized composition must not touch its app files or provider just to check status.
+        val lockedContext = object : ContextWrapper(app) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = error("Import status cannot initialize an unopened graph")
+        }
+        val unopened = ApplicationServices(lockedContext, graph.budget, object : SourceInput {
+            override fun open(boundReference: String) = error("Import status cannot open an original")
+        })
+        assertEquals(DefaultImportStatus.Unavailable, runBlocking { unopened.defaultImportStatus(graph.activation, operation) })
+        val files = app.filesDir.canonicalFile
+        val intent = File(files, "store/library-default-import-intents/$operation/intent")
+        val candidate = File(files, "store/library-default-import-stages/$operation/candidate.sqlite")
+        val pointer = File(files, "library-settings/active-library")
+        val db = app.getDatabasePath("pristinepage.db")
+        fun identity(file: File) = Os.stat(file.path).let { it.st_dev to it.st_ino }
+        val pointerBefore = pointer.readBytes()
+        val identities = listOf(intent, candidate, pointer, db).map(::identity)
+        fun requireEvidence() {
+            assertEquals(expectedIntent, sha256(intent.readBytes()))
+            assertEquals(expectedCatalog, sha256(candidate.readBytes()))
+            assertEquals(identities, listOf(intent, candidate, pointer, db).map(::identity))
+            assertArrayEquals(pointerBefore, pointer.readBytes())
+        }
+        requireEvidence()
+        val grants = LibraryIndependentRootGrants.inventory(app)
+        val imported = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000001")
+        val before = runBlocking { graph.store.catalog.load(imported) }
+        assertEquals(2L, before.pages.single().recipeRevision)
+        val sourceId = before.pages.single().sourceId
+        val original = runBlocking { graph.store.committedSources.load(sourceId) }
+        val originalNode = identity(original.file)
+        fun requireOriginal() {
+            val retained = runBlocking { graph.store.committedSources.load(sourceId) }
+            assertEquals(original.file, retained.file)
+            assertEquals(originalNode, identity(retained.file))
+            assertEquals(originalDigest, retained.sourceByteHash)
+            assertEquals(originalBytes, retained.file.length())
+            assertEquals(originalDigest, sha256(retained.file.readBytes()))
+        }
+        requireOriginal()
+        val owner = compose.runOnUiThread { ViewModelProvider(compose.activity)[LibraryStorageViewModel::class.java] }
+        compose.onNodeWithTag("atelier-settings").performClick()
+        compose.onNodeWithTag("settings-open-library_storage").performClick()
+        compose.waitUntil(40_000) { owner.state.value.defaultImportStatus == DefaultImportStatus.Retained(1, 0) }
+        compose.onNodeWithTag("library-storage-import-completed").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("library-storage-import").assertIsEnabled()
+        assertEquals(graph.activation, owner.state.value.location?.activation)
+        assertEquals(null, owner.state.value.picker)
+        assertEquals(null, owner.state.value.review)
+        assertEquals(grants, LibraryIndependentRootGrants.inventory(app))
+        assertEquals(before, runBlocking { graph.store.catalog.load(imported) })
+        requireOriginal()
+        requireEvidence()
+    }
+
+    /** Only a new, independently admitted emulator may seed an ordinary editable Default album for this witness. */
+    private fun seedDefaultImportFixture(app: PristinePageApplication, graph: ApplicationImports) {
+        assertEquals(1L, graph.activation.number)
+        assertTrue(LibraryIndependentRootGrants.inventory(app).isEmpty())
+        assertTrue(runBlocking { graph.store.catalog.list(null, 1) }.isEmpty())
+        val files = app.filesDir.canonicalFile
+        val spent = File(files, "library-default-import-native-seed-spent")
+        val cacheRoot = File(app.cacheDir.canonicalFile, "editor-journey-fixtures")
+        check(cacheRoot.isDirectory || cacheRoot.mkdir())
+        check(cacheRoot.canonicalFile == cacheRoot && cacheRoot.isDirectory)
+        val png = LibraryDefaultFolderExportProbe.originalPng()
+        val fixture = File(cacheRoot, "${UUID.randomUUID()}.png")
+        check(spent.createNewFile()) { "This exact Default test seed is already spent" }
+        check(fixture.createNewFile())
+        val original = Os.stat(fixture.path).let { it.st_dev to it.st_ino }
+        try {
+            fixture.writeBytes(png)
+            runBlocking {
+                val album = graph.store.documents.createDocument("Synthetic Settings backup")
+                val batch = graph.store.imports.beginImport(album, 1, null)
+                val uri = "content://${app.packageName}.editor-fixtures/${fixture.nameWithoutExtension}"
+                val saved = graph.photoImports.importProviderReferences(listOf(uri), batch.parentId).single() as IngestResult.Committed
+                val decoded = graph.store.committedSources.load(saved.sourceId)
+                assertArrayEquals(png, decoded.file.readBytes())
+                val current = graph.store.editablePages.load(album, saved.pageId)
+                val turn = current.recipe.copy(geometry = (current.recipe.geometry as GeometryRecipe.None).copy(outputQuarterTurns = 1))
+                val edited = graph.store.documents.saveRecipe(saved.pageId, 1, turn) as SaveRecipeResult.Saved
+                assertEquals(2L, edited.recipeRevision)
+            }
+        } finally {
+            // Scope teardown to the claimed cache inode; preserve every other fixture and the committed original.
+            check(Os.stat(fixture.path).let { it.st_dev to it.st_ino } == original && fixture.delete() && !fixture.exists())
+        }
+    }
+
+    @Test fun settingsMoveMergesOnlyAfterExplicitReviewAndPreservesTheOldTree() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        val folder = settingsFixtureFolder()
+        val (source, destination) = LibraryIndependentRootGrants.paths(folder)
+        val grants = LibraryIndependentRootGrants
+        val baseline = grants.inventory(app)
+        grants.refuseEffectiveWrite(app, grants.spellings(source) + grants.spellings(destination))
+        grants.refuseParentAccess(app, folder)
+        val original = runBlocking { app.services.storageLocation() }
+        check(original.folderLabel == null && !original.needsReconnect)
+        val owner = compose.runOnUiThread { ViewModelProvider(compose.activity)[LibraryStorageViewModel::class.java] }
+        val pointer = File(app.filesDir.canonicalFile, "library-settings/active-library")
+        val attempts = File(app.filesDir.canonicalFile, "library-selected-merge-v1/merge-stages")
+        val previousAttempts = attempts.list()?.toSet().orEmpty()
+        val spent = File(app.filesDir.canonicalFile, "library-settings-move-witness-$folder")
+        check(!spent.exists())
+
+        compose.onNodeWithTag("atelier-settings").performClick()
+        compose.onNodeWithTag("settings-open-library_storage").performClick()
+        selectHintedSettingsFiles(instrumentation, app, owner, original.activation, source, select = true)
+        // Files return precedes the asynchronous grant check and verification of the closed source catalog.
+        compose.waitUntil(25_000) { owner.state.value.let { !it.busy && (it.review != null || it.error) } }
+        assertFalse("Settings refused the selected source before review", owner.state.value.error)
+        compose.onNodeWithTag("library-storage-open").assertIsDisplayed().performClick()
+        compose.waitUntil(25_000) {
+            owner.state.value.let { it.location?.activation?.number == original.activation.number + 1 && !it.busy &&
+                it.moveStatus == AndroidLibraryStartup.SelectedMoveStatus.Clear }
+        }
+        val issuing = checkNotNull(owner.state.value.location).activation
+        val before = pointer.readBytes()
+        val sourceGrant = (grants.inventory(app).keys - baseline.keys).single()
+        assertTrue(Uri.parse(sourceGrant) in grants.spellings(source))
+        assertEquals(baseline + (sourceGrant to (true to true)), grants.inventory(app))
+
+        selectHintedSettingsFiles(instrumentation, app, owner, issuing, destination, select = true)
+        compose.waitUntil(25_000) { owner.state.value.let { !it.busy && (it.review != null || it.error) } }
+        assertFalse("Settings refused the selected destination before review", owner.state.value.error)
+        val destinationGrant = (grants.inventory(app).keys - baseline.keys - sourceGrant).single()
+        assertTrue(Uri.parse(destinationGrant) in grants.spellings(destination))
+        val review = checkNotNull(owner.state.value.review)
+        val staleOpen = checkNotNull(compose.onNodeWithTag("library-storage-open").fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        compose.onNodeWithTag("library-storage-move-review").assertIsEnabled().performClick()
+        compose.waitUntil(25_000) { compose.onAllNodes(hasTestTag("library-storage-move-confirm") and isEnabled()).fetchSemanticsNodes().size == 1 }
+        val moveReview = checkNotNull(owner.state.value.review)
+        compose.runOnUiThread { staleOpen() }
+        assertTrue("A previous Open callback must not consume the Move review", owner.state.value.review === moveReview)
+        compose.onNodeWithText("Move and merge the library in ${checkNotNull(review.active)} into ${review.picked}? PristinePage will keep the source folder and its files.").assertIsDisplayed()
+        assertArrayEquals(before, pointer.readBytes())
+        assertEquals(previousAttempts, attempts.list()?.toSet().orEmpty())
+        assertEquals(issuing, runBlocking { app.services.storageLocation().activation })
+
+        Files.write(spent.toPath(), before, CREATE_NEW)
+        compose.onNodeWithTag("library-storage-move-confirm").performClick()
+        compose.waitUntil(60_000) {
+            owner.state.value.let { !it.busy && (it.error || it.location?.activation?.number == issuing.number + 1) }
+        }
+        assertFalse(owner.state.value.error)
+        val adopted = checkNotNull(owner.state.value.location).activation
+        assertEquals(issuing.number + 1, adopted.number)
+        assertTrue(issuing.libraryId != adopted.libraryId)
+        val operation = (attempts.list()?.toSet().orEmpty() - previousAttempts).single()
+        val committed = File(attempts, operation)
+        assertTrue(File(committed, "move.intent").isFile)
+        assertTrue(File(committed, "selected-merge.complete").isFile)
+        assertTrue(File(committed, "move.ack").isFile)
+        assertEquals(3, checkNotNull(committed.list()).count { it.matches(Regex("[a-f0-9]{64}\\.spent")) })
+        val album = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000001")
+        assertEquals(listOf(0, 1), runBlocking { app.services.loadLibraryAlbum(adopted, album) }.pages.map { it.ordinal })
+        assertEquals(baseline + (sourceGrant to (true to true)) + (destinationGrant to (true to true)), grants.inventory(app))
+        grants.refuseParentAccess(app, folder)
+        // Independent host readback still has to verify the untouched source, exact closed child, both grants and spends.
+    }
+
+    @Test fun settingsMovesTheSyntheticDefaultIntoAPopulatedFilesLibrary() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        val args = InstrumentationRegistry.getArguments()
+        check(args.getString("libraryDefaultPopulatedMoveFixture") == "fresh-synthetic")
+        val predecessor = UUID.fromString(requireNotNull(args.getString("libraryDestinationPredecessor"))).toString()
+        val folder = settingsFixtureFolder()
+        val (destination, _) = LibraryIndependentRootGrants.paths(folder)
+        val witness = LibraryIndependentRootGrants
+        val grants = witness.inventory(app)
+        witness.refuseEffectiveWrite(app, witness.spellings(destination))
+        witness.refuseParentAccess(app, folder)
+        val graph = runBlocking { app.services.imports() }
+        val issuing = graph.activation
+        check(issuing.number == 1L && runBlocking { graph.store.catalog.list(null, 2).isEmpty() })
+        seedDefaultImportFixture(app, graph)
+        val local = runBlocking { graph.store.catalog.list(null, 2).single() }
+        val page = runBlocking { graph.store.catalog.load(local.documentId).pages.single() }
+        val original = runBlocking { graph.store.committedSources.load(page.sourceId).file }
+        val originalHash = sha256(original.readBytes())
+        val pointer = File(app.filesDir.canonicalFile, "library-settings/active-library")
+        val priorPointer = pointer.readBytes()
+        val spent = File(app.filesDir.canonicalFile, "library-default-populated-move-witness-$folder")
+        check(!spent.exists())
+        val owner = compose.runOnUiThread { ViewModelProvider(compose.activity)[LibraryStorageViewModel::class.java] }
+        LibraryProviderMutationWitness.start().use { mutation ->
+            compose.onNodeWithTag("atelier-settings").performClick()
+            compose.onNodeWithTag("settings-open-library_storage").performClick()
+            selectHintedSettingsFiles(instrumentation, app, owner, issuing, destination, select = true)
+            compose.waitUntil(30_000) { owner.state.value.let { !it.busy && (it.review != null || it.error) } }
+            val grant = (witness.inventory(app).keys - grants.keys).single()
+            val tree = Uri.parse(grant)
+            assertTrue(tree in witness.spellings(destination))
+            val parent = reconnectPublication(app.contentResolver, tree, predecessor)
+            compose.onNodeWithTag("library-storage-move-review").assertIsEnabled().performClick()
+            compose.waitUntil(30_000) {
+                owner.state.value.let { !it.busy && (it.review?.prepared is LibraryStorageViewModel.Prepared.DefaultMoveToPopulated || it.error) }
+            }
+            val confirmation = checkNotNull(owner.state.value.review)
+            assertTrue(confirmation.prepared is LibraryStorageViewModel.Prepared.DefaultMoveToPopulated)
+            compose.onNodeWithText(app.getString(R.string.library_move_from_default_confirm,
+                app.getString(R.string.library_default_location), confirmation.picked)).assertIsDisplayed()
+            assertEquals(listOf(0, 0, 0), mutation.counts())
+            assertArrayEquals(priorPointer, pointer.readBytes())
+            Files.write(spent.toPath(), priorPointer, CREATE_NEW)
+            compose.onNodeWithTag("library-storage-move-confirm").performClick()
+            compose.waitUntil(65_000) {
+                owner.state.value.let { !it.busy && (it.error || it.location?.activation?.number == issuing.number + 1) }
+            }
+            assertFalse(owner.state.value.error)
+            val adopted = checkNotNull(owner.state.value.location).activation
+            assertEquals(issuing.number + 1, adopted.number)
+            assertTrue(adopted.libraryId != issuing.libraryId)
+            assertTrue(runCatching { runBlocking { app.services.loadLibraryAlbum(issuing, local.documentId) } }.isFailure)
+            assertEquals(page.pageId, runBlocking { app.services.loadLibraryAlbum(adopted, local.documentId).pages.single().pageId })
+            assertEquals(parent, reconnectPublication(app.contentResolver, tree, predecessor))
+            assertEquals(originalHash, sha256(original.readBytes()))
+            assertEquals(grants + (grant to (true to true)), witness.inventory(app))
+            assertTrue(mutation.counts().all { it > 0 })
+        }
     }
 
     @Test fun mainSettingsReconnectsAnInterruptedEditWithoutRepublishingIt() =
@@ -714,6 +1116,218 @@ class LibraryFolderFilesJourneyTest {
             ?.takeIf { it.matches(Regex("PristinePage-tree-[0-9a-f]{12}")) }
             ?: error("No exact synthetic folder was staged")
 
+    @Test fun settingsExportsTheSelectedLibraryWithoutChangingItsSourceOrGrants() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        val destination = settingsFixtureFolder()
+        val source = InstrumentationRegistry.getArguments().getString("librarySelectedBackupSourceFolder")
+            ?.takeIf { it != destination && it.matches(Regex("PristinePage-tree-[0-9a-f]{12}")) }
+            ?: error("No separate synthetic source was admitted")
+        val grants = LibraryIndependentRootGrants
+        val baseline = grants.inventory(app)
+        assertTrue("The isolated first-use witness must have no retained grants", baseline.isEmpty())
+        grants.refuseEffectiveWrite(app, grants.spellings(source) + grants.spellings(destination))
+        check((grants.spellings(source) + grants.spellings(destination)).none { it.toString() in baseline })
+        val files = app.filesDir.canonicalFile
+        val spent = File(files, "library-settings-selected-backup-witness-$destination")
+        val evidence = File(files, "library-settings-selected-backup-evidence-$destination")
+        check(!spent.exists() && !evidence.exists()) { "Refusing to replay a possibly spent Selected export" }
+        fun attempts() = checkNotNull(files.list()).filter { it.startsWith("library-out-") }.toSet()
+        val earlierAttempts = attempts()
+        val original = runBlocking { app.services.storageLocation() }
+        check(original.folderLabel == null && !original.needsReconnect && original.activation.number == 1L)
+        assertTrue("Do not overwrite an earlier private backup", earlierAttempts.isEmpty() && !File(files, "library-backup-acknowledged").exists())
+        val storage = compose.runOnUiThread { ViewModelProvider(compose.activity)[LibraryStorageViewModel::class.java] }
+        val backup = compose.runOnUiThread { ViewModelProvider(compose.activity)[LibraryBackupViewModel::class.java].session }
+        fun enabled(tag: String) = compose.onAllNodes(hasTestTag(tag) and isEnabled()).fetchSemanticsNodes().size == 1
+
+        compose.onNodeWithTag("atelier-settings").performClick()
+        compose.onNodeWithTag("settings-open-library_storage").performClick()
+        compose.waitUntil(20_000) { enabled("library-storage-folder") }
+        selectHintedSettingsFiles(instrumentation, app, storage, original.activation, source, select = true)
+        compose.waitUntil(25_000) { storage.state.value.let { !it.busy && (it.review != null || it.error) } }
+        assertFalse(storage.state.value.error)
+        compose.onNodeWithTag("library-storage-open").performClick()
+        compose.waitUntil(25_000) {
+            storage.state.value.let { !it.busy && it.location?.activation?.number == original.activation.number + 1 }
+        }
+        val issuing = checkNotNull(storage.state.value.location).activation
+        val sourceGrant = (grants.inventory(app).keys - baseline.keys).single()
+        assertTrue(Uri.parse(sourceGrant) in grants.spellings(source))
+        val retainedGrants = baseline + (sourceGrant to (true to true))
+        assertEquals(retainedGrants, grants.inventory(app))
+        val observedRootKey = observeSelectedBackupRoot(app, Uri.parse(sourceGrant))
+        val pointer = File(files, "library-settings/active-library")
+        val pointerBefore = pointer.readBytes()
+        val album = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000001")
+        val overview = runBlocking { app.services.loadLibraryAlbum(issuing, album) }
+        assertTrue("The selected source must contain a saved scan", overview.pages.isNotEmpty())
+        compose.waitUntil(25_000) { backup.state.value.issuedAt == issuing && enabled("library-backup-export") }
+        compose.onNodeWithTag("library-backup-export").performScrollTo().performClick()
+        val sourceLabel = checkNotNull(storage.state.value.location?.folderLabel)
+        compose.onNodeWithText(app.getString(R.string.library_backup_selected_confirmation, sourceLabel)).assertIsDisplayed()
+        assertEquals(earlierAttempts, attempts())
+        Files.write(spent.toPath(), pointerBefore, CREATE_NEW)
+        val mutations = LibraryProviderMutationWitness.start().use { witness ->
+            selectHintedSettingsBackupDestination(instrumentation, app, backup, issuing, destination)
+            compose.waitUntil(60_000) { backup.state.value.let { !it.busy && (it.completed != null || it.notice != null) } }
+            witness.counts().also { counts -> assertTrue("The real writer must create, move, and open for writing", counts.all { it > 0 }) }
+        }
+        val completed = checkNotNull(backup.state.value.completed) { "The Selected backup was not acknowledged by the live writer" }
+        assertEquals(setOf("library-out-${completed.operationId}"), attempts() - earlierAttempts)
+        assertEquals(retainedGrants, grants.inventory(app))
+        assertArrayEquals(pointerBefore, pointer.readBytes())
+        assertEquals(issuing, runBlocking { app.services.storageLocation().activation })
+        assertEquals(overview, runBlocking { app.services.loadLibraryAlbum(issuing, album) })
+        val attempt = File(files, "library-out-${completed.operationId}")
+        val intent = File(attempt, "export.intent").readLines()
+        val terminal = File(attempt, "export.complete").readLines()
+        val binding = pointerBefore.toString(Charsets.US_ASCII).lines()
+        assertEquals("pristinepage-selected-library-export-intent-v1", intent[0])
+        assertEquals(listOf(completed.operationId, issuing.libraryId, issuing.number.toString()), intent.subList(1, 4))
+        assertEquals(binding.subList(3, 6), intent.subList(18, 21))
+        assertEquals(observedRootKey, intent[21])
+        assertEquals(observedRootKey, observeSelectedBackupRoot(app, Uri.parse(sourceGrant)))
+        assertEquals(listOf("pristinepage-selected-library-export-complete-v1", completed.operationId,
+            sha256(File(attempt, "export.intent").readBytes())), terminal)
+        Files.write(evidence.toPath(), (listOf(source, destination, completed.operationId, completed.libraryId,
+            completed.generationId, completed.folderName, sha256(pointerBefore)) + mutations.map(Int::toString) + observedRootKey)
+            .joinToString("\n", postfix = "\n").toByteArray(Charsets.US_ASCII), CREATE_NEW)
+        // The host must independently verify the entire source and closed child inventories and exact catalog projection.
+    }
+
+    /** Independently observe the source key through the actual grant, without asking the production writer for its key. */
+    private fun observeSelectedBackupRoot(app: Context, tree: Uri): String {
+        val document = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        return checkNotNull(app.contentResolver.openFileDescriptor(document, "r")).use { held ->
+            val stat = Os.fstat(held.fileDescriptor)
+            check(OsConstants.S_ISDIR(stat.st_mode) && stat.st_nlink > 0 && stat.st_dev >= 0 && stat.st_ino > 0)
+            val buffer = ByteArray(1025)
+            val size = File("/proc/self/fdinfo/${held.fd}").inputStream().use { input ->
+                var count = 0
+                while (count < buffer.size) {
+                    val read = input.read(buffer, count, buffer.size - count)
+                    if (read < 0) break
+                    check(read > 0)
+                    count += read
+                }
+                count
+            }
+            check(size in 1..1024 && buffer[size - 1] == '\n'.code.toByte())
+            val mount = String(buffer, 0, size, Charsets.US_ASCII).lineSequence().single { it.startsWith("mnt_id:") }
+                .substringAfter(':').trim().toLong().also { check(it > 0) }
+            val exact = "pristinepage-selected-root-v1\n$tree\nObservation(mount=$mount, identity=Identity(device=${stat.st_dev}, inode=${stat.st_ino}))"
+            sha256(exact.toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    @Test fun settingsAcknowledgesTheRetainedSelectedBackupWithoutProviderAccess() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        val arguments = InstrumentationRegistry.getArguments()
+        val destination = settingsFixtureFolder()
+        val operation = arguments.getString("librarySelectedBackupOperation")?.takeIf { UUID.fromString(it).toString() == it }
+            ?: error("No exact retained Selected backup was admitted")
+        val expectedIntent = arguments.getString("librarySelectedBackupIntent")?.takeIf { it.matches(Regex("[a-f0-9]{64}")) }
+            ?: error("No exact retained Selected intent was admitted")
+        val files = app.filesDir.canonicalFile
+        val activePointer = File(files, "library-settings/active-library")
+        val pointerBefore = activePointer.readBytes()
+        val witness = File(files, "library-settings-selected-backup-evidence-$destination")
+        require(witness.length() in 1..1024)
+        val recorded = witness.readLines()
+        require(recorded.size == 11 && recorded[1] == destination && recorded[2] == operation && recorded[6] == sha256(pointerBefore))
+        val grantInventory = LibraryIndependentRootGrants.inventory(app)
+        LibraryIndependentRootGrants.refuseEffectiveWrite(app, LibraryIndependentRootGrants.spellings(destination))
+        val issuing = checkNotNull(app.services.recordedBackupActivation())
+        val name = "library-out-$operation"
+        val live = File(files, name)
+        val archived = File(files, "library-backup-acknowledged/$name")
+        fun attempts() = checkNotNull(files.list()).filter { it.startsWith("library-out-") }.toSet()
+        val previous = attempts()
+        val stage = File(live, "catalog.sqlite")
+        val owner = File(live, "export.catalog.owner")
+        val oldNames = checkNotNull(live.list()).toSet()
+        check(name in previous && !archived.exists() && "export.ack" !in oldNames &&
+            stage.isFile && owner.isFile && Files.isSameFile(stage.toPath(), owner.toPath()))
+        val intent = File(live, "export.intent").readBytes()
+        val completion = File(live, "export.complete").readBytes()
+        assertEquals(expectedIntent, sha256(intent))
+        assertEquals(listOf("pristinepage-selected-library-export-intent-v1", operation, issuing.libraryId, issuing.number.toString()),
+            intent.toString(Charsets.US_ASCII).lineSequence().take(4).toList())
+        val holder = ViewModelStore()
+        try {
+            val session = withContext(Dispatchers.Main) {
+                // Use the production Settings state and port with no Activity or picker, isolating
+                // readback from ordinary startup's legitimate provider-backed Home work.
+                val factory = object : ViewModelProvider.Factory {
+                    @Suppress("UNCHECKED_CAST")
+                    override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T = LibraryBackupViewModel(app.services) as T
+                }
+                ViewModelProvider(holder, factory)[LibraryBackupViewModel::class.java].session.also { it.show(issuing) }
+            }
+            val retained = withTimeout(12_000) {
+                session.state.first { !it.busy && (it.history != null || it.historyUnavailable) }
+            }
+            val confirmed = checkNotNull(retained.history).receipts.single { it.receipt.operationId == operation }
+            assertTrue(confirmed is LibraryFolderExportState.Completed)
+            assertEquals(recorded.subList(3, 6), listOf(confirmed.receipt.libraryId, confirmed.receipt.generationId, confirmed.receipt.folderName))
+            assertEquals(null, retained.picker)
+            withContext(Dispatchers.Main) { session.acknowledge(confirmed) }
+            val after = withTimeout(15_000) { session.state.first { !it.busy } }
+            assertTrue(after.canReview)
+            assertEquals(null, after.notice)
+            assertEquals(null, after.picker)
+            assertTrue(checkNotNull(after.history).receipts.none { it.receipt.operationId == operation })
+            assertFalse(live.exists())
+            assertEquals(previous - name, attempts())
+            assertEquals(oldNames - setOf("catalog.sqlite", "export.catalog.owner") + "export.ack", checkNotNull(archived.list()).toSet())
+            assertArrayEquals(intent, File(archived, "export.intent").readBytes())
+            assertArrayEquals(completion, File(archived, "export.complete").readBytes())
+            assertEquals("pristinepage-selected-library-export-acknowledged-v1\n$operation\n$expectedIntent\n",
+                File(archived, "export.ack").readText(Charsets.US_ASCII))
+            assertEquals(confirmed.receipt, (app.services.inspectConfirmedLibraryBackup(LibraryBackupConfirmation.Ticket(operation, issuing))
+                as LibraryFolderExportState.Acknowledged).receipt)
+            assertArrayEquals(pointerBefore, activePointer.readBytes())
+            assertEquals(grantInventory, LibraryIndependentRootGrants.inventory(app))
+            LibraryIndependentRootGrants.refuseEffectiveWrite(app, LibraryIndependentRootGrants.spellings(destination))
+        } finally { withContext(Dispatchers.Main) { holder.clear() } }
+    }
+
+    private fun selectHintedSettingsBackupDestination(instrumentation: Instrumentation, app: Context,
+        backup: LibraryBackupSession, issuing: LibraryActivation, destination: String,
+    ) {
+        val expected = LibraryFolderPickerContract(writable = true).createIntent(app, Unit)
+        val component = checkNotNull(expected.component)
+        val initial = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Documents/$destination")
+        val launches = AtomicInteger()
+        val invalid = AtomicBoolean()
+        val monitor = object : Instrumentation.ActivityMonitor() {
+            override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
+                if (intent.action != Intent.ACTION_OPEN_DOCUMENT_TREE) return null
+                if (launches.incrementAndGet() != 1 || intent.component != component || intent.flags != expected.flags ||
+                    !intent.getBooleanExtra(Intent.EXTRA_LOCAL_ONLY, false) || intent.data != null ||
+                    intent.hasExtra(DocumentsContract.EXTRA_INITIAL_URI)
+                ) invalid.set(true)
+                else intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, initial)
+                return null
+            }
+        }
+        instrumentation.addMonitor(monitor)
+        try {
+            compose.onNodeWithTag("library-backup-choose-folder").performClick()
+            compose.waitUntil(12_000) { invalid.get() || backup.state.value.notice != null ||
+                instrumentation.uiAutomation.rootInActiveWindow?.packageName?.toString() == component.packageName }
+            assertFalse(invalid.get())
+            assertEquals(1, launches.get())
+            assertEquals(issuing, checkNotNull(backup.state.value.picker).ticket.issuedAt)
+            selectSettingsDestination(instrumentation, component.packageName, destination, navigateFromRoot = false,
+                expectedChildren = emptySet(), allowExactWindowTitle = true)
+            assertFalse(invalid.get())
+            assertEquals(1, launches.get())
+        } finally { instrumentation.removeMonitor(monitor) }
+    }
+
     @Test fun settingsPublishesOneBackupOfTheSyntheticDefaultLibrary() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val args = InstrumentationRegistry.getArguments()
@@ -881,7 +1495,7 @@ class LibraryFolderFilesJourneyTest {
     private fun selectSettingsDestination(instrumentation: Instrumentation, picker: String, folder: String,
         selectFolder: Boolean = true, navigateFromRoot: Boolean = true,
         expectedChildren: Set<String> = setOf("catalogs", "generations", "objects"), allowExactWindowTitle: Boolean = false,
-        touchNavigation: Boolean = false, restorePreviouslyHidden: Boolean = false,
+        touchNavigation: Boolean = false, restorePreviouslyHidden: Boolean = false, receivedResult: (() -> Boolean)? = null,
     ) {
         val affirmative = setOf("SELECT", "Select", "SÉLECTIONNER", "Sélectionner", "Use this folder", "USE THIS FOLDER", "Choose this folder")
         fun containsUnder(root: AccessibilityNodeInfo, text: String, within: String) =
@@ -955,13 +1569,16 @@ class LibraryFolderFilesJourneyTest {
             val appPackage = instrumentation.targetContext.packageName
             val deadline = SystemClock.uptimeMillis() + 12_000
             while (SystemClock.uptimeMillis() < deadline) {
+                // When the caller owns the registry, its actual result is decisive; an app window alone is not.
+                if (receivedResult?.invoke() == true) return
                 val root = instrumentation.uiAutomation.rootInActiveWindow
-                if (root?.packageName?.toString() == appPackage) return
+                if (receivedResult == null && root?.packageName?.toString() == appPackage) return
                 if (root?.packageName?.toString() == picker &&
                     unique(root, setOf("Allow", "ALLOW", "Autoriser", "AUTORISER")) != null) error("Unqualified additional Files confirmation")
                 SystemClock.sleep(125)
             }
-            error("Files did not return after the one exact selection")
+            error(if (receivedResult == null) "Files did not return after the one exact selection"
+                  else "Files did not deliver its registered result after the one exact touch")
         }
         if (!navigateFromRoot) return finishExactRoute()
         val drawer = setOf("Show roots", "Afficher les répertoires racines")
@@ -1431,6 +2048,872 @@ class LibraryFolderFilesJourneyTest {
         }
     }
 
+    @Test fun endsProcessAfterSelectedRecipeCompletionBeforeAdoption() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val operation = requireNotNull(InstrumentationRegistry.getArguments().getString("librarySelectedAppendOperation"))
+        require(UUID.fromString(operation).toString() == operation)
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, singleDestination = true) { app, _, selections, before ->
+            val tree = selections.single()
+            // A resumed picker host can be recreated by Android when the process dies. Only the persisted grant should survive this test.
+            interruptionCompose.activityRule.scenario.close()
+            val files = File(app.filesDir.canonicalFile, "library-recipe-death-$operation").apply { check(mkdir()) }
+            val scope = isolatedFolderDeathContext(app, files)
+            val scratch = File(files, "scratch").apply { check(mkdir()) }
+            val witness = LibraryDescriptorAncestryWitness
+            val startup = AndroidLibraryStartup(scope)
+            val album = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000001")
+            runBlocking {
+                val issuing = witness.seedRecipeEditBinding(scope, scratch, tree)
+                val page = startup.useSelectedCatalog(scratch) { _, catalog -> catalog.load(album).pages.single() }
+                val pointer = File(files, "library-settings/active-library")
+                val predecessor = pointer.readBytes()
+                assertEquals(2L, page.recipeRevision)
+                val receipt = witness.publishBoundRecipeEdit(scope, scratch, issuing, operation, album, page.pageId, 2L, 2)
+                assertEquals(operation, receipt.generationId)
+                assertEquals(3L, receipt.revision)
+                assertEquals(page.pageId, receipt.page)
+                assertEquals(operation, witness.observeInterruptedRecipeSuccessor(scope, scratch, issuing))
+                assertArrayEquals(predecessor, pointer.readBytes())
+                assertEquals(before + (tree.toString() to (true to true)), LibraryIndependentRootGrants.inventory(app))
+                // Keep just this fixture's exact writable grant for cold Reconnect; do not run any cleanup or pointer adoption before terminating.
+                suspendCancellableCoroutine<Nothing> {
+                    instrumentation.sendStatus(73, Bundle().apply {
+                        putString("recipeDeathOperation", operation)
+                        putInt("recipeDeathPid", Process.myPid())
+                        putString("recipeDeathPointer", sha256(predecessor))
+                        putString("recipeDeathGrantInventory", LibraryAncestryGrantWitness.fingerprint(before))
+                    })
+                    Process.killProcess(Process.myPid())
+                }
+            }
+            error("The recipe writer process survived its armed death boundary")
+        }
+    }
+
+    /** Isolate an Android instrumentation death from the picker, persisted-grant handoff and catalog publication. */
+    @Test fun endsInstrumentedProcessWithoutOpeningTheLibrary() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val args = InstrumentationRegistry.getArguments()
+        val challenge = requireNotNull(args.getString("libraryProcessDiagnostic"))
+        check(Build.VERSION.SDK_INT == 28 && UUID.fromString(challenge).toString() == challenge)
+        check(instrumentation.targetContext.packageName == "app.pristinepage.debug")
+        instrumentation.sendStatus(75, Bundle().apply {
+            putString("diagnosticChallenge", challenge)
+            putInt("diagnosticPid", Process.myPid())
+        })
+        Process.killProcess(Process.myPid())
+        java.util.concurrent.CountDownLatch(1).await()
+        error("The diagnostic process survived its armed death boundary")
+    }
+
+    @Test fun coldProcessReconnectsTheCompletedRecipeWithoutRepublishing() {
+        val args = InstrumentationRegistry.getArguments()
+        val operation = requireNotNull(args.getString("librarySelectedAppendOperation"))
+        val oldPid = requireNotNull(args.getString("libraryRecipeDeathPreviousPid")?.toIntOrNull())
+        val predecessor = requireNotNull(args.getString("libraryRecipeDeathPointer"))
+        val startingFingerprint = requireNotNull(args.getString("libraryRecipeDeathGrantInventory"))
+        require(UUID.fromString(operation).toString() == operation)
+        require(oldPid > 0 && Process.myPid() != oldPid)
+        require(listOf(predecessor, startingFingerprint).all { it.matches(Regex("[a-f0-9]{64}")) })
+
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext
+        val grants = LibraryIndependentRootGrants
+        val folder = requireNotNull(args.getString("libraryFixtureFolder"))
+        val exactTrees = grants.spellings(grants.paths(folder).first()).map(Uri::toString)
+        val inventory = grants.inventory(app)
+        val exactTree = exactTrees.single { inventory[it] == (true to true) }
+        val baseline = inventory - exactTree
+        assertEquals(startingFingerprint, LibraryAncestryGrantWitness.fingerprint(baseline))
+        val tree = Uri.parse(exactTree)
+        val files = File(app.filesDir.canonicalFile, "library-recipe-death-$operation")
+        check(files.isDirectory && files.canonicalFile == files)
+        val scratch = File(files, "scratch")
+        check(scratch.isDirectory && scratch.canonicalFile == scratch)
+        val pointer = File(files, "library-settings/active-library")
+        assertEquals(predecessor, sha256(pointer.readBytes()))
+        val liveAttempt = File(files, "catalog-recipe-attempts-v1/$operation")
+        assertTrue(File(liveAttempt, "recipe-edit.complete").isFile)
+        val settled = File(files, "catalog-recipe-acknowledged-v1/$operation")
+        assertFalse(settled.exists())
+
+        val published = reconnectPublication(app.contentResolver, tree, operation)
+        val startup = AndroidLibraryStartup(isolatedFolderDeathContext(app, files))
+        val album = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000001")
+        runBlocking {
+            val issuing = startup.location().activation
+            assertEquals(2L, issuing.number)
+            val adopted = startup.reconnectSelectedFolder(scratch, issuing, tree)
+            assertEquals(issuing.copy(number = 3L), adopted)
+            val page = startup.useSelectedCatalog(scratch) { observed, catalog ->
+                assertEquals(adopted, observed)
+                catalog.load(album).pages.single()
+            }
+            val editable = startup.loadSelectedEditablePage(scratch, adopted, album, page.pageId)
+            assertEquals(3L, editable.recipeRevision)
+            assertEquals(2, editable.recipe.geometry.outputQuarterTurns)
+            assertEquals(adopted, startup.reconnectSelectedFolder(scratch, adopted, tree))
+        }
+        assertEquals(published, reconnectPublication(app.contentResolver, tree, operation))
+        assertFalse(liveAttempt.exists())
+        assertFalse(File(settled, "catalog.sqlite").exists())
+        assertFalse(File(settled, "recipe-edit.catalog-owner").exists())
+        assertTrue(File(settled, "recipe-edit.complete").isFile)
+        assertTrue(File(files, "catalog-revision-spends/$operation.spent").isFile)
+        assertEquals(inventory, grants.inventory(app))
+        // Remove only the modes proven absent before the writer acquired this synthetic grant.
+        app.contentResolver.releasePersistableUriPermission(tree, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        grants.releaseReadDelta(app, listOf(tree)) { assertEquals(baseline, grants.inventory(app)) }
+    }
+
+    private fun isolatedFolderDeathContext(app: Context, files: File): Context = object : ContextWrapper(app) {
+        override fun getApplicationContext(): Context = this
+        override fun getFilesDir(): File = files
+    }
+
+    @Test fun competingSelectedApplyCannotStrandAnInterruptedMove() {
+        val phase = InstrumentationRegistry.getArguments().getString("libraryMoveInterruption")
+        check(phase == "issuing" || phase == "adopted")
+        val afterSwitch = phase == "adopted"
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, bothWritable = true,
+            verifiedTouchResult = afterSwitch) { app, folder, trees, before ->
+            val (source, target) = trees
+            val files = File(app.filesDir.canonicalFile, "library-move-interlock-$folder").apply { check(mkdir()) }
+            val scope = isolatedFolderDeathContext(app, files)
+            val scratch = File(files, "scratch").apply { check(mkdir()) }
+            val pointer = File(files, "library-settings/active-library")
+            val moveStages = File(files, "library-selected-merge-v1/merge-stages")
+            val witness = LibraryDescriptorAncestryWitness
+            val startup = AndroidLibraryStartup(scope)
+            val album = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000001")
+            runBlocking {
+                val issuing = witness.seedRecipeEditBinding(scope, scratch, source)
+                val stop = java.io.IOException("Interrupt this exact synthetic Move without replay")
+                val interrupted = runCatching {
+                    witness.interruptSelectedMove(scope, scratch, issuing, target, afterSwitch) { throw stop }
+                }
+                assertTrue(interrupted.exceptionOrNull() === stop)
+                val operation = checkNotNull(moveStages.list()).single()
+                val attempt = File(moveStages, operation)
+                fun retained() = checkNotNull(attempt.listFiles()).associate { it.name to sha256(it.readBytes()) }
+                val retainedBefore = retained()
+                assertTrue("selected-merge.complete" in retainedBefore)
+                assertFalse("move.ack" in retainedBefore)
+                val observed = startup.location().activation
+                assertEquals(issuing.number + if (afterSwitch) 1 else 0, observed.number)
+                assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Recoverable(operation), startup.selectedMoveStatus(observed))
+                val binding = pointer.readBytes()
+                val published = reconnectPublication(app.contentResolver, target, operation)
+                val page = startup.useSelectedCatalog(scratch) { _, catalog -> catalog.load(album).pages.first() }
+                val edit = UUID.randomUUID().toString()
+                var invoked = false
+                val refused = runCatching {
+                    startup.advanceSelectedRecipeEdit(scratch, observed, edit, album, page.pageId, 2,
+                        RecipeAdmission { _, _ -> null }, onPublicationStarted = { invoked = true }) {
+                        invoked = true
+                        it.copy(geometry = it.geometry.withOutputQuarterTurns(3))
+                    }
+                }
+                val message = "An earlier Move needs attention before changing the library"
+                assertEquals(message, refused.exceptionOrNull()?.message)
+                assertFalse("The competing Save reached its edit or writer", invoked)
+                assertFalse(File(files, "catalog-recipe-attempts-v1/$edit").exists())
+                assertEquals(message, runCatching { startup.returnToDefault(observed) }.exceptionOrNull()?.message)
+                assertArrayEquals(binding, pointer.readBytes())
+                assertEquals(retainedBefore, retained())
+                assertEquals(published, reconnectPublication(app.contentResolver, target, operation))
+                val originalNode = Os.lstat(pointer.path)
+                LibraryProviderMutationWitness.start().use { mutations ->
+                    val recovered = checkNotNull(startup.recoverSelectedMove(scratch, observed, operation))
+                    assertEquals(issuing.number + 1, recovered.number)
+                    assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Clear, startup.selectedMoveStatus(recovered))
+                    assertEquals(listOf(0, 0, 0), mutations.counts())
+                }
+                if (afterSwitch) {
+                    val verified = Os.lstat(pointer.path)
+                    assertEquals(originalNode.st_dev to originalNode.st_ino, verified.st_dev to verified.st_ino)
+                    assertArrayEquals(binding, pointer.readBytes())
+                }
+                assertEquals(retainedBefore, retained() - "move.ack")
+                assertEquals(published, reconnectPublication(app.contentResolver, target, operation))
+                assertEquals(before + trees.associate { it.toString() to (true to true) }, LibraryIndependentRootGrants.inventory(app))
+            }
+        }
+    }
+
+    @Test fun endsProcessAfterSelectedMoveCompletionBeforePointerReplacement() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, bothWritable = true) { app, folder, trees, before ->
+            val (source, target) = trees
+            interruptionCompose.activityRule.scenario.close()
+            val files = File(app.filesDir.canonicalFile, "library-move-death-$folder").apply { check(mkdir()) }
+            val scope = isolatedFolderDeathContext(app, files)
+            val scratch = File(files, "scratch").apply { check(mkdir()) }
+            val pointer = File(files, "library-settings/active-library")
+            val witness = LibraryDescriptorAncestryWitness
+            runBlocking {
+                val issuing = witness.seedRecipeEditBinding(scope, scratch, source)
+                val predecessor = pointer.readBytes()
+                assertEquals(2L, issuing.number)
+                assertEquals(before + trees.associate { it.toString() to (true to true) }, LibraryIndependentRootGrants.inventory(app))
+                witness.moveBeforePointerReplacement(scope, scratch, issuing, target) { operation, destinationId ->
+                    assertArrayEquals(predecessor, pointer.readBytes())
+                    check(destinationId != issuing.libraryId)
+                    val attempt = File(files, "library-selected-merge-v1/merge-stages/$operation")
+                    check(File(attempt, "move.intent").isFile && File(attempt, "selected-merge.complete").isFile)
+                    instrumentation.sendStatus(74, Bundle().apply {
+                        putString("moveDeathOperation", operation)
+                        putInt("moveDeathPid", Process.myPid())
+                        putString("moveDeathPointer", sha256(predecessor))
+                        putString("moveDeathDestination", destinationId)
+                        putString("moveDeathGrantInventory", LibraryAncestryGrantWitness.fingerprint(before))
+                    })
+                    // Never return to the pointer replacement, even if process termination is delayed.
+                    Process.killProcess(Process.myPid())
+                    java.util.concurrent.CountDownLatch(1).await()
+                    error("The Move writer survived its armed death boundary")
+                }
+            }
+            error("Move returned without proving its death boundary")
+        }
+    }
+
+    @Test fun coldProcessAdoptsTheCompletedMoveWithoutRepublishing() {
+        val args = InstrumentationRegistry.getArguments()
+        val operation = requireNotNull(args.getString("libraryMoveDeathOperation"))
+        val previousPid = requireNotNull(args.getString("libraryMoveDeathPreviousPid")?.toIntOrNull())
+        val predecessor = requireNotNull(args.getString("libraryMoveDeathPointer"))
+        val destinationId = requireNotNull(args.getString("libraryMoveDeathDestination"))
+        val startingGrantFingerprint = requireNotNull(args.getString("libraryMoveDeathGrantInventory"))
+        require(listOf(operation, destinationId).all { UUID.fromString(it).toString() == it })
+        require(previousPid > 0 && Process.myPid() != previousPid)
+        require(listOf(predecessor, startingGrantFingerprint).all { it.matches(Regex("[a-f0-9]{64}")) })
+
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext
+        val grants = LibraryIndependentRootGrants
+        val folder = requireNotNull(args.getString("libraryFixtureFolder"))
+        val inventory = grants.inventory(app)
+        val trees = grants.paths(folder).take(2).map { path ->
+            grants.spellings(path).single { inventory[it.toString()] == (true to true) }
+        }
+        val baseline = inventory - trees.map(Uri::toString).toSet()
+        assertEquals(startingGrantFingerprint, LibraryAncestryGrantWitness.fingerprint(baseline))
+        val files = File(app.filesDir.canonicalFile, "library-move-death-$folder")
+        val scratch = File(files, "scratch")
+        check(files.isDirectory && files.canonicalFile == files && scratch.isDirectory && scratch.canonicalFile == scratch)
+        val pointer = File(files, "library-settings/active-library")
+        assertEquals(predecessor, sha256(pointer.readBytes()))
+        val scope = isolatedFolderDeathContext(app, files)
+        val target = trees[1]
+        val publication = reconnectPublication(app.contentResolver, target, operation)
+        val witness = LibraryDescriptorAncestryWitness
+        runBlocking {
+            val issued = AndroidLibraryStartup(scope).location().activation
+            assertEquals(2L, issued.number)
+            check(issued.libraryId != destinationId)
+            val adopted = LibraryActivation(destinationId, 3L)
+            assertEquals(adopted, witness.recoverSelectedMove(scope, scratch, operation))
+            val switched = pointer.readBytes()
+            assertEquals(adopted, AndroidLibraryStartup(scope).location().activation)
+            assertEquals(adopted, witness.recoverSelectedMove(scope, scratch, operation))
+            assertArrayEquals(switched, pointer.readBytes())
+        }
+        assertEquals(publication, reconnectPublication(app.contentResolver, target, operation))
+        assertEquals(inventory, grants.inventory(app))
+        trees.forEach { app.contentResolver.releasePersistableUriPermission(it, Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
+        grants.releaseReadDelta(app, trees) { assertEquals(baseline, grants.inventory(app)) }
+    }
+
+    @Test fun endsProcessWithAnUnacknowledgedSettingsMove() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val args = InstrumentationRegistry.getArguments()
+        val expectedPointer = requireNotNull(args.getString("settingsMoveIssuingPointer"))
+        val expectedActivation = requireNotNull(args.getString("settingsMoveIssuingActivation")?.toLongOrNull())
+        val expectedGrants = requireNotNull(args.getString("settingsMoveIssuingGrantInventory"))
+        require(listOf(expectedPointer, expectedGrants).all { it.matches(Regex("[a-f0-9]{64}")) } &&
+            expectedActivation in 2 until Long.MAX_VALUE)
+
+        val ownsHost = runnerOwnsMoveActivity()
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, singleDestination = true,
+            verifiedTouchResult = true, pickerCompose = if (ownsHost) ownedPicker else interruptionCompose) { app, _, trees, before ->
+            val target = trees.single()
+            val files = app.filesDir.canonicalFile
+            val pointer = File(files, "library-settings/active-library")
+            val scratch = File(files, "library-working-scratch")
+            check(scratch.isDirectory && scratch.canonicalFile == scratch)
+            val predecessor = pointer.readBytes()
+            assertEquals(expectedPointer, sha256(predecessor))
+            val grants = LibraryIndependentRootGrants
+            assertEquals(before + (target.toString() to (true to true)), grants.inventory(app))
+            assertEquals(expectedGrants, LibraryAncestryGrantWitness.fingerprint(before))
+            // End the picker Activity before interrupting the writer; do not start ordinary MainActivity on this process.
+            if (ownsHost) ownedPicker.activityRule.finishAndAwaitDestruction()
+            else finishColdWitnessActivity(interruptionCompose.activityRule.scenario)
+            LibraryProviderMutationWitness.start().use { mutations ->
+                runBlocking {
+                    val startup = AndroidLibraryStartup(app)
+                    val issuing = startup.location().activation
+                    assertEquals(expectedActivation, issuing.number)
+                    assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Clear, startup.selectedMoveStatus(issuing))
+                    LibraryDescriptorAncestryWitness.moveBeforePointerReplacement(app, scratch, issuing, target) { operation, destinationId ->
+                        assertTrue(destinationId != issuing.libraryId)
+                        assertArrayEquals(predecessor, pointer.readBytes())
+                        val attempt = File(files, "library-selected-merge-v1/merge-stages/$operation")
+                        assertTrue(File(attempt, "selected-merge.complete").isFile)
+                        assertFalse(File(attempt, "move.ack").exists())
+                        val counts = mutations.counts()
+                        assertTrue("The physical writer must exercise every observed provider mutation site", counts.all { it > 0 })
+                        instrumentation.sendStatus(74, Bundle().apply {
+                            putString("moveDeathOperation", operation)
+                            putInt("moveDeathPid", Process.myPid())
+                            putString("moveDeathPointer", expectedPointer)
+                            putString("moveDeathDestination", destinationId)
+                            putString("moveDeathGrantInventory", expectedGrants)
+                            putString("moveDeathProviderCalls", counts.joinToString(","))
+                        })
+                        Process.killProcess(Process.myPid())
+                        java.util.concurrent.CountDownLatch(1).await()
+                        error("The Settings Move writer survived its armed death boundary")
+                    }
+                }
+            }
+            error("The Settings Move returned before the armed interruption")
+        }
+    }
+
+    @Test fun moveDoesNotAcknowledgeAfterLosingTheDestinationWriteGrant() {
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, bothWritable = true,
+            verifiedTouchResult = true) { app, folder, trees, before ->
+            val (source, destination) = trees
+            val files = File(app.filesDir.canonicalFile, "library-move-interlock-$folder").apply { check(mkdir()) }
+            val scope = isolatedFolderDeathContext(app, files)
+            val scratch = File(files, "scratch").apply { check(mkdir()) }
+            val startup = AndroidLibraryStartup(scope)
+            val witness = LibraryDescriptorAncestryWitness
+            val grants = LibraryIndependentRootGrants
+            val pointer = File(files, "library-settings/active-library")
+            val stages = File(files, "library-selected-merge-v1/merge-stages")
+            LibraryProviderMutationWitness.start().use { mutations -> runBlocking {
+                val issuing = witness.seedRecipeEditBinding(scope, scratch, source)
+                var observed: LibraryActivation? = null
+                var switched: ByteArray? = null
+                var beforeLoss: List<Int>? = null
+                val result = runCatching {
+                    witness.observeSelectedMovePointer(scope, scratch, issuing, destination) { exactAdopted ->
+                        observed = exactAdopted
+                        switched = pointer.readBytes()
+                        beforeLoss = mutations.counts().also { counts -> assertTrue(counts.all { it > 0 }) }
+                        app.contentResolver.releasePersistableUriPermission(destination, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                        assertEquals(before + (source.toString() to (true to true)) + (destination.toString() to (true to false)),
+                            grants.inventory(app))
+                    }
+                }
+                val failure = result.exceptionOrNull() as? RepositoryFailure ?: error("Move did not report permission loss")
+                assertEquals(OperationErrorCode.PERMISSION_LOST, failure.error.code)
+                assertEquals("library_reconnect_required", failure.error.safeMessageKey)
+                val counts = checkNotNull(beforeLoss)
+                assertEquals("Live Move tried a provider mutation after losing write access", counts, mutations.counts())
+                val adopted = checkNotNull(observed)
+                assertEquals(issuing.number + 1, adopted.number)
+                assertEquals(adopted, startup.location().activation)
+                assertTrue(startup.location().needsReconnect)
+                assertArrayEquals(checkNotNull(switched), pointer.readBytes())
+                val operation = checkNotNull(stages.list()).single()
+                val attempt = File(stages, operation)
+                assertTrue(File(attempt, "selected-merge.complete").isFile)
+                assertFalse(File(attempt, "move.ack").exists())
+                assertEquals(3, checkNotNull(attempt.list()).count { it.matches(Regex("[a-f0-9]{64}\\.spent")) })
+                val retained = reconnectPublication(app.contentResolver, destination, operation)
+                val recovery = runCatching { startup.recoverSelectedMove(scratch, adopted, operation) }.exceptionOrNull() as? RepositoryFailure
+                assertEquals(OperationErrorCode.PERMISSION_LOST, recovery?.error?.code)
+                assertEquals("Recovery tried a provider mutation without the retained write grant", counts, mutations.counts())
+                assertArrayEquals(checkNotNull(switched), pointer.readBytes())
+                assertFalse(File(attempt, "move.ack").exists())
+                assertEquals(retained, reconnectPublication(app.contentResolver, destination, operation))
+            } }
+        }
+    }
+
+    @Test fun reconnectAdoptsACompletedSelectedImportWithoutReplayingTheWriter() {
+        val challenge = checkNotNull(InstrumentationRegistry.getArguments().getString("libraryImportChallenge"))
+        check(UUID.fromString(challenge).toString() == challenge)
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, verifiedTouchResult = true,
+            pickerCompose = ownedPicker) { app, folder, trees, before ->
+            val (destination, source) = trees
+            // Refuse before any writer if the exact picker cannot finish without AndroidX Test's companion Activity.
+            ownedPicker.activityRule.finishAndAwaitDestruction()
+            val files = File(app.filesDir.canonicalFile, "library-import-cutover-$folder").apply { check(mkdir()) }
+            val scope = isolatedFolderDeathContext(app, files)
+            val scratch = File(files, "scratch").apply { check(mkdir()) }
+            val selected = LibraryDescriptorAncestryWitness
+            val pointer = File(files, "library-settings/active-library")
+            val journal = File(files, "library-selected-merge-v1/merge-stages")
+            LibraryProviderMutationWitness.start().use { provider -> runBlocking {
+                val issuing = selected.seedRecipeEditBinding(scope, scratch, destination)
+                val original = pointer.readBytes()
+                val previous = pointer.readLines()[4]
+                val previousPublication = reconnectPublication(app.contentResolver, destination, previous)
+                val incoming = AndroidLibraryTreeRead(scope, scratch).verify(source).generationId
+                val incomingPublication = reconnectPublication(app.contentResolver, source, incoming)
+                val sourceRoot = importProofRoot(app, source)
+                val destinationRoot = importProofRoot(app, destination)
+                fun retainedAttempt(operation: String): Map<String, String> {
+                    val leaves = checkNotNull(File(journal, operation).listFiles())
+                    assertTrue(leaves.size in 5..8 && leaves.any { it.name == "selected-merge.complete" })
+                    return leaves.associate { it.name to sha256(it.readBytes()) }
+                }
+                var exactOperation: String? = null
+                val interrupted = IOException("Stop delivery before the Selected Import pointer swap")
+                val refusal = runCatching {
+                    selected.interruptSelectedImportBeforePointer(scope, scratch, issuing, source) { operation ->
+                        exactOperation = operation
+                        assertArrayEquals(original, pointer.readBytes())
+                        assertTrue(File(journal, "$operation/selected-merge.complete").isFile)
+                        assertTrue(provider.counts().all { it > 0 })
+                        throw interrupted
+                    }
+                }.exceptionOrNull()
+                assertSame(interrupted, refusal)
+                val operation = checkNotNull(exactOperation)
+                val writerCounts = provider.counts()
+                val published = reconnectPublication(app.contentResolver, destination, operation)
+                val retained = retainedAttempt(operation)
+                assertEquals(incomingPublication, reconnectPublication(app.contentResolver, source, incoming))
+                app.contentResolver.releasePersistableUriPermission(source, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                val grants = before + (destination.toString() to (true to true))
+                assertEquals(grants, LibraryIndependentRootGrants.inventory(app))
+                val startup = AndroidLibraryStartup(scope)
+                assertEquals(AndroidLibraryStartup.SelectedMoveStatus.ImportInterrupted, startup.selectedMoveStatus(issuing))
+                assertTrue(runCatching { startup.returnToDefault(issuing) }.isFailure)
+                assertTrue(runCatching {
+                    startup.reconnectSelectedFolder(scratch, issuing, destination, allowImportRecovery = false)
+                }.isFailure)
+                assertTrue(runCatching {
+                    startup.reconnectSelectedFolder(scratch, issuing, destination, allowImportRecovery = true, allowSuccessor = false)
+                }.isFailure)
+                assertArrayEquals(original, pointer.readBytes())
+                assertEquals(writerCounts, provider.counts())
+                val beforeRecovery = provider.readCounts()
+                val adopted = startup.reconnectSelectedFolder(scratch, issuing, destination, allowImportRecovery = true)
+                val recovered = provider.readCounts()
+                assertTrue(recovered.queries > beforeRecovery.queries && recovered.fileOpens > beforeRecovery.fileOpens &&
+                    recovered.assetOpens > beforeRecovery.assetOpens)
+                assertEquals(issuing.copy(number = issuing.number + 1), adopted)
+                assertEquals(operation, pointer.readLines()[4])
+                assertEquals(adopted, startup.reconnectSelectedFolder(scratch, adopted, destination, allowSuccessor = false))
+                assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Clear, startup.selectedMoveStatus(adopted))
+                assertEquals(writerCounts, provider.counts())
+                assertEquals(published, reconnectPublication(app.contentResolver, destination, operation))
+                assertEquals(previousPublication, reconnectPublication(app.contentResolver, destination, previous))
+                assertEquals(retained, retainedAttempt(operation))
+                assertEquals(grants, LibraryIndependentRootGrants.inventory(app))
+                // Collect descriptor evidence only after verifying that the recovery itself performed no extra mutations.
+                val incomingObject = checkNotNull(InstrumentationRegistry.getArguments().getString("libraryIncomingObject"))
+                check(incomingObject.matches(Regex("[a-f0-9]{64}")))
+                val proof = importPublicationProof(app, destination, operation, incomingObject, destinationRoot)
+                File(files, "import-descriptor-proof.txt").writeText(
+                    listOf("import-descriptor-v1", source.toString(), sourceRoot, destination.toString(), destinationRoot, *proof.toTypedArray())
+                        .joinToString("\n", postfix = "\n"), Charsets.US_ASCII)
+                File(files, "import-process-proof.txt").writeText("$challenge\n${Process.myPid()}\n", Charsets.US_ASCII)
+            } }
+        }
+    }
+
+    private fun importProofRoot(app: Context, tree: Uri): String =
+        openImportProofDescriptor(app, tree, "").use { importDescriptorDirectory(it) }
+
+    private fun openImportProofDescriptor(app: Context, tree: Uri, suffix: String): ParcelFileDescriptor {
+        val document = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree) + suffix)
+        return checkNotNull(app.contentResolver.openFileDescriptor(document, "r"))
+    }
+
+    private fun importDescriptorDirectory(held: ParcelFileDescriptor): String {
+        val stat = Os.fstat(held.fileDescriptor)
+        check(OsConstants.S_ISDIR(stat.st_mode) && stat.st_dev >= 0 && stat.st_ino > 0 && stat.st_nlink > 0)
+        val info = ByteArray(1025)
+        val size = File("/proc/self/fdinfo/${held.fd}").inputStream().use { stream ->
+            var used = 0
+            while (used < info.size) {
+                val count = stream.read(info, used, info.size - used)
+                if (count == -1) break
+                check(count > 0)
+                used += count
+            }
+            used
+        }
+        check(size in 1..1024 && info[size - 1] == '\n'.code.toByte())
+        val mount = String(info, 0, size, Charsets.US_ASCII).lineSequence().single { it.startsWith("mnt_id:") }
+            .substringAfter(':').trim().toLong()
+        check(mount > 0)
+        return "$mount:${stat.st_dev}:${stat.st_ino}"
+    }
+
+    private fun importPublicationProof(app: Context, tree: Uri, operation: String, incoming: String, root: String): List<String> {
+        check(UUID.fromString(operation).toString() == operation)
+        fun assertNamed(parent: ParcelFileDescriptor, name: String, child: ParcelFileDescriptor, directory: Boolean) {
+            val nameStat = Os.lstat("/proc/self/fd/${parent.fd}/$name")
+            val heldStat = Os.fstat(child.fileDescriptor)
+            check((if (directory) OsConstants.S_ISDIR(nameStat.st_mode) else OsConstants.S_ISREG(nameStat.st_mode)) &&
+                nameStat.st_dev == heldStat.st_dev && nameStat.st_ino == heldStat.st_ino &&
+                nameStat.st_ino > 0 && (directory || heldStat.st_nlink == 1L))
+        }
+        return openImportProofDescriptor(app, tree, "").use { heldRoot ->
+            check(importDescriptorDirectory(heldRoot) == root)
+            val stage = "merge-staging-$operation"
+            openImportProofDescriptor(app, tree, "/$stage").use { stageDescriptor ->
+                assertNamed(heldRoot, stage, stageDescriptor, true)
+                listOf(importDescriptorDirectory(stageDescriptor)) +
+                    listOf("catalogs/$operation.sqlite", "generations/$operation.complete", "objects/$incoming").map { leaf ->
+                        val name = leaf.substringBefore('/')
+                        openImportProofDescriptor(app, tree, "/$name").use { parent ->
+                            assertNamed(heldRoot, name, parent, true)
+                            openImportProofDescriptor(app, tree, "/$leaf").use { file ->
+                                assertNamed(parent, leaf.substringAfter('/'), file, false)
+                                val node = Os.fstat(file.fileDescriptor)
+                                "$leaf\t${importDescriptorDirectory(parent)}\t${node.st_dev}:${node.st_ino}"
+                            }
+                        }
+                    }
+            }
+        }
+    }
+
+    @Test fun moveToEmptySelectedFolderRecoversWithoutPublishingAgain() {
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, bothWritable = true,
+            emptyRight = true, verifiedTouchResult = true) { app, folder, trees, grants ->
+            val (source, destination) = trees
+            val files = File(app.filesDir.canonicalFile, "library-empty-move-$folder").apply { check(mkdir()) }
+            val scope = isolatedFolderDeathContext(app, files)
+            val scratch = File(files, "scratch").apply { check(mkdir()) }
+            val pointer = File(files, "library-settings/active-library")
+            LibraryProviderMutationWitness.start().use { provider -> runBlocking {
+                val issuing = LibraryDescriptorAncestryWitness.seedRecipeEditBinding(scope, scratch, source)
+                val startup = AndroidLibraryStartup(scope)
+                val old = pointer.readBytes()
+                val retained = reconnectPublication(app.contentResolver, source, pointer.readLines()[4])
+                val empty = startup.prepareFolder(scratch, issuing, destination) as AndroidLibraryStartup.FolderPreview.Empty
+                val interrupted = IOException("Interrupt the verified Move before pointer replacement")
+                val failure = runCatching { startup.confirmEmptySelectedMove(scratch, empty, {}, { throw interrupted }) }.exceptionOrNull()
+                assertSame(interrupted, failure)
+                assertArrayEquals(old, pointer.readBytes())
+                val afterWriter = provider.counts()
+                assertTrue(afterWriter.all { it > 0 })
+                val recoverable = startup.selectedMoveStatus(issuing) as AndroidLibraryStartup.SelectedMoveStatus.Recoverable
+                val originalCounts = provider.readCounts()
+                val freshStartup = AndroidLibraryStartup(scope)
+                val adopted = freshStartup.recoverSelectedMove(scratch, issuing, recoverable.operation)
+                assertEquals(issuing.copy(number = issuing.number + 1), adopted)
+                val reads = provider.readCounts()
+                assertTrue(reads.queries > originalCounts.queries && reads.fileOpens > originalCounts.fileOpens &&
+                    reads.assetOpens > originalCounts.assetOpens)
+                assertEquals(afterWriter, provider.counts())
+                assertEquals(retained, reconnectPublication(app.contentResolver, source, String(old, Charsets.US_ASCII).lines()[4]))
+                assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Clear, freshStartup.selectedMoveStatus(checkNotNull(adopted)))
+                assertEquals(null, freshStartup.recoverSelectedMove(scratch, adopted, recoverable.operation))
+                assertEquals(grants + (source.toString() to (true to true)) + (destination.toString() to (true to true)),
+                    LibraryIndependentRootGrants.inventory(app))
+            } }
+        }
+    }
+
+    @Test fun defaultWriterContentionDoesNotCacheSkippedStartupOrRetireAnOcrWake() = runBlocking {
+        val application = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext
+        val fixture = java.nio.file.Files.createTempDirectory(application.cacheDir.toPath(), "default-move-lane-").toFile()
+        val files = File(fixture, "files").apply { check(mkdir()) }
+        val databases = File(fixture, "databases").apply { check(mkdir()) }
+        val scope = object : ContextWrapper(application) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = files
+            override fun getDatabasePath(name: String) = File(databases, name)
+        }
+        val services = ApplicationServices(scope, ApplicationImageBudget.create(64), SourceInput { error("No original was requested") })
+        var graph: ApplicationImports? = null
+        try {
+            val issuing = AndroidLibraryStartup(scope).requireDefaultActivation()
+            java.nio.channels.FileChannel.open(File(files, "library-selected-merge-v1.lock").toPath(),
+                java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE).use { channel ->
+                channel.lock().use {
+                    val refused = runCatching { services.imports().also { graph = it } }.exceptionOrNull() as RepositoryFailure
+                    assertEquals(OperationErrorCode.STORAGE_FAILED, refused.error.code)
+                    assertTrue(refused.error.retryable)
+                    assertFalse(File(databases, "pristinepage.db").exists())
+                }
+                graph = services.imports()
+                assertEquals(issuing, checkNotNull(graph).activation)
+                val wake = app.pristinepage.ocr.ActivationBoundOcrWake(issuing, SavedOcrWork.Target(
+                    app.pristinepage.data.model.PageId("aa000000-0000-4000-8000-000000000001"),
+                    app.pristinepage.data.model.JobId("aa000000-0000-4000-8000-000000000002")))
+                channel.lock().use {
+                    val result = app.pristinepage.ocr.OcrPageDelivery.deliverBound(wake.encode()) {
+                        services.recognizeDefaultOcrPage(it.activation, it.target) { _, _, _ -> error("OCR execution reached the runtime") }
+                    }
+                    assertEquals(app.pristinepage.ocr.OcrPageDelivery.Result.RETRY, result)
+                }
+            }
+        } finally {
+            graph?.close()
+            check(fixture.deleteRecursively() && !fixture.exists())
+        }
+    }
+
+    @Test fun defaultMoveToAnEmptyFilesFolderReopensTheSavedScanAndPreservesTheDefaultCopy() {
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, bothWritable = true,
+            emptyRight = true, verifiedTouchResult = true) { app, folder, trees, grants ->
+            val (untouched, destination) = trees
+            val fixture = File(app.filesDir.canonicalFile, "library-default-empty-move-$folder").apply { check(mkdir()) }
+            val files = File(fixture, "files").apply { check(mkdir()) }
+            val databases = File(fixture, "databases").apply { check(mkdir()) }
+            val scope = object : ContextWrapper(app) {
+                override fun getApplicationContext(): Context = this
+                override fun getFilesDir(): File = files
+                override fun getDatabasePath(name: String) = File(databases, name)
+            }
+            val png = LibraryDefaultFolderExportProbe.originalPng()
+            val reference = "content://fixture.documents/default-move-original"
+            val services = ApplicationServices(scope, ApplicationImageBudget.create(64), SourceInput {
+                check(it == reference)
+                png.inputStream()
+            })
+            LibraryProviderMutationWitness.start().use { provider -> runBlocking {
+                val graph = services.imports()
+                val issuing = graph.activation
+                val album = graph.store.documents.createDocument("Synthetic Default Move")
+                val batch = graph.store.imports.beginImport(album, 1, null)
+                val page = graph.photoImports.importProviderReferences(listOf(reference), batch.parentId).single() as IngestResult.Committed
+                val original = graph.store.committedSources.load(page.sourceId).file
+                val old = graph.store.editablePages.load(album, page.pageId)
+                val rotated = old.recipe.copy(geometry = (old.recipe.geometry as GeometryRecipe.None).copy(outputQuarterTurns = 1))
+                assertTrue(graph.store.documents.saveRecipe(page.pageId, 1, rotated) is SaveRecipeResult.Saved)
+                val preview = services.inspectLibraryFolder(issuing, destination) as AndroidLibraryStartup.FolderPreview.Empty
+                val published = AtomicReference<AndroidLibraryStartup.Location>()
+                services.confirmEmptyMove(issuing, preview, retainDestination = {}, deliver = published::set)
+                val activation = checkNotNull(published.get()).activation
+                assertEquals(issuing.copy(number = issuing.number + 1), activation)
+                assertTrue(provider.counts().all { it > 0 })
+                assertEquals(rotated, services.loadLibraryEditorPage(EditorIdentity(album, page.pageId, activation)).recipe)
+                assertArrayEquals(png, original.readBytes())
+                val counts = provider.counts()
+                val returned = services.returnToDefaultLibrary(activation)
+                assertEquals(issuing.copy(number = issuing.number + 2), returned)
+                assertEquals(rotated, services.loadDefaultEditorPage(EditorIdentity(album, page.pageId, returned)).recipe)
+                assertArrayEquals(png, original.readBytes())
+                assertEquals(counts, provider.counts())
+                assertEquals(grants + (untouched.toString() to (true to true)) + (destination.toString() to (true to true)),
+                    LibraryIndependentRootGrants.inventory(app))
+            } }
+        }
+    }
+
+    @Test fun defaultMoveToPopulatedFilesFolderRecoversWithoutReplayingTheWriter() {
+        val predecessor = UUID.fromString(requireNotNull(
+            InstrumentationRegistry.getArguments().getString("libraryDestinationPredecessor"))).toString()
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, singleDestination = true,
+            verifiedTouchResult = true) { app, folder, trees, grants ->
+            val destination = trees.single()
+            val owned = Files.createTempDirectory(app.filesDir.canonicalFile.toPath(), "default-populated-move-").toFile()
+            val files = File(owned, "files").apply { check(mkdir()) }
+            val databases = File(owned, "databases").apply { check(mkdir()) }
+            val isolated = object : ContextWrapper(app) {
+                override fun getApplicationContext(): Context = this
+                override fun getFilesDir(): File = files
+                override fun getDatabasePath(name: String) = File(databases, name)
+            }
+            val scratch = File(files, "move-scratch").apply { check(mkdir()) }
+            val image = LibraryDefaultFolderExportProbe.originalPng()
+            val services = ApplicationServices(isolated, ApplicationImageBudget.create(64), SourceInput { image.inputStream() })
+            val startup = AndroidLibraryStartup(isolated)
+            try {
+                runBlocking { services.imports().use { graph ->
+                    val issuing = graph.activation
+                    val album = graph.store.documents.createDocument("Saved in Default before Move")
+                    val batch = graph.store.imports.beginImport(album, 1, null)
+                    val page = graph.photoImports.importProviderReferences(listOf("content://fixture.documents/default-populated-move"),
+                        batch.parentId).single() as IngestResult.Committed
+                    val original = graph.store.committedSources.load(page.sourceId).file
+                    val existing = services.inspectLibraryFolder(issuing, destination) as AndroidLibraryStartup.FolderPreview.Existing
+                    val review = startup.prepareDefaultPopulatedMove(existing.token)
+                    val parent = reconnectPublication(app.contentResolver, destination, predecessor)
+                    val pointer = File(files, "library-settings/active-library")
+                    val before = pointer.readBytes()
+                    val interrupted = IOException("Stop before the Default populated Move pointer replacement")
+                    val expectedGrants = grants + (destination.toString() to (true to true))
+                    LibraryProviderMutationWitness.start().use { provider ->
+                        assertSame(interrupted, runCatching {
+                            graph.store.moveDefaultToPopulatedFolder(scratch, review, {}, beforePointerReplace = { throw interrupted })
+                        }.exceptionOrNull())
+                        assertArrayEquals(before, pointer.readBytes())
+                        assertArrayEquals(image, original.readBytes())
+                        val status = startup.selectedMoveStatus(issuing) as AndroidLibraryStartup.SelectedMoveStatus.Recoverable
+                        assertTrue(status.canKeepDefault)
+                        val publication = reconnectPublication(app.contentResolver, destination, status.operation)
+                        val writes = provider.counts()
+                        assertTrue(writes.all { it > 0 })
+                        val originalIdentity = Os.stat(original.path).let { it.st_dev to it.st_ino }
+                        java.io.RandomAccessFile(original, "rw").use { file ->
+                            assertEquals(image.size.toLong(), file.length())
+                            assertEquals(image[0].toInt() and 255, file.readUnsignedByte())
+                            try {
+                                file.seek(0)
+                                file.writeByte(image[0].toInt().xor(1))
+                                file.fd.sync()
+                                // A closed destination is not permission to adopt after the issuing original's bytes change.
+                                val refusal = runCatching { services.recoverSelectedMove(issuing, status.operation) }.exceptionOrNull()
+                                assertTrue(refusal is IOException)
+                                assertArrayEquals(before, pointer.readBytes())
+                                assertEquals(writes, provider.counts())
+                                assertEquals(publication, reconnectPublication(app.contentResolver, destination, status.operation))
+                                assertEquals(parent, reconnectPublication(app.contentResolver, destination, predecessor))
+                                assertEquals(expectedGrants, LibraryIndependentRootGrants.inventory(app))
+                            } finally {
+                                file.seek(0)
+                                file.writeByte(image[0].toInt())
+                                file.fd.sync()
+                            }
+                        }
+                        assertEquals(originalIdentity, Os.stat(original.path).let { it.st_dev to it.st_ino })
+                        assertArrayEquals(image, original.readBytes())
+                        val adopted = checkNotNull(services.recoverSelectedMove(issuing, status.operation))
+                        assertEquals(issuing.number + 1, adopted.number)
+                        assertTrue(issuing.libraryId != adopted.libraryId)
+                        assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Clear, startup.selectedMoveStatus(adopted))
+                        assertEquals(page.pageId, services.loadLibraryAlbum(adopted, album).pages.single().pageId)
+                        assertEquals(publication, reconnectPublication(app.contentResolver, destination, status.operation))
+                        assertEquals(parent, reconnectPublication(app.contentResolver, destination, predecessor))
+                        assertEquals(writes, provider.counts())
+                        assertEquals(expectedGrants, LibraryIndependentRootGrants.inventory(app))
+                    }
+                    LibraryIndependentRootGrants.refuseParentAccess(app, folder)
+                    val adopted = services.storageLocation().activation
+                    val returned = services.returnToDefaultLibrary(adopted)
+                    assertEquals(issuing.copy(number = issuing.number + 2), returned)
+                    services.imports().use {
+                        assertEquals(page.pageId, services.loadLibraryAlbum(returned, album).pages.single().pageId)
+                    }
+                    assertArrayEquals(image, original.readBytes())
+                } }
+            } finally {
+                check(owned.deleteRecursively() && !owned.exists()) { "The isolated Default populated Move fixture remained open" }
+            }
+        }
+    }
+
+    @Test fun defaultEditAfterInterruptedMoveCanKeepBothCopiesWithoutReplayingTheWriter() {
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, bothWritable = true,
+            emptyRight = true, verifiedTouchResult = true) { app, folder, trees, grants ->
+            val (untouched, destination) = trees
+            val fixture = File(app.filesDir.canonicalFile, "library-default-keep-$folder").apply { check(mkdir()) }
+            val files = File(fixture, "files").apply { check(mkdir()) }
+            val databases = File(fixture, "databases").apply { check(mkdir()) }
+            val scope = object : ContextWrapper(app) {
+                override fun getApplicationContext(): Context = this
+                override fun getFilesDir(): File = files
+                override fun getDatabasePath(name: String) = File(databases, name)
+            }
+            val services = ApplicationServices(scope, ApplicationImageBudget.create(64), SourceInput {
+                LibraryDefaultFolderExportProbe.originalPng().inputStream()
+            })
+            val scratch = File(files, "move-scratch").apply { check(mkdir()) }
+            val pointer = File(files, "library-settings/active-library")
+            LibraryProviderMutationWitness.start().use { provider -> runBlocking {
+                services.imports().use { graph ->
+                    val issuing = graph.activation
+                    val album = graph.store.documents.createDocument("Synthetic Move recovery")
+                    val batch = graph.store.imports.beginImport(album, 1, null)
+                    val page = graph.photoImports.importProviderReferences(listOf("content://fixture.documents/move-keep"), batch.parentId)
+                        .single() as IngestResult.Committed
+                    val original = graph.store.committedSources.load(page.sourceId).file
+                    val originalBytes = original.readBytes()
+                    val old = pointer.readBytes()
+                    val preview = services.inspectLibraryFolder(issuing, destination) as AndroidLibraryStartup.FolderPreview.Empty
+                    val interrupted = IOException("Stop before Default Move pointer publication")
+                    val failure = runCatching {
+                        graph.store.moveDefaultToEmptyFolder(scratch, preview, {}, beforePointerReplace = { throw interrupted })
+                    }.exceptionOrNull()
+                    assertSame(interrupted, failure)
+                    assertArrayEquals(old, pointer.readBytes())
+                    val startup = AndroidLibraryStartup(scope)
+                    val pending = startup.selectedMoveStatus(issuing) as AndroidLibraryStartup.SelectedMoveStatus.Recoverable
+                    assertTrue(pending.canKeepDefault)
+                    val publication = reconnectPublication(app.contentResolver, destination, pending.operation)
+                    val providerWrites = provider.counts()
+                    assertTrue(providerWrites.all { it > 0 })
+                    val saved = graph.store.editablePages.load(album, page.pageId)
+                    val changed = saved.recipe.copy(geometry = (saved.recipe.geometry as GeometryRecipe.None).copy(outputQuarterTurns = 1))
+                    assertTrue(services.saveDefaultEditorPage(EditorIdentity(album, page.pageId, issuing), saved.recipeRevision, changed) is SaveRecipeResult.Saved)
+                    assertTrue(runCatching { services.recoverSelectedMove(issuing, pending.operation) }.isFailure)
+                    assertArrayEquals(old, pointer.readBytes())
+                    val reads = provider.readAttemptCount()
+                    services.keepDefaultAfterMove(issuing, pending.operation)
+                    assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Clear, AndroidLibraryStartup(scope).selectedMoveStatus(issuing))
+                    assertTrue(runCatching { services.recoverSelectedMove(issuing, pending.operation) }.isFailure)
+                    assertEquals(reads, provider.readAttemptCount())
+                    assertEquals(providerWrites, provider.counts())
+                    assertEquals(changed, graph.store.editablePages.load(album, page.pageId).recipe)
+                    assertArrayEquals(old, pointer.readBytes())
+                    assertArrayEquals(originalBytes, original.readBytes())
+                    assertEquals(publication, reconnectPublication(app.contentResolver, destination, pending.operation))
+                    assertEquals(grants + (untouched.toString() to (true to true)) + (destination.toString() to (true to true)),
+                        LibraryIndependentRootGrants.inventory(app))
+                }
+            } }
+        }
+    }
+
+    @Test fun coldSettingsRecoversTheExactCompletedMoveWithoutWriting() {
+        val compose = if (runnerOwnsMoveActivity()) ownedMain else this.compose
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        val args = InstrumentationRegistry.getArguments()
+        val operation = requireNotNull(args.getString("libraryMoveDeathOperation"))
+        val previousPid = requireNotNull(args.getString("libraryMoveDeathPreviousPid")?.toIntOrNull())
+        val destinationId = requireNotNull(args.getString("libraryMoveDeathDestination"))
+        val issuingDigest = requireNotNull(args.getString("settingsMoveIssuingPointer"))
+        val adoptedDigest = requireNotNull(args.getString("settingsMoveAdoptedPointer"))
+        val expectedActivation = requireNotNull(args.getString("settingsMoveIssuingActivation")?.toLongOrNull())
+        val boot = requireNotNull(args.getString("settingsMoveBoot")?.toIntOrNull())
+        require(listOf(operation, destinationId).all { UUID.fromString(it).toString() == it })
+        require(listOf(issuingDigest, adoptedDigest).all { it.matches(Regex("[a-f0-9]{64}")) } && issuingDigest != adoptedDigest)
+        require(previousPid > 0 && Process.myPid() != previousPid && expectedActivation in 2 until Long.MAX_VALUE)
+        assertTrue(boot > 0)
+        assertEquals(boot, android.provider.Settings.Global.getInt(app.contentResolver, android.provider.Settings.Global.BOOT_COUNT))
+        val grants = LibraryIndependentRootGrants
+        val before = grants.inventory(app)
+        val targetPath = grants.paths(settingsFixtureFolder()).first()
+        val target = grants.spellings(targetPath).single { before[it.toString()] == (true to true) }
+        val files = app.filesDir.canonicalFile
+        val pointer = File(files, "library-settings/active-library")
+        val attempt = File(files, "library-selected-merge-v1/merge-stages/$operation")
+        val ack = File(attempt, "move.ack")
+        assertFalse(ack.exists())
+        assertEquals(issuingDigest, sha256(pointer.readBytes()))
+        val publication = reconnectPublication(app.contentResolver, target, operation)
+        val owner = compose.runOnUiThread { ViewModelProvider(compose.activity)[LibraryStorageViewModel::class.java] }
+        val recover = "library-storage-move-recover"
+        compose.onNodeWithTag("atelier-settings").performClick()
+        compose.onNodeWithTag("settings-open-library_storage").performClick()
+        compose.waitUntil(25_000) { compose.onAllNodes(hasTestTag(recover) and isEnabled()).fetchSemanticsNodes().size == 1 }
+        val ready = owner.state.value
+        assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Recoverable(operation), ready.moveStatus)
+        assertEquals(expectedActivation, ready.location?.activation?.number)
+        compose.onNodeWithTag("library-storage-folder").assertIsNotEnabled()
+        compose.onNodeWithTag("library-storage-import").assertIsNotEnabled()
+        compose.onNodeWithTag("library-storage-use-default").assertIsNotEnabled()
+        assertFalse(ack.exists())
+        assertEquals(issuingDigest, sha256(pointer.readBytes()))
+
+        val adopted = LibraryActivation(destinationId, expectedActivation + 1)
+        compose.onNodeWithTag(recover).performScrollTo().performClick()
+        compose.waitUntil(60_000) { owner.state.value.let { !it.busy && (it.error ||
+            it.location?.activation == adopted && it.moveStatus == AndroidLibraryStartup.SelectedMoveStatus.Clear) } }
+        assertFalse(owner.state.value.error)
+        assertEquals(adoptedDigest, sha256(pointer.readBytes()))
+        assertTrue(ack.isFile)
+        assertEquals(publication, reconnectPublication(app.contentResolver, target, operation))
+        assertEquals(before, grants.inventory(app))
+        val album = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000001")
+        assertEquals(listOf(0, 1), runBlocking { app.services.loadLibraryAlbum(adopted, album) }.pages.map { it.ordinal })
+        compose.onNodeWithTag(recover).assertDoesNotExist()
+    }
+
     @Test fun selectedRecipeAdvancesOnlyTheVerifiedDirectSuccessor() {
         val operation = requireNotNull(InstrumentationRegistry.getArguments().getString("librarySelectedAppendOperation"))
         require(UUID.fromString(operation).toString() == operation)
@@ -1841,11 +3324,15 @@ class LibraryFolderFilesJourneyTest {
     }
 
     private fun withIndependentFilesSelections(chooseAnchor: Boolean, writableDestination: Boolean = false, singleDestination: Boolean = false,
-        nestedEmptyLeaf: String? = null,
+        nestedEmptyLeaf: String? = null, bothWritable: Boolean = false, verifiedTouchResult: Boolean = false,
+        emptyRight: Boolean = false,
+        pickerCompose: AndroidComposeTestRule<*, LibraryInterruptionPickerActivity> = interruptionCompose,
         use: (Context, String, List<Uri>, Map<String, Pair<Boolean, Boolean>>) -> Unit,
     ) {
         check(!writableDestination || !chooseAnchor)
         check(!singleDestination || writableDestination)
+        check(!bothWritable || (writableDestination && !chooseAnchor && !singleDestination && nestedEmptyLeaf == null))
+        check(!emptyRight || bothWritable)
         check(nestedEmptyLeaf == null || (!chooseAnchor && writableDestination && !singleDestination))
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext.applicationContext
@@ -1871,7 +3358,7 @@ class LibraryFolderFilesJourneyTest {
         witness.requireNewRecord(app, folder)
         witness.refuseEffectiveWrite(app, all)
         val selected = ArrayList<Uri>(paths.size)
-        fun isWritable(index: Int) = writableDestination && (index == 0 || nested != null)
+        fun isWritable(index: Int) = writableDestination && (index == 0 || nested != null || bothWritable)
         fun expectedModes() = selected.mapIndexed { index, uri -> uri.toString() to (true to isWritable(index)) }.toMap()
         var handedOff = false
         try {
@@ -1879,8 +3366,8 @@ class LibraryFolderFilesJourneyTest {
             for ((index, path) in targets.withIndex()) {
                 val result = AtomicReference<ActivityResult>()
                 val platform = LibraryFolderPickerContract(writable = isWritable(index))
-                val (picker, launcher) = interruptionCompose.runOnUiThread {
-                    val host = interruptionCompose.activity
+                val (picker, launcher) = pickerCompose.runOnUiThread {
+                    val host = pickerCompose.activity
                     val intent = platform.createIntent(host, Unit).putExtra(DocumentsContract.EXTRA_INITIAL_URI,
                         DocumentsContract.buildDocumentUri(witness.AUTHORITY, "primary:Documents/$path"))
                     val launch = host.activityResultRegistry.register("library-independent-root-$index",
@@ -1895,10 +3382,12 @@ class LibraryFolderFilesJourneyTest {
                             expectedChildren = paths.take(2).map { it.substringAfterLast('/') }.toSet(), allowExactWindowTitle = true)
                     } else {
                          selectSettingsDestination(instrumentation, picker, path.substringAfterLast('/'),
-                             navigateFromRoot = false, expectedChildren = if (path == nested) emptySet() else setOf("catalogs", "generations", "objects"),
-                             allowExactWindowTitle = true)
+                              navigateFromRoot = false, expectedChildren = if (path == nested || emptyRight && index == 1) emptySet()
+                              else setOf("catalogs", "generations", "objects"),
+                             allowExactWindowTitle = true, touchNavigation = verifiedTouchResult,
+                             receivedResult = if (verifiedTouchResult) ({ result.get() != null }) else null)
                     }
-                    interruptionCompose.waitUntil(10_000) { result.get() != null }
+                    pickerCompose.waitUntil(10_000) { result.get() != null }
                     val raw = requireNotNull(result.get())
                     val picked = platform.parseResult(raw.resultCode, raw.data) as? LibraryFolderPickerContract.Picked
                         ?: error("Files did not return the expected synthetic tree")
@@ -1914,9 +3403,9 @@ class LibraryFolderFilesJourneyTest {
                     if (result.get() == null && instrumentation.uiAutomation.rootInActiveWindow?.packageName?.toString() == picker) {
                         try {
                             cancelExactFiles(instrumentation, picker, app.packageName) { timeout, condition ->
-                                interruptionCompose.waitUntil(timeout, condition)
+                                 pickerCompose.waitUntil(timeout, condition)
                             }
-                            interruptionCompose.waitUntil(5_000) { result.get() != null }
+                             pickerCompose.waitUntil(5_000) { result.get() != null }
                             assertEquals(Activity.RESULT_CANCELED, result.get().resultCode)
                         } catch (cancelFailure: Throwable) {
                             failure.addSuppressed(cancelFailure)
@@ -1924,7 +3413,7 @@ class LibraryFolderFilesJourneyTest {
                     }
                     throw failure
                 } finally {
-                    interruptionCompose.runOnUiThread { launcher.unregister() }
+                    pickerCompose.runOnUiThread { launcher.unregister() }
                 }
             }
             use(app, folder, selected, before)
@@ -2008,6 +3497,65 @@ class LibraryFolderFilesJourneyTest {
     }
 
     @Test fun checksTheBackupDeathPickerRouteWithoutSelection() = verifyJourney(backupDeathPickerOnly = true)
+
+    @Test fun runnerOwnedFilesCancelsWithoutSelection() = cancelRunnerOwnedFiles()
+
+    /** Qualifies only the real Files cancellation and process boundary; this does not issue a Move. */
+    @Test fun endsProcessAfterRealFilesCancellationWithoutAWrite() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val challenge = requireNotNull(InstrumentationRegistry.getArguments().getString("libraryPickerDeathChallenge"))
+        check(Build.VERSION.SDK_INT == 28 && UUID.fromString(challenge).toString() == challenge)
+        check(instrumentation.targetContext.packageName == "app.pristinepage.debug" && runnerOwnsMoveActivity())
+        LibraryProviderMutationWitness.start().use { witness ->
+            cancelRunnerOwnedFiles()
+            assertEquals(listOf(0, 0, 0), witness.counts())
+            assertEquals(0, witness.readAttemptCount())
+        }
+        instrumentation.sendStatus(76, Bundle().apply {
+            putString("pickerDeathChallenge", challenge)
+            putInt("pickerDeathPid", Process.myPid())
+            putString("pickerDeathCanceled", "1")
+            putString("pickerDeathProvider", "0:0:0:0")
+        })
+        Process.killProcess(Process.myPid())
+        java.util.concurrent.CountDownLatch(1).await()
+        error("The process survived after arming the exact Files-cancellation diagnostic")
+    }
+
+    private fun cancelRunnerOwnedFiles() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext
+        val folder = settingsFixtureFolder()
+        val witness = LibraryIndependentRootGrants
+        val before = witness.inventory(app)
+        assertTrue(witness.spellings(folder).none { it.toString() in before })
+        val platform = LibraryFolderPickerContract(writable = true)
+        val result = AtomicReference<ActivityResult>()
+        val (picker, launcher) = ownedPicker.runOnUiThread {
+            val host = ownedPicker.activity
+            val request = platform.createIntent(host, Unit).putExtra(DocumentsContract.EXTRA_INITIAL_URI,
+                DocumentsContract.buildDocumentUri(witness.AUTHORITY, "primary:Documents/$folder"))
+            val registered = host.activityResultRegistry.register("runner-owned-files-cancel", ActivityResultContracts.StartActivityForResult()) {
+                result.set(it)
+            }
+            registered.launch(request)
+            requireNotNull(request.component).packageName to registered
+        }
+        try {
+            selectSettingsDestination(instrumentation, picker, folder, selectFolder = false, navigateFromRoot = false)
+            assertTrue(cancelExactFiles(instrumentation, picker, app.packageName) { timeout, condition ->
+                ownedPicker.waitUntil(timeout, condition)
+            } > 0)
+            ownedPicker.waitUntil(10_000) { result.get() != null }
+            val canceled = requireNotNull(result.get())
+            assertEquals(Activity.RESULT_CANCELED, canceled.resultCode)
+            assertEquals(null, canceled.data)
+            assertEquals(LibraryFolderPickerContract.Canceled, platform.parseResult(canceled.resultCode, canceled.data))
+            assertEquals(before, witness.inventory(app))
+        } finally {
+            ownedPicker.runOnUiThread { launcher.unregister() }
+        }
+    }
 
     private fun backupDeathOperation() =
         InstrumentationRegistry.getArguments().getString("libraryBackupDeathOperation")?.let {
@@ -2311,7 +3859,22 @@ class LibraryFolderFilesJourneyTest {
                 assertThrows(IOException::class.java) { runBlocking { destination.availableBytes(uri) } }
                 LibraryProviderWriteProbe.verify(app.contentResolver, uri) {
                     handoff.persistWrite(picked).also {
-                        assertTrue(runBlocking { destination.availableBytes(it) } > 0)
+                        LibraryProviderMutationWitness.start().use { reads ->
+                            assertTrue(runBlocking { destination.availableBytes(it) } > 0)
+                            assertEquals(2, reads.readCounts().queries)
+                            assertEquals(2, reads.readCounts().fileOpens)
+                            assertEquals(0, reads.readCounts().assetOpens)
+                            assertEquals(listOf(0, 0, 0), reads.counts())
+                        }
+                        LibraryProviderMutationWitness.start().use { reads ->
+                            val bound = runBlocking { LibraryDescriptorAncestryWitness.verifyRecipeEditTarget(AndroidLibraryTreeRead(app, scratch), it) }
+                            assertEquals(first.generationId, bound.generationId)
+                            val observed = reads.readCounts()
+                            assertTrue("The read backend must count resolver queries", observed.queries > 0)
+                            assertTrue("The read backend must count root descriptor opens", observed.fileOpens > 0)
+                            assertTrue("The read backend must count asset descriptor opens", observed.assetOpens > 0)
+                            assertEquals(listOf(0, 0, 0), reads.counts())
+                        }
                         val alias = if (it == home) expected else home
                         assertThrows(IOException::class.java) { runBlocking { destination.availableBytes(alias) } }
                         assertTrue(runBlocking { destination.availableBytes(it) } > 0)

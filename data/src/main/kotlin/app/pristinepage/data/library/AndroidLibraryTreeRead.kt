@@ -91,7 +91,8 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     }
 
     internal suspend fun <T : Any> openConfirmedFolder(
-        verified: Verified, requireCurrent: () -> Unit, choose: (LibraryGeneration, () -> Unit) -> T,
+        verified: Verified, requireCurrent: () -> Unit, retainedPredecessor: LibraryGeneration? = null,
+        choose: (LibraryGeneration, () -> Unit) -> T,
     ): T {
         val candidate = requireVerifiedTree(verified)
         val rootIdentity = candidate.editRoot ?: throw IOException("Folder confirmation requires a writable, verified tree")
@@ -108,7 +109,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                     requireCurrent()
                     backend.requireWritableAccess()
                     backend.rebindRoot(rootIdentity)
-                    read.requireCurrent(candidate.generation)
+                    read.requireCurrent(candidate.generation, retainedPredecessor, verifyRetainedCatalog = retainedPredecessor != null)
                     backend.rebindRoot(rootIdentity)
                     backend.requireWritableAccess()
                 }
@@ -150,10 +151,152 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     internal data class PairMember(val tree: Uri, val generation: LibraryGeneration, val snapshot: RoomLibrarySavedCatalog.Snapshot)
     internal data class MergePlan(val destination: PairInput, val incoming: PairInput, val candidate: LibraryCatalogMerge.Candidate)
 
+    internal fun hasPortableSourceReadAccess(tree: Uri): Boolean =
+        hasTrustedLocalProvider(app) && hasExactReadGrant(app, tree)
+
+    /** The verified snapshot and expected root may outlive the read-only borrow; streams and their opener may not. */
+    internal suspend fun <T : Any> usePortableSource(input: PairInput, requireAuthority: () -> Unit,
+        consume: (PairInput, RoomLibrarySavedCatalog.Snapshot, (ObjectId) -> InputStream) -> T,
+    ): T = withReadBackend(input.tree, scratchDirectory, requireOwner = requireAuthority, bindAcrossChecks = true) { backend, read, checkpoint ->
+        backend.openRootDirectory().use { held ->
+            val root = AndroidLibraryDescriptorAncestry.observe(held)
+            if (input.root != null && input.root != root) throw LibraryTreeUnavailable("The confirmed library folder changed")
+            fun rebind() {
+                requireAuthority()
+                checkpoint()
+                backend.rebindRoot(root)
+            }
+            rebind()
+            val verified = readCatalog(read, input.expected, checkpoint) { _, catalog -> catalog }
+            val inventory = verified.value.originals.mapTo(HashSet()) { ObjectId(it.byteSha256, it.byteCount) }
+            var allowedBytes = MAX_TREE_ORIGINAL_BYTES
+            var live = true
+            try {
+                consume(PairInput(input.tree, verified.generation, root), verified.value) { id ->
+                    if (!live || id !in inventory || id.byteCount > allowedBytes) throw IOException("The import original is outside its read loan")
+                    allowedBytes -= id.byteCount
+                    checkpoint()
+                    read.openAdmittedOriginal(id)
+                }.also {
+                    rebind()
+                    read.requireCurrent(verified.generation)
+                    rebind()
+                }
+            } finally {
+                live = false
+            }
+        }
+    }
+
+    /** Retain a read-only physical anchor through staging; the one-shot publication closes it before private completion. */
+    internal suspend fun <T> useSelectedBackupSource(
+        tree: Uri, generation: LibraryGeneration, destination: Uri, requireAuthority: () -> Unit,
+        emptyDestination: AndroidLibraryDescriptorAncestry.Observation? = null,
+        block: suspend (RoomLibrarySavedCatalog.Snapshot, AndroidLibraryDescriptorAncestry.Observation,
+            suspend (AndroidFolderBackupPublication) -> Unit) -> T,
+    ): T = BackupSourceAnchor().use { anchor ->
+        val hints = selectedBackupSeparationHint(tree, destination)
+        val (root, snapshot) = withReadBackend(tree, scratchDirectory, requireOwner = requireAuthority,
+            bindAcrossChecks = true) { backend, read, checkpoint ->
+            backend.openRootDirectory().use { held ->
+                // The provider's PFD closes inside its attempt. The local dup only pins the original inode across private staging.
+                anchor.retain(ParcelFileDescriptor.dup(held.fileDescriptor))
+                val root = AndroidLibraryDescriptorAncestry.observe(held)
+                val rows = readCatalog(read, generation, checkpoint) { _, catalog -> catalog }.value
+                read.requireCurrent(generation)
+                backend.rebindRoot(root)
+                requireAuthority()
+                root to rows
+            }
+        }
+        requireAuthority()
+        val originals = SelectedBackupOriginals.admit(snapshot.originals.map { ObjectId(it.byteSha256, it.byteCount) },
+            MAX_TREE_ORIGINAL_BYTES, requireAuthority)
+        block(snapshot, root) { publication ->
+            // This owner is consumed before the outer writer records completion, including when descriptor close fails.
+            anchor.consume().use { held ->
+                publishSelectedBackupDestination(tree, generation, root, held, originals,
+                    destination, hints, emptyDestination, requireAuthority, publication)
+            }
+        }
+    }
+
+    private class BackupSourceAnchor : AutoCloseable {
+        private var held: ParcelFileDescriptor? = null
+        fun retain(descriptor: ParcelFileDescriptor) { held = descriptor }
+        @Synchronized private fun take(): ParcelFileDescriptor? = held.also { held = null }
+        fun consume(): ParcelFileDescriptor = take() ?: throw IOException("The selected backup source loan ended")
+        override fun close() { take()?.close() }
+    }
+
+    /** Borrow both exact provider ports together; the original source descriptor remains held until both scopes return. */
+    private suspend fun publishSelectedBackupDestination(
+        source: Uri, generation: LibraryGeneration, sourceRoot: AndroidLibraryDescriptorAncestry.Observation,
+        heldSource: ParcelFileDescriptor, originals: SelectedBackupOriginals, destination: Uri, hints: Pair<Int, Int>,
+        emptyDestination: AndroidLibraryDescriptorAncestry.Observation?,
+        requireAuthority: () -> Unit, publication: AndroidFolderBackupPublication,
+    ) {
+        val to = localTreeDocumentId(destination) ?: throw IOException("The backup destination is unavailable")
+        withReadBackend(source, scratchDirectory, requireOwner = requireAuthority, bindAcrossChecks = true) { backend, read, checkpoint ->
+            val thread = Thread.currentThread()
+            var live = true
+            fun requireScope() {
+                if (!live || Thread.currentThread() !== thread) throw IOException("The selected backup folder loan ended")
+                checkpoint()
+                requireAuthority()
+                checkpoint()
+            }
+            val access = if (emptyDestination == null) AndroidLibraryWritableFolder.Access.LIVE_FILES_RESULT
+                else AndroidLibraryWritableFolder.Access.PERSISTED
+            val writable = backend.backupDestination(destination, to, access, ::requireScope)
+            try {
+                writable.guarded { provider ->
+                    provider.openDirectory(provider.root).use { heldTarget ->
+                        val targetRoot = AndroidLibraryDescriptorAncestry.observe(heldTarget)
+                        if (emptyDestination != null && emptyDestination != targetRoot) {
+                            throw LibraryTreeUnavailable("The confirmed empty Move destination changed")
+                        }
+                        AndroidLibraryDescriptorAncestry.withDerivedAnchor(heldSource, heldTarget, hints, ::requireScope) { requireAncestry ->
+                            fun requireRoots() {
+                                requireScope()
+                                backend.rebindRoot(sourceRoot)
+                                provider.openDirectory(provider.root).use {
+                                    if (AndroidLibraryDescriptorAncestry.observe(it) != targetRoot) {
+                                        throw IOException("The backup destination directory changed")
+                                    }
+                                }
+                                requireAncestry()
+                            }
+                            fun requireSource() {
+                                requireRoots()
+                                read.requireCurrent(generation)
+                                requireRoots()
+                            }
+                            requireSource()
+                            originals.withReadLoan(::requireRoots, read::openAdmittedOriginal) { requirements ->
+                                publication.write(provider, requirements, checkpoint, ::requireRoots, targetRoot, ::requireSource)
+                            }.also { requireSource() }
+                        }
+                    }
+                    requireScope()
+                    backend.requireReadAccess()
+                    provider.requireExactAccess()
+                }
+            } finally { live = false }
+        }
+    }
+
+    internal fun confirmedWritableInput(verified: Verified): PairInput {
+        val candidate = requireVerifiedTree(verified)
+        val root = candidate.editRoot ?: throw IOException("Expected a confirmed writable folder")
+        return PairInput(Uri.parse(candidate.tree), candidate.generation, root)
+    }
+
     private class PairedOriginals(val destination: LibraryTreeReadSource, val incoming: LibraryTreeReadSource,
         val requireCurrent: () -> Unit, val checkpoint: () -> Unit, val availableDestinationBytes: () -> Long,
         val destinationIdentity: AndroidLibraryDescriptorAncestry.Observation,
         val incomingIdentity: AndroidLibraryDescriptorAncestry.Observation,
+        val requireBothTips: () -> Unit,
         val writableDestination: () -> AndroidLibraryWritableFolder.WritableTree,
     )
 
@@ -191,6 +334,153 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     internal suspend fun <T : Any> withVerifiedPair(left: PairInput, right: PairInput, requireAuthority: () -> Unit,
         project: (PairMember, PairMember) -> T,
     ): T = withVerifiedPairOriginals(left, right, requireAuthority) { a, b, _ -> project(a, b) }
+
+    /** Independently reopen both verified catalogs and their originals after the merge writer closes. Keep both roots bound through cutover. */
+    internal suspend fun <T : Any> reopenSelectedMove(
+        destination: PairInput, source: PairInput, move: SelectedLibraryMoveIntent, requireAuthority: () -> Unit,
+        choose: (LibraryGeneration, () -> Unit) -> T,
+    ): T {
+        val child = destination.expected
+        if (child == null || child.id != move.operation || child.predecessorId != move.destination.id ||
+            child.libraryId != move.destination.libraryId || child.catalogSchema != move.destination.catalogSchema ||
+            source.expected != move.source
+        ) {
+            throw IOException("Move requires two exact folder bindings")
+        }
+        return reopenMovePair(destination, source, move.destinationRootKey, move.sourceRootKey, move.destination, requireAuthority, choose)
+    }
+
+    /** Verify both closed catalogs and every managed original again, but never enter the provider writer. */
+    internal suspend fun <T : Any> reopenEmptySelectedMove(
+        move: LibraryMoveToEmptyIntent, requireAuthority: () -> Unit, choose: (LibraryGeneration, () -> Unit) -> T,
+    ): T {
+        val source = move.issuer as? LocalSelectedLibraryAuthority.Selected.Folder
+            ?: throw IOException("The Move source is not a Selected folder")
+        val destination = PairInput(Uri.parse(move.destination.exactUri), move.generation)
+        return reopenMovePair(destination, PairInput(Uri.parse(source.grant.exactUri), source.expectedGeneration),
+            move.destinationRootKey, move.sourceRootKey, null, requireAuthority, choose)
+    }
+
+    private data class ReopenMoveRoots(val destination: String, val source: String, val retained: LibraryGeneration?)
+
+    private suspend fun <T : Any> reopenMovePair(destination: PairInput, source: PairInput, targetKey: String, sourceKey: String,
+        retained: LibraryGeneration?, requireAuthority: () -> Unit, choose: (LibraryGeneration, () -> Unit) -> T,
+    ): T = withVerifiedPairOriginals(destination, source, requireAuthority,
+        confirmedMove = ReopenMoveRoots(targetKey, sourceKey, retained)) { reopened, _, pair ->
+        val target = pair.writableDestination()
+        fun requireMoveRoots() {
+            target.requireExactAccess()
+            pair.requireBothTips()
+            target.requireExactAccess()
+        }
+        requireMoveRoots()
+        choose(reopened.generation, ::requireMoveRoots).also { target.requireExactAccess() }
+    }
+
+    /** The catalog verifier has closed. Hold freshly rebound, read-only physical descriptors through the private acknowledgment link. */
+    internal suspend fun <T> withSelectedMoveAcknowledgmentRoots(move: SelectedLibraryMoveIntent, requireAuthority: () -> Unit,
+        acknowledge: (() -> Unit) -> T,
+    ): T = withMoveAcknowledgmentRoots(Uri.parse(move.sourceGrant.exactUri), Uri.parse(move.destinationGrant.exactUri),
+        move.sourceRootKey, move.destinationRootKey, requireAuthority) { _, requireRoots -> acknowledge(requireRoots) }
+
+    internal suspend fun requireCurrentWritableTip(
+        tree: Uri, generation: LibraryGeneration, expectedRootKey: String, requireAuthority: () -> Unit,
+        retainedPredecessor: LibraryGeneration? = null,
+    ) =
+        withReadBackend(tree, scratchDirectory, requireOwner = requireAuthority, bindAcrossChecks = true) { backend, read, _ ->
+            backend.requireWritableAccess()
+            backend.openRootDirectory().use { held ->
+                val root = AndroidLibraryDescriptorAncestry.observe(held)
+                if (selectedMergeRootKey(tree, root) != expectedRootKey) {
+                    throw LibraryTreeUnavailable("The confirmed Move destination changed before delivery")
+                }
+                val requireRoot = {
+                    backend.requireWritableAccess()
+                    backend.rebindRoot(root)
+                    requireAuthority()
+                }
+                if (retainedPredecessor == null) read.requireCurrentAfterRebind(generation, requireRoot)
+                else read.requireCurrentAfterRebind(generation, retainedPredecessor, requireRoot)
+                requireAuthority()
+            }
+            requireAuthority()
+        }
+
+    internal suspend fun <T : Any> withEmptyMoveAcknowledgmentRoots(move: LibraryMoveToEmptyIntent, requireAuthority: () -> Unit,
+        acknowledge: (LibraryBackupRead, () -> Unit) -> T,
+    ): T {
+        val target = Uri.parse(move.destination.exactUri)
+        val source = move.issuer as? LocalSelectedLibraryAuthority.Selected.Folder
+        if (source != null) return withMoveAcknowledgmentRoots(Uri.parse(source.grant.exactUri), target,
+            move.sourceRootKey, move.destinationRootKey, requireAuthority, finalRootCheck = false, acknowledge = acknowledge)
+        return withWritableMoveAcknowledgmentRoot(target, move.destinationRootKey, requireAuthority, acknowledge)
+    }
+
+    internal suspend fun <T : Any> withWritableMoveAcknowledgmentRoot(target: Uri, expectedRoot: String, requireAuthority: () -> Unit,
+        acknowledge: (LibraryBackupRead, () -> Unit) -> T,
+    ): T = withReadBackend(target, scratchDirectory, requireOwner = requireAuthority, bindAcrossChecks = true) { backend, read, checkpoint ->
+        backend.requireWritableAccess()
+        backend.openRootDirectory().use { held ->
+            val root = AndroidLibraryDescriptorAncestry.observe(held)
+            if (selectedMergeRootKey(target, root) != expectedRoot) {
+                throw LibraryTreeUnavailable("The confirmed Move destination changed before acknowledgment")
+            }
+            fun requireRoots() {
+                checkpoint()
+                requireAuthority()
+                backend.requireWritableAccess()
+                backend.rebindRoot(root)
+                requireAuthority()
+            }
+            requireRoots()
+            // The last catalog check already rebinds these roots. Do not run a later provider query without catalog proof.
+            acknowledge(read, ::requireRoots).also { requireAuthority() }
+        }
+    }
+
+    private suspend fun <T> withMoveAcknowledgmentRoots(source: Uri, target: Uri, sourceKey: String, targetKey: String,
+        requireAuthority: () -> Unit, finalRootCheck: Boolean = true, acknowledge: (LibraryBackupRead, () -> Unit) -> T,
+    ): T = withContext(Dispatchers.IO) {
+        LibraryProviderAttempt.runOwned { owner ->
+            val checkpoint = owner::requireCurrent
+            requireAuthority()
+            val left = localTreeDocumentId(source) ?: throw LibraryTreeUnavailable("The Move source is unavailable")
+            val right = localTreeDocumentId(target) ?: throw LibraryTreeUnavailable("The Move destination is unavailable")
+            val hints = LibraryTreeAncestryHint.parentHops(left, right)
+            val scratch = canonicalLibraryDirectory(scratchDirectory, app.filesDir.toPath().toRealPath())
+            val outcome = withLibraryProviderSignal { signal ->
+                val first = Backend(app, source, left, scratch, signal, checkpoint)
+                val second = Backend(app, target, right, scratch, signal, checkpoint)
+                first.openRootDirectory().use { heldSource ->
+                    second.openRootDirectory().use { heldTarget ->
+                        val sourceRoot = AndroidLibraryDescriptorAncestry.observe(heldSource)
+                        val targetRoot = AndroidLibraryDescriptorAncestry.observe(heldTarget)
+                        if (selectedMergeRootKey(source, sourceRoot) != sourceKey ||
+                            selectedMergeRootKey(target, targetRoot) != targetKey
+                        ) throw LibraryTreeUnavailable("The confirmed Move roots changed before acknowledgment")
+                        AndroidLibraryDescriptorAncestry.withDerivedAnchor(heldSource, heldTarget, hints, checkpoint) { requireAncestry ->
+                            fun requireRoots() {
+                                checkpoint()
+                                first.requireWritableAccess()
+                                second.requireWritableAccess()
+                                first.rebindRoot(sourceRoot)
+                                second.rebindRoot(targetRoot)
+                                requireAncestry()
+                                requireAuthority()
+                                checkpoint()
+                            }
+                            requireRoots()
+                            val read = backupRead(LibraryTreeReadSource(right, second, bindAcrossChecks = true), scratch, checkpoint)
+                            acknowledge(read, ::requireRoots).also { if (finalRootCheck) requireRoots() }
+                        }
+                    }
+                }
+            }
+            checkpoint()
+            requireAuthority()
+            outcome
+        }
+    }
 
     internal data class SelectedAppend(val generation: LibraryGeneration, val completion: LocalLibraryMergeJournal.SelectedCompletion)
 
@@ -279,6 +569,10 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         files: Path, binding: LocalSelectedLibraryAuthority.Selected.Folder, authority: LocalSelectedLibraryAuthority,
         checkpoint: () -> Unit, requireSelection: () -> Unit, recipeOperation: String? = null,
     ): Verified? {
+        // Apply, Import and Move all hold the writer lane here. None may take an unresolved Move off its recoverable selection.
+        requireSelection()
+        RoomSelectedLibraryMerge.requireNoUnsettledMove(files, binding, checkpoint)
+        requireSelection()
         val attempts = androidRecipeAttempts(files, checkpoint)
         val readPredecessor = { authority.readVerifiedRecipePredecessor(binding) }
         val verifySpend: (LocalLibraryRecipeEditJournal.Intent) -> Unit = { intent ->
@@ -301,6 +595,78 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                 authority::readArchivedRecipePredecessor, requireSelection)
         }
         return verifiedChild
+    }
+
+    /** Reopen the completed Import's exact destination. The incoming grant and the provider writer are never needed again. */
+    internal suspend fun recoverInterruptedImport(
+        issuing: LocalSelectedLibraryAuthority.Selected.Folder, authority: LocalSelectedLibraryAuthority,
+        beforePointerReplace: () -> Unit, allowRecovery: Boolean,
+    ): LibraryActivation? = withContext(Dispatchers.IO) {
+        val files = app.filesDir.toPath().toRealPath()
+        withSelectedLibraryWriteLane(files) { lane ->
+            var expected = issuing
+            fun requireSelection() {
+                coroutineContext.ensureActive()
+                lane.requireCurrent(files)
+                if (authority.read() != expected) throw LibraryTreeUnavailable("The interrupted Import selection changed")
+            }
+            requireSelection()
+            try {
+                RoomSelectedLibraryMerge.discoverMove(files, issuing, ::requireSelection)
+                return@withSelectedLibraryWriteLane null
+            } catch (_: SelectedImportNeedsAttention) { /* Only typed unresolved evidence can enter the Import reader. */ }
+            if (!allowRecovery) throw SelectedImportNeedsAttention()
+
+            val tree = Uri.parse(issuing.grant.exactUri)
+            val predecessor = issuing.expectedGeneration
+            val adopted = withReadBackend(tree, scratchDirectory, ::requireSelection, bindAcrossChecks = true) { backend, read, checkpoint ->
+                backend.requireWritableAccess()
+                backend.openRootDirectory().use { held ->
+                    val root = AndroidLibraryDescriptorAncestry.observe(held)
+                    fun requireRoot() {
+                        requireSelection()
+                        backend.requireWritableAccess()
+                        backend.rebindRoot(root)
+                        backend.requireWritableAccess()
+                    }
+                    val observed = read.observeTip(predecessor)
+                    if (observed.libraryId != predecessor.libraryId || observed.predecessorId != predecessor.id ||
+                        observed.catalogSchema != predecessor.catalogSchema
+                    ) throw SelectedImportNeedsAttention()
+                    val receipt = RoomSelectedLibraryMerge.inspectCompletedImport(files, observed.id, issuing, ::requireSelection)
+                        ?: throw SelectedImportNeedsAttention()
+                    if (receipt.intent.candidate != observed || receipt.intent.destinationRootKey != selectedMergeRootKey(tree, root)) {
+                        throw SelectedImportNeedsAttention()
+                    }
+                    fun requireEvidence() {
+                        // No recipe attempt (including a spent ID) may be settled through the Import route.
+                        LocalLibraryDirectory(files.toFile()).requireUnspentCatalogRevision(observed.id)
+                        if (androidRecipeAttempts(files, checkpoint).find(observed.id) != null) throw SelectedImportNeedsAttention()
+                        RoomSelectedLibraryMerge.requireImportRecoveryScope(files, issuing, receipt, ::requireSelection)
+                    }
+                    requireEvidence()
+                    requireRoot()
+                    readCatalog(read, observed, checkpoint) { _, _ -> Unit }
+                    val next = authority.advanceOrReadVerifiedFolderGeneration(issuing, observed, beforePointerReplace) {
+                        requireImportCutoverEvidence(requirePrivate = ::requireEvidence, requireProvider = {
+                            requireRoot()
+                            read.requireCurrent(observed, predecessor, verifyRetainedCatalog = true)
+                            requireRoot()
+                        })
+                    }
+                    expected = next
+                    requireRoot()
+                    read.requireCurrent(observed, predecessor)
+                    requireRoot()
+                    next
+                }.also {
+                    requireSelection()
+                    backend.requireWritableAccess()
+                }
+            }
+            requireSelection()
+            adopted.selection.identity.let { LibraryActivation(it.libraryId, it.activation) }
+        }
     }
 
     /** Scope a cold read to the exact selected folder and one completed direct successor. */
@@ -330,6 +696,11 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                 (expectedBinding != null && binding != expectedBinding)
             ) {
                 throw UnsettledSelectedRecipeEdit()
+            }
+            if (advancePointer) RoomSelectedLibraryMerge.requireNoUnsettledMove(files, binding) {
+                coroutineContext.ensureActive()
+                lane.requireCurrent(files)
+                if (authority.read() != binding) throw UnsettledSelectedRecipeEdit()
             }
             var expected = binding
             val tree = Uri.parse(binding.grant.exactUri)
@@ -674,6 +1045,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     /** Runs the commit under the admitted roots and provider owner. The private completion token stays provisional until all provider scopes close. */
     internal suspend fun appendMerge(plan: MergePlan, generation: LibraryGeneration, scratch: Path,
         journal: LocalLibraryMergeJournal, spend: LocalLibraryMoveAuthorization, requireAuthority: () -> Unit,
+        move: SelectedLibraryMoveIntent?, importIssuer: LocalSelectedLibraryAuthority.Selected.Folder?, beforeFirstMutation: () -> Unit,
         verifyReopened: (File) -> Unit,
     ): SelectedAppend = withVerifiedPairOriginals(plan.destination, plan.incoming, requireAuthority, appended = generation) { left, right, pair ->
         val writable = pair.writableDestination()
@@ -681,15 +1053,14 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
             pair.requireCurrent()
             writable.requireExactAccess()
         }
-        fun rootKey(member: PairMember, observation: AndroidLibraryDescriptorAncestry.Observation) =
-            backupSha256("pristinepage-selected-root-v1\n${member.tree}\n$observation".toByteArray(Charsets.UTF_8))
-        val intent = LibraryMergeIntent(rootKey(left, pair.destinationIdentity), rootKey(right, pair.incomingIdentity),
-            left.generation, right.generation, generation)
+        val intent = LibraryMergeIntent(selectedMergeRootKey(left.tree, pair.destinationIdentity), selectedMergeRootKey(right.tree, pair.incomingIdentity),
+            left.generation, right.generation, generation,
+            issuingImport = importIssuer?.let { LibraryMergeIntent.SelectedImport.capture(it) })
         val maximum = RoomLibraryCatalogReader.MAX_PORTABLE_BYTES
         val metadata = generation.catalog.byteCount + 16L * 1024 * (plan.candidate.catalog.originals.size + 8L)
         if (scratch.toFile().usableSpace < maximum) throw IOException("Not enough private space to reopen the merged library")
         writable.guarded {
-            AndroidSelectedLibraryDestination.use(writable, pair.destinationIdentity, scratch, spend, generation, ::requireRoots) { target ->
+            AndroidSelectedLibraryDestination.use(writable, pair.destinationIdentity, scratch, spend, generation, ::requireRoots, beforeFirstMutation) { target ->
                 val originalNames = plan.candidate.catalog.originals.mapTo(HashSet()) { it.byteSha256 }
                 target.requireReady(originalNames)
                 val available = pair.availableDestinationBytes()
@@ -699,7 +1070,8 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                 requireRoots()
                 if (target.generationInventory(pair.checkpoint).tip != intent.destination) throw IOException("The destination generation changed")
                 if (pair.incoming.generationInventory(pair.checkpoint).tip != intent.incoming) throw IOException("The incoming generation changed")
-                val completion = journal.startSelected(intent, pair.checkpoint, ::requireRoots)
+                val completion = journal.startSelected(intent, pair.checkpoint, ::requireRoots, move, importIssuer,
+                    requireImportOwner = if (importIssuer == null) null else requireAuthority)
                 target.requireReady(originalNames)
                 val published = LibraryMergePublication(target, pair.incoming, scratch, ::requireRoots, pair.checkpoint)
                     .publish(intent, LibraryMergeIntent.Resume.WRITE_MISSING, plan.candidate, left.snapshot.originals, right.snapshot.originals,
@@ -710,7 +1082,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     }
 
     private suspend fun <T : Any> withVerifiedPairOriginals(left: PairInput, right: PairInput, requireAuthority: () -> Unit,
-        appended: LibraryGeneration? = null,
+        appended: LibraryGeneration? = null, confirmedMove: ReopenMoveRoots? = null,
         project: (PairMember, PairMember, PairedOriginals) -> T,
     ): T = withContext(Dispatchers.IO) {
         LibraryProviderAttempt.runOwned { owner ->
@@ -736,6 +1108,9 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                             if (left.root?.let { it != leftIdentity } == true || right.root?.let { it != rightIdentity } == true) {
                                 throw LibraryTreeUnavailable("A confirmed library folder changed")
                             }
+                             if (confirmedMove != null && (selectedMergeRootKey(left.tree, leftIdentity) != confirmedMove.destination ||
+                                 selectedMergeRootKey(right.tree, rightIdentity) != confirmedMove.source)
+                            ) throw LibraryTreeUnavailable("The confirmed Move roots changed")
                             AndroidLibraryDescriptorAncestry.withDerivedAnchor(heldLeft, heldRight, hints, checkpoint) { requireAncestry ->
                                 fun requireCurrent() {
                                     requireIssuingAuthority()
@@ -751,16 +1126,16 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                                 requireCurrent()
                                 val verifiedLeft = readCatalog(leftRead, left.expected, checkpoint, first::member).value
                                 requireCurrent()
-                                val verifiedRight = readCatalog(rightRead, right.expected, checkpoint, second::member).value
-                                fun requireBothTips() {
-                                    requireCurrent()
-                                    leftRead.requireCurrent(verifiedLeft.generation)
+                                 val verifiedRight = readCatalog(rightRead, right.expected, checkpoint, second::member).value
+                                 fun requireBothTips() {
+                                     requireCurrent()
+                                      leftRead.requireCurrent(verifiedLeft.generation, confirmedMove?.retained, verifyRetainedCatalog = confirmedMove?.retained != null)
                                     rightRead.requireCurrent(verifiedRight.generation)
                                     requireCurrent()
                                  }
                                  requireBothTips()
-                                 val projected = project(verifiedLeft, verifiedRight, PairedOriginals(leftObjects, rightObjects, ::requireCurrent,
-                                     checkpoint, { availableBytes(heldLeft) }, leftIdentity, rightIdentity, {
+                                  val projected = project(verifiedLeft, verifiedRight, PairedOriginals(leftObjects, rightObjects, ::requireCurrent,
+                                      checkpoint, { availableBytes(heldLeft) }, leftIdentity, rightIdentity, ::requireBothTips, {
                                          AndroidLibraryWritableFolder.WritableTree(app, left.tree, a, signal, checkpoint,
                                              AndroidLibraryWritableFolder.Access.PERSISTED)
                                      }))
@@ -995,6 +1370,11 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                 AndroidLibraryWritableFolder.Access.PERSISTED).requireExactAccess()
         }
 
+        fun backupDestination(tree: Uri, root: String, access: AndroidLibraryWritableFolder.Access, requireScope: () -> Unit) =
+            AndroidLibraryWritableFolder.WritableTree(app, tree, root, signal, requireScope, access)
+
+        fun requireReadAccess() = checkAccess()
+
         fun requireRoot() {
             checkAccess()
             val rows = query(document(rootId), 1, checkpoint)
@@ -1006,6 +1386,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         fun openRootDirectory(): ParcelFileDescriptor {
             requireRoot()
             val descriptor = try {
+                LibraryProviderMutationObservation.readOpen()
                 resolver.openFileDescriptor(document(rootId), "r", signal)
             } catch (_: SecurityException) {
                 throw LibraryTreeUnavailable("The selected library directory is unavailable")
@@ -1054,7 +1435,10 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
             checkAccess()
             val item = admitted[id] ?: throw IOException("The library file was not enumerated in the selected tree")
             if (item.entry.directory) throw IOException("The enumerated library entry is not a file")
-            val descriptor = try { resolver.openAssetFileDescriptor(document(id), "r", signal) } catch (_: SecurityException) {
+            val descriptor = try {
+                LibraryProviderMutationObservation.assetOpen()
+                resolver.openAssetFileDescriptor(document(id), "r", signal)
+            } catch (_: SecurityException) {
                 throw LibraryTreeUnavailable("The selected library file is unavailable")
             } catch (_: OperationCanceledException) {
                 checkpoint()
@@ -1074,6 +1458,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         private fun query(uri: Uri, maximum: Int, checkpoint: () -> Unit): List<LibraryTreeReadSource.Entry> {
             checkpoint()
             val entries = try {
+                LibraryProviderMutationObservation.query()
                 resolver.query(uri, LibraryTreeProviderRows.projection, null, null, null, signal).use {
                     LibraryTreeProviderRows.read(it, maximum, checkpoint)
                 }
@@ -1105,6 +1490,12 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         private val WORKING = Mutex()
         private val ORIGINAL = Mutex()
 
+        internal fun selectedBackupSeparationHint(source: Uri, destination: Uri): Pair<Int, Int> {
+            val from = localTreeDocumentId(source) ?: throw LibraryTreeUnavailable("The selected backup source is unavailable")
+            val to = localTreeDocumentId(destination) ?: throw IOException("The backup destination is unavailable")
+            return LibraryTreeAncestryHint.parentHops(from, to)
+        }
+
         private fun hasExactReadGrant(app: Context, tree: Uri): Boolean =
             app.contentResolver.persistedUriPermissions.any { it.isReadPermission && it.uri.toString() == tree.toString() }
 
@@ -1132,18 +1523,21 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
 /** Known loss of provider identity or access; private scratch and callback exceptions are not this state. */
 internal open class LibraryTreeUnavailable(message: String) : IOException(message)
 
+internal fun selectedMergeRootKey(tree: Uri, observation: AndroidLibraryDescriptorAncestry.Observation): String =
+    backupSha256("pristinepage-selected-root-v1\n$tree\n$observation".toByteArray(Charsets.UTF_8))
+
 /** An unverified interruption is not proof of lost platform access or permission to replay. */
 internal class UnsettledSelectedRecipeEdit(cause: Throwable? = null) : IOException("The selected edit could not be settled", cause)
 
 internal fun androidRecipeEditJournal(attempt: File, checkpoint: () -> Unit = {}): LocalLibraryRecipeEditJournal =
-    LocalLibraryRecipeEditJournal(attempt, checkpoint = checkpoint, nodeIdentity = { path, _ -> androidRecipeNode(path) })
+    LocalLibraryRecipeEditJournal(attempt, checkpoint = checkpoint, nodeIdentity = { path, _ -> androidPrivateLibraryNode(path) })
 
 private fun androidRecipeAttempts(files: Path, checkpoint: () -> Unit) =
-    LocalSelectedRecipeAttempts(files, checkpoint = checkpoint, nodeIdentity = { path, _ -> androidRecipeNode(path) })
+    LocalSelectedRecipeAttempts(files, checkpoint = checkpoint, nodeIdentity = { path, _ -> androidPrivateLibraryNode(path) })
 
-private fun androidRecipeNode(path: Path): Pair<Long, Long> =
+internal fun androidPrivateLibraryNode(path: Path): Pair<Long, Long> =
     try { Os.lstat(path.toString()).let { it.st_dev to it.st_ino } }
-    catch (failure: ErrnoException) { throw IOException("The private recipe edit evidence cannot be identified", failure) }
+    catch (failure: ErrnoException) { throw IOException("The private library file cannot be identified", failure) }
 
 /** Register before calling the synchronous resolver. The caller owns any returned descriptor while checking cancellation. */
 internal suspend fun <T> withLibraryProviderSignal(block: (CancellationSignal) -> T): T =

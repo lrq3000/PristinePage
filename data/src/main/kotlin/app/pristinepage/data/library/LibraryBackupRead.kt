@@ -53,6 +53,22 @@ internal class LibraryBackupRead(
         checkpoint()
     }
 
+    /** The caller's final physical rebind may yield to the provider. The catalog must still open and match afterward. */
+    fun requireCurrentAfterRebind(generation: LibraryGeneration, rebind: () -> Unit) {
+        requireCurrent(generation)
+        rebind()
+        openCatalog(generation).use { generation.verifyCatalog(it, checkpoint) }
+        checkpoint()
+    }
+
+    fun requireCurrentAfterRebind(generation: LibraryGeneration, retainedPredecessor: LibraryGeneration, rebind: () -> Unit) {
+        rebind()
+        requireCurrent(generation, retainedPredecessor, verifyRetainedCatalog = true)
+        // A late catalog open can itself yield to the provider; recheck both marker records and the exact tip.
+        checkTip(generation, retainedPredecessor)
+        checkpoint()
+    }
+
     /** The caller derives [objectId] from an already admitted snapshot and owns disposable output. Failure can leave output bytes but never authorizes their use. */
     fun copyExactOriginal(generation: LibraryGeneration, objectId: ObjectId, output: OutputStream) {
         verifyScratch()
@@ -69,6 +85,10 @@ internal class LibraryBackupRead(
         checkTip(generation)
         checkpoint()
     }
+
+    /** Within a held catalog/root scope only. The caller checked membership in the admitted projection and owns verification and close. */
+    fun openAdmittedOriginal(objectId: ObjectId): InputStream =
+        store.open(objectId) ?: throw IOException("The verified library original is missing")
 
     private fun checkTip(generation: LibraryGeneration, retainedPredecessor: LibraryGeneration? = null) {
         checkpoint()

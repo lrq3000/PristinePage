@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+from retain_test_apk import retain_apk
 import sqlite3
 from tempfile import TemporaryDirectory
 import uuid
@@ -256,8 +257,10 @@ def verify_settings_import(runner, adb, private, folder, synthetic, inventory, s
            "Import changed canonical recipe bytes or hashes")
     attempt = f"files/library-selected-merge-v1/merge-stages/{operation}"
     intent = c.read_selected_history_record(private, f"{attempt}/merge.intent", 1024)
-    receipt = c.read_selected_history_record(private, f"{attempt}/selected-merge.complete", 1024)
-    c.verify_selected_append_records(intent, receipt, original, source, child)
+    receipt = c.read_selected_history_record(private, f"{attempt}/selected-merge.complete", 1100)
+    issuing = c.read_selected_history_record(private, f"files/library-settings-import-issuer-{folder}", 320)
+    c.need(issuing == c.move_pointer(original, 13, grant), "The Settings Import issuing pointer changed")
+    c.verify_settings_import_records(intent, receipt, original, source, child, grant, issuing)
     c.need(private("sha256sum", f"{attempt}/catalog.sqlite").split() == [tip[6], f"{attempt}/catalog.sqlite"],
            "The private Import catalog changed")
     extras = {"catalog.sqlite", "merge.intent", "selected-merge.complete"}
@@ -271,7 +274,7 @@ def verify_settings_import(runner, adb, private, folder, synthetic, inventory, s
 
 
 def verify_selected_edits(runner, adb, private, folder, operations, synthetic, inventory, *, refused=None, retained=None,
-                          foreground_inventory=None):
+                          foreground_inventory=None, cold_recipe_writer=False):
     c = checks
     foreground = foreground_inventory is not None
     root = f"/sdcard/Documents/{folder}"
@@ -279,7 +282,8 @@ def verify_selected_edits(runner, adb, private, folder, operations, synthetic, i
         left, right, scope = root, None, "files"
     else:
         left, right = [f"{root}/{name}" for name in c.independent_fixture_children(folder)]
-        scope = f"files/library-selected-editor-{operations[0]}"
+        witness_scope = "library-recipe-death" if cold_recipe_writer else "library-selected-editor"
+        scope = f"files/{witness_scope}-{operations[0]}"
     settings = f"{scope}/library-settings"
     read = c.read_selected_history_record
     final = read(private, f"files/library-settings-apply-pointer-{folder}" if foreground else f"{settings}/active-library", 320)
@@ -306,7 +310,7 @@ def verify_selected_edits(runner, adb, private, folder, operations, synthetic, i
                sorted(c.independent_fixture_children(folder)), "The synthetic sibling inventory changed")
     if not foreground and refused is None:
         c.need(not active_inventory and set(private("ls", "-A", "-1", history).splitlines()) == set(operations),
-               "Both attempts must have left the active inventory exactly once")
+               "The expected attempts must have left the active inventory exactly once")
     elif refused is not None:
         c.need(active_inventory == list(operations) and len(operations) == 1 and refused not in operations and
                history.rsplit("/", 1)[-1] not in private("ls", "-A", "-1", scope).splitlines(),
@@ -333,7 +337,7 @@ def verify_selected_edits(runner, adb, private, folder, operations, synthetic, i
         body = f"pristinepage-active-library-v2\n{fields[1]}\n{issuing + 1}\n{grant_id}\n{operation}\n{bound_sha}\n"
         pointer = body + sha256(body.encode("ascii")).hexdigest() + "\n"
         if index == len(operations) - 1:
-            c.need(final == pointer, "The final pointer is not the verified second child")
+            c.need(final == pointer, "The final pointer is not the verified last child")
         _, receipt = c.verify_bound_recipe_receipt(intent, completed, previous, child, pointer, grant, advanced=True, issuing=issuing)
         c.need(read(private, f"{settings}/folder-verifications/{grant_id}-{prior[2]}", 256) == previous
                and read(private, f"{settings}/folder-verifications/{grant_id}-{operation}", 256) == child
@@ -462,8 +466,7 @@ def run(args):
     saved = {p: raw / f"{p}.apk" for p in paths}
     if not readback_only:
         for package, path in paths.items():
-            shutil.copyfile(path, saved[package])
-            c.need(c.sha(saved[package]) == pair[package], "The retained APK changed")
+            retain_apk(path, saved[package], pair[package])
     (raw / f"{prefix}-artifacts.json").write_text(json.dumps(dict(guest=guest, previous=previous, proof=proof, source=args.source_sha,
         immediateRelease=release, protected=protected, applyReadback=prior, bridgeSource=args.bridge_sha), indent=2), encoding="utf-8")
     ns = c.load_allocator(root, guest, raw, "pristinepage-tree-" + os.environ["OPENCODE_SESSION_ID"])

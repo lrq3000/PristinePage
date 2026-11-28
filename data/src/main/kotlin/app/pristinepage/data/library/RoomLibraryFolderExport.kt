@@ -24,87 +24,87 @@ internal class RoomLibraryFolderExport(
 ) {
     private val app = context.applicationContext
     private val history = AndroidLibraryBackupHistory(app)
-    private val maxCatalogBytes = RoomLibraryCatalogReader.MAX_PORTABLE_BYTES
 
     suspend fun write(request: LibraryFolderExportRequest, beforeMarker: ((LibraryGeneration) -> Nothing)? = null): LibraryFolderExportReceipt = history.withLane { files ->
-            val tree = Uri.parse(request.selected.exactUri)
-            val checkpoint = { coroutineContext.ensureActive() }
-            fun checkSelection() {
-                checkpoint()
-                history.requireSelection(files, request.issuedAt)
+        val tree = Uri.parse(request.selected.exactUri)
+        val checkpoint = { coroutineContext.ensureActive() }
+        fun checkSelection() {
+            checkpoint()
+            history.requireSelection(files, request.issuedAt)
+        }
+        val attempt = RoomLibraryFolderBackupAttempt(files, request, checkpoint, ::checkSelection)
+        val source = canonicalLibraryDirectory(originalRoot, files)
+        val destination = AndroidLibraryWritableFolder(app)
+        val observed = destination.availableBytes(tree, request.access)
+        val snapshot = RoomLibrarySavedCatalog(database).capture()
+        attempt.write(observed, privateSource = source, beforeMarker = beforeMarker, prepare = { closed ->
+            RoomLibraryExportInput.prepare(app, snapshot, source.toFile(), closed, checkpoint)
+        }) { publication, input ->
+            destination.useTree(tree, request.access) { provider ->
+                publication.write(provider, input.requirements, checkpoint, ::checkSelection)
             }
-            checkSelection()
-            val attempts = LocalLibraryBackupAttempts(files, checkpoint = checkpoint)
-            val attempt = attempts.requireNew(request.operationId)
-            val source = canonicalLibraryDirectory(originalRoot, files)
-            val destination = AndroidLibraryWritableFolder(app)
-            val observed = destination.availableBytes(tree, request.access)
-            val snapshot = RoomLibrarySavedCatalog(database).capture()
-            if (files.toFile().usableSpace < 3 * maxCatalogBytes) throw LibraryBackupCapacityRefused()
-            checkSelection()
-            if (attempts.requireNew(request.operationId) != attempt) throw IOException("The private backup attempt changed")
-            Files.createDirectory(attempt)
-            val closed = attempt.resolve("catalog.sqlite")
-            pinnedPrivatePath(attempt, directory = true) { requireAttempt ->
-                val input = RoomLibraryExportInput.prepare(app, snapshot, source.toFile(), closed.toFile(), checkpoint)
-                pinnedPrivatePath(closed, directory = false) { requireCatalog ->
-                    publish(request, tree, destination, files, source, attempt, input, observed, checkpoint, ::checkSelection,
-                        requireAttempt, requireCatalog, beforeMarker)
-                }
-            }
+        }
+    }
+}
+
+/** One new private attempt under the backup lane, with completion strictly after the caller's publication scopes close. */
+internal class RoomLibraryFolderBackupAttempt(
+    private val files: Path, private val request: LibraryFolderExportRequest, private val checkpoint: () -> Unit,
+    private val checkSelection: () -> Unit,
+) {
+    private val attempts = LocalLibraryBackupAttempts(files, checkpoint = checkpoint)
+    private val attempt: Path
+
+    init {
+        checkSelection()
+        attempt = attempts.requireNew(request.operationId)
     }
 
-    private suspend fun publish(request: LibraryFolderExportRequest, tree: Uri, destination: AndroidLibraryWritableFolder,
-        files: Path, source: Path, attempt: Path, input: RoomLibraryExportInput, observed: Long,
-        checkpoint: () -> Unit, checkSelection: () -> Unit, requireAttempt: () -> Unit, requireCatalog: () -> Unit,
-        beforeMarker: ((LibraryGeneration) -> Nothing)?,
+    suspend fun write(observed: Long, privateSource: Path? = null, selectedSource: LibraryFolderExportRecords.SelectedSource? = null,
+        beforeMarker: ((LibraryGeneration) -> Unit)? = null, prepare: suspend (File) -> RoomLibraryExportInput,
+        publish: suspend (AndroidFolderBackupPublication, RoomLibraryExportInput) -> Unit,
     ): LibraryFolderExportReceipt {
-            val generation = input.generation
-            val folder = "PristinePage-backup-${generation.id}"
-            val required = input.requiredSpace(scratchCopies = 1, maximumOriginalBytes = AndroidLibraryTreeRead.MAX_TREE_ORIGINAL_BYTES)
-            val journal = LocalLibraryFolderExportJournal(attempt.toFile(), checkpoint = checkpoint)
-            val stage = journal.anchorClosedStage(request.operationId, generation, requireAttempt, requireCatalog)
-            if (observed < required || files.toFile().usableSpace < input.metadataBytes(scratchCopies = 1)) {
-                stage.discardCapacityRefusal()
-                throw LibraryBackupCapacityRefused()
-            }
-            val privateIdentities = listOf(files, source, attempt).mapTo(HashSet()) { directoryIdentity(it) }
-            val spend = LocalLibraryMoveAuthorization(attempt.toFile())
-            lateinit var intent: LibraryFolderExportRecords.Intent
-            lateinit var live: LocalLibraryFolderExportJournal.LiveCompletion
-            try {
-                destination.useTree(tree, request.access) { provider ->
-                    AndroidNewLibraryBackup.create(provider, folder, required, privateIdentities, spend, recordIntent = { parent ->
-                        checkSelection()
-                        intent = LibraryFolderExportRecords.Intent(
-                            request.operationId, request.issuedAt, request.selected, parent.first, parent.second, generation,
-                        )
-                        live = stage.start(intent)
-                        checkSelection()
-                    }) { target, capacity ->
-                        val transfer = LibraryObjectTransfer(target, checkpoint)
-                        transfer.prepare(input.requirements, input.metadataBytes(scratchCopies = 1), capacity).copyAndVerify()
-                        LibraryCatalogPublication(target, attempt, checkpoint).publish(
-                            generation, maxCatalogBytes, input::openCatalog, requiresObjects = input.requirements.isNotEmpty(),
-                            beforeNewMarker = beforeMarker,
-                        ) { candidate ->
-                            input.verifyCatalog(candidate)
-                            transfer.prepare(input.requirements.map { LibraryObjectTransfer.Requirement(it.id, null) }, 0L, 0L)
-                            checkSelection()
-                        }
-                        target.requireCompleteLayout()
-                        checkSelection()
-                    }
+        require((privateSource != null) != (selectedSource != null))
+        if (files.toFile().usableSpace < 3 * RoomLibraryCatalogReader.MAX_PORTABLE_BYTES) throw LibraryBackupCapacityRefused()
+        checkSelection()
+        if (attempts.requireNew(request.operationId) != attempt) throw IOException("The private backup attempt changed")
+        Files.createDirectory(attempt)
+        val closed = attempt.resolve("catalog.sqlite")
+        return pinnedPrivatePath(attempt, directory = true) { requireAttempt ->
+            val input = prepare(closed.toFile())
+            pinnedPrivatePath(closed, directory = false) { requireCatalog ->
+                val generation = input.generation
+                val required = input.requiredSpace(scratchCopies = 1, maximumOriginalBytes = AndroidLibraryTreeRead.MAX_TREE_ORIGINAL_BYTES)
+                val journal = LocalLibraryFolderExportJournal(attempt.toFile(), checkpoint = checkpoint)
+                val stage = journal.anchorClosedStage(request.operationId, generation, requireAttempt, requireCatalog)
+                if (observed < required || files.toFile().usableSpace < input.metadataBytes(scratchCopies = 1)) {
+                    stage.discardCapacityRefusal()
+                    throw LibraryBackupCapacityRefused()
                 }
-            } catch (_: BackupCapacityBeforePublication) {
-                stage.discardCapacityRefusal()
-                throw LibraryBackupCapacityRefused()
+                val privateIdentities = listOfNotNull(files, privateSource, attempt).mapTo(HashSet()) { directoryIdentity(it) }
+                lateinit var intent: LibraryFolderExportRecords.Intent
+                lateinit var live: LocalLibraryFolderExportJournal.LiveCompletion
+                val publication = AndroidFolderBackupPublication(attempt, input, required, privateIdentities, recordIntent = { parent ->
+                    checkSelection()
+                    intent = LibraryFolderExportRecords.Intent(
+                        request.operationId, request.issuedAt, request.selected, parent.first, parent.second, generation, selectedSource,
+                    )
+                    live = stage.start(intent)
+                    checkSelection()
+                }, beforeMarker = beforeMarker)
+                try {
+                    publish(publication, input)
+                } catch (_: BackupCapacityBeforePublication) {
+                    stage.discardCapacityRefusal()
+                    throw LibraryBackupCapacityRefused()
+                }
+                // No provider handles may survive publication. A late refusal never reissues a spend or repeats a write.
+                checkSelection()
+                live.recordCompletion()
+                checkSelection()
+                intent.backupReceipt()
             }
-            // All provider readbacks, parent barriers and descriptor closes finished. The remaining private commit has no provider access.
-            checkSelection()
-            live.recordCompletion()
-            checkSelection()
-            return intent.backupReceipt()
+        }
     }
 
     /** Keep the original inodes live so later equal bytes and regenerated names cannot borrow deletion authority. */

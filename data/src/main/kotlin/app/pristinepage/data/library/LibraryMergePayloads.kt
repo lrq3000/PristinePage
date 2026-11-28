@@ -11,6 +11,12 @@ import java.io.OutputStream
 internal object LibraryMergePayloads {
     data class Estimate(val missingBytes: Long, val requiredBytes: Long)
 
+    /** Shared or unproven backing must fit two private stages, one published catalog and one closed private readback. */
+    fun defaultMoveSharedMetadataBudget(maximumCatalogBytes: Long, journalBytes: Long): Long {
+        require(maximumCatalogBytes > 0 && journalBytes >= 0)
+        return Math.addExact(Math.multiplyExact(maximumCatalogBytes, 4L), journalBytes)
+    }
+
     interface Destination {
         /** Return null only for positively known absence under this exact root. */
         fun open(id: ObjectId): InputStream?
@@ -64,6 +70,37 @@ internal object LibraryMergePayloads {
         availableBytes: Long,
         published: Boolean,
         checkpoint: () -> Unit,
+    ): LibraryObjectTransfer.Prepared = prepareWithLocators(candidate, destinationRows, incomingRows, destination,
+        { _, objectId -> openSource(objectId) }, null, requireSeparate, catalogAndJournalBytes, availableBytes, published, checkpoint)
+
+    /** A Default source owns an original per blob locator; equal hashes must not collapse distinct physical inputs. */
+    fun prepareFromPrivateOriginals(
+        candidate: LibraryCatalogMerge.Candidate,
+        destinationRows: List<SourceBlobRow>,
+        incomingRows: List<SourceBlobRow>,
+        destination: Destination,
+        openSource: (blobId: String) -> InputStream?,
+        requireSeparate: () -> Unit,
+        catalogAndJournalBytes: Long,
+        availableBytes: Long,
+        maximumIncomingReadBytes: Long,
+        published: Boolean,
+        checkpoint: () -> Unit,
+    ): LibraryObjectTransfer.Prepared = prepareWithLocators(candidate, destinationRows, incomingRows, destination,
+        { blobId, _ -> openSource(blobId) }, maximumIncomingReadBytes, requireSeparate, catalogAndJournalBytes, availableBytes, published, checkpoint)
+
+    private fun prepareWithLocators(
+        candidate: LibraryCatalogMerge.Candidate,
+        destinationRows: List<SourceBlobRow>,
+        incomingRows: List<SourceBlobRow>,
+        destination: Destination,
+        openSource: (blobId: String, id: ObjectId) -> InputStream?,
+        privateReadLimit: Long?,
+        requireSeparate: () -> Unit,
+        catalogAndJournalBytes: Long,
+        availableBytes: Long,
+        published: Boolean,
+        checkpoint: () -> Unit,
     ): LibraryObjectTransfer.Prepared {
         fun requireCurrent() {
             checkpoint()
@@ -90,23 +127,38 @@ internal object LibraryMergePayloads {
         if (added.keys.any { it in target } || target.keys + added.keys != staged.keys) mismatch()
         for ((id, objectId) in target) if (staged[id] != objectId) mismatch()
 
-        val seenIncoming = HashSet<String>()
-        fun incomingId(blob: String, expected: ObjectId?): ObjectId {
+        val seenIncoming = LinkedHashMap<String, ObjectId>()
+        fun requireIncoming(blob: String, expected: ObjectId?) {
             checkpoint()
             val id = incoming[blob] ?: mismatch()
             if (id != expected) mismatch()
-            seenIncoming += blob
-            return id
+            seenIncoming[blob] = id
         }
 
-        // A portable locator derives only from the digest. Different logical blob rows referencing the same ObjectId in this one source share exactly one stream.
-        val incomingObjects = LinkedHashSet<ObjectId>()
-        for ((newBlob, sourceBlob) in added) incomingObjects += incomingId(sourceBlob, staged[newBlob])
-        for ((localBlob, sourceBlob) in candidate.requiredMatches) incomingObjects += incomingId(sourceBlob, target[localBlob])
-        if (seenIncoming != incoming.keys) mismatch()
+        for ((newBlob, sourceBlob) in added) requireIncoming(sourceBlob, staged[newBlob])
+        for ((localBlob, sourceBlob) in candidate.requiredMatches) requireIncoming(sourceBlob, target[localBlob])
+        if (seenIncoming.keys != incoming.keys) mismatch()
+        // A portable digest locates exactly one stream; Default may have several stored originals with the same digest.
+        var privateReadsRemaining = privateReadLimit
+        if (privateReadLimit != null) {
+            var budget = privateReadLimit
+            for (id in seenIncoming.values) {
+                checkpoint()
+                // Across preflight, duplicate comparison, copy and closed readback, n equal locators cost at most 3n opens.
+                if (id.byteCount > budget / 3) throw IOException("The Default merge exceeds its original read budget")
+                budget -= id.byteCount * 3
+            }
+        }
+        val incomingObjects = if (privateReadLimit == null) seenIncoming.entries.distinctBy { it.value } else seenIncoming.entries
         val existing = target.values.toSet()
-        val requirements = existing.map { Requirement(it, null) } + incomingObjects.map { id ->
-            Requirement(id) { openCurrent { openSource(id) } ?: throw IOException("Merge source original is missing") }
+        val requirements = existing.map { Requirement(it, null) } + incomingObjects.map { (blob, id) ->
+            Requirement(id) {
+                privateReadsRemaining?.let { remaining ->
+                    if (id.byteCount > remaining) throw IOException("The Default merge original read budget was exhausted")
+                    privateReadsRemaining = remaining - id.byteCount
+                }
+                openCurrent { openSource(blob, id) } ?: throw IOException("Merge source original is missing")
+            }
         }
         val guarded = object : LibraryObjectTransfer.Store {
             override fun open(id: ObjectId) = openCurrent { destination.open(id) }

@@ -20,6 +20,7 @@ internal class AndroidNewLibraryBackup private constructor(
     private val generations: HeldLibraryDirectory,
     journal: LocalLibraryMoveAuthorization,
     private val requireOwner: () -> Unit,
+    private val verifyPhysicalNames: Boolean,
 ) : LibraryObjectTransfer.Store, LibraryCatalogPublication.Store {
     private data class Leaf(val parent: String, val name: String)
     private val acknowledged = mutableMapOf<Leaf, Pair<Long, Long>>()
@@ -107,9 +108,14 @@ internal class AndroidNewLibraryBackup private constructor(
     private fun requireBound(directory: HeldLibraryDirectory) {
         provider.requireDirectory(selected.id, selected.descriptor)
         if (directory != selected) provider.requireDirectory(root.id, root.descriptor)
+        if (verifyPhysicalNames && selected != root) {
+            AndroidLibraryDescriptorAncestry.requireNamedDirectory(selected.descriptor, root.id.substringAfterLast('/'), root.descriptor)
+        }
         if (directory != selected && directory != root) {
             provider.requireDirectory(directory.id, directory.descriptor)
-            if (selected == root) AndroidLibraryDescriptorAncestry.requireDirectChild(directory.descriptor, root.descriptor)
+            if (verifyPhysicalNames) {
+                AndroidLibraryDescriptorAncestry.requireNamedDirectory(root.descriptor, directory.id.substringAfterLast('/'), directory.descriptor)
+            } else if (selected == root) AndroidLibraryDescriptorAncestry.requireDirectChild(directory.descriptor, root.descriptor)
         }
     }
 
@@ -128,10 +134,15 @@ internal class AndroidNewLibraryBackup private constructor(
             journal: LocalLibraryMoveAuthorization, recordIntent: (Pair<Long, Long>) -> Unit,
             requireEmptyRoot: (HeldLibraryDirectory) -> Unit = {},
             requireOwner: () -> Unit = {},
+            expectedParent: AndroidLibraryDescriptorAncestry.Observation? = null,
+            beforeFirstMutation: () -> Unit = {},
+            verifyFirstCreate: () -> Unit = {},
+            retainBeforeFirstCreate: () -> Unit = {},
             block: (AndroidNewLibraryBackup, Long) -> T,
         ): T {
             val seenIdentities = privateIdentities.toMutableSet()
             var device: Long? = null
+            var firstMutation = true
             fun <R> directory(id: String, body: (HeldLibraryDirectory) -> R): R = provider.openDirectory(id).use {
                 val identity = provider.directoryIdentity(it)
                 if ((device != null && device != identity.first) || !seenIdentities.add(identity)) {
@@ -144,13 +155,54 @@ internal class AndroidNewLibraryBackup private constructor(
                 provider.requireDirectory(parent.id, parent.descriptor)
                 if (exactChild(provider, parent.id, leaf, true, limit) != null) throw IOException("The backup folder name already exists")
                 requireOwner()
-                val created = provider.create(parent.id, Document.MIME_TYPE_DIR, leaf)
+                if (expectedParent != null) AndroidLibraryDescriptorAncestry.requireVacantName(parent.descriptor, leaf)
+                val created = provider.create(parent.id, Document.MIME_TYPE_DIR, leaf) {
+                    if (firstMutation) {
+                        beforeFirstMutation()
+                        if (expectedParent != null) {
+                            provider.requireDirectory(parent.id, parent.descriptor)
+                            if (exactChild(provider, parent.id, leaf, true, limit) != null) {
+                                throw IOException("The backup folder name already exists")
+                            }
+                            if (name == null) {
+                                requireEmptyRoot(parent)
+                                if (provider.children(parent.id, 1).isNotEmpty()) throw IOException("The selected folder is not empty")
+                                AndroidLibraryDescriptorAncestry.requirePhysicallyEmpty(parent.descriptor)
+                            }
+                            provider.requireExactAccess()
+                            AndroidLibraryDescriptorAncestry.requireVacantName(parent.descriptor, leaf)
+                        }
+                        requireOwner()
+                        // Compare the newly opened mount as well as its inode. The old descriptor cannot prove what the name resolves to now.
+                        if (expectedParent != null) {
+                            provider.openDirectory(parent.id).use { current ->
+                                if (AndroidLibraryDescriptorAncestry.observe(current) != expectedParent ||
+                                    AndroidLibraryDescriptorAncestry.observe(parent.descriptor) != expectedParent
+                                ) throw IOException("The verified backup parent changed before creation")
+                                if (name == null) AndroidLibraryDescriptorAncestry.requirePhysicallyEmpty(current)
+                                AndroidLibraryDescriptorAncestry.requireVacantName(current, leaf)
+                            }
+                        }
+                        // Provider calls can yield while the private catalog changes in place. There is no more provider read before create.
+                        verifyFirstCreate()
+                        retainBeforeFirstCreate()
+                        firstMutation = false
+                    }
+                }
                 if (exactChild(provider, parent.id, leaf, true, limit) != created) throw IOException("The new backup directory could not be verified")
                 Os.fsync(parent.descriptor.fileDescriptor)
                 provider.requireExactAccess()
                 return created
             }
+            fun <R> subdirectory(parent: HeldLibraryDirectory, leaf: String, limit: Int, body: (HeldLibraryDirectory) -> R): R =
+                directory(child(parent, leaf, limit)) { held ->
+                    if (expectedParent != null) AndroidLibraryDescriptorAncestry.requireNamedDirectory(parent.descriptor, leaf, held.descriptor)
+                    body(held)
+                }
             return directory(provider.root) { selected ->
+                if (expectedParent != null && AndroidLibraryDescriptorAncestry.observe(selected.descriptor) != expectedParent) {
+                    throw IOException("The verified backup parent changed")
+                }
                 val available = provider.capacity(selected.id, selected.descriptor)
                 if (available < required) throw BackupCapacityBeforePublication()
                 if (name == null) {
@@ -160,14 +212,15 @@ internal class AndroidNewLibraryBackup private constructor(
                 }
                 recordIntent(selected.identity)
                 fun build(root: HeldLibraryDirectory): T =
-                    directory(child(root, "objects", 4)) { objects ->
-                        directory(child(root, "catalogs", 4)) { catalogs ->
-                            directory(child(root, "generations", 4)) { markers ->
-                                directory(child(root, STAGING, 4)) { stage ->
+                    subdirectory(root, "objects", 4) { objects ->
+                        subdirectory(root, "catalogs", 4) { catalogs ->
+                            subdirectory(root, "generations", 4) { markers ->
+                                subdirectory(root, STAGING, 4) { stage ->
                                     if (name == null) for (directory in listOf(objects, catalogs, markers, stage)) {
                                         AndroidLibraryDescriptorAncestry.requireDirectChild(directory.descriptor, root.descriptor)
                                     }
-                                    val backup = AndroidNewLibraryBackup(provider, selected, root, stage, objects, catalogs, markers, journal, requireOwner)
+                                    val backup = AndroidNewLibraryBackup(provider, selected, root, stage, objects, catalogs, markers, journal,
+                                        requireOwner, verifyPhysicalNames = expectedParent != null)
                                     block(backup, available)
                                 }
                             }
@@ -177,7 +230,7 @@ internal class AndroidNewLibraryBackup private constructor(
                     requireEmptyRoot(selected)
                     AndroidLibraryDescriptorAncestry.requirePhysicallyEmpty(selected.descriptor)
                     build(selected)
-                } else directory(child(selected, name, 2_048), ::build)
+                } else subdirectory(selected, name, 2_048, ::build)
             }
         }
 

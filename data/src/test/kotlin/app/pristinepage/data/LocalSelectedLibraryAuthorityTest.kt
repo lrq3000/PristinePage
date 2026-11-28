@@ -1,15 +1,24 @@
 package app.pristinepage.data
 
 import app.pristinepage.data.files.DirectorySync
+import app.pristinepage.data.library.LocalLibrarySettingsBootstrap
 import app.pristinepage.data.library.ActiveLibraryFence.Identity
 import app.pristinepage.data.library.ActiveLibraryFence.Location
 import app.pristinepage.data.library.ActiveLibraryFence.Selection
 import app.pristinepage.data.library.LibraryActivation
+import app.pristinepage.data.library.LibraryFolderExportRecords
 import app.pristinepage.data.library.LibraryFolderGrantRecord
 import app.pristinepage.data.library.LibraryGeneration
 import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
 import app.pristinepage.data.library.LocalSelectedLibraryAuthority
+import app.pristinepage.data.library.LocalLibraryBackupOwners
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributeView
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import kotlin.coroutines.cancellation.CancellationException
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
@@ -19,7 +28,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 
 class LocalSelectedLibraryAuthorityTest {
-    @get:Rule val roots = TemporaryFolder()
+    @get:Rule val roots = TemporaryFolder.builder().assureDeletion().build()
     private val sync = DirectorySync { true }
     private val initial = Selection(Location.Default, Identity("130a8d5d-c9c8-4b02-b6ea-3ea03139983d", 1))
     private val generation = LibraryGeneration(
@@ -30,6 +39,60 @@ class LocalSelectedLibraryAuthorityTest {
     private val successor = generation.copy(
         id = "e6cbf4e1-0560-4e04-82eb-1d77fd44d961", predecessorId = generation.id, catalog = ObjectId("c".repeat(64), 621),
     )
+
+    @Test fun selectedBackupHistorySurvivesReturnToDefaultOnlyWithItsExactRetainedIssuer() {
+        val root = roots.newFolder().canonicalFile
+        val writer = LocalSelectedLibraryAuthority(root, sync)
+        val issuing = select(writer, writable = false)
+        val intent = selectedBackupIntent(issuing)
+        assertEquals(true, writer.admitsSelectedBackupIssuer(issuing, intent))
+        val returned = writer.returnToDefault(issuing.selection) {}
+        val cold = LocalSelectedLibraryAuthority(root, sync)
+        assertEquals(true, cold.admitsSelectedBackupIssuer(returned, intent))
+        assertEquals(false, cold.admitsSelectedBackupIssuer(returned, intent.copy(selectedSource = null)))
+        Files.delete(root.resolve("default-origin").toPath())
+        val active = LibraryActivation(initial.identity.libraryId, 3L)
+        val owners = LocalLibraryBackupOwners(cold, active)
+        assertEquals(true, owners.admits(intent))
+        assertEquals(true, owners.admits(intent.copy(issuedAt = active, selectedSource = null)))
+        assertFailsWith<IOException> { owners.admits(intent.copy(issuedAt = active.copy(number = 1), selectedSource = null)) }
+        val ancestor = root.resolve("folder-verifications/${grant.grantId}-${generation.id}")
+        ancestor.writeBytes(generation.copy(catalog = ObjectId("f".repeat(64), 512)).encode())
+        assertEquals(false, cold.admitsSelectedBackupIssuer(returned, intent))
+        Files.delete(ancestor.toPath())
+        assertEquals(false, cold.admitsSelectedBackupIssuer(returned, intent))
+        assertEquals(returned, cold.read())
+    }
+
+    @Test fun selectedBackupHistoryRefusesFutureOrConflictingCurrentIssuers() {
+        val authority = LocalSelectedLibraryAuthority(roots.newFolder().canonicalFile, sync)
+        val issuing = select(authority, writable = true)
+        val intent = selectedBackupIntent(issuing)
+        val current = authority.advanceVerifiedFolderGeneration(issuing, successor) {}
+        assertEquals(true, authority.admitsSelectedBackupIssuer(current, intent))
+        val selectedOwners = LocalLibraryBackupOwners(authority, intent.issuedAt.copy(number = 3))
+        assertFailsWith<IOException> { selectedOwners.admits(intent.copy(selectedSource = null)) }
+        assertEquals(false, authority.admitsSelectedBackupIssuer(current,
+            intent.copy(issuedAt = intent.issuedAt.copy(number = 3))))
+        assertEquals(false, authority.admitsSelectedBackupIssuer(current,
+            intent.copy(issuedAt = intent.issuedAt.copy(number = 4))))
+        assertEquals(false, authority.admitsSelectedBackupIssuer(current,
+            intent.copy(issuedAt = intent.issuedAt.copy(libraryId = initial.identity.libraryId))))
+        assertFailsWith<IOException> { authority.admitsSelectedBackupIssuer(issuing, intent) }
+    }
+
+    private fun selectedBackupIntent(issuing: LocalSelectedLibraryAuthority.Selected.Folder): LibraryFolderExportRecords.Intent {
+        val operation = "ad3053d6-69d5-4c0b-a2a3-bda3fa8627bc"
+        val location = assertIs<Location.Folder>(issuing.selection.location)
+        val backup = generation.copy(libraryId = "06d863dc-1b1d-463d-8254-8180acd41213", id = "414eda87-741d-4992-90e2-555ac7bdcb9f")
+        return LibraryFolderExportRecords.Intent(operation,
+            LibraryActivation(issuing.selection.identity.libraryId, issuing.selection.identity.activation),
+            LibraryFolderGrantRecord(operation, "content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FBackup", 3),
+            24L, 128L, backup, LibraryFolderExportRecords.SelectedSource(
+                issuing.grant.grantId, generation.id, checkNotNull(location.verificationSha256), "a".repeat(64),
+            ),
+        )
+    }
 
     @Test fun sameFolderAdvanceReopensAtOneNewActivationAndRetainsThePriorVerification() {
         val root = roots.newFolder().canonicalFile
@@ -157,6 +220,121 @@ class LocalSelectedLibraryAuthorityTest {
         assertEquals(null, writer.readAdvancedFolderGeneration(selected, successor.copy(catalog = ObjectId("d".repeat(64), 621))))
     }
 
+    @Test fun moveCutoverUsesTheDestinationLibraryAndRetainsTheExactSourceBinding() {
+        val root = roots.newFolder().canonicalFile
+        val authority = LocalSelectedLibraryAuthority(root, sync)
+        val source = select(authority, writable = true)
+        val pointer = root.resolve("active-library")
+        val before = pointer.readBytes().toList()
+        val sourceMarker = root.resolve("folder-verifications/${grant.grantId}-${generation.id}")
+        val destinationMarker = successor.copy(libraryId = "6c4a282e-ccab-489a-9e57-119a0608b416")
+        val destinationGrant = LibraryFolderGrantRecord("114a07aa-0a31-410c-b5b1-b031859a779e", uri.replace("Scans", "Archive"), 3)
+        assertFailsWith<IOException> {
+            authority.switchVerifiedFolder(source, destinationGrant, destinationMarker, ::moveNode, beforePointerReplace = {
+                error("The unverified destination must not reach pointer replacement")
+            }) {
+                if (root.list().orEmpty().any { it.startsWith(".active-library-") && it.endsWith(".pending") }) {
+                    throw IOException("The destination changed during pointer staging")
+                }
+            }
+        }
+        assertEquals(before, pointer.readBytes().toList())
+        var replacements = 0
+        val moved = authority.switchVerifiedFolder(source, destinationGrant, destinationMarker, ::moveNode, beforePointerReplace = {
+            assertEquals(before, pointer.readBytes().toList())
+            assertEquals(source, authority.read())
+            replacements++
+        }) {}
+        val reopened = LocalSelectedLibraryAuthority(root, sync)
+        assertEquals(moved, reopened.read())
+        assertEquals(Identity(destinationMarker.libraryId, 3), moved.selection.identity)
+        assertEquals(destinationMarker, moved.expectedGeneration)
+        assertEquals(destinationGrant, moved.grant)
+        assertEquals(source, reopened.readArchivedRecipePredecessor(2, grant.grantId, generation))
+        assertEquals(generation.encode().toList(), sourceMarker.readBytes().toList())
+        assertFailsWith<IOException> {
+            reopened.switchVerifiedFolder(source, destinationGrant, destinationMarker, ::moveNode) { error("A stale Move entered verification") }
+        }
+        assertEquals(1, replacements)
+        assertEquals(moved, reopened.read())
+        assertEquals(initial.identity.copy(activation = 4), reopened.returnToDefault(moved.selection) {}.selection.identity)
+    }
+
+    @Test fun crossFolderCutoverReconcilesOnlyTheExactDurablePointerAfterLostAcknowledgment() {
+        val root = roots.newFolder().canonicalFile
+        val stable = LocalSelectedLibraryAuthority(root, sync)
+        val source = select(stable, writable = true)
+        val pointer = root.resolve("active-library")
+        val before = pointer.readBytes().toList()
+        val destinationGrant = LibraryFolderGrantRecord("114a07aa-0a31-410c-b5b1-b031859a779e", uri.replace("Scans", "Archive"), 3)
+        var lost = false
+        var replacements = 0
+        val flaky = LocalSelectedLibraryAuthority(root, DirectorySync {
+            if (pointer.readBytes().toList() != before && !lost) { lost = true; false } else true
+        })
+        assertFailsWith<IOException> { stable.switchVerifiedFolder(source, source.grant, successor, ::moveNode) { error("Same grant accepted") } }
+        assertFailsWith<IOException> {
+            stable.switchVerifiedFolder(source, destinationGrant.copy(exactUri = uri), successor, ::moveNode) { error("Same tree accepted") }
+        }
+        val moved = flaky.switchVerifiedFolder(source, destinationGrant, successor, ::moveNode, beforePointerReplace = { replacements++ }) {
+            check(!lost) { "A lost acknowledgment cannot trigger another provider check or pointer write" }
+        }
+        assertEquals(true, lost)
+        assertEquals(1, replacements)
+        assertEquals(destinationGrant, moved.grant)
+        assertEquals(moved, stable.read())
+        assertEquals(source, stable.readArchivedRecipePredecessor(2, grant.grantId, generation))
+    }
+
+    @Test fun repeatedDefiniteMoveRefusalsDoNotSpendSharedPointerStageSlots() {
+        val root = roots.newFolder().canonicalFile
+        val authority = LocalSelectedLibraryAuthority(root, sync)
+        val source = select(authority, writable = true)
+        val destinationGrant = LibraryFolderGrantRecord("114a07aa-0a31-410c-b5b1-b031859a779e", uri.replace("Scans", "Archive"), 3)
+        var lateRefusals = 0
+        repeat(5) {
+            assertFailsWith<IOException> {
+                authority.switchVerifiedFolder(source, destinationGrant, successor, ::moveNode) {
+                    if (movePointerStages(root).isNotEmpty()) {
+                        lateRefusals++
+                        throw IOException("Synthetic late grant refusal before pointer replacement")
+                    }
+                }
+            }
+            assertEquals(source, authority.read())
+        }
+        assertEquals(5, lateRefusals)
+        assertEquals(emptyList(), movePointerStages(root))
+        assertEquals(initial.identity.copy(activation = 3), authority.returnToDefault(source.selection) {}.selection.identity)
+    }
+
+    @Test fun aReboundMovePointerStageIsNotDeletedOrPublished() {
+        val root = roots.newFolder().canonicalFile
+        val authority = LocalSelectedLibraryAuthority(root, sync)
+        val source = select(authority, writable = true)
+        val destinationGrant = LibraryFolderGrantRecord("114a07aa-0a31-410c-b5b1-b031859a779e", uri.replace("Scans", "Archive"), 3)
+        val retained = root.resolve("fixture-owned-original")
+        assertFailsWith<IOException> {
+            authority.switchVerifiedFolder(source, destinationGrant, successor, ::moveNode) {
+                movePointerStages(root).singleOrNull()?.let { staged ->
+                    Files.move(staged.toPath(), retained.toPath())
+                    Files.copy(retained.toPath(), staged.toPath())
+                    Files.getFileAttributeView(staged.toPath(), BasicFileAttributeView::class.java)
+                        .setTimes(null, null, FileTime.fromMillis(946_684_800_000))
+                }
+            }
+        }
+        assertEquals(source, authority.read())
+        assertEquals(retained.readBytes().toList(), movePointerStages(root).single().readBytes().toList())
+    }
+
+    private fun movePointerStages(root: java.io.File) =
+        root.listFiles().orEmpty().filter { it.name.startsWith(".active-library-") && it.name.endsWith(".pending") }
+
+    // On Windows JVMs without fileKey(), the substitution fixture assigns a distinct creation time.
+    private fun moveNode(path: Path): Any =
+        Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS).let { it.fileKey() ?: it.creationTime() }
+
     @Test fun aDeliberateReturnToDefaultReadsOnlyTheOriginalPrivateLibraryIdentity() {
         val root = roots.newFolder().canonicalFile
         val writer = LocalSelectedLibraryAuthority(root, sync)
@@ -171,6 +349,22 @@ class LocalSelectedLibraryAuthorityTest {
         val reread = assertIs<LocalSelectedLibraryAuthority.Selected.Folder>(writer.read())
         assertFailsWith<IOException> { writer.verifiedDefaultOrigin(switched) }
         assertEquals(initial.identity.copy(activation = 5), writer.returnToDefault(reread.selection) {}.selection.identity)
+    }
+
+    @Test fun returnedDefaultHistoryNeedsItsOriginalIdentityWithoutForcingThePointer() {
+        val files = roots.newFolder().canonicalFile
+        val settings = files.resolve("library-settings").apply { check(mkdir()) }
+        val writer = LocalSelectedLibraryAuthority(settings, sync)
+        val folder = select(writer, writable = true)
+        val returned = writer.returnToDefault(folder.selection) {}
+        val observer = LocalLibrarySettingsBootstrap(files, DirectorySync { error("History may not force private directories") })
+        assertEquals(initial.identity, observer.observeDefaultOrigin(returned.selection.identity))
+        val pointer = settings.resolve("active-library").readBytes().toList()
+        val origin = settings.resolve("default-origin")
+        assertEquals(true, origin.delete()) // This directory belongs only to this test.
+        assertFailsWith<IOException> { observer.observeDefaultOrigin(returned.selection.identity) }
+        assertEquals(pointer, settings.resolve("active-library").readBytes().toList())
+        assertEquals(false, origin.exists())
     }
 
     @Test fun aLostPointerAcknowledgmentReadsBackTheExactSuccessorWithoutReenteringPublication() {

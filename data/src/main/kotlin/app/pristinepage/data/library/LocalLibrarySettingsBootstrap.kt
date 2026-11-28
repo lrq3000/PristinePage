@@ -27,6 +27,28 @@ internal class LocalLibrarySettingsBootstrap(
         if (Files.notExists(settings, NOFOLLOW_LINKS)) null else readExisting(settings)
     }
 
+    /** For existing presentation status only; no bootstrap, verification barrier, grant or provider access. */
+    fun observeExistingDefault(): Identity? = synchronized(INITIALIZATION) {
+        requireFilesDirectory()
+        if (Files.notExists(settings, NOFOLLOW_LINKS)) return@synchronized null
+        val selection = LocalActiveLibrarySelection(settings.toFile(), sync).observe()
+            ?: throw IOException("The existing library settings have no active selection")
+        selection.identity.takeIf { selection.location == Location.Default }
+    }
+
+    /** A later Default presentation can discover earlier private history only through its exact original identity. */
+    fun observeDefaultOrigin(current: Identity): Identity? = synchronized(INITIALIZATION) {
+        if (observeExistingDefault() != current) throw IOException("The exact Default library is no longer selected")
+        if (current.activation == 1L) return@synchronized null
+        val pointer = LocalActiveLibrarySelection(settings.toFile(), sync)
+        val origin = pointer.observeDefaultOrigin()?.identity?.takeIf { it.libraryId == current.libraryId }
+            ?: throw IOException("The original Default library identity is unavailable")
+        if (observeExistingDefault() != current || pointer.observeDefaultOrigin()?.identity != origin) {
+            throw IOException("The Default library history owner changed")
+        }
+        origin
+    }
+
     /** Cooperating Android callers share this process lane. A multiprocess consumer would need the same exclusive setup lane across processes. */
     fun open(): LocalSelectedLibraryAuthority = synchronized(INITIALIZATION) {
         requireFilesDirectory()

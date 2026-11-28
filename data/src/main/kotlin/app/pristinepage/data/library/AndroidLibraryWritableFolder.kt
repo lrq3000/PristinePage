@@ -97,10 +97,16 @@ class AndroidLibraryWritableFolder(context: Context) {
         fun children(parent: String, limit: Int): List<LibraryTreeReadSource.Entry> =
             query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent), limit)
 
-        fun create(parent: String, mime: String, name: String): String {
+        fun create(parent: String, mime: String, name: String, beforeMutation: () -> Unit = {}): String {
             requireExactAccess()
             val expected = "$parent/$name"
-            val returned = resolverCall { DocumentsContract.createDocument(resolver, document(parent), mime, name) }
+            val location = document(parent)
+            // Retain a provisional grant only when the next step can actually mutate the provider.
+            beforeMutation()
+            val returned = resolverCall {
+                LibraryProviderMutationObservation.create()
+                DocumentsContract.createDocument(resolver, location, mime, name)
+            }
             requireExactAccess()
             if (returned != document(expected)) throw IOException("The provider did not create the exact requested library name")
             return expected
@@ -108,13 +114,24 @@ class AndroidLibraryWritableFolder(context: Context) {
 
         fun move(id: String, stage: String, destination: String) {
             requireExactAccess()
+            val leaf = document(id)
+            val from = document(stage)
+            val into = document(destination)
             // The response is not a publication receipt, including a returned null. The caller always proves names and bytes.
-            resolverCall { DocumentsContract.moveDocument(resolver, document(id), document(stage), document(destination)) }
+            resolverCall {
+                LibraryProviderMutationObservation.move()
+                DocumentsContract.moveDocument(resolver, leaf, from, into)
+            }
         }
 
         fun open(id: String, mode: String): ParcelFileDescriptor {
             requireExactAccess()
-            val descriptor = resolverCall { resolver.openFileDescriptor(document(id), mode, signal) }
+            val leaf = document(id)
+            val descriptor = resolverCall {
+                if (mode == "r") LibraryProviderMutationObservation.readOpen()
+                else LibraryProviderMutationObservation.writeOpen()
+                resolver.openFileDescriptor(leaf, mode, signal)
+            }
                 ?: throw IOException("The writable library document is unavailable")
             try {
                 requireExactAccess()
@@ -130,6 +147,7 @@ class AndroidLibraryWritableFolder(context: Context) {
         private fun query(uri: Uri, limit: Int): List<LibraryTreeReadSource.Entry> {
             requireExactAccess()
             val rows = resolverCall {
+                LibraryProviderMutationObservation.query()
                 resolver.query(uri, LibraryTreeProviderRows.projection, null, null, null, signal).use {
                     LibraryTreeProviderRows.read(it, limit, checkpoint)
                 }
