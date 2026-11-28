@@ -48,6 +48,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performClick
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -120,6 +121,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -148,22 +150,23 @@ class LibraryFolderFilesJourneyTest {
     private fun runnerOwnsMoveActivity() = InstrumentationRegistry.getArguments().getString("runnerOwnsMoveActivity") == "1"
     private val pickerDeathControl = "endsProcessAfterRealFilesCancellationWithoutAWrite"
     private val defaultReadback = "settingsShowsTheRetainedDefaultImportWithoutReplayingIt"
+    private val selectedBackupAcknowledgment = "settingsAcknowledgesTheRetainedSelectedBackupWithoutProviderAccess"
     private val coldMoveMutations = TestRule { next, description ->
-        if (description.methodName !in setOf("coldSettingsRecoversTheExactCompletedMoveWithoutWriting", defaultReadback)) next else
+        if (description.methodName !in setOf("coldSettingsRecoversTheExactCompletedMoveWithoutWriting", defaultReadback, selectedBackupAcknowledgment)) next else
             object : Statement() {
                 override fun evaluate() {
                     LibraryProviderMutationWitness.start().use { witness ->
                         next.evaluate()
                         assertEquals("Recovery must make no provider mutation calls",
                             listOf(0, 0, 0), witness.counts())
-                        if (description.methodName == defaultReadback) assertEquals(0, witness.readAttemptCount())
+                        if (description.methodName in setOf(defaultReadback, selectedBackupAcknowledgment)) assertEquals(0, witness.readAttemptCount())
                     }
                 }
             }
     }
     private val noColdRecoveryPicker = TestRule { next, description ->
         if (description.methodName !in setOf("coldSettingsRecoversTheExactCompletedBackupWithoutWriting",
-                "coldSettingsRecoversTheExactCompletedMoveWithoutWriting", defaultReadback)) next else
+                "coldSettingsRecoversTheExactCompletedMoveWithoutWriting", defaultReadback, selectedBackupAcknowledgment)) next else
             object : Statement() {
                 override fun evaluate() {
                     val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -190,7 +193,8 @@ class LibraryFolderFilesJourneyTest {
             "coldSettingsRecoversTheExactCompletedMoveWithoutWriting" -> return@TestRule ownedMain.apply(next, description)
         }
         if (description.methodName in setOf("coldProcessReconnectsTheCompletedRecipeWithoutRepublishing",
-                "coldProcessAdoptsTheCompletedMoveWithoutRepublishing", "endsInstrumentedProcessWithoutOpeningTheLibrary")) return@TestRule next
+                "coldProcessAdoptsTheCompletedMoveWithoutRepublishing", "endsInstrumentedProcessWithoutOpeningTheLibrary",
+                selectedBackupAcknowledgment)) return@TestRule next
         val rule = if (description.methodName in setOf("endsProcessAfterPayloadBeforeTheCompletionMarker", "persistsIndependentFilesRootsAndAnchor",
                  "separatesIndependentlySelectedRootsWithoutAParentGrant", "selectedFilesMergeAppendsOnlyTheMissingOriginalAndKeepsItsPredecessor",
                  "selectedFilesMergeCanAppendTwiceWithoutReusingAnOlderStage", "endsProcessAfterSelectedAppendCompletionBeforeDelivery",
@@ -1146,6 +1150,79 @@ class LibraryFolderFilesJourneyTest {
             val exact = "pristinepage-selected-root-v1\n$tree\nObservation(mount=$mount, identity=Identity(device=${stat.st_dev}, inode=${stat.st_ino}))"
             sha256(exact.toByteArray(Charsets.UTF_8))
         }
+    }
+
+    @Test fun settingsAcknowledgesTheRetainedSelectedBackupWithoutProviderAccess() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        val arguments = InstrumentationRegistry.getArguments()
+        val destination = settingsFixtureFolder()
+        val operation = arguments.getString("librarySelectedBackupOperation")?.takeIf { UUID.fromString(it).toString() == it }
+            ?: error("No exact retained Selected backup was admitted")
+        val expectedIntent = arguments.getString("librarySelectedBackupIntent")?.takeIf { it.matches(Regex("[a-f0-9]{64}")) }
+            ?: error("No exact retained Selected intent was admitted")
+        val files = app.filesDir.canonicalFile
+        val activePointer = File(files, "library-settings/active-library")
+        val pointerBefore = activePointer.readBytes()
+        val witness = File(files, "library-settings-selected-backup-evidence-$destination")
+        require(witness.length() in 1..1024)
+        val recorded = witness.readLines()
+        require(recorded.size == 11 && recorded[1] == destination && recorded[2] == operation && recorded[6] == sha256(pointerBefore))
+        val grantInventory = LibraryIndependentRootGrants.inventory(app)
+        LibraryIndependentRootGrants.refuseEffectiveWrite(app, LibraryIndependentRootGrants.spellings(destination))
+        val issuing = checkNotNull(app.services.recordedBackupActivation())
+        val name = "library-out-$operation"
+        val live = File(files, name)
+        val archived = File(files, "library-backup-acknowledged/$name")
+        fun attempts() = checkNotNull(files.list()).filter { it.startsWith("library-out-") }.toSet()
+        val previous = attempts()
+        val stage = File(live, "catalog.sqlite")
+        val owner = File(live, "export.catalog.owner")
+        val oldNames = checkNotNull(live.list()).toSet()
+        check(name in previous && !archived.exists() && "export.ack" !in oldNames &&
+            stage.isFile && owner.isFile && Files.isSameFile(stage.toPath(), owner.toPath()))
+        val intent = File(live, "export.intent").readBytes()
+        val completion = File(live, "export.complete").readBytes()
+        assertEquals(expectedIntent, sha256(intent))
+        assertEquals(listOf("pristinepage-selected-library-export-intent-v1", operation, issuing.libraryId, issuing.number.toString()),
+            intent.toString(Charsets.US_ASCII).lineSequence().take(4).toList())
+        val holder = ViewModelStore()
+        try {
+            val session = withContext(Dispatchers.Main) {
+                // Use the production Settings state and port with no Activity or picker, isolating
+                // readback from ordinary startup's legitimate provider-backed Home work.
+                val factory = object : ViewModelProvider.Factory {
+                    @Suppress("UNCHECKED_CAST")
+                    override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T = LibraryBackupViewModel(app.services) as T
+                }
+                ViewModelProvider(holder, factory)[LibraryBackupViewModel::class.java].session.also { it.show(issuing) }
+            }
+            val retained = withTimeout(12_000) {
+                session.state.first { !it.busy && (it.history != null || it.historyUnavailable) }
+            }
+            val confirmed = checkNotNull(retained.history).receipts.single { it.receipt.operationId == operation }
+            assertTrue(confirmed is LibraryFolderExportState.Completed)
+            assertEquals(recorded.subList(3, 6), listOf(confirmed.receipt.libraryId, confirmed.receipt.generationId, confirmed.receipt.folderName))
+            assertEquals(null, retained.picker)
+            withContext(Dispatchers.Main) { session.acknowledge(confirmed) }
+            val after = withTimeout(15_000) { session.state.first { !it.busy } }
+            assertTrue(after.canReview)
+            assertEquals(null, after.notice)
+            assertEquals(null, after.picker)
+            assertTrue(checkNotNull(after.history).receipts.none { it.receipt.operationId == operation })
+            assertFalse(live.exists())
+            assertEquals(previous - name, attempts())
+            assertEquals(oldNames - setOf("catalog.sqlite", "export.catalog.owner") + "export.ack", checkNotNull(archived.list()).toSet())
+            assertArrayEquals(intent, File(archived, "export.intent").readBytes())
+            assertArrayEquals(completion, File(archived, "export.complete").readBytes())
+            assertEquals("pristinepage-selected-library-export-acknowledged-v1\n$operation\n$expectedIntent\n",
+                File(archived, "export.ack").readText(Charsets.US_ASCII))
+            assertEquals(confirmed.receipt, (app.services.inspectConfirmedLibraryBackup(LibraryBackupConfirmation.Ticket(operation, issuing))
+                as LibraryFolderExportState.Acknowledged).receipt)
+            assertArrayEquals(pointerBefore, activePointer.readBytes())
+            assertEquals(grantInventory, LibraryIndependentRootGrants.inventory(app))
+            LibraryIndependentRootGrants.refuseEffectiveWrite(app, LibraryIndependentRootGrants.spellings(destination))
+        } finally { withContext(Dispatchers.Main) { holder.clear() } }
     }
 
     private fun selectHintedSettingsBackupDestination(instrumentation: Instrumentation, app: Context,
@@ -3285,7 +3362,11 @@ class LibraryFolderFilesJourneyTest {
                 assertThrows(IOException::class.java) { runBlocking { destination.availableBytes(uri) } }
                 LibraryProviderWriteProbe.verify(app.contentResolver, uri) {
                     handoff.persistWrite(picked).also {
-                        assertTrue(runBlocking { destination.availableBytes(it) } > 0)
+                        LibraryProviderMutationWitness.start().use { reads ->
+                            assertTrue(runBlocking { destination.availableBytes(it) } > 0)
+                            assertTrue("Writable-tree read-only lookups and opens must be observed", reads.readAttemptCount() >= 2)
+                            assertEquals(listOf(0, 0, 0), reads.counts())
+                        }
                         val alias = if (it == home) expected else home
                         assertThrows(IOException::class.java) { runBlocking { destination.availableBytes(alias) } }
                         assertTrue(runBlocking { destination.availableBytes(it) } > 0)

@@ -94,6 +94,23 @@ class SelectedSettingsExportReadbackTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "pre-writer destination"):
             verify_destination_parent(self.destination, {"directories": {parent: "directory:8:27"}}, "directory:8:22")
 
+    def test_every_exact_published_leaf_has_one_bound_spend(self):
+        from selected_settings_export_readback import require_selected_backup_spends
+
+        obj = "a" * 64
+        expected = {f"objects/{obj}": (obj, 100, ("8", "17")), f"catalogs/{self.generation}.sqlite": ("b" * 64, 512, ("8", "18")),
+                    f"generations/{self.generation}.complete": ("c" * 64, 160, ("8", "19"))}
+        records = {}
+        for path, (hash_value, size, node) in expected.items():
+            key = digest(path)
+            records[key + ".spent"] = record("pristinepage-library-move-spent-v1", key, "e" * 64, ":".join(node), hash_value, str(size))
+        require_selected_backup_spends(records, expected)
+        for refused in ({}, {key: value for key, value in records.items() if not value.endswith("160\n")},
+                        {key: value.replace("8:17", "8:99") for key, value in records.items()},
+                        {key: value.replace("512\n", "513\n") for key, value in records.items()}):
+            with self.subTest(refused=refused), self.assertRaisesRegex(RuntimeError, "exact publication spend"):
+                require_selected_backup_spends(refused, expected)
+
     def test_closed_child_readback_distinguishes_an_identical_replacement_original(self):
         with tempfile.TemporaryDirectory(prefix="selected-backup-child-") as temporary:
             parent = Path(temporary) / "destination"

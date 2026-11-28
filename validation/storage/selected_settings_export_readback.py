@@ -78,6 +78,41 @@ def verify_destination_parent(destination, child, witnessed_node):
                 "The closed backup is not under its exact pre-writer destination parent")
 
 
+def require_selected_backup_spends(records, leaves):
+    expected = {digest(path) + ".spent": proof for path, proof in leaves.items()}
+    checks.need(records.keys() == expected.keys(), "The Selected attempt does not have every exact publication spend")
+    for name, (content, length, node) in expected.items():
+        try:
+            checks.verify_library_move_spend(records[name], name.removesuffix(".spent"), length, content, final_node=node)
+        except (RuntimeError, UnicodeError) as invalid:
+            raise RuntimeError("An exact publication spend does not match its closed leaf") from invalid
+
+
+def observe_private_backup_attempt(private, attempt):
+    def node():
+        result = private("stat", "-c", "%F:%d:%i", attempt).strip()
+        checks.need(re.fullmatch(r"directory:[0-9]+:[1-9][0-9]*", result), "The private backup is not an identified directory")
+        return result
+
+    before = node()
+    inventory = private("ls", "-A", "-1", attempt).splitlines()
+    checks.need(2 <= len(inventory) <= 32 and len(inventory) == len(set(inventory)) and
+                all(name in {"catalog.sqlite", "export.catalog.owner", "export.intent", "export.complete", "export.ack"} or
+                    re.fullmatch(HEX + r"\.spent", name) for name in inventory), "The exact synthetic attempt has unexpected leaves")
+    records = {name: checks.read_stable_move_leaf(private, f"{attempt}/{name}", 2 * 1024 * 1024, text=False)[1]
+               for name in inventory}
+    checks.need(node() == before and sorted(private("ls", "-A", "-1", attempt).splitlines()) == sorted(inventory),
+                "The private backup attempt changed during readback")
+    return dict(node=before, leaves=records)
+
+
+def require_private_catalog_anchor(private, attempt, records):
+    names = ("catalog.sqlite", "export.catalog.owner")
+    identities = [private("stat", "-c", "%d:%i:%h", f"{attempt}/{name}").strip() for name in names]
+    checks.need(identities == [":".join((*records[name]["node"][:2], "2")) for name in names] and identities[0] == identities[1],
+                "The staged catalog does not have exactly two exact private names on the same inode")
+
+
 def observe_backup_child(adb, destination, receipt):
     """Verify one newly published child, its closed marker/catalog and every projected original in the admitted guest."""
     library, generation, extent, catalog_hash = receipt
@@ -198,7 +233,7 @@ def exercise_selected_settings_export(run, adb, refresh_target, storage, fixture
         return adb("shell", "run-as", checks.APP, *args)
 
     def read_private(path, limit):
-        return checks.read_stable_move_leaf(private, path, limit)[0]
+        return checks.read_stable_move_leaf(private, path, limit)
 
     def source_nodes():
         proofs = {}
@@ -236,7 +271,8 @@ def exercise_selected_settings_export(run, adb, refresh_target, storage, fixture
                     "The source or exact destination parent changed; do not repeat the test")
     checks.need(checks.read_results(transcript, (CASE,)) == ([CASE], []), "The one-shot Settings export witness did not pass")
     witness_path = f"files/library-settings-selected-backup-evidence-{destination}"
-    witness = read_private(witness_path, 1024).splitlines()
+    witness_text, witness_proof = read_private(witness_path, 1024)
+    witness = witness_text.splitlines()
     checks.need(len(witness) == 11 and witness[:2] == [source, destination] and
                  all(re.fullmatch(checks.UUID_TEXT, value) for value in witness[2:5]) and
                  witness[5] == f"PristinePage-backup-{witness[4]}" and re.fullmatch(HEX, witness[6]) and
@@ -244,22 +280,25 @@ def exercise_selected_settings_export(run, adb, refresh_target, storage, fixture
                 "The native witness did not bind one exact Selected publication")
     operation = witness[2]
     private_settings = "files/library-settings"
-    pointer = read_private(f"{private_settings}/active-library", 320)
+    pointer, pointer_proof = read_private(f"{private_settings}/active-library", 320)
     checks.need(digest(pointer) == witness[6], "The exact Selected source pointer changed")
     source_id = sealed_fields(pointer, 7, 320)[3]
     checks.need(re.fullmatch(checks.UUID_TEXT, source_id), "Unexpected private Selected source identifier")
-    grant = read_private(f"{private_settings}/folder-grants/{source_id}", 4352)
+    grant, grant_proof = read_private(f"{private_settings}/folder-grants/{source_id}", 4352)
     source_marker = checks.read_stable_move_leaf(shell, f"{source_path}/{marker_leaf}", 256)[0]
     attempt = f"files/library-out-{operation}"
-    intent = read_private(f"{attempt}/export.intent", 5000)
+    intent, intent_proof = read_private(f"{attempt}/export.intent", 5000)
+    completion, completion_proof = read_private(f"{attempt}/export.complete", 256)
     receipt = verify_selected_receipt(source=source, destination=destination, operation=operation, pointer=pointer,
                                       source_grant=grant, source_marker=source_marker,
                                       intent=intent,
-                                      completion=read_private(f"{attempt}/export.complete", 256))
+                                      completion=completion)
     checks.need(list(receipt[:2]) == witness[3:5] and intent.splitlines()[21] == witness[10],
                 "The live Selected witness and the receipt's generation or source root differ")
     child = observe_backup_child(adb, destination, receipt)
     verify_destination_parent(destination, child, destination_node)
+    checks.need(intent.splitlines()[4:6] == destination_node.split(":")[1:],
+                "The exact Selected intent does not identify the independently observed destination directory")
     copied = run.path("selected-export-catalog.sqlite")
     adb("pull", child["catalogPath"], copied, timeout=25)
     original = fixture / catalog_leaf
@@ -268,7 +307,33 @@ def exercise_selected_settings_export(run, adb, refresh_target, storage, fixture
     verify_saved_projection(original, copied, child["originals"])
     grants = checks.read_app_persisted_grants(adb, with_created=True)
     require_source_grant_delta(prior_grants, grants, grant.splitlines()[3])
+    private_attempt = observe_private_backup_attempt(private, attempt)
+    leaves = private_attempt["leaves"]
+    spends = {}
+    for name in leaves:
+        if name.endswith(".spent"):
+            spend, proof = read_private(f"{attempt}/{name}", 512)
+            checks.need(proof == leaves[name], "A Selected publication spend changed")
+            spends[name] = spend
+    generation = receipt[1]
+    require_selected_backup_spends(spends, {
+        f"catalogs/{generation}.sqlite": (receipt[3], receipt[2], child["catalog"]["node"][:2]),
+        f"generations/{generation}.complete": (child["marker"]["sha256"], int(child["marker"]["node"][2]), child["marker"]["node"][:2]),
+        **{f"objects/{key}": (key, length, child["objectNodes"][key][:2]) for key, length in child["originals"].items()},
+    })
+    checks.need(leaves.keys() == spends.keys() | {"catalog.sqlite", "export.catalog.owner", "export.intent", "export.complete"} and
+                leaves["catalog.sqlite"] == leaves["export.catalog.owner"] and leaves["catalog.sqlite"]["sha256"] == receipt[3] and
+                int(leaves["catalog.sqlite"]["node"][2]) == receipt[2] and
+                leaves["export.intent"] == intent_proof and leaves["export.complete"] == completion_proof,
+                "The Selected backup did not retain its exact committed private attempt")
+    require_private_catalog_anchor(private, attempt, leaves)
     checks.need(source_nodes() == baseline and observe_backup_child(adb, destination, receipt) == child,
-                "The independently verified source or backup changed during final readback")
+                 "The independently verified source or backup changed during final readback")
+    for path, budget, proof in ((witness_path, 1024, witness_proof), (f"{private_settings}/active-library", 320, pointer_proof),
+                                (f"{private_settings}/folder-grants/{source_id}", 4352, grant_proof)):
+        checks.need(read_private(path, budget)[1] == proof, "A private Selected export binding changed during final readback")
+    checks.need(observe_private_backup_attempt(private, attempt) == private_attempt, "The committed private Selected attempt changed")
     run.save(run.path("selected-export-outcome.json"),
-             dict(operation=operation, receipt=receipt, child=child, grants=grants, replayPermitted=False), durable=True)
+             dict(operation=operation, receipt=receipt, child=child, grants=grants, replayPermitted=False,
+                  privateAttempt=private_attempt, privateBindings=dict(pointer=pointer_proof, grant=grant_proof, witness=witness_proof)), durable=True)
+    return operation
