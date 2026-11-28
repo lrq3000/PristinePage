@@ -77,7 +77,7 @@ def exercise_on_installed_pair(run, adb, require_current, storage, fixture, inve
     stable_target()
     adb("shell", "mkdir", f"/sdcard/Documents/{destination}")
     stable_target()
-    exercise_selected_settings_export(run, adb, stable_target, storage, fixture, inventory, source, destination)
+    return exercise_selected_settings_export(run, adb, stable_target, storage, fixture, inventory, source, destination)
 
 
 def main(args):
@@ -190,9 +190,13 @@ def main(args):
         c.need(adb("shell", "pm", "list", "instrumentation", c.APP).strip() ==
                f"instrumentation:{c.RUNNER} (target={c.APP})" and not c.read_app_persisted_grants(adb, with_created=True),
                "The first-use app or exact test registration is not clean")
-        exercise_on_installed_pair(run, adb, current, storage, fixture, inventory, source_folder, destination)
+        operation = exercise_on_installed_pair(run, adb, current, storage, fixture, inventory, source_folder, destination)
+        current()
         c.need(all(run.installed_hash(package) == expected for package, expected in pair.items()),
                "The exact Selected Export package pair changed during the witness")
+        outcome = run.path("selected-export-outcome.json")
+        run.save(run.path("selected-export-admission-result.json"),
+                 dict(generation=run.generation, operation=operation, installedSha256=pair, outcomeSha256=c.sha(outcome)), durable=True)
     finally:
         if run.claimed:
             c.close_owned(run)
