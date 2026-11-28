@@ -46,6 +46,57 @@ def require_owned_move_catalog(stage, owner, link_stats):
     return int(stage["node"][2]), stage["sha256"]
 
 
+def observe_default_move_attempt(private, operation, payloads, candidate):
+    """Read the ordinary Move's terminal private evidence without opening Room or mutating the guest."""
+    checks.need(re.fullmatch(checks.UUID_TEXT, operation), "Invalid Default Move attempt ID")
+    namespace = "files/library-default-populated-move-v1"
+    attempt = f"{namespace}/{operation}"
+    stages = {"source.sqlite": "move-default-populated.source-owner", "catalog.sqlite": "move-default-populated.candidate-owner"}
+    records = {"intent": "move-default-populated.intent", "completion": "move-default-populated.complete",
+               "acknowledgment": "move-default-populated.ack"}
+    spends = {checks.sha256(path.encode("ascii")).hexdigest() + ".spent": proof for path, proof in payloads.items()}
+    expected = set(stages) | set(stages.values()) | set(records.values()) | set(spends)
+
+    def observe_layout():
+        checks.need(private("ls", "-A", "-1", namespace).splitlines() == [operation] and
+                    sorted(private("ls", "-A", "-1", attempt).splitlines()) == sorted(expected),
+                    "The fresh Default Move private inventory differs")
+        nodes = tuple(private("stat", "-c", "%F:%d:%i", path).strip() for path in (namespace, attempt))
+        checks.need(len(set(nodes)) == 2 and all(re.fullmatch(r"directory:[0-9]+:[1-9][0-9]*", node) for node in nodes),
+                    "The Default Move private directories are not distinct identified nodes")
+        return nodes
+
+    directory_nodes = observe_layout()
+    leaves = {}
+
+    def read(leaf, bound, *, text=True):
+        value, fingerprint = checks.read_stable_move_leaf(private, f"{attempt}/{leaf}", bound, text=text)
+        leaves[leaf] = (bound, fingerprint)
+        return value, fingerprint
+
+    def anchors():
+        return {key: tuple(private("stat", "-c", "%d:%i:%h", f"{attempt}/{name}").strip() for name in (key, owner))
+                for key, owner in stages.items()}
+
+    catalog_proof = {}
+    link_stats = anchors()
+    for leaf, owner in stages.items():
+        bound = 2 * 1024 * 1024
+        catalog_proof[leaf] = require_owned_move_catalog(read(leaf, bound, text=False)[1],
+                                                        read(owner, bound, text=False)[1], link_stats[leaf])
+    checks.need(catalog_proof["catalog.sqlite"] == candidate and
+                leaves["catalog.sqlite"][1]["node"][:2] != leaves["source.sqlite"][1]["node"][:2],
+                "The Default Move private candidate differs from the exact external child or shares the source node")
+    result = {key: read(leaf, 8192 if key == "intent" else 512)[0] for key, leaf in records.items()}
+    for leaf, proof in spends.items():
+        checks.verify_library_move_spend(read(leaf, 512)[0], leaf.removesuffix(".spent"), *proof)
+    checks.need(observe_layout() == directory_nodes and anchors() == link_stats and
+                all(checks.read_stable_move_leaf(private, f"{attempt}/{leaf}", bound, text=False)[1] == identity
+                    for leaf, (bound, identity) in leaves.items()), "The exact Default Move private proof changed")
+    return dict(result, source_catalog=catalog_proof["source.sqlite"], directory_nodes=directory_nodes,
+                fingerprints={leaf: fingerprint for leaf, (_, fingerprint) in leaves.items()})
+
+
 def verify_default_populated_move(*, before_pointer, after_pointer, destination, tree, boot, operation,
                                   predecessor_marker, child_marker, source_catalog, intent, completion, acknowledgment):
     """Join the record bytes to the observed markers and URI; independent filesystem root proof belongs to the caller."""
