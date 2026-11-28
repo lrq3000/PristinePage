@@ -249,7 +249,8 @@ def verify_saved_projection(source, exported, originals):
                 "The Selected backup lost or changed saved catalog rows")
 
 
-def run_selected_export_witness(run, adb, refresh_target, command, preserve):
+def run_selected_export_witness(run, adb, refresh_target, command, preserve, *,
+                                case=CASE, prefix="selected-export", timeout=300):
     def read_boot():
         result = adb("shell", "settings", "get", "global", "boot_count").strip()
         checks.need(re.fullmatch(r"[1-9][0-9]{0,9}", result) and int(result) < 2**31, "The exact writer boot is unavailable")
@@ -264,15 +265,15 @@ def run_selected_export_witness(run, adb, refresh_target, command, preserve):
 
     run.writer_may_be_active = True
     try:
-        transcript = adb(*command, timeout=300, allowed=(0, 1))
-        run.path("selected-export-instrumentation.txt").write_text(transcript, encoding="utf-8")
-        result = checks.read_results(transcript, (CASE,))
+        transcript = adb(*command, timeout=timeout, allowed=(0, 1))
+        run.path(f"{prefix}-instrumentation.txt").write_text(transcript, encoding="utf-8")
+        result = checks.read_results(transcript, (case,))
     except BaseException as failure:
         try:
-            run.save(run.path("selected-export-writer-uncertain.json"),
+            run.save(run.path(f"{prefix}-writer-uncertain.json"),
                      dict(boot=boot, generation=run.generation, failureType=type(failure).__name__, replayPermitted=False), durable=True)
             require_boot()
-            await_writer_exit_with_evidence(run, adb, None, require_boot, "selected-export-writer-process-refusal.json")
+            await_writer_exit_with_evidence(run, adb, None, require_boot, f"{prefix}-writer-process-refusal.json")
             require_boot()
             run.writer_may_be_active = False
             preserve()
@@ -281,7 +282,7 @@ def run_selected_export_witness(run, adb, refresh_target, command, preserve):
         raise
     run.writer_may_be_active = False
     preserve()
-    checks.need(result == ([CASE], []), "The one-shot Settings export witness did not pass")
+    checks.need(result == ([case], []), f"The one-shot {prefix} witness did not pass; do not replay")
 
 
 def exercise_selected_settings_export(run, adb, refresh_target, storage, fixture, inventory, source, destination):

@@ -12,7 +12,7 @@ from run_default_settings_import_ldplayer import write_inputs
 from run_selected_recipe_death_ldplayer import GUEST_PURPOSE, require_local_transport, require_released_slot
 from selected_settings_export_readback import (
     CASE as WRITER_CASE, FOLDER, HEX, checks as c, digest, observe_backup_child, observe_private_backup_attempt,
-    observe_selected_source_verification, require_private_catalog_anchor, verify_selected_receipt,
+    observe_selected_source_verification, require_private_catalog_anchor, run_selected_export_witness, verify_selected_receipt,
 )
 
 
@@ -49,6 +49,10 @@ def require_unacknowledged_attempt(records, receipt, exact_writer):
 
 def preserved_json(value):
     return json.loads(json.dumps(value))
+
+
+def run_selected_ack_witness(run, adb, current, command, preserve):
+    run_selected_export_witness(run, adb, current, command, preserve, case=CASE, prefix="selected-ack", timeout=100)
 
 
 def exercise_acknowledgment(run, adb, current, storage, inputs, outcome, baseline):
@@ -123,12 +127,10 @@ def exercise_acknowledgment(run, adb, current, storage, inputs, outcome, baselin
     c.need(observe_private_backup_attempt(private, active) == before, "The private attempt changed before acknowledgment")
     require_private_catalog_anchor(private, active, before["leaves"])
     c.spend_settings_retry(storage, ADMISSION, dict(generation=run.generation, operation=operation, intentSha256=intent_hash))
-    try:
-        output = adb(*acknowledgment_command(destination, operation, intent_hash), timeout=100, allowed=(0, 1))
-        run.path("selected-ack-instrumentation.txt").write_text(output, encoding="utf-8")
-    finally:
+    def preserve():
         c.need(observe() == (pointer, grant, witness, marker), "Acknowledgment changed the selected pointer, grant, or writer evidence")
-    c.need(c.read_results(output, (CASE,)) == ([CASE], []), "The exact acknowledgment was not verified; do not replay")
+
+    run_selected_ack_witness(run, adb, current, acknowledgment_command(destination, operation, intent_hash), preserve)
     c.need(stage_name not in private("ls", "-A", "-1", "files").splitlines(), "The active attempt still exists")
     after = observe_private_backup_attempt(private, archived)
     verify_archived_attempt(before, after, digest(f"pristinepage-selected-library-export-acknowledged-v1\n{operation}\n{intent_hash}\n"))
@@ -187,6 +189,8 @@ def main(args):
         require_local_transport(record)
 
     class Run(c.run_type(ns, purpose=GUEST_PURPOSE, operation="PristinePage Selected Export history", admit_released=admit)):
+        writer_may_be_active = False
+
         def process(self, pid):
             return c.inspect_prior_pid(super().process, pid)
 
@@ -212,7 +216,7 @@ def main(args):
         current()
         seal_acknowledgment_outcome(run, pair, result)
     finally:
-        if run.claimed:
+        if run.claimed and not run.writer_may_be_active:
             c.close_owned(run)
     print("Verified private Selected Export acknowledgment with unchanged external libraries and verified allocator release.")
 
