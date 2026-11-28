@@ -249,6 +249,19 @@ Legacy install sessions:
             "mSealed=false", "mSealed=true").replace("mRelinquished=false", "mRelinquished=true").replace("mFds=0 mBridges=0", "mFds=1 mBridges=1")
         with self.assertRaises(RuntimeError):
             require_unrelated_installer_or_idle(lambda *_: unknown_target, **args)
+        from run_retained_default_move_ldplayer import await_idle_move_installer
+        idle = "Active install sessions:\nHistorical install sessions:\nLegacy install sessions:\n  {}\n"
+        committing = wrapped.replace("0.60998976", "1.0").replace("0.4879918", "0.90000004").replace(
+            "mSealed=false", "mSealed=true").replace("mRelinquished=false", "mRelinquished=true").replace("mBridges=0", "mBridges=1")
+        checks = []
+        samples = iter((active, committing, idle))
+        await_idle_move_installer(lambda *_: next(samples), args["play_session"], lambda: checks.append("current"),
+                                  pause=lambda _: checks.append("read again"))
+        self.assertEqual(["current", "read again", "current", "read again", "current"], checks)
+        for sample in (unknown_target, committing.replace("1431855450", "1234567")):
+            with self.assertRaises(RuntimeError):
+                await_idle_move_installer(lambda *_: sample, args["play_session"], lambda: None,
+                                          pause=lambda _: self.fail("An unrecognized session must not be awaited"))
 
     def test_terminal_observation_cannot_clear_partial_destination_or_private_uncertainty(self):
         import json
