@@ -238,7 +238,7 @@ def qualify(storage, review, head):
     return apks, proof
 
 
-def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks, *, preinstalled=False, seeded=None):
+def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks, *, preinstalled=False, seeded=None, retained=None):
     target = (ns["ADB"], "-s", run.serial)
     adb = lambda *args, **kw: run.command([*target, *args], **kw)
     private = lambda *args: adb("shell", "run-as", c.APP, *args)
@@ -247,6 +247,7 @@ def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks, *, pre
            "The exact API 28 boot is unavailable")
     if seeded is not None:
         c.need(preinstalled and boot == seeded, "The retained seed is not on the exact admitted boot")
+    c.need(retained is None or seeded is not None, "Retained Import attempts require the exact continued guest")
     pair = {name: digest for name, (_, digest) in apks.items()}
     starts, pids = [], set()
 
@@ -342,26 +343,32 @@ def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks, *, pre
     adb("pull", f"{backup_root}/catalogs/{generation}.sqlite", baseline, timeout=20)
     c.need((baseline.stat().st_size, c.sha(baseline)) == (extent, digest), "The pulled closed catalog changed")
     rows, objects = read_synthetic_move_history(baseline, (2,), "Invalid fresh Default history")
-    c.need([rows[0][i] for i in (1, 2, 12)] == identity and objects == {original["sha256"]: len(ORIGINAL)} and
-           not {"library-default-import-intents", "library-default-import-stages"}.intersection(
-               private("ls", "-A", "-1", "files/store").splitlines()), "The fresh Default catalog or operation baseline differs")
-    run.save(run.path("baseline.json"), dict(boot=boot, pointer=pointer, physical=physical, source=identity,
-                                           original=original, witness=base_witness, exportMarker=baseline_marker), durable=True)
-
-    incoming = run.raw / "synthetic-matched-backup"
-    incoming_id, incoming_generation = str(uuid4()), str(uuid4())
-    files = make_matched_import_fixture(incoming, baseline, digest, ORIGINAL, incoming_id, incoming_generation,
-                                       replace_saved_ocr=True)
-    marker = (incoming / "generations" / f"{incoming_generation}.complete").read_text("ascii")
-    parent = f"/sdcard/Documents/{folder}"
-    left, _ = c.independent_fixture_children(folder)
-    quiet()
-    phases.start("stage-source", boot)
-    c.need(require_guest_documents(adb) == documents, "The guest-local Documents parent changed")
-    adb("shell", "mkdir", parent)
-    c.stage_synthetic_files(adb, incoming, f"{parent}/{left}", files)
-    nodes = observe_source(adb, folder, files)
-    phases.end("stage-source")
+    c.need([rows[0][i] for i in (1, 2, 12)] == identity and objects == {original["sha256"]: len(ORIGINAL)},
+           "The closed Default catalog does not bind the original")
+    seed_proof = dict(pointer=pointer, physical=physical, source=identity, original=original, witness=base_witness, exportMarker=baseline_marker)
+    run.save(run.path("baseline.json"), dict(boot=boot, **seed_proof), durable=True)
+    if retained is None:
+        c.need(not {"library-default-import-intents", "library-default-import-stages"}.intersection(
+            private("ls", "-A", "-1", "files/store").splitlines()), "The new Default operation baseline differs")
+        incoming = run.raw / "synthetic-matched-backup"
+        incoming_id, incoming_generation = str(uuid4()), str(uuid4())
+        files = make_matched_import_fixture(incoming, baseline, digest, ORIGINAL, incoming_id, incoming_generation,
+                                            replace_saved_ocr=True)
+        marker = (incoming / "generations" / f"{incoming_generation}.complete").read_text("ascii")
+        parent = f"/sdcard/Documents/{folder}"
+        left, _ = c.independent_fixture_children(folder)
+        quiet()
+        phases.start("stage-source", boot)
+        c.need(require_guest_documents(adb) == documents, "The guest-local Documents parent changed")
+        adb("shell", "mkdir", parent)
+        c.stage_synthetic_files(adb, incoming, f"{parent}/{left}", files)
+        nodes = observe_source(adb, folder, files)
+        phases.end("stage-source")
+    else:
+        c.need(json.loads(json.dumps(seed_proof)) == retained["baseline"], "The retained export or Default originals have changed")
+        files, marker = retained["files"], retained["marker"]
+        nodes = observe_source(adb, folder, files)
+        c.need(json.loads(json.dumps(nodes)) == retained["sourceNodes"], "A retained incoming source node changed")
 
     def stable(*, allow_absent_scratch=False):
         quiet()
@@ -383,28 +390,47 @@ def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks, *, pre
 
     stable(allow_absent_scratch=True)
     args = ("-e", "libraryFixtureFolder", folder, "-e", "libraryExpectedDefaultId", library)
-    instrument("two-confirmations", MATCH_CASE, *args)
-    matched = c.read_stable_move_leaf(private, f"files/library-matched-import-witness-{folder}", 768)[0].splitlines()
-    c.need(len(matched) == 10 and matched[:4] == ["matched-default-import-v1", *identity] and
-           all(re.fullmatch(c.UUID_TEXT, token) for token in (matched[4], *matched[6:])) and re.fullmatch(HEX, matched[5]),
-           "The two Settings confirmations did not name the native Default baseline")
-    operations = matched[6:8]
-    twice = observe(operations)
-    c.need([twice[op]["producer"] for op in operations] == matched[8:], "Live and closed confirmed OCR producers differ")
-    stable()
-    run.save(run.path("matched-repeated.json"), dict(witness=matched, attempts=twice, sourceNodes=nodes), durable=True)
-    instrument("withhold-delivery", WITHHOLD_CASE, *args)
-    lost = c.read_stable_move_leaf(private, f"files/library-matched-import-delivery-{folder}", 38)[0]
-    c.need(re.fullmatch(c.UUID_TEXT + r"\n", lost) and lost[:-1] not in operations, "The third operation is not distinct")
+    witness_path = f"files/library-matched-import-delivery-{folder}"
+    count_args = ()
+    if retained is None:
+        instrument("two-confirmations", MATCH_CASE, *args)
+        matched = c.read_stable_move_leaf(private, f"files/library-matched-import-witness-{folder}", 768)[0].splitlines()
+        c.need(len(matched) == 10 and matched[:4] == ["matched-default-import-v1", *identity] and
+               all(re.fullmatch(c.UUID_TEXT, token) for token in (matched[4], *matched[6:])) and re.fullmatch(HEX, matched[5]),
+               "The two Settings confirmations did not name the native Default baseline")
+        operations = matched[6:8]
+        earlier = observe(operations)
+        c.need([earlier[op]["producer"] for op in operations] == matched[8:], "Live and closed confirmed OCR producers differ")
+        stable()
+        run.save(run.path("matched-repeated.json"), dict(witness=matched, attempts=earlier, sourceNodes=nodes), durable=True)
+        instrument("withhold-delivery", WITHHOLD_CASE, *args)
+    else:
+        operations = list(retained["attempts"])
+        earlier = observe(operations)
+        c.need(json.loads(json.dumps(earlier)) == retained["attempts"] and len(operations) == 3 and
+               c.read_stable_move_leaf(private, witness_path, 38)[0] == operations[-1] + "\n",
+               "The three retained writers or last withheld delivery changed")
+        # Qualify the corrected read-only Activity path before admitting another native writer.
+        instrument("read-original-settings", READ_CASE, "-e", "libraryExpectedDefaultId", library,
+                   "-e", "libraryExpectedImportOperation", operations[-1], "-e", "libraryExpectedImportProducer",
+                   earlier[operations[-1]]["producer"], "-e", "libraryExpectedImportDocument", identity[0],
+                   "-e", "libraryExpectedImportPage", identity[1], "-e", "libraryExpectedImportSource", identity[2])
+        stable()
+        c.need(observe(operations) == earlier, "The read-only qualification changed a retained Import")
+        count_args = ("-e", "libraryExpectedCompletedImportCount", "4")
+        instrument("withhold-delivery-successor", WITHHOLD_CASE, *args, "-e", "libraryExpectedPriorImportCount", "3")
+        witness_path += "-successor"
+    lost = c.read_stable_move_leaf(private, witness_path, 38)[0]
+    c.need(re.fullmatch(c.UUID_TEXT + r"\n", lost) and lost[:-1] not in operations, "The new withheld operation is not distinct")
     operations.append(lost[:-1])
     triple = observe(operations)
-    c.need(all(triple[op] == value for op, value in twice.items()), "An earlier confirmed attempt changed")
+    c.need(all(triple[op] == value for op, value in earlier.items()), "An earlier confirmed attempt changed")
     stable()
     run.save(run.path("undelivered-commit.json"), dict(operation=lost[:-1], attempts=triple), durable=True)
-    instrument("read-settings", READ_CASE, "-e", "libraryExpectedDefaultId", library,
+    instrument("read-settings" if retained is None else "read-settings-successor", READ_CASE, "-e", "libraryExpectedDefaultId", library,
                "-e", "libraryExpectedImportOperation", operations[-1], "-e", "libraryExpectedImportProducer",
                triple[operations[-1]]["producer"], "-e", "libraryExpectedImportDocument", identity[0],
-               "-e", "libraryExpectedImportPage", identity[1], "-e", "libraryExpectedImportSource", identity[2])
+               "-e", "libraryExpectedImportPage", identity[1], "-e", "libraryExpectedImportSource", identity[2], *count_args)
     stable()
     c.need(observe(operations) == triple and {name: run.installed_hash(name) for name in pair} == pair,
            "The cold Settings visit replayed the Import or the exact package pair changed")

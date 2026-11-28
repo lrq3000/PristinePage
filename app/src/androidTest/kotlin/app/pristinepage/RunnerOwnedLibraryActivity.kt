@@ -6,13 +6,18 @@ import androidx.activity.ComponentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleCallback
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import org.junit.rules.ExternalResource
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /** The cold witness owns one new task in the instrumented application. Never start AndroidX Test's companion Activity. */
 internal class RunnerOwnedLibraryActivity<A : ComponentActivity>(
-    private val type: Class<A>, private val finishWithInstrumentation: Boolean = false,
+    private val type: Class<A>, private val finishWithInstrumentation: Boolean = false, private val waitForExactResume: Boolean = false,
 ) : ExternalResource() {
     private var host: A? = null
     val activity: A get() = checkNotNull(host)
@@ -21,9 +26,37 @@ internal class RunnerOwnedLibraryActivity<A : ComponentActivity>(
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val start = Intent(instrumentation.targetContext, type)
             .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
-        val launched = checkNotNull(type.cast(instrumentation.startActivitySync(start)))
+        val launched = if (waitForExactResume) launchToResume(start) else checkNotNull(type.cast(instrumentation.startActivitySync(start)))
         host = launched
         check(launched.packageName == instrumentation.targetContext.packageName && launched.componentName == start.component)
+    }
+
+    /** Match the resumed instance from this exact launch instead of waiting for AndroidX's process-wide launch/idle handshake. */
+    private fun launchToResume(start: Intent): A {
+        check(Looper.myLooper() != Looper.getMainLooper())
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val tokenKey = "app.pristinepage.test.EXACT_ACTIVITY_LAUNCH"
+        val token = UUID.randomUUID().toString()
+        start.putExtra(tokenKey, token)
+        val instance = AtomicReference<A>()
+        val resumed = CountDownLatch(1)
+        val callbacks = ActivityLifecycleMonitorRegistry.getInstance()
+        val observer = ActivityLifecycleCallback { activity, stage ->
+            if (stage == Stage.RESUMED && type.isInstance(activity) && activity.componentName == start.component &&
+                activity.intent.getStringExtra(tokenKey) == token && instance.compareAndSet(null, type.cast(activity))) {
+                resumed.countDown()
+            }
+        }
+        try {
+            instrumentation.runOnMainSync {
+                callbacks.addLifecycleCallback(observer)
+                instrumentation.targetContext.startActivity(start)
+            }
+            check(resumed.await(30, TimeUnit.SECONDS)) { "The exact runner-owned Activity did not resume" }
+            return checkNotNull(instance.get())
+        } finally {
+            instrumentation.runOnMainSync { callbacks.removeLifecycleCallback(observer) }
+        }
     }
 
     fun finishAndAwaitDestruction() {

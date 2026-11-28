@@ -166,10 +166,19 @@ class LibraryFolderFilesJourneyTest {
     private val retainedMain = AndroidComposeTestRule(
         RunnerOwnedLibraryActivity(MainActivity::class.java, finishWithInstrumentation = true),
     ) { it.activity }
+    private val resumedMain = AndroidComposeTestRule(
+        RunnerOwnedLibraryActivity(MainActivity::class.java, finishWithInstrumentation = true, waitForExactResume = true),
+    ) { it.activity }
+    private fun matchedDeliveryPriorCount() = when (InstrumentationRegistry.getArguments().getString("libraryExpectedPriorImportCount")) {
+        null -> 2
+        "3" -> 3
+        else -> error("Unknown retained Import baseline")
+    }
     private fun runnerOwnsMoveActivity() = InstrumentationRegistry.getArguments().getString("runnerOwnsMoveActivity") == "1"
     private val pickerDeathControl = "endsProcessAfterRealFilesCancellationWithoutAWrite"
     private val isolatedImportRecovery = "reconnectAdoptsACompletedSelectedImportWithoutReplayingTheWriter"
     private val defaultReadback = "settingsShowsTheRetainedDefaultImportWithoutReplayingIt"
+    private val withholdDefaultDelivery = "cancelsMatchedDefaultImportCallerAfterItsExactCommit"
     private val undeliveredDefaultReadback = "settingsFindsTheUndeliveredMatchedDefaultImport"
     private val selectedBackupAcknowledgment = "settingsAcknowledgesTheRetainedSelectedBackupWithoutProviderAccess"
     private val coldMoveMutations = TestRule { next, description ->
@@ -207,12 +216,16 @@ class LibraryFolderFilesJourneyTest {
             }
     }
     private val chooseHost = TestRule { next, description ->
+        if (description.methodName == undeliveredDefaultReadback ||
+            (description.methodName == withholdDefaultDelivery && matchedDeliveryPriorCount() == 3)) {
+            return@TestRule resumedMain.apply(next, description)
+        }
         if (description.methodName in setOf("retainedDefaultSettingsCancelsFilesWithoutStartingAMove",
                 "settingsMovesTheRetainedSyntheticDefaultIntoANewFilesLibrary",
                 "settingsReturnsToTheRetainedDefaultAfterPopulatedMove", "settingsMovesTheReturnedDefaultIntoAnEmptyFilesFolder",
                 "settingsReturnsToTheRetainedDefaultAfterEmptyMove", "settingsConfirmsTheSameMatchedDefaultBackupTwice",
                 "settingsExportsTheFreshMatchedDefaultBaseline",
-                "cancelsMatchedDefaultImportCallerAfterItsExactCommit", undeliveredDefaultReadback)) {
+                withholdDefaultDelivery)) {
             return@TestRule retainedMain.apply(next, description)
         }
         if (description.methodName == "returnsTwoIndependentFilesResultsWithoutOpeningTheLibrary") {
@@ -1114,15 +1127,17 @@ class LibraryFolderFilesJourneyTest {
         val witness = LibraryIndependentRootGrants
         val (source, _) = witness.paths(folder)
         val before = witness.inventory(app)
-        val ui = retainedMain
+        val priorCount = matchedDeliveryPriorCount()
+        val ui = if (priorCount == 2) retainedMain else resumedMain
         val owner = ui.runOnUiThread { ViewModelProvider(ui.activity)[LibraryStorageViewModel::class.java] }
         val database = app.getDatabasePath("pristinepage.db")
-        val proof = File(app.filesDir.canonicalFile, "library-matched-import-delivery-$folder")
+        val proof = File(app.filesDir.canonicalFile,
+            "library-matched-import-delivery-$folder" + if (priorCount == 2) "" else "-successor")
         assertFalse(proof.exists())
         LibraryProviderMutationWitness.start().use { provider ->
             ui.onNodeWithTag("atelier-settings").performClick()
             ui.onNodeWithTag("settings-open-library_storage").performClick()
-            ui.waitUntil(30_000) { owner.state.value.defaultImportStatus == DefaultImportStatus.Retained(2, 0) }
+            ui.waitUntil(30_000) { owner.state.value.defaultImportStatus == DefaultImportStatus.Retained(priorCount, 0) }
             assertEquals(activation, owner.state.value.location?.activation)
             selectHintedSettingsFiles(instrumentation, app, owner, activation, source, select = true,
                 action = LibraryStorageViewModel.Action.IMPORT, ui = ui)
@@ -1174,7 +1189,7 @@ class LibraryFolderFilesJourneyTest {
                     assertTrue(canceled === postCommit || canceled.cause === postCommit)
                 }
             }
-            assertEquals(DefaultImportStatus.Retained(3, 0, operation),
+            assertEquals(DefaultImportStatus.Retained(priorCount + 1, 0, operation),
                 runBlocking { app.services.defaultImportStatus(activation, operation) })
             ui.runOnUiThread { owner.cancelReview(review) }
             ui.waitUntil(10_000) { witness.inventory(app) == before }
@@ -1192,22 +1207,28 @@ class LibraryFolderFilesJourneyTest {
         val document = DocumentId(checkNotNull(args.getString("libraryExpectedImportDocument")))
         val page = PageId(checkNotNull(args.getString("libraryExpectedImportPage")))
         val source = checkNotNull(args.getString("libraryExpectedImportSource"))
+        val count = when (args.getString("libraryExpectedCompletedImportCount")) {
+            null -> 3
+            "4" -> 4
+            else -> error("Unknown retained readback extent")
+        }
+        val revision = 2L + count * 2L
         check(UUID.fromString(operation).toString() == operation)
-        val ui = retainedMain
+        val ui = resumedMain
         val owner = ui.runOnUiThread { ViewModelProvider(ui.activity)[LibraryStorageViewModel::class.java] }
         ui.onNodeWithTag("atelier-settings").performClick()
         ui.onNodeWithTag("settings-open-library_storage").performClick()
-        ui.waitUntil(30_000) { owner.state.value.defaultImportStatus == DefaultImportStatus.Retained(3, 0) }
+        ui.waitUntil(30_000) { owner.state.value.defaultImportStatus == DefaultImportStatus.Retained(count, 0) }
         ui.onNodeWithTag("library-storage-import-completed").performScrollTo().assertIsDisplayed()
         assertEquals(activation, owner.state.value.location?.activation)
-        assertEquals(DefaultImportStatus.Retained(3, 0, operation),
+        assertEquals(DefaultImportStatus.Retained(count, 0, operation),
             runBlocking { app.services.defaultImportStatus(activation, operation) })
         assertEquals(null, owner.state.value.picker)
         assertEquals(null, owner.state.value.review)
         val editable = runBlocking { app.services.loadLibraryEditorPage(EditorIdentity(document, page, activation)) }
-        assertEquals(8L, editable.recipeRevision)
+        assertEquals(revision, editable.recipeRevision)
         assertEquals(source, editable.sourceId.value)
-        assertEquals(expectedProducer, readMatchedLiveProducer(app.getDatabasePath("pristinepage.db"), document, page, source, 8).first)
+        assertEquals(expectedProducer, readMatchedLiveProducer(app.getDatabasePath("pristinepage.db"), document, page, source, revision).first)
     }
 
     @Test fun settingsMovesTheReturnedDefaultIntoAnEmptyFilesFolder() {
