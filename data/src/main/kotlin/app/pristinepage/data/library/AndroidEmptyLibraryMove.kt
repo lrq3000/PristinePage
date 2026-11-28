@@ -160,10 +160,7 @@ internal class AndroidEmptyLibraryMove(private val app: Context, scratch: File, 
 }
 
 internal fun defaultMoveSourceRootKey(app: Context, files: Path): String {
-    val db = app.getDatabasePath("pristinepage.db").absoluteFile.toPath()
-    if (!Files.isRegularFile(db, NOFOLLOW_LINKS) || db.toRealPath() != db) {
-        throw IOException("The Default Move database is unavailable")
-    }
+    val db = requireDefaultMoveDatabasePath(app.getDatabasePath("pristinepage.db").absoluteFile.toPath(), files)
     val root = files.resolve("store")
     val (device, inode) = androidPrivateLibraryNode(db)
     val source = if (Files.notExists(root, NOFOLLOW_LINKS)) "absent:${localLibraryRootKey(files)}" else localLibraryRootKey(root)
