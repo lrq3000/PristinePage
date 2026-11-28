@@ -206,10 +206,14 @@ class LibraryFolderFilesJourneyTest {
                      "competingSelectedApplyCannotStrandAnInterruptedMove",
                      "moveDoesNotAcknowledgeAfterLosingTheDestinationWriteGrant",
                    "selectedRecipeAdvancesOnlyTheVerifiedDirectSuccessor", "selectedRecipeSettlesTwoEditsWithoutRetainingCatalogStages",
-                   "selectedRecipeDoesNotReclaimOrWriteAgainAfterLosingWriteAuthority",
-                   "opensSelectedAlbumGridAndVerifiedOriginalWhileBrowsing",
-                   "defaultMoveToPopulatedFilesFolderRecoversWithoutReplayingTheWriter",
-                 "startEmptyRefusesANestedStageOfTheCurrentFilesLibrary", "unconfirmedDefaultGraphCloseFencesBothSuccessorAndReturn",
+                    "selectedRecipeDoesNotReclaimOrWriteAgainAfterLosingWriteAuthority",
+                    "opensSelectedAlbumGridAndVerifiedOriginalWhileBrowsing",
+                    "reconnectAdoptsACompletedSelectedImportWithoutReplayingTheWriter",
+                    "moveToEmptySelectedFolderRecoversWithoutPublishingAgain",
+                    "defaultMoveToAnEmptyFilesFolderReopensTheSavedScanAndPreservesTheDefaultCopy",
+                    "defaultMoveToPopulatedFilesFolderRecoversWithoutReplayingTheWriter",
+                    "defaultEditAfterInterruptedMoveCanKeepBothCopiesWithoutReplayingTheWriter",
+                  "startEmptyRefusesANestedStageOfTheCurrentFilesLibrary", "unconfirmedDefaultGraphCloseFencesBothSuccessorAndReturn",
                  "selectedEditorDisplaysActualOriginalAndFrameWithoutWrite"))
             interruptionCompose else compose
         val finishOwnedHost = description.methodName in setOf("checksTheBackupDeathPickerRouteWithoutSelection",
