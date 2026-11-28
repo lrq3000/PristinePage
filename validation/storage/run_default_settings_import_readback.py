@@ -127,6 +127,14 @@ def prior_readback(storage):
     }
 
 
+def require_readback_admission(volumes, spends, seal, seal_digest, *, artifact_bytes=0):
+    c.need(not any(path.exists() for path in spends), "The exact Default readback admission is spent")
+    c.need(seal.is_file() and 0 < seal.stat().st_size <= 4096 and c.sha(seal) == seal_digest,
+           "The exact Default readback review seal changed")
+    c.need(min(shutil.disk_usage(path).free for path in volumes) >= 13 * 1024**3 + artifact_bytes,
+           "The exact Default readback has insufficient disk capacity")
+
+
 def main(args):
     c.need(__debug__ and Path.cwd().resolve() == c.ROOT and not any(os.environ.get(key) for key in c.LOCAL_ADB_OVERRIDES),
            "Require the assigned worktree and existing scoped local ADB")
@@ -134,26 +142,30 @@ def main(args):
     storage = c.ROOT / "validation/raw/storage"
     manifest, snapshot, previous, source, marker, installed = prior_readback(storage)
     receipt, digest = Path(args[0]), args[1]
-    pair, inputs, inspection, reviewed = check_successor(receipt, digest, installed, storage / REVIEW)
+    seal = storage / REVIEW
+    c.need(seal.is_file() and 0 < seal.stat().st_size <= 4096, "Missing the exact Default readback review seal")
+    seal_bytes = seal.read_bytes()
+    seal_digest = sha256(seal_bytes).hexdigest()
+    pair, inputs, inspection, reviewed = check_successor(receipt, digest, installed, seal)
+    c.need(json.loads(seal_bytes) == reviewed, "The exact Default readback review seal changed during artifact inspection")
     label = "picker-adapter-default-import-readback-" + uuid4().hex[:12]
     raw = storage / label
     ns = c.load_allocator(c.ROOT, previous["name"], raw, "pristinepage-default-readback-" + os.environ["OPENCODE_SESSION_ID"])
     spends = tuple(storage / f"settings-retry-spent-{name}.json" for name in (INSTALL, READ))
+    volumes = (c.ROOT, ns["CONSOLE"].parent / "vms")
 
     def admit(record):
+        require_readback_admission(volumes, spends, seal, seal_digest)
         require_released_slot(ns["COORD"])
         c.verify_bound_recipe_release(previous, record, manifest, snapshot)
         require_local_transport(record)
-        c.need(not any(path.exists() for path in spends), "This exact Default readback admission is spent")
 
     class Run(c.run_type(ns, purpose=PURPOSE, operation="PristinePage Default import readback", admit_released=admit)):
         def process(self, pid):
             return c.inspect_prior_pid(super().process, pid)
 
     require_released_slot(ns["COORD"])
-    c.need(not any(path.exists() for path in spends) and
-           min(shutil.disk_usage(path).free for path in (c.ROOT, ns["CONSOLE"].parent / "vms")) >=
-           13 * 1024**3 + sum(path.stat().st_size for path in inputs.values()), "Readback admission or capacity is unavailable")
+    require_readback_admission(volumes, spends, seal, seal_digest, artifact_bytes=sum(path.stat().st_size for path in inputs.values()))
     raw.mkdir()
     retained = {}
     for name, path in inputs.items():
@@ -161,7 +173,8 @@ def main(args):
         with path.open("rb") as origin, retained[name].open("xb") as copy:
             shutil.copyfileobj(origin, copy)
         c.need(c.sha(retained[name]) == pair[name], "The exact checked APK changed before retention")
-    write_inputs(raw, label, dict(priorRelease=RELEASE, installedSha256=installed, proof=inspection, review=reviewed))
+    write_inputs(raw, label, dict(priorRelease=RELEASE, installedSha256=installed, proof=inspection,
+                                 review=reviewed, reviewSha256=seal_digest))
 
     run = Run(label, None, 0)
     try:
@@ -186,11 +199,13 @@ def main(args):
 
         before = private_snapshot()
         run.save(run.path("default-before.json"), before, durable=True)
+        require_readback_admission(volumes, spends, seal, seal_digest)
         install_successor(run, adb, current, installed, pair, retained, digest, source["grants"], admission=INSTALL)
         current()
         c.require_selected_cold_process(adb, None)
         verify_source()
         c.need(private_snapshot() == before, "The package update changed the Default copy evidence")
+        require_readback_admission(volumes, (spends[1],), seal, seal_digest)
         c.spend_settings_retry(storage, READ, dict(generation=run.generation, receiptSha256=digest, operation=before["operation"]))
         try:
             result = adb(*retained_import_command(before["operation"], before["intentSha256"], before["catalogSha256"],
