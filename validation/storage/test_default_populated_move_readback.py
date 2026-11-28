@@ -57,6 +57,87 @@ class DefaultPopulatedMoveReadbackTest(unittest.TestCase):
             with self.subTest(name=name, generation=generation), self.assertRaises(RuntimeError):
                 default_populated_move_command(name, generation)
 
+    def test_isolated_recovery_command_cannot_dispatch_ordinary_settings_or_multiple_cases(self):
+        from default_populated_move_readback import isolated_default_move_command
+
+        folder = "PristinePage-tree-123456abcdef"
+        expected = "app.pristinepage.LibraryFolderFilesJourneyTest#defaultMoveToPopulatedFilesFolderRecoversWithoutReplayingTheWriter"
+        self.assertEqual(("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", expected,
+                          "-e", "libraryFixtureFolder", folder, "-e", "libraryDestinationPredecessor", self.predecessor, checks.RUNNER),
+                         isolated_default_move_command(folder, self.predecessor))
+        for altered in ((folder + "/Library-Left", self.predecessor), (folder, self.predecessor + "," + self.operation)):
+            with self.assertRaises(RuntimeError):
+                isolated_default_move_command(*altered)
+
+    def test_isolated_destination_requires_one_exact_direct_child_of_the_only_staged_tip(self):
+        from default_populated_move_readback import verify_isolated_move_child
+
+        evidence = self.evidence()
+        prior = f"{self.predecessor}.complete"
+        child = f"{self.operation}.complete"
+        self.assertEqual((self.operation, 16384, "3" * 64), verify_isolated_move_child(
+            evidence["predecessor_marker"], [prior, child], evidence["child_marker"]))
+        for listing, marker in (([child], evidence["child_marker"]),
+                                ([prior, child, prior], evidence["child_marker"]),
+                                ([prior, child], evidence["child_marker"].replace(self.predecessor, self.incoming)),
+                                ([prior, child], evidence["child_marker"].replace(self.library, self.default))):
+            with self.assertRaisesRegex(RuntimeError, "exact Default Move successor"):
+                verify_isolated_move_child(evidence["predecessor_marker"], listing, marker)
+
+    def test_isolated_destination_readback_preserves_old_nodes_and_requires_empty_stage(self):
+        from default_populated_move_readback import ISOLATED_ORIGINAL
+        from make_library_folder_picker_fixture import GENERATION
+        from run_isolated_default_move_recovery_ldplayer import observe_destination
+
+        folder = "PristinePage-tree-123456abcdef"
+        left, _ = checks.independent_fixture_children(folder)
+        with TemporaryDirectory(prefix="readback-isolated-destination-") as scratch:
+            host = Path(scratch)
+            child = host / folder / left
+            for name in ("catalogs", "generations", "objects"):
+                (child / name).mkdir(parents=True)
+
+            def write(name, data):
+                (child / name).write_bytes(data)
+                return sha256(data).hexdigest()
+
+            added = b"iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAGElEQVR4nGP4z8DAAME2NjYVFRX///8HAD+JCBdips5AAAAAAElFTkSuQmCC"
+            from base64 import b64decode
+            added = b64decode(added)
+            first = write("catalogs/" + GENERATION + ".sqlite", bytes(512))
+            prior_marker = f"pristinepage-library-v1\n{self.library}\n{GENERATION}\n-\n8\n512\n{first}\n"
+            prior_object = sha256(b"kept").hexdigest()
+            inventory = {f"catalogs/{GENERATION}.sqlite": first,
+                         f"generations/{GENERATION}.complete": write(f"generations/{GENERATION}.complete", prior_marker.encode("ascii")),
+                         f"objects/{prior_object}": write(f"objects/{prior_object}", b"kept")}
+
+            def adb(shell, command, *args):
+                self.assertEqual("shell", shell)
+                path = host / args[-1].removeprefix("/sdcard/Documents/")
+                if command == "ls":
+                    return "".join(item.name + "\n" for item in sorted(path.iterdir()))
+                if command == "stat":
+                    attrs = path.stat()
+                    prefix = f"{'directory' if path.is_dir() else 'regular file'}:7:{attrs.st_ino}"
+                    return prefix + (f":{attrs.st_size}:{int(attrs.st_mtime)}:{int(attrs.st_ctime)}" if "%s" in args[1] else "") + "\n"
+                if command == "head":
+                    return path.read_bytes()[:int(args[1])].decode("ascii")
+                if command == "sha256sum":
+                    return f"{sha256(path.read_bytes()).hexdigest()}  {args[-1]}\n"
+                self.fail(f"Unexpected on-device mutation or command: {command}")
+
+            before = observe_destination(adb, folder, inventory)
+            data = write(f"catalogs/{self.operation}.sqlite", b"1" * 512)
+            write(f"generations/{self.operation}.complete",
+                  f"pristinepage-library-v1\n{self.library}\n{self.operation}\n{GENERATION}\n8\n512\n{data}\n".encode("ascii"))
+            write(f"objects/{ISOLATED_ORIGINAL[0]}", added)
+            stage = child / f"merge-staging-{self.operation}"
+            stage.mkdir()
+            self.assertEqual(self.operation, observe_destination(adb, folder, inventory, before=before)["payload"]["operation"])
+            (stage / "unclosed.temp").write_bytes(b"partial")
+            with self.assertRaisesRegex(RuntimeError, "exact isolated Default Move"):
+                observe_destination(adb, folder, inventory, before=before)
+
     def test_byte_identical_catalog_replacement_is_not_a_private_owner(self):
         before = {"node": ("22", "31", "8192", "2", "3"), "sha256": "2" * 64}
         replacement = before | {"node": ("22", "32", "8192", "2", "3")}
@@ -118,6 +199,31 @@ class DefaultPopulatedMoveReadbackTest(unittest.TestCase):
                 db.execute("INSERT INTO RecipeRevision VALUES (?,?,3,2,?,?)", (first[2], second[2], b"extra", "e" * 64))
             with self.assertRaisesRegex(RuntimeError, "reopened"):
                 verify_default_move_scan_history(source, retained, child, originals)
+        self.assertFalse(root.exists())
+
+    def test_isolated_recovery_preserves_the_predecessor_and_exact_synthetic_original(self):
+        from default_populated_move_readback import verify_isolated_default_move_history
+
+        with TemporaryDirectory(prefix="pristinepage-isolated-move-oracle-") as scratch:
+            root = Path(scratch)
+            retained, child = (root / name for name in ("prior.sqlite", "child.sqlite"))
+            predecessor = ("Synthetic folder test", self.predecessor, self.incoming, "Synthetic.png", "2" * 64, 70106)
+            added = ("Saved in Default before Move", self.default, self.operation, "Default.png",
+                     "ebd602840377a3b3cf763cb6828fee67861ff77c444e8fe5894457ef6d99a24d", 81)
+            self.write_catalog(retained, [predecessor])
+            self.write_catalog(child, [predecessor, added])
+            with closing(sqlite3.connect(child)) as db, db:
+                db.execute("DELETE FROM RecipeRevision WHERE pageId=? AND recipeRevision=2", (added[2],))
+                db.execute("UPDATE Page SET currentRecipeRevision=1 WHERE pageId=?", (added[2],))
+            objects = {"2" * 64: 70106, added[4]: 81}
+            verify_isolated_default_move_history(retained, child, objects)
+            with self.assertRaisesRegex(RuntimeError, "isolated Default Move history"):
+                verify_isolated_default_move_history(retained, child, {"2" * 64: 70106, added[4]: 80})
+            with closing(sqlite3.connect(child)) as db, db:
+                db.execute("UPDATE RecipeRevision SET canonicalRecipe=? WHERE pageId=? AND recipeRevision=2",
+                           (b"changed predecessor", predecessor[2]))
+            with self.assertRaisesRegex(RuntimeError, "isolated Default Move history"):
+                verify_isolated_default_move_history(retained, child, objects)
         self.assertFalse(root.exists())
 
     @staticmethod
