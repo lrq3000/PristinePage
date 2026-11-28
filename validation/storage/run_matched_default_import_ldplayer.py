@@ -14,6 +14,7 @@ from matched_default_import_fixture import MAX_CATALOG, make_matched_import_fixt
 from matched_default_import_readback import INTENTS, STAGES, observe_attempts
 from run_default_settings_import_ldplayer import observe_source, write_inputs
 from run_default_settings_import_readback import require_unrelated_installer_or_idle
+from run_library_restore_ldplayer import release_proof
 from run_ordinary_default_move_ldplayer import c, default_move_source_identity
 from run_retained_default_move_ldplayer import (
     PURPOSE, await_idle_move_installer, destination_snapshot, last_event, observe_destination, package_starts, require_local_transport,
@@ -99,7 +100,12 @@ def closing_matched_guest(require_absent, record_blocked, shutdown):
     except Exception:
         record_blocked()
         raise
-    shutdown()
+    try:
+        # No allocator wait/retry may reuse the preceding Android process observation.
+        shutdown()
+    except FileExistsError:
+        record_blocked()
+        raise
 
 
 def bound_match_resume(storage, resume, review, original_claim):
@@ -437,8 +443,9 @@ def main(args):
                 else:
                     closing_matched_guest(require_absent, lambda: run.save(run.path("cleanup-pending.json"),
                         dict(generation=run.generation, boot=boot, phase=uncertain,
-                             reason="app-process-absence-unverified", replayPermitted=False), durable=True),
-                        lambda: c.close_owned(run))
+                             reason="app-process-or-shutdown-lock-not-verified", replayPermitted=False), durable=True),
+                        run.close_owned)
+                    release_proof(run)
 
 
 if __name__ == "__main__":
