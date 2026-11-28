@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -83,29 +84,50 @@ def require_replacement_pool(guest, current, review, disk_dirs, raw_record, proc
         c.need(observed is None or observed["start"] != started or observed["running"] is False, error)
 
 
-def require_no_candidate_install(adb):
-    """After both exact installs ended, allow only the positively identified system-image Play services update."""
-    result = adb(*INSTALLER_PROBE)
-    try:
-        require_idle_installer(lambda *_: result)
-        return
-    except RuntimeError:
-        pass
+def read_play_installer(result):
     match = re.fullmatch(r"\s*Active install sessions:[ \t]*\n(.*?)^Historical install sessions:[ \t]*\n.*?"
                          r"^Legacy install sessions:[ \t]*\n[ \t]*\{\}[ \t]*\s*", result, re.MULTILINE | re.DOTALL)
     error = "An active installer cannot be attributed to the unrelated Play services update"
     c.need(len(result) <= 256 * 1024 and match and all(result.count(f"{name} install sessions:") == 1
            for name in ("Active", "Historical", "Legacy")), error)
     block = " ".join(match[1].split())
-    c.need(re.fullmatch(
+    if not block:
+        return None
+    state = re.fullmatch(
         r"Session ([1-9][0-9]{0,9}): userId=0 mOriginalInstallerUid=(10[0-9]{3}) mInstallerPackageName=com\.android\.vending mInstallerUid=\2"
-        r" createdMillis=[1-9][0-9]{12} stageDir=/data/app/vmdl\1\.tmp stageCid=null"
+        r" createdMillis=([1-9][0-9]{12}) stageDir=/data/app/vmdl\1\.tmp stageCid=null"
         r" mode=1 installFlags=0x4012 installLocation=1 sizeBytes=-1 appPackageName=com\.google\.android\.gms appIcon=false"
         r" appLabel=[^=]{1,100} originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null"
         r" volumeUuid=null grantedRuntimePermissions=null installerPackageName=null"
-        r" mClientProgress=(?:0(?:\.[0-9]+)?|1\.0) mProgress=(?:0(?:\.[0-9]+)?|1\.0)"
-        r" mSealed=false mPermissionsManuallyAccepted=false mRelinquished=false"
-        r" mDestroyed=false mFds=[0-9]{1,3} mBridges=[0-9]{1,3} mFinalStatus=0 mFinalMessage=null", block), error)
+        r" mClientProgress=(0(?:\.[0-9]{1,10})?|1\.0) mProgress=(?:0(?:\.[0-9]{1,10})?|1\.0)"
+        r" (mSealed=false mPermissionsManuallyAccepted=false mRelinquished=false mDestroyed=false mFds=[0-9]{1,3} mBridges=[0-9]{1,3}"
+        r"|mSealed=true mPermissionsManuallyAccepted=false mRelinquished=true mDestroyed=false mFds=0 mBridges=[14])"
+        r" mFinalStatus=0 mFinalMessage=null", block)
+    c.need(state, error)
+    committing = state[5].startswith("mSealed=true")
+    c.need(not committing or (state[2], state[4]) == ("10031", "1.0"), error)
+    return state.groups()[:3], committing
+
+
+def require_no_candidate_install(adb, current=lambda: None, *, pause=time.sleep):
+    """After exact installs, wait read-only for a positively attributed Play commit; it grants no admission while active."""
+    result = adb(*INSTALLER_PROBE)
+    try:
+        require_idle_installer(lambda *_: result)
+        return
+    except RuntimeError:
+        pass
+    session, committing = read_play_installer(result)
+    if not committing:
+        return
+    for _ in range(8):
+        pause(2)
+        current()
+        observed = read_play_installer(adb(*INSTALLER_PROBE))
+        if observed is None:
+            return
+        c.need(observed == (session, True), "The exact committing Play services session changed")
+    raise RuntimeError("The exact unrelated installer did not close during the scoped wait")
 
 
 def owned_scratch_is_empty(private, *, allow_absent=False):
@@ -196,7 +218,10 @@ def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks, *, pre
 
     def quiet():
         current()
-        (require_no_candidate_install if post_install else require_idle_installer)(adb)
+        if post_install:
+            require_no_candidate_install(adb, current)
+        else:
+            require_idle_installer(adb)
         c.require_selected_cold_process(adb, None)
         c.need(package_starts(adb, anchor) == starts, "An unexpected app or test process started")
 
@@ -493,8 +518,11 @@ def close(run, ns, phases):
     adb = lambda *argv, **kw: run.command([ns["ADB"], "-s", run.serial, *argv], **kw)
 
     def absent():
-        c.recheck_target(run, ns)
-        require_no_candidate_install(adb)
+        def current():
+            c.recheck_target(run, ns)
+
+        current()
+        require_no_candidate_install(adb, current)
         c.require_selected_cold_process(adb, None)
 
     closing_matched_guest(absent, lambda: run.save(run.path("cleanup-pending.json"),
