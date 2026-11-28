@@ -99,6 +99,7 @@ import java.io.File
 import java.io.IOException
 import java.io.OutputStream
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.security.MessageDigest
@@ -148,6 +149,9 @@ class LibraryFolderFilesJourneyTest {
     private val interruptionCompose = createAndroidComposeRule<LibraryInterruptionPickerActivity>()
     private val ownedMain = AndroidComposeTestRule(RunnerOwnedLibraryActivity(MainActivity::class.java)) { it.activity }
     private val ownedPicker = AndroidComposeTestRule(RunnerOwnedLibraryActivity(LibraryInterruptionPickerActivity::class.java)) { it.activity }
+    private val retainedMain = AndroidComposeTestRule(
+        RunnerOwnedLibraryActivity(MainActivity::class.java, finishWithInstrumentation = true),
+    ) { it.activity }
     private fun runnerOwnsMoveActivity() = InstrumentationRegistry.getArguments().getString("runnerOwnsMoveActivity") == "1"
     private val pickerDeathControl = "endsProcessAfterRealFilesCancellationWithoutAWrite"
     private val isolatedImportRecovery = "reconnectAdoptsACompletedSelectedImportWithoutReplayingTheWriter"
@@ -185,6 +189,10 @@ class LibraryFolderFilesJourneyTest {
             }
     }
     private val chooseHost = TestRule { next, description ->
+        if (description.methodName in setOf("retainedDefaultSettingsCancelsFilesWithoutStartingAMove",
+                "settingsMovesTheRetainedSyntheticDefaultIntoANewFilesLibrary")) {
+            return@TestRule retainedMain.apply(next, description)
+        }
         if (description.methodName in setOf("runnerOwnedFilesCancelsWithoutSelection", pickerDeathControl, isolatedImportRecovery)) {
             return@TestRule if (runnerOwnsMoveActivity()) ownedPicker.apply(next, description) else object : Statement() {
                 override fun evaluate() = org.junit.Assume.assumeTrue("Requires the exact runner-owned Files qualification", false)
@@ -691,53 +699,111 @@ class LibraryFolderFilesJourneyTest {
         // Independent host readback still has to verify the untouched source, exact closed child, both grants and spends.
     }
 
-    @Test fun settingsMovesTheSyntheticDefaultIntoAPopulatedFilesLibrary() {
+    @Test fun settingsMovesTheSyntheticDefaultIntoAPopulatedFilesLibrary() = ordinaryDefaultPopulatedMove(false)
+
+    @Test fun settingsMovesTheRetainedSyntheticDefaultIntoANewFilesLibrary() = ordinaryDefaultPopulatedMove(true)
+
+    @Test fun retainedDefaultSettingsCancelsFilesWithoutStartingAMove() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        check(InstrumentationRegistry.getArguments().getString("libraryDefaultPopulatedMoveFixture") == null)
+        val folder = settingsFixtureFolder()
+        val location = runBlocking { app.services.storageLocation() }
+        check(location.folderLabel == null && !location.needsReconnect && location.activation.number == 1L)
+        val inventory = LibraryIndependentRootGrants.inventory(app)
+        check(inventory.isEmpty())
+        val pointer = File(app.filesDir.canonicalFile, "library-settings/active-library")
+        val before = pointer.readBytes()
+        val storage = retainedMain.runOnUiThread { ViewModelProvider(retainedMain.activity)[LibraryStorageViewModel::class.java] }
+        LibraryProviderMutationWitness.start().use { mutation ->
+            retainedMain.onNodeWithTag("atelier-settings").performClick()
+            retainedMain.onNodeWithTag("settings-open-library_storage").performClick()
+            selectHintedSettingsFiles(instrumentation, app, storage, location.activation, folder, select = false, ui = retainedMain)
+            retainedMain.waitUntil(10_000) { storage.state.value.let { it.picker == null && !it.busy } }
+            val outcome = storage.state.value
+            assertFalse(outcome.error)
+            assertEquals(null, outcome.review)
+            assertEquals(null, outcome.change)
+            assertEquals(inventory, LibraryIndependentRootGrants.inventory(app))
+            assertArrayEquals(before, pointer.readBytes())
+            assertEquals(listOf(0, 0, 0), mutation.counts())
+        }
+    }
+
+    private fun ordinaryDefaultPopulatedMove(retained: Boolean) {
+        val ui = if (retained) retainedMain else compose
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext.applicationContext as PristinePageApplication
         val args = InstrumentationRegistry.getArguments()
-        check(args.getString("libraryDefaultPopulatedMoveFixture") == "fresh-synthetic")
+        check(args.getString("libraryDefaultPopulatedMoveFixture") == if (retained) "retained-synthetic" else "fresh-synthetic")
         val predecessor = UUID.fromString(requireNotNull(args.getString("libraryDestinationPredecessor"))).toString()
         val folder = settingsFixtureFolder()
+        val files = app.filesDir.canonicalFile
+        val pointer = File(files, "library-settings/active-library")
+        val origin = File(files, "library-settings/default-origin")
+        val oldWitness = if (retained) {
+            val prior = requireNotNull(args.getString("libraryPriorMoveFixture"))
+            check(prior.matches(Regex("PristinePage-tree-[a-f0-9]{12}")) && !prior.equals(folder, ignoreCase = true))
+            File(files, "library-default-populated-move-witness-$prior").also {
+                check(it.isFile && it.canonicalFile == it && it.length() in 1L..320L)
+                check(File(files, "library-default-import-native-seed-spent").isFile)
+                check(listOf("library-empty-move-v1", "library-default-populated-move-v1").all { name ->
+                    Files.notExists(File(files, name).toPath(), NOFOLLOW_LINKS)
+                })
+                assertArrayEquals(it.readBytes(), pointer.readBytes())
+                assertArrayEquals(it.readBytes(), origin.readBytes())
+            }
+        } else null
         val (destination, _) = LibraryIndependentRootGrants.paths(folder)
         val witness = LibraryIndependentRootGrants
         val grants = witness.inventory(app)
+        check(grants.isEmpty())
         witness.refuseEffectiveWrite(app, witness.spellings(destination))
         witness.refuseParentAccess(app, folder)
         val graph = runBlocking { app.services.imports() }
         val issuing = graph.activation
-        check(issuing.number == 1L && runBlocking { graph.store.catalog.list(null, 2).isEmpty() })
-        seedDefaultImportFixture(app, graph)
+        check(issuing.number == 1L)
+        if (!retained) {
+            check(runBlocking { graph.store.catalog.list(null, 2).isEmpty() })
+            seedDefaultImportFixture(app, graph)
+        }
         val local = runBlocking { graph.store.catalog.list(null, 2).single() }
         val page = runBlocking { graph.store.catalog.load(local.documentId).pages.single() }
         val original = runBlocking { graph.store.committedSources.load(page.sourceId).file }
-        val originalHash = sha256(original.readBytes())
-        val pointer = File(app.filesDir.canonicalFile, "library-settings/active-library")
+        check(local.title == "Synthetic Settings backup" && !local.hasPendingImport && page.recipeRevision == 2L)
+        val accepted = runBlocking { graph.store.editablePages.load(local.documentId, page.pageId) }
+        check((accepted.recipe.geometry as? GeometryRecipe.None)?.outputQuarterTurns == 1)
+        check(original.isFile && original.length() == 81L)
+        val originalBytes = original.readBytes()
+        val originalHash = sha256(originalBytes)
+        assertArrayEquals(LibraryDefaultFolderExportProbe.originalPng(), originalBytes)
         val priorPointer = pointer.readBytes()
-        val spent = File(app.filesDir.canonicalFile, "library-default-populated-move-witness-$folder")
+        oldWitness?.let { assertArrayEquals(it.readBytes(), priorPointer) }
+        val spent = File(files, "library-default-populated-move-witness-$folder")
         check(!spent.exists())
-        val owner = compose.runOnUiThread { ViewModelProvider(compose.activity)[LibraryStorageViewModel::class.java] }
+        val owner = ui.runOnUiThread { ViewModelProvider(ui.activity)[LibraryStorageViewModel::class.java] }
         LibraryProviderMutationWitness.start().use { mutation ->
-            compose.onNodeWithTag("atelier-settings").performClick()
-            compose.onNodeWithTag("settings-open-library_storage").performClick()
-            selectHintedSettingsFiles(instrumentation, app, owner, issuing, destination, select = true)
-            compose.waitUntil(30_000) { owner.state.value.let { !it.busy && (it.review != null || it.error) } }
+            ui.onNodeWithTag("atelier-settings").performClick()
+            ui.onNodeWithTag("settings-open-library_storage").performClick()
+            selectHintedSettingsFiles(instrumentation, app, owner, issuing, destination, select = true, ui = ui)
+            ui.waitUntil(30_000) { owner.state.value.let { !it.busy && (it.review != null || it.error) } }
             val grant = (witness.inventory(app).keys - grants.keys).single()
             val tree = Uri.parse(grant)
             assertTrue(tree in witness.spellings(destination))
             val parent = reconnectPublication(app.contentResolver, tree, predecessor)
-            compose.onNodeWithTag("library-storage-move-review").assertIsEnabled().performClick()
-            compose.waitUntil(30_000) {
+            ui.onNodeWithTag("library-storage-move-review").assertIsEnabled().performClick()
+            ui.waitUntil(30_000) {
                 owner.state.value.let { !it.busy && (it.review?.prepared is LibraryStorageViewModel.Prepared.DefaultMoveToPopulated || it.error) }
             }
             val confirmation = checkNotNull(owner.state.value.review)
             assertTrue(confirmation.prepared is LibraryStorageViewModel.Prepared.DefaultMoveToPopulated)
-            compose.onNodeWithText(app.getString(R.string.library_move_from_default_confirm,
+            ui.onNodeWithText(app.getString(R.string.library_move_from_default_confirm,
                 app.getString(R.string.library_default_location), confirmation.picked)).assertIsDisplayed()
             assertEquals(listOf(0, 0, 0), mutation.counts())
             assertArrayEquals(priorPointer, pointer.readBytes())
             Files.write(spent.toPath(), priorPointer, CREATE_NEW)
-            compose.onNodeWithTag("library-storage-move-confirm").performClick()
-            compose.waitUntil(65_000) {
+            ui.onNodeWithTag("library-storage-move-confirm").performClick()
+            ui.waitUntil(65_000) {
                 owner.state.value.let { !it.busy && (it.error || it.location?.activation?.number == issuing.number + 1) }
             }
             assertFalse(owner.state.value.error)
@@ -782,6 +848,7 @@ class LibraryFolderFilesJourneyTest {
     private fun selectHintedSettingsFiles(instrumentation: Instrumentation, app: Context, storage: LibraryStorageViewModel,
         activation: LibraryActivation, folder: String, select: Boolean,
         action: LibraryStorageViewModel.Action = LibraryStorageViewModel.Action.CHANGE,
+        ui: AndroidComposeTestRule<*, MainActivity> = compose,
     ) {
         val expected = LibraryFolderPickerContract(writable = action != LibraryStorageViewModel.Action.IMPORT).createIntent(app, Unit)
         val component = checkNotNull(expected.component)
@@ -805,13 +872,13 @@ class LibraryFolderFilesJourneyTest {
             }
         }
         val button = if (action == LibraryStorageViewModel.Action.IMPORT) "library-storage-import" else "library-storage-folder"
-        compose.waitUntil(10_000) { compose.onAllNodes(hasTestTag(button) and isEnabled()).fetchSemanticsNodes().size == 1 }
+        ui.waitUntil(10_000) { ui.onAllNodes(hasTestTag(button) and isEnabled()).fetchSemanticsNodes().size == 1 }
         instrumentation.addMonitor(monitor)
         try {
-            compose.onNodeWithTag(button).performScrollTo().performClick()
+            ui.onNodeWithTag(button).performScrollTo().performClick()
             // Drive Compose recomposition through the Settings launch effect before waiting on the separate Files UI.
             try {
-                compose.waitUntil(12_000) {
+                ui.waitUntil(12_000) {
                     unexpected.get() != null || storage.state.value.error ||
                         instrumentation.uiAutomation.rootInActiveWindow?.packageName?.toString() == component.packageName
                 }

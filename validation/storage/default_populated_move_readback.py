@@ -11,6 +11,8 @@ import subprocess
 from selected_settings_export_readback import checks, digest, lines, sealed_fields
 
 CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#settingsMovesTheSyntheticDefaultIntoAPopulatedFilesLibrary"
+RETAINED_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#settingsMovesTheRetainedSyntheticDefaultIntoANewFilesLibrary"
+RETAINED_CLOSE_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#retainedDefaultSettingsCancelsFilesWithoutStartingAMove"
 ISOLATED_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#defaultMoveToPopulatedFilesFolderRecoversWithoutReplayingTheWriter"
 ISOLATED_ORIGINAL = ("ebd602840377a3b3cf763cb6828fee67861ff77c444e8fe5894457ef6d99a24d", 81)
 
@@ -18,6 +20,20 @@ ISOLATED_ORIGINAL = ("ebd602840377a3b3cf763cb6828fee67861ff77c444e8fe5894457ef6d
 def default_populated_move_command(folder, predecessor):
     command = move_command(CASE, folder, predecessor)
     return (*command[:-1], "-e", "libraryDefaultPopulatedMoveFixture", "fresh-synthetic", command[-1])
+
+
+def retained_default_move_command(folder, predecessor, prior_folder):
+    checks.independent_fixture_children(prior_folder)
+    checks.need(folder.casefold() != prior_folder.casefold(), "The spent Default Move folder is not eligible for another writer")
+    command = move_command(RETAINED_CASE, folder, predecessor)
+    return (*command[:-1], "-e", "libraryDefaultPopulatedMoveFixture", "retained-synthetic",
+            "-e", "libraryPriorMoveFixture", prior_folder, command[-1])
+
+
+def retained_default_picker_close_command(folder):
+    checks.independent_fixture_children(folder)
+    return ("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", RETAINED_CLOSE_CASE,
+            "-e", "libraryFixtureFolder", folder, checks.RUNNER)
 
 
 def isolated_default_move_command(folder, predecessor):

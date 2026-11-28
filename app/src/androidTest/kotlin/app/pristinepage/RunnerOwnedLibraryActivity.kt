@@ -11,7 +11,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /** The cold witness owns one new task in the instrumented application. Never start AndroidX Test's companion Activity. */
-internal class RunnerOwnedLibraryActivity<A : ComponentActivity>(private val type: Class<A>) : ExternalResource() {
+internal class RunnerOwnedLibraryActivity<A : ComponentActivity>(
+    private val type: Class<A>, private val finishWithInstrumentation: Boolean = false,
+) : ExternalResource() {
     private var host: A? = null
     val activity: A get() = checkNotNull(host)
 
@@ -60,6 +62,7 @@ internal class RunnerOwnedLibraryActivity<A : ComponentActivity>(private val typ
     }
 
     override fun after() {
-        try { finishAndAwaitDestruction() } finally { host = null }
+        // The retained witness lets normal instrumentation termination end this test task. Its host must observe the exact PID and both packages gone before accepting or continuing.
+        try { if (!finishWithInstrumentation) finishAndAwaitDestruction() } finally { host = null }
     }
 }
