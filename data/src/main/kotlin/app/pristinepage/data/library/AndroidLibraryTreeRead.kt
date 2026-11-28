@@ -91,7 +91,8 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     }
 
     internal suspend fun <T : Any> openConfirmedFolder(
-        verified: Verified, requireCurrent: () -> Unit, choose: (LibraryGeneration, () -> Unit) -> T,
+        verified: Verified, requireCurrent: () -> Unit, retainedPredecessor: LibraryGeneration? = null,
+        choose: (LibraryGeneration, () -> Unit) -> T,
     ): T {
         val candidate = requireVerifiedTree(verified)
         val rootIdentity = candidate.editRoot ?: throw IOException("Folder confirmation requires a writable, verified tree")
@@ -108,7 +109,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                     requireCurrent()
                     backend.requireWritableAccess()
                     backend.rebindRoot(rootIdentity)
-                    read.requireCurrent(candidate.generation)
+                    read.requireCurrent(candidate.generation, retainedPredecessor, verifyRetainedCatalog = retainedPredecessor != null)
                     backend.rebindRoot(rootIdentity)
                     backend.requireWritableAccess()
                 }
@@ -887,7 +888,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     /** Runs the commit under the admitted roots and provider owner. The private completion token stays provisional until all provider scopes close. */
     internal suspend fun appendMerge(plan: MergePlan, generation: LibraryGeneration, scratch: Path,
         journal: LocalLibraryMergeJournal, spend: LocalLibraryMoveAuthorization, requireAuthority: () -> Unit,
-        move: SelectedLibraryMoveIntent?, beforeFirstMutation: () -> Unit,
+        move: SelectedLibraryMoveIntent?, importIssuer: LocalSelectedLibraryAuthority.Selected.Folder?, beforeFirstMutation: () -> Unit,
         verifyReopened: (File) -> Unit,
     ): SelectedAppend = withVerifiedPairOriginals(plan.destination, plan.incoming, requireAuthority, appended = generation) { left, right, pair ->
         val writable = pair.writableDestination()
@@ -896,7 +897,8 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
             writable.requireExactAccess()
         }
         val intent = LibraryMergeIntent(selectedMergeRootKey(left.tree, pair.destinationIdentity), selectedMergeRootKey(right.tree, pair.incomingIdentity),
-            left.generation, right.generation, generation)
+            left.generation, right.generation, generation,
+            issuingImport = importIssuer?.let { LibraryMergeIntent.SelectedImport.capture(it) })
         val maximum = RoomLibraryCatalogReader.MAX_PORTABLE_BYTES
         val metadata = generation.catalog.byteCount + 16L * 1024 * (plan.candidate.catalog.originals.size + 8L)
         if (scratch.toFile().usableSpace < maximum) throw IOException("Not enough private space to reopen the merged library")
@@ -911,7 +913,8 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                 requireRoots()
                 if (target.generationInventory(pair.checkpoint).tip != intent.destination) throw IOException("The destination generation changed")
                 if (pair.incoming.generationInventory(pair.checkpoint).tip != intent.incoming) throw IOException("The incoming generation changed")
-                val completion = journal.startSelected(intent, pair.checkpoint, ::requireRoots, move)
+                val completion = journal.startSelected(intent, pair.checkpoint, ::requireRoots, move, importIssuer,
+                    requireImportOwner = if (importIssuer == null) null else requireAuthority)
                 target.requireReady(originalNames)
                 val published = LibraryMergePublication(target, pair.incoming, scratch, ::requireRoots, pair.checkpoint)
                     .publish(intent, LibraryMergeIntent.Resume.WRITE_MISSING, plan.candidate, left.snapshot.originals, right.snapshot.originals,

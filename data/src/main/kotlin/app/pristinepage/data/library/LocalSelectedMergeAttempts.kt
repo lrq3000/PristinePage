@@ -1,6 +1,7 @@
 package app.pristinepage.data.library
 
 import app.pristinepage.data.library.LocalLibraryDirectory.MergeNode
+import app.pristinepage.data.library.ActiveLibraryFence.Location
 import app.pristinepage.data.model.requireOpaqueId
 import java.io.IOException
 import java.nio.file.DirectoryIteratorException
@@ -10,13 +11,15 @@ import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 
+internal class SelectedImportNeedsAttention : IOException("An earlier Import needs attention before changing the library")
+
 /** Requires the selected writer lane and a stable, app-private parent. It never reopens a provider or removes evidence. */
 internal class LocalSelectedMergeAttempts(private val root: Path, private val openJournal: (Path) -> LocalLibraryMergeJournal) {
     data class Fresh(val journal: LocalLibraryMergeJournal, val stage: Path)
 
     /** Find the single attempt for this private selection. The caller owns the lane; no provider is opened. */
     fun discoverMove(current: LocalSelectedLibraryAuthority.Selected.Folder,
-        checkpoint: () -> Unit = {},
+        recovering: CompletedImport? = null, checkpoint: () -> Unit = {},
     ): LocalLibraryMergeJournal.SelectedState? {
         if (!directoryPresent(root)) return null
         requireKnownNamespace()
@@ -38,7 +41,7 @@ internal class LocalSelectedMergeAttempts(private val root: Path, private val op
                     val retained = journal.inspectForMoveDiscovery(id, checkpoint) { phase, identity ->
                         requireKnownNamespace()
                         if (!directoryPresent(stages) || !directoryPresent(path)) throw unknownEvidence()
-                        if (!phase.completed && phase.move == null) throw unknownEvidence()
+                        if (!phase.completed && phase.move == null && phase.intent.issuingImport == null) throw unknownEvidence()
                         readAttemptInventory(path, phase, checkpoint, identity)
                     } ?: throw unknownEvidence()
                     // The allocator cannot create another stage while an earlier attempt is incomplete.
@@ -46,7 +49,13 @@ internal class LocalSelectedMergeAttempts(private val root: Path, private val op
                         if (incomplete) throw unknownEvidence()
                         incomplete = true
                     }
-                    val move = retained.move ?: continue // Only a completed, bounded generic receipt reaches this branch.
+                    if (retained.intent.issuingImport != null) {
+                        if (retained.intent == recovering?.intent && retained.completed) {
+                            retained.intent.requireSelectedImportIssuer(current)
+                        } else requireImportAlreadyAdopted(retained, current)
+                        continue
+                    }
+                    val move = retained.move ?: continue // Only a completed, bounded detached receipt reaches this branch.
                     if (!move.belongsTo(retained, current)) {
                         // An unrelated binding excludes recovery, not the unresolved operation itself.
                         if (!retained.acknowledged) throw unknownEvidence()
@@ -62,10 +71,72 @@ internal class LocalSelectedMergeAttempts(private val root: Path, private val op
         return matching
     }
 
-    /** An active selection must remain at its issuing or adopted binding until its retained Move can settle. */
+    private fun requireImportAlreadyAdopted(state: LocalLibraryMergeJournal.SelectedState, current: LocalSelectedLibraryAuthority.Selected.Folder) {
+        val intent = state.intent
+        val issuing = checkNotNull(intent.issuingImport)
+        val activation = current.selection.identity.activation
+        if (activation == issuing.activation) {
+            intent.requireSelectedImportIssuer(current)
+            throw SelectedImportNeedsAttention()
+        }
+        if (!state.completed || activation <= issuing.activation) throw unknownEvidence()
+        // All competing live cutovers are fenced at the issuing activation. A verified later private pointer is not permission to replay.
+        if (activation > issuing.activation + 1) return
+        if (current.expectedGeneration != intent.candidate) throw unknownEvidence()
+        val grant = current.grant
+        val exactChild = current.selection.copy(location = Location.Folder(grant.grantId, intent.candidate.id),
+            identity = current.selection.identity.copy(libraryId = intent.candidate.libraryId))
+        if (LocalSelectedLibraryAuthority.boundSelection(exactChild, grant, intent.candidate) != current.selection) throw unknownEvidence()
+        val previous = current.selection.copy(location = Location.Folder(grant.grantId, intent.destination.id),
+            identity = current.selection.identity.copy(activation = issuing.activation))
+        val predecessor = LocalSelectedLibraryAuthority.boundSelection(previous, grant, intent.destination)
+        intent.requireSelectedImportIssuer(LocalSelectedLibraryAuthority.Selected.Folder(predecessor, grant, intent.destination))
+    }
+
+    /** Competing operations cannot leave an unresolved Move or active Import behind at its issuing selection. */
     fun requireNoUnsettledMove(current: LocalSelectedLibraryAuthority.Selected.Folder, checkpoint: () -> Unit = {}) {
-        if (discoverMove(current, checkpoint) != null) throw IOException("An earlier Move needs attention before changing the library")
+        if (discoverMove(current, checkpoint = checkpoint) != null) throw IOException("An earlier Move needs attention before changing the library")
         checkpoint()
+    }
+
+    data class CompletedImport(val intent: LibraryMergeIntent, internal val privateNodes: Map<String, MergeNode>)
+
+    /** The observed child nominates a private operation. This observes only the exact typed receipt and closed retained files, not the provider. */
+    fun inspectCompletedImport(operation: String, issuer: LocalSelectedLibraryAuthority.Selected.Folder,
+        checkpoint: () -> Unit = {},
+    ): CompletedImport? {
+        requireOpaqueId(operation)
+        checkpoint()
+        if (!directoryPresent(root)) return null
+        requireKnownNamespace()
+        val stages = root.resolve("merge-stages")
+        val attempt = stages.resolve(operation)
+        if (!directoryPresent(stages) || !directoryPresent(attempt)) return null
+        val journal = openJournal(root)
+        if (journal.rootPath != root) throw unknownEvidence()
+        var nodes: Map<String, MergeNode>? = null
+        val observed = try {
+            journal.inspectForMoveDiscovery(operation, checkpoint) { phase, identity ->
+                requireKnownNamespace()
+                if (!directoryPresent(stages) || !directoryPresent(attempt)) throw unknownEvidence()
+                val named = readAttemptInventory(attempt, phase, checkpoint, identity)
+                // Pin the directory as well as its files; retaining the same hard links does not preserve the attempt owner.
+                val attrs = Files.readAttributes(attempt, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                if (!attrs.isDirectory) throw unknownEvidence()
+                (named + ("" to MergeNode(identity(attempt, attrs), 0))).also { nodes = it }
+            }
+        } catch (_: DirectoryIteratorException) { throw unknownEvidence() } ?: throw unknownEvidence()
+        if (observed.intent.issuingImport == null) return null
+        if (!observed.completed || observed.move != null || observed.acknowledged) throw SelectedImportNeedsAttention()
+        observed.intent.requireSelectedImportIssuer(issuer)
+        checkpoint()
+        return CompletedImport(observed.intent, checkNotNull(nodes))
+    }
+
+    fun requireImportRecoveryScope(issuer: LocalSelectedLibraryAuthority.Selected.Folder, receipt: CompletedImport, checkpoint: () -> Unit) {
+        if (discoverMove(issuer, receipt, checkpoint) != null ||
+            inspectCompletedImport(receipt.intent.candidate.id, issuer, checkpoint) != receipt
+        ) throw unknownEvidence()
     }
 
     /** This read-only admission does not allocate an attempt, consume a grant, or nominate a new writer. */

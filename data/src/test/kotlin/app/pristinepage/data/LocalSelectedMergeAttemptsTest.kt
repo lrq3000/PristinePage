@@ -142,6 +142,37 @@ class LocalSelectedMergeAttemptsTest {
         assertNull(attempts.discoverMove(adopted))
     }
 
+    @Test fun completedImportBlocksCompetingCutoversUntilItsExactChildIsAdopted() {
+        val (root, attempts) = fixture()
+        val raw = intent(1)
+        val grant = move(raw).destinationGrant
+        val issuing = selected(2, grant, raw.destination)
+        val merge = raw.copy(issuingImport = LibraryMergeIntent.SelectedImport.capture(issuing))
+        val allocated = attempts.allocate(merge.candidate.id)
+        allocated.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+        val live = allocated.journal.startSelected(merge, importIssuer = issuing, requireImportOwner = {})
+        assertThrows(IOException::class.java) { attempts.requireNoUnsettledMove(issuing) }
+        assertNull(attempts.inspectCompletedMove(merge.candidate.id))
+        live.recordCompletion(merge.candidate)
+        val reopened = LocalSelectedMergeAttempts(root.toPath()) { journal(it) }
+        assertThrows(IOException::class.java) { reopened.requireNoUnsettledMove(issuing) }
+        assertThrows(IOException::class.java) { reopened.requireNoUnsettledMove(selected(3, grant, raw.destination)) }
+        assertThrows(IOException::class.java) { reopened.requireNoUnsettledMove(selected(3, grant.copy(grantId = id(88)), merge.candidate)) }
+        val adopted = selected(3, grant, merge.candidate)
+        val location = adopted.selection.location as ActiveLibraryFence.Location.Folder
+        for (invalid in listOf(location.copy(admittedGenerationId = raw.destination.id), location.copy(grantId = id(88)),
+            location.copy(verificationSha256 = null))) {
+            assertThrows(IOException::class.java) {
+                reopened.requireNoUnsettledMove(adopted.copy(selection = adopted.selection.copy(location = invalid)))
+            }
+        }
+        reopened.requireNoUnsettledMove(adopted)
+        // A later binding is reachable only through the consecutive private pointer after the exact-child gate.
+        reopened.requireNoUnsettledMove(selected(4, grant, merge.candidate))
+        assertArrayEquals("pristinepage-selected-import-complete-v1\n".encodeToByteArray() + merge.encode(),
+            allocated.stage.resolve("selected-merge.complete").toFile().readBytes())
+    }
+
     @Test fun discoveryRefusesUnexplainedFilesEvenBesideAGenericReceiptOrAnIncompleteMove() {
         val (root, attempts) = fixture()
         complete(attempts, 1)

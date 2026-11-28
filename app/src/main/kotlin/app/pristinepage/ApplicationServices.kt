@@ -188,8 +188,14 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     internal suspend fun inspectSelectedImport(activation: LibraryActivation, source: Uri): AndroidLibraryStartup.SelectedImportPreview =
         withSelectedLibraryLane { libraryStartup.prepareSelectedImport(selectedLibraryScratch(), activation, source) }
 
-    internal suspend fun importIntoSelected(preview: AndroidLibraryStartup.SelectedImportPreview): LibraryActivation =
-        withSelectedLibraryLane { libraryStartup.importIntoSelected(selectedLibraryScratch(), preview) }
+    internal suspend fun importIntoSelected(preview: AndroidLibraryStartup.SelectedImportPreview,
+        beforeProviderMutation: () -> Unit, deliver: (AndroidLibraryStartup.Location) -> Unit,
+    ) = withSelectedLibraryLane {
+        val next = libraryStartup.importIntoSelected(selectedLibraryScratch(), preview, beforeProviderMutation)
+        val observed = libraryStartup.confirmSelectedImportLocation(next)
+        currentCoroutineContext().ensureActive()
+        deliver(observed)
+    }
 
     internal suspend fun inspectDefaultFolderImport(activation: LibraryActivation, source: Uri): app.pristinepage.data.library.DefaultFolderImportPreview =
         withSelectedLibraryLane {

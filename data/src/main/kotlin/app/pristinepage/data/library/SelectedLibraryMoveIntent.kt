@@ -76,7 +76,7 @@ internal data class SelectedLibraryMoveIntent(
         folder(issuingActivation + 1, destinationGrant, child)
 
     fun requireExactMerge(intent: LibraryMergeIntent) {
-        if (intent.candidate.id != operation || intent.destinationRootKey != destinationRootKey ||
+        if (intent.issuingImport != null || intent.candidate.id != operation || intent.destinationRootKey != destinationRootKey ||
             intent.incomingRootKey != sourceRootKey || intent.destination != destination || intent.incoming != source
         ) throw IOException("The selected merge does not match this Move intent")
     }

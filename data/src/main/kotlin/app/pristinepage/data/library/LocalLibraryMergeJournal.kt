@@ -4,7 +4,7 @@ import app.pristinepage.data.files.DirectorySync
 import app.pristinepage.data.files.PlatformDirectorySync
 import app.pristinepage.data.library.LocalLibraryDirectory.MergeNode
 import app.pristinepage.data.library.LocalLibraryDirectory.SelectedMergeEvidence
-import app.pristinepage.data.library.LocalLibraryDirectory.SelectedMoveRecord
+import app.pristinepage.data.library.LocalLibraryDirectory.SelectedMergeRecord
 import java.io.File
 import java.io.IOException
 import java.nio.file.FileAlreadyExistsException
@@ -27,35 +27,46 @@ internal class LocalLibraryMergeJournal(
 
     sealed interface SelectedCompletion {
         /** Only the issuing live writer may call this, after exact destination readback and provider scope closure. */
-        fun recordCompletion(published: LibraryGeneration, checkpoint: () -> Unit = {}, requireOwner: () -> Unit = {})
+        fun recordCompletion(published: LibraryGeneration, checkpoint: () -> Unit = {}, requireOwner: () -> Unit = {}): CompletedSelected
+    }
+
+    fun interface CompletedSelected {
+        /** The owner is still issuing this same result; the exact private completion must survive to cutover. */
+        fun requireCurrent()
     }
 
     /** Unlike the replayable local journal, this can only start in a freshly allocated selected attempt. */
     fun startSelected(intent: LibraryMergeIntent, checkpoint: () -> Unit = {}, requireOwner: () -> Unit = {},
-        move: SelectedLibraryMoveIntent? = null,
+        move: SelectedLibraryMoveIntent? = null, importIssuer: LocalSelectedLibraryAuthority.Selected.Folder? = null,
+        requireImportOwner: (() -> Unit)? = null,
     ): SelectedCompletion {
         val id = intent.candidate.id
         requireOwner()
         move?.requireExactMerge(intent)
+        if (intent.issuingImport != null || importIssuer != null || requireImportOwner != null) {
+            intent.requireSelectedImportIssuer(importIssuer ?: conflict())
+            (requireImportOwner ?: conflict())()
+        }
         scratch.requireFreshSelectedMergeStage(id)
-        val initial = if (move == null) null else scratch.selectedMergeEvidence(id, nodeIdentity) ?: conflict()
+        val initial = if (move == null && intent.issuingImport == null) null else scratch.selectedMergeEvidence(id, nodeIdentity) ?: conflict()
         verifyStage(intent, checkpoint)
         scratch.forceMergeStage(id, durableAncestor, intent.candidate.catalog.byteCount)
         checkpoint()
         fun requirePendingStage() {
             verifyStage(intent, checkpoint)
             requireOwner()
+            requireImportOwner?.invoke()
             checkpoint()
         }
         // A Move is not allowed to start its generic merge, let alone write to a provider, without its durable side record.
-        val exact = if (move != null && initial != null) {
-            val moveNode = scratch.createBoundMoveRecord(id, SelectedMoveRecord.MOVE_INTENT, move.encode(), nodeIdentity, ::requirePendingStage)
-            val afterMove = initial.copy(move = moveNode)
-            fun requireMoveStage() {
+        val exact = if (initial != null) {
+            val afterMove = if (move == null) initial else initial.copy(move =
+                scratch.createBoundMergeRecord(id, SelectedMergeRecord.MOVE_INTENT, move.encode(), nodeIdentity, ::requirePendingStage))
+            fun requireExactStage() {
                 requirePendingStage()
                 if (scratch.selectedMergeEvidence(id, nodeIdentity) != afterMove) conflict()
             }
-            val mergeNode = scratch.createBoundMoveRecord(id, SelectedMoveRecord.MERGE_INTENT, intent.encode(), nodeIdentity, ::requireMoveStage)
+            val mergeNode = scratch.createBoundMergeRecord(id, SelectedMergeRecord.MERGE_INTENT, intent.encode(), nodeIdentity, ::requireExactStage)
             afterMove.copy(intent = mergeNode)
         } else {
             scratch.createMergeIntent(id, intent.encode(), ::requirePendingStage)
@@ -64,7 +75,8 @@ internal class LocalLibraryMergeJournal(
         val pending = SelectedState(intent, false, move)
         if (inspectSelected(id, checkpoint, exact) != pending) conflict()
         requireOwner()
-        return LiveSelectedCompletion(pending, exact)
+        requireImportOwner?.invoke()
+        return LiveSelectedCompletion(pending, exact, requireImportOwner)
     }
 
     /** Revalidate known private records without authorizing provider access, delivery, or another write. */
@@ -111,7 +123,7 @@ internal class LocalLibraryMergeJournal(
         }
         val after = inspectSelected(candidate.id, checkpoint, exact.copy(acknowledgment = published)) { state ->
             inventory(state, nodeIdentity, null).also { nodes ->
-                val ack = SelectedMoveRecord.ADOPTED.leaf
+                val ack = SelectedMergeRecord.ADOPTED.leaf
                 if (nodes[ack] != published || nodes - ack != retained) conflict()
             }
         }
@@ -145,18 +157,25 @@ internal class LocalLibraryMergeJournal(
         return state
     }
 
-    private inner class LiveSelectedCompletion(private val pending: SelectedState, private val exact: SelectedMergeEvidence?) : SelectedCompletion {
+    private inner class LiveSelectedCompletion(private val pending: SelectedState, private val exact: SelectedMergeEvidence?,
+        private val requireImportOwner: (() -> Unit)?,
+    ) : SelectedCompletion {
         private val spent = AtomicBoolean()
 
-        override fun recordCompletion(published: LibraryGeneration, checkpoint: () -> Unit, requireOwner: () -> Unit) {
+        override fun recordCompletion(published: LibraryGeneration, checkpoint: () -> Unit, requireOwner: () -> Unit): CompletedSelected {
             if (!spent.compareAndSet(false, true) || published != pending.intent.candidate) {
                 throw IOException("The selected merge completion is spent or does not match the candidate")
             }
             val id = published.id
+            fun requireWriter() {
+                requireImportOwner?.invoke()
+                requireOwner()
+                requireImportOwner?.invoke()
+            }
             fun requirePending() {
-                requireOwner()
+                requireWriter()
                 if (inspectSelected(id, checkpoint, exact) != pending) conflict()
-                requireOwner()
+                requireWriter()
             }
             requirePending()
             val bytes = completionBytes(pending.intent, pending.move)
@@ -164,11 +183,17 @@ internal class LocalLibraryMergeJournal(
                 scratch.createSelectedMergeCompletion(id, bytes, ::requirePending)
                 null
             } else {
-                val completion = scratch.createBoundMoveRecord(id, SelectedMoveRecord.COMPLETION, bytes, nodeIdentity, ::requirePending)
+                val completion = scratch.createBoundMergeRecord(id, SelectedMergeRecord.COMPLETION, bytes, nodeIdentity, ::requirePending)
                 exact.copy(completion = completion)
             }
-            if (inspectSelected(id, checkpoint, completedEvidence) != pending.copy(completed = true)) conflict()
-            requireOwner()
+            val completed = pending.copy(completed = true)
+            val receipt = CompletedSelected {
+                requireWriter()
+                if (inspectSelected(id, checkpoint, completedEvidence) != completed) conflict()
+                requireWriter()
+            }
+            receipt.requireCurrent()
+            return receipt
         }
     }
 
@@ -200,14 +225,17 @@ internal class LocalLibraryMergeJournal(
             .toByteArray(Charsets.US_ASCII)
     }
 
-    private fun completionBytes(intent: LibraryMergeIntent, move: SelectedLibraryMoveIntent?): ByteArray =
-        if (move == null) "pristinepage-selected-merge-complete-v1\n".toByteArray(Charsets.US_ASCII) + intent.encode()
-        else "pristinepage-selected-move-complete-v1\n".toByteArray(Charsets.US_ASCII) + intent.encode() + move.encode()
+    private fun completionBytes(intent: LibraryMergeIntent, move: SelectedLibraryMoveIntent?): ByteArray = when {
+        move != null -> "pristinepage-selected-move-complete-v1\n".toByteArray(Charsets.US_ASCII) + intent.encode() + move.encode()
+        intent.issuingImport != null -> "pristinepage-selected-import-complete-v1\n".toByteArray(Charsets.US_ASCII) + intent.encode()
+        else -> "pristinepage-selected-merge-complete-v1\n".toByteArray(Charsets.US_ASCII) + intent.encode()
+    }
 
     /** Only for the admitted journal consumer: verify the returned stream against the persisted exact candidate on each use. */
     fun openStage(generation: String) = scratch.openMergeStage(generation) ?: throw IOException("Private merge stage disappeared")
 
     fun publish(intent: LibraryMergeIntent, checkpoint: () -> Unit = {}): LibraryMergeIntent {
+        if (intent.issuingImport != null) conflict()
         val generation = intent.candidate.id
         val existing = reopen(generation, checkpoint)
         if (existing != null) {
@@ -229,7 +257,7 @@ internal class LocalLibraryMergeJournal(
 
     fun reopen(generation: String, checkpoint: () -> Unit = {}): LibraryMergeIntent? {
         val intent = scratch.openMergeIntent(generation)?.use(LibraryMergeIntent::read) ?: return null
-        if (intent.candidate.id != generation) conflict()
+        if (intent.issuingImport != null || intent.candidate.id != generation) conflict()
         verifyStage(intent, checkpoint)
         scratch.forceMergeStage(generation, durableAncestor)
         if (scratch.openMergeIntent(generation)?.use(LibraryMergeIntent::read) != intent) conflict()

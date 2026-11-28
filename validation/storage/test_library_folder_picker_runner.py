@@ -894,6 +894,37 @@ class LibraryFolderPickerRunnerTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "selected append"):
                 verify_selected_append_records(wrong_intent, wrong_receipt, baseline, incoming, wrong_child)
 
+    def test_selected_settings_import_completion_binds_the_issuing_pointer_and_cannot_use_the_detached_format(self):
+        from run_library_folder_picker_ldplayer import move_pointer, verify_settings_import_records
+
+        def marker(library, generation, predecessor="-"):
+            return (f"pristinepage-library-v1\n{self._uuid(library)}\n{self._uuid(generation)}\n{predecessor}\n"
+                    f"8\n512\n{'c' * 64}\n")
+
+        baseline = marker(99, 1)
+        incoming = marker(98, 2)
+        child = marker(99, 3, self._uuid(1))
+        grant_body = ("pristinepage-library-grant-v1\n" + self._uuid(4) +
+                      "\n3\ncontent://com.android.externalstorage.documents/tree/primary%3ADocuments%2FTarget\n")
+        grant = grant_body + sha256(grant_body.encode("ascii")).hexdigest() + "\n"
+        issuing = move_pointer(baseline, 13, grant)
+        parsed = issuing.splitlines()
+        header = "pristinepage-selected-library-import-intent-v1\n"
+        completed = "pristinepage-selected-import-complete-v1\n"
+        roots = ("a" * 64, "b" * 64)
+        intent = header + "\n".join((*roots, "13", parsed[5])) + "\n" + baseline + incoming + child
+        self.assertEqual(roots, verify_settings_import_records(intent, completed + intent, baseline, incoming, child, grant, issuing))
+        detached = "pristinepage-library-copy-intent-v1\n" + "\n".join(roots) + "\n" + baseline + incoming + child
+        for candidate, receipt, prior in (
+            (detached, "pristinepage-selected-merge-complete-v1\n" + detached, issuing),
+            (intent, "pristinepage-selected-merge-complete-v1\n" + intent, issuing),
+            (intent, completed + intent, move_pointer(baseline, 14, grant)),
+            (intent, completed + intent, move_pointer(child, 13, grant)),
+            (intent, completed + intent, issuing.replace(parsed[5], "e" * 64)),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Settings Import"):
+                verify_settings_import_records(candidate, receipt, baseline, incoming, child, grant, prior)
+
     def test_selected_history_reads_no_unbounded_record(self):
         from run_library_folder_picker_ldplayer import read_selected_history_record
         path = "generations/synthetic.complete"

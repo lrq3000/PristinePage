@@ -138,11 +138,11 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
 
     fun openSelectedMoveIntent(generation: String) = open(mergeStagePath(generation) + "/move.intent")
 
-    enum class SelectedMoveRecord(val leaf: String) {
+    enum class SelectedMergeRecord(val leaf: String) {
         MOVE_INTENT("move.intent"), MERGE_INTENT("merge.intent"), COMPLETION("selected-merge.complete"), ADOPTED("move.ack"),
     }
 
-    fun openSelectedMoveAcknowledgment(generation: String) = open(mergeStagePath(generation) + "/" + SelectedMoveRecord.ADOPTED.leaf)
+    fun openSelectedMoveAcknowledgment(generation: String) = open(mergeStagePath(generation) + "/" + SelectedMergeRecord.ADOPTED.leaf)
 
     fun createBoundMoveAcknowledgment(generation: String, bytes: ByteArray, identity: (Path, BasicFileAttributes) -> Any,
         requireOwner: (Path?) -> Unit,
@@ -155,7 +155,7 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
             return MergeNode(identity(path, attrs), if (attrs.isDirectory) 0 else attrs.size())
         }
         var published: MergeNode? = null
-        create(mergeStagePath(generation) + "/" + SelectedMoveRecord.ADOPTED.leaf, beforeStage = { requireOwner(null) },
+        create(mergeStagePath(generation) + "/" + SelectedMergeRecord.ADOPTED.leaf, beforeStage = { requireOwner(null) },
             recordIdentity = ::node, verifyRecordLink = { stage ->
                 val expected = node(stage)
                 requireOwner(stage)
@@ -171,17 +171,19 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         return published ?: throw IOException("The selected Move acknowledgment was not published")
     }
 
-    fun createBoundMoveRecord(generation: String, record: SelectedMoveRecord, bytes: ByteArray,
+    fun createBoundMergeRecord(generation: String, record: SelectedMergeRecord, bytes: ByteArray,
         identity: (Path, BasicFileAttributes) -> Any, beforeLink: () -> Unit,
     ): MergeNode {
         var published: MergeNode? = null
         create(mergeStagePath(generation) + "/" + record.leaf, beforeLink = beforeLink,
+            // A same-inode, same-extent change during the owner check must not gain a final name.
+            verifyRecordLink = { requireExactStageBytes(it, bytes, "The forced selected merge record bytes changed") },
             recordIdentity = { path ->
                 val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
-                if (!attrs.isRegularFile || attrs.size() != bytes.size.toLong()) throw IOException("The selected Move record extent changed")
+                if (!attrs.isRegularFile || attrs.size() != bytes.size.toLong()) throw IOException("The selected merge record extent changed")
                 MergeNode(identity(path, attrs), attrs.size())
             }, onVerifiedLink = { published = it as MergeNode }) { it.write(bytes) }
-        return published ?: throw IOException("The closed Move record did not publish its exact forced file")
+        return published ?: throw IOException("The closed merge record did not publish its exact forced file")
     }
 
     data class MergeNode(val identity: Any, val byteCount: Long)
@@ -207,7 +209,7 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
             if (attributes(readPath("$relative/catalog.sqlite$suffix")) != null) throw IOException("The selected merge catalog is not closed")
         }
         return SelectedMergeEvidence(identity(attempt, parent), file("catalog.sqlite"), file("merge.intent"), file("selected-merge.complete"),
-            file("move.intent"), file(SelectedMoveRecord.ADOPTED.leaf))
+            file("move.intent"), file(SelectedMergeRecord.ADOPTED.leaf))
     }
 
     enum class ExportRecord(val nameOnDisk: String) {
@@ -809,12 +811,12 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         try { Files.deleteIfExists(stage) } catch (_: IOException) { /* The verified object remains usable. */ }
     }
 
-    private fun requireExactStageBytes(stage: Path, bytes: ByteArray) {
+    private fun requireExactStageBytes(stage: Path, bytes: ByteArray, message: String = "The forced private acknowledgment bytes changed") {
         Files.newInputStream(stage, READ, NOFOLLOW_LINKS).buffered(bytes.size + 1).use { input ->
             for (byte in bytes) {
-                if (input.read() != (byte.toInt() and 255)) throw IOException("The forced private acknowledgment bytes changed")
+                if (input.read() != (byte.toInt() and 255)) throw IOException(message)
             }
-            if (input.read() != -1) throw IOException("The forced private acknowledgment bytes changed")
+            if (input.read() != -1) throw IOException(message)
         }
     }
 

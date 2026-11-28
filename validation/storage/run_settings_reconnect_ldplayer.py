@@ -256,8 +256,10 @@ def verify_settings_import(runner, adb, private, folder, synthetic, inventory, s
            "Import changed canonical recipe bytes or hashes")
     attempt = f"files/library-selected-merge-v1/merge-stages/{operation}"
     intent = c.read_selected_history_record(private, f"{attempt}/merge.intent", 1024)
-    receipt = c.read_selected_history_record(private, f"{attempt}/selected-merge.complete", 1024)
-    c.verify_selected_append_records(intent, receipt, original, source, child)
+    receipt = c.read_selected_history_record(private, f"{attempt}/selected-merge.complete", 1100)
+    issuing = c.read_selected_history_record(private, f"files/library-settings-import-issuer-{folder}", 320)
+    c.need(issuing == c.move_pointer(original, 13, grant), "The Settings Import issuing pointer changed")
+    c.verify_settings_import_records(intent, receipt, original, source, child, grant, issuing)
     c.need(private("sha256sum", f"{attempt}/catalog.sqlite").split() == [tip[6], f"{attempt}/catalog.sqlite"],
            "The private Import catalog changed")
     extras = {"catalog.sqlite", "merge.intent", "selected-merge.complete"}
