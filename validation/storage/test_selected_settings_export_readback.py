@@ -100,16 +100,31 @@ class SelectedSettingsExportReadbackTest(unittest.TestCase):
         obj = "a" * 64
         expected = {f"objects/{obj}": (obj, 100, ("8", "17")), f"catalogs/{self.generation}.sqlite": ("b" * 64, 512, ("8", "18")),
                     f"generations/{self.generation}.complete": ("c" * 64, 160, ("8", "19"))}
+        parents = {"objects": "4e046b0ebf62cedfeb3b0f586c785ab54006e70b534a2b8a432e9f2566643a7a",
+                   "catalogs": "0ed869cc03e6072d6974545dff20cac534678ba457e4817079ee5044b54f65b2",
+                   "generations": "d908b74d1c27e3a7e33d78ff2e96bfd75fad512535d3674347cb7531893cbc7a"}
+        parent = f"/sdcard/Documents/{self.destination}"
+        root = f"{parent}/PristinePage-backup-{self.generation}"
+        directories = {parent: "directory:8:22", root: "directory:8:23"} | {
+            f"{root}/{name}": f"directory:8:{node}" for name, node in
+            (("catalogs", 24), ("generations", 25), ("objects", 26), ("staging", 27))}
+        destination_tree = "content://com.android.externalstorage.documents/tree/home%3A" + self.destination
         records = {}
         for path, (hash_value, size, node) in expected.items():
             key = digest(path)
-            records[key + ".spent"] = record("pristinepage-library-move-spent-v1", key, "e" * 64, ":".join(node), hash_value, str(size))
-        require_selected_backup_spends(records, expected)
+            records[key + ".spent"] = record("pristinepage-library-move-spent-v1", key, parents[path.split("/")[0]],
+                                             ":".join(node), hash_value, str(size))
+        require_selected_backup_spends(records, expected, destination_tree, parent, root, directories)
         for refused in ({}, {key: value for key, value in records.items() if not value.endswith("160\n")},
                         {key: value.replace("8:17", "8:99") for key, value in records.items()},
-                        {key: value.replace("512\n", "513\n") for key, value in records.items()}):
+                        {key: value.replace("512\n", "513\n") for key, value in records.items()},
+                        {key: value.replace(parents["objects"], parents["catalogs"]) for key, value in records.items()}):
             with self.subTest(refused=refused), self.assertRaisesRegex(RuntimeError, "exact publication spend"):
-                require_selected_backup_spends(refused, expected)
+                require_selected_backup_spends(refused, expected, destination_tree, parent, root, directories)
+        for tree, seen in ((destination_tree.replace("home%3A", "primary%3ADocuments%2F"), directories),
+                           (destination_tree, directories | {f"{root}/staging": "directory:8:99"})):
+            with self.subTest(tree=tree, seen=seen), self.assertRaisesRegex(RuntimeError, "exact publication spend"):
+                require_selected_backup_spends(records, expected, tree, parent, root, seen)
 
     def test_closed_child_readback_distinguishes_an_identical_replacement_original(self):
         with tempfile.TemporaryDirectory(prefix="selected-backup-child-") as temporary:

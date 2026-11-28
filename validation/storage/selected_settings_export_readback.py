@@ -6,6 +6,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+from urllib.parse import unquote
 
 import run_library_folder_picker_ldplayer as checks
 
@@ -78,12 +79,30 @@ def verify_destination_parent(destination, child, witnessed_node):
                 "The closed backup is not under its exact pre-writer destination parent")
 
 
-def require_selected_backup_spends(records, leaves):
+def require_selected_backup_spends(records, leaves, destination_tree, parent, root, directories):
+    checks.require_bound_recipe_grant_destination(destination_tree, parent)
+    selected_id = unquote(destination_tree.rsplit("/", 1)[1])
+    root_id = f"{selected_id}/{root.rsplit('/', 1)[1]}"
+    checks.need(root == f"{parent}/{root_id.rsplit('/', 1)[1]}", "The backup child is not under its exact Files parent")
+
+    def directory_row(document_id, path):
+        node = re.fullmatch(r"directory:([0-9]+):([1-9][0-9]*)", directories.get(path, ""))
+        checks.need(node, "The publication parent is not an independently identified directory")
+        return f"{document_id}\t({node[1]}, {node[2]})"
+
+    common = [directory_row(selected_id, parent), directory_row(root_id, root),
+              directory_row(f"{root_id}/staging", f"{root}/staging")]
+    parents = {name: digest("\n".join([*common, directory_row(f"{root_id}/{name}", f"{root}/{name}")]))
+               for name in ("objects", "catalogs", "generations")}
     expected = {digest(path) + ".spent": proof for path, proof in leaves.items()}
     checks.need(records.keys() == expected.keys(), "The Selected attempt does not have every exact publication spend")
-    for name, (content, length, node) in expected.items():
+    for path, (content, length, node) in leaves.items():
+        key = digest(path)
+        spend = records[key + ".spent"]
         try:
-            checks.verify_library_move_spend(records[name], name.removesuffix(".spent"), length, content, final_node=node)
+            checks.verify_library_move_spend(spend, key, length, content, final_node=node)
+            checks.need(spend.splitlines()[2] == parents[path.split("/", 1)[0]],
+                        "The exact publication spend does not bind the independently observed parents")
         except (RuntimeError, UnicodeError) as invalid:
             raise RuntimeError("An exact publication spend does not match its closed leaf") from invalid
 
@@ -297,7 +316,8 @@ def exercise_selected_settings_export(run, adb, refresh_target, storage, fixture
                 "The live Selected witness and the receipt's generation or source root differ")
     child = observe_backup_child(adb, destination, receipt)
     verify_destination_parent(destination, child, destination_node)
-    checks.need(intent.splitlines()[4:6] == destination_node.split(":")[1:],
+    intent_fields = intent.splitlines()
+    checks.need(intent_fields[4:6] == destination_node.split(":")[1:],
                 "The exact Selected intent does not identify the independently observed destination directory")
     copied = run.path("selected-export-catalog.sqlite")
     adb("pull", child["catalogPath"], copied, timeout=25)
@@ -320,7 +340,7 @@ def exercise_selected_settings_export(run, adb, refresh_target, storage, fixture
         f"catalogs/{generation}.sqlite": (receipt[3], receipt[2], child["catalog"]["node"][:2]),
         f"generations/{generation}.complete": (child["marker"]["sha256"], int(child["marker"]["node"][2]), child["marker"]["node"][:2]),
         **{f"objects/{key}": (key, length, child["objectNodes"][key][:2]) for key, length in child["originals"].items()},
-    })
+    }, intent_fields[9], destination_path, child["folder"], child["directories"])
     checks.need(leaves.keys() == spends.keys() | {"catalog.sqlite", "export.catalog.owner", "export.intent", "export.complete"} and
                 leaves["catalog.sqlite"] == leaves["export.catalog.owner"] and leaves["catalog.sqlite"]["sha256"] == receipt[3] and
                 int(leaves["catalog.sqlite"]["node"][2]) == receipt[2] and

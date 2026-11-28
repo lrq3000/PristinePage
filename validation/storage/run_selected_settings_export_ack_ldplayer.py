@@ -130,9 +130,13 @@ def exercise_acknowledgment(run, adb, current, storage, inputs, outcome, baselin
     c.need(stage_name not in private("ls", "-A", "-1", "files").splitlines(), "The active attempt still exists")
     after = observe_private_backup_attempt(private, archived)
     verify_archived_attempt(before, after, digest(f"pristinepage-selected-library-export-acknowledged-v1\n{operation}\n{intent_hash}\n"))
-    run.save(run.path("selected-ack-outcome.json"),
-             dict(operation=operation, attempt=after, providerReads=0, providerMutations=[0, 0, 0],
-                  sourceAndDestinationUnchanged=True, replayPermitted=False), durable=True)
+    return dict(operation=operation, attempt=after, providerReads=0, providerMutations=[0, 0, 0],
+                sourceAndDestinationUnchanged=True, replayPermitted=False)
+
+
+def seal_acknowledgment_outcome(run, pair, outcome):
+    c.need({name: run.installed_hash(name) for name in pair} == pair, "The exact pair changed during acknowledgment")
+    run.save(run.path("selected-ack-outcome.json"), dict(outcome, installedSha256=pair), durable=True)
 
 
 def main(args):
@@ -202,8 +206,9 @@ def main(args):
         c.need({name: run.installed_hash(name) for name in pair} == pair and
                adb("shell", "pm", "list", "instrumentation", c.APP).strip() == f"instrumentation:{c.RUNNER} (target={c.APP})",
                "The installed pair or runner no longer matches its release")
-        exercise_acknowledgment(run, adb, current, storage, inputs, outcome, baseline)
-        c.need({name: run.installed_hash(name) for name in pair} == pair, "The exact pair changed during acknowledgment")
+        result = exercise_acknowledgment(run, adb, current, storage, inputs, outcome, baseline)
+        current()
+        seal_acknowledgment_outcome(run, pair, result)
     finally:
         if run.claimed:
             c.close_owned(run)
