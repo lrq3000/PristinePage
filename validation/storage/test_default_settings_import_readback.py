@@ -1,5 +1,9 @@
 """Host controls for the retained synthetic Default Settings observation; no emulator access."""
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from run_default_settings_import_readback import CASE, retained_import_command, receipt_binding
 from run_default_settings_import_ldplayer import c
@@ -38,6 +42,48 @@ class DefaultSettingsImportReadbackTest(unittest.TestCase):
                 receipt_binding(encoded(header + changed), self.operation, self.owner)
         with self.assertRaises((ValueError, RuntimeError)):
             receipt_binding(encoded(header + receipt) + "extra\n", self.operation, self.owner)
+
+    def test_locked_admission_refuses_reduced_capacity_after_retaining_the_pair(self):
+        from run_default_settings_import_readback import require_readback_admission
+
+        minimum = 13 * 1024**3
+        pair_bytes = 200 * 1024**2
+        with TemporaryDirectory(prefix="pristinepage-default-readback-policy-") as directory:
+            seal = Path(directory) / "review.json"
+            seal.write_bytes(b'{"independent":"reviewed"}\n')
+            fingerprint = sha256(seal.read_bytes()).hexdigest()
+            volumes = ("build", "vm")
+            free = {"build": minimum + pair_bytes, "vm": minimum + pair_bytes}
+            with patch("run_default_settings_import_readback.shutil.disk_usage",
+                       side_effect=lambda name: type("Disk", (), {"free": free[name]})()):
+                require_readback_admission(volumes, (), seal, fingerprint, artifact_bytes=pair_bytes)
+                free["build"] -= pair_bytes
+                require_readback_admission(volumes, (), seal, fingerprint)
+                free["vm"] = minimum - 1
+                with self.assertRaisesRegex(RuntimeError, "capacity"):
+                    require_readback_admission(volumes, (), seal, fingerprint)
+        self.assertFalse(Path(directory).exists())
+
+    def test_locked_admission_refuses_replaced_review_or_spent_run_at_full_capacity(self):
+        from run_default_settings_import_readback import require_readback_admission
+
+        with TemporaryDirectory(prefix="pristinepage-default-readback-policy-") as directory:
+            seal = Path(directory) / "review.json"
+            spend = Path(directory) / "spent.json"
+            original = b'{"independent":"reviewed"}\n'
+            seal.write_bytes(original)
+            fingerprint = sha256(original).hexdigest()
+            with patch("run_default_settings_import_readback.shutil.disk_usage",
+                       return_value=type("Disk", (), {"free": 18 * 1024**3})()):
+                require_readback_admission(("build",), (spend,), seal, fingerprint)
+                seal.write_bytes(original.rstrip())
+                with self.assertRaisesRegex(RuntimeError, "review seal"):
+                    require_readback_admission(("build",), (spend,), seal, fingerprint)
+                seal.write_bytes(original)
+                spend.touch(exist_ok=False)
+                with self.assertRaisesRegex(RuntimeError, "spent"):
+                    require_readback_admission(("build",), (spend,), seal, fingerprint)
+        self.assertFalse(Path(directory).exists())
 
 
 if __name__ == "__main__":
