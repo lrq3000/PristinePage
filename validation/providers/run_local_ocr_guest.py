@@ -42,7 +42,7 @@ LANGUAGE_SUITES = {
 }
 LANGUAGE_RECEIPT = "7d7f418e3b20eea85ed795151c54df8ac2b920d6c09cc5d443a6559c7c5ec093"
 SIGNER = "7ef552d3eab5d93fac15b3d2dd7233f1b50a170d2baf68460b12f6085f8dadee"
-ALLOCATOR = "ebc068885e9e6af8c836fb658edebc245a4b8c3adf52bf6c040fa4fdac263c1d"
+ALLOCATOR = "c13b2a312fa935b0f9bb4b97e05bf9e71bd4ac16d7c61e382cb8383140a01310"
 GUEST_PATTERN = r"agent-pristinepage-ocr-[a-f0-9]{12}"
 RAM_KIB = 4 * 1024**2
 
@@ -187,7 +187,7 @@ def load_allocator(root, guest, raw, owner):
         ('NAME = "LOCAL_TEST_INSTANCE"', f"NAME = {guest!r}", 1),
         ('OWNER = "LOCAL_SESSION"', f"OWNER = {owner!r}", 1),
         ('        self.raw = ROOT / "validation/raw/decode"', f'        self.raw = Path({str(raw)!r})', 1),
-        ('"--index", "2"', '"--index", str(self.index)', 4),
+        ('"--index", "2"', '"--index", str(self.index)', 5),
     ):
         need(code.count(old) == count, "Shared allocator adapter no longer matches")
         code = code.replace(old, new)
