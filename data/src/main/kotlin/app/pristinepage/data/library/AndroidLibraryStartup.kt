@@ -227,6 +227,7 @@ class AndroidLibraryStartup(context: Context) {
 
     class SelectedImportPreview internal constructor(
         internal val operation: String, internal val issuedAt: LibraryActivation,
+        internal val issuing: LocalSelectedLibraryAuthority.Selected.Folder,
         internal val destination: AndroidLibraryTreeRead.PairInput, internal val source: AndroidLibraryTreeRead.PairInput,
         val hasAlbums: Boolean,
     )
@@ -245,30 +246,56 @@ class AndroidLibraryStartup(context: Context) {
         val preview = RoomLibraryTreeMergePreflight(app, scratchDirectory).verify(operation,
             AndroidLibraryTreeRead.PairInput(tree, selected.expectedGeneration), AndroidLibraryTreeRead.PairInput(source), ::requireActive)
         reader.requireConfirmedRoot(target, checkNotNull(preview.plan.destination.root))
-        return SelectedImportPreview(operation, issuedAt, preview.plan.destination, preview.plan.incoming, target.albums > 0)
+        return SelectedImportPreview(operation, issuedAt, selected, preview.plan.destination, preview.plan.incoming, target.albums > 0)
     }
 
     /** The accepted merge advances a generation in the same root; the incoming Files tree is never writable here. */
-    suspend fun importIntoSelected(scratchDirectory: File, preview: SelectedImportPreview): LibraryActivation = withContext(Dispatchers.IO) {
+    suspend fun importIntoSelected(scratchDirectory: File, preview: SelectedImportPreview,
+        beforeProviderMutation: () -> Unit = {},
+    ): LibraryActivation = withContext(Dispatchers.IO) {
         val (authority, before) = readSelection(allowBootstrap = false) ?: folderNotSelected()
-        if (before.activation() != preview.issuedAt) activationChanged()
-        val selected = before as? LocalSelectedLibraryAuthority.Selected.Folder ?: reconnect()
+        val selected = preview.issuing
+        if (before != selected || selected.activation() != preview.issuedAt) activationChanged()
         selected.requireExact(preview.destination.tree.toString(), checkNotNull(preview.destination.expected))
         fun requireActive() {
             coroutineContext.ensureActive()
             if (authority.read() != selected) activationChanged()
+            if (!canUseRecordedGrant(selected.grant)) reconnect()
         }
         val reader = AndroidLibraryTreeRead(app, scratchDirectory)
         RoomSelectedLibraryMerge(app, scratchDirectory).appendAndAdopt(preview.operation, preview.destination, preview.source, ::requireActive,
-            prepare = { lease -> reader.requireCurrentRecipeSettlement(selected, authority, lease, ::requireActive) }) { published, requireLane ->
+            prepare = { lease -> reader.requireCurrentRecipeSettlement(selected, authority, lease, ::requireActive) },
+            importIssuer = selected, beforeFirstMutation = beforeProviderMutation) { published, requireLane, receipt ->
+            receipt.requireCurrent()
             val verified = reader.verifyRecipeEditTarget(preview.destination.tree, published, ::requireActive)
             reader.requireConfirmedRoot(verified, checkNotNull(preview.destination.root))
-            val next = reader.openConfirmedFolder(verified, { requireLane(); requireActive() }) { generation, checkDestination ->
-                 authority.advanceOrReadVerifiedFolderGeneration(selected, generation, requireCurrent = checkDestination)
+            val next = reader.openConfirmedFolder(verified, { requireLane(); requireActive() }, selected.expectedGeneration) { generation, checkDestination ->
+                authority.advanceOrReadVerifiedFolderGeneration(selected, generation) {
+                    checkDestination()
+                    receipt.requireCurrent()
+                }
             }
             requireLane()
-            if (authority.read() != next) reconnect()
+            if (authority.read() != next || !canUseRecordedGrant(next.grant)) reconnect()
             next.activation()
+        }
+    }
+
+    /** Settings calls this after dispatch but before releasing its transition lock and publishing success. */
+    suspend fun confirmSelectedImportLocation(expected: LibraryActivation): Location = withContext(Dispatchers.IO) {
+        val files = app.filesDir.toPath().toRealPath()
+        withSelectedLibraryWriteLane(files) { lease ->
+            val (authority, selected) = readSelectionOnIo(allowBootstrap = false) ?: activationChanged()
+            if (selected !is LocalSelectedLibraryAuthority.Selected.Folder || selected.activation() != expected) activationChanged()
+            confirmSelectedImportPresentation(read = {
+                coroutineContext.ensureActive()
+                lease.requireCurrent(files)
+                authority.read()
+            }, expected = selected) {
+                if (selected.grant.returnedModes != 3 || !canUseRecordedGrant(selected.grant)) reconnect()
+                val leaf = AndroidLibraryTreeRead.localTreeDocumentId(Uri.parse(selected.grant.exactUri))?.substringAfter(':') ?: reconnect()
+                Location(expected, leaf, needsReconnect = false, selectedRecipeWritable = true)
+            }
         }
     }
 
@@ -337,7 +364,7 @@ class AndroidLibraryStartup(context: Context) {
             prepare = { lease ->
                 if (!preview.claim()) throw IOException("The Move confirmation was already used")
                 reader.requireCurrentRecipeSettlement(source, authority, lease, requireSource)
-            }, move = move, beforeFirstMutation = beforeProviderMutation) { published, requireLane ->
+            }, move = move, beforeFirstMutation = beforeProviderMutation) { published, requireLane, _ ->
             if (published.id != preview.operation || published.libraryId != generation.libraryId || published.predecessorId != generation.id ||
                 published.catalogSchema != generation.catalogSchema
             ) {

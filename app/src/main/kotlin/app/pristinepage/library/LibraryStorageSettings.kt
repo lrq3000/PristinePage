@@ -205,33 +205,41 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
         if (current.value.review !== review) return
         current.value = current.value.copy(review = null, busy = true, error = false)
         viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            val moveMayHaveWritten = AtomicBoolean()
+            val cutoverMayHaveWritten = AtomicBoolean()
             val importMayHaveWritten = AtomicBoolean()
             val defaultImport = (review.prepared as? Prepared.DefaultImportFolder)?.preview
             try {
+                fun publish(observed: AndroidLibraryStartup.Location, next: LibraryActivation) {
+                    current.value = current.value.copy(location = observed, change = Change(review.issuing, next),
+                        moveStatus = SelectedMoveStatus.Unavailable, defaultImportStatus = DefaultImportStatus.Unavailable)
+                }
                 val next = when (val prepared = review.prepared) {
                     // A simple folder switch retains its grant at pointer replacement; a Move retains it before its first provider mutation.
                     is Prepared.ChangeFolder -> services.selectLibraryFolder(review.issuing, prepared.preview, review::retainGrant)
-                    is Prepared.ImportFolder -> services.importIntoSelected(prepared.preview)
+                    is Prepared.ImportFolder -> {
+                        services.importIntoSelected(prepared.preview, beforeProviderMutation = { cutoverMayHaveWritten.set(true) }) {
+                            publish(it, it.activation)
+                        }
+                        return@launch
+                    }
                     is Prepared.DefaultImportFolder -> services.importIntoDefaultFolder(prepared.preview) { importMayHaveWritten.set(true) }
                     is Prepared.MoveFolder -> services.confirmSelectedMove(prepared.preview) {
                         review.retainGrant()
-                        moveMayHaveWritten.set(true)
+                        cutoverMayHaveWritten.set(true)
                     }
                 }
                 val observed = services.storageLocation()
-                if ((moveMayHaveWritten.get() || defaultImport != null) && (observed.activation != next || observed.needsReconnect)) {
+                if ((cutoverMayHaveWritten.get() || defaultImport != null) && (observed.activation != next || observed.needsReconnect)) {
                     throw IOException("The changed library could not be confirmed for this presentation")
                 }
-                current.value = current.value.copy(location = observed, change = Change(review.issuing, next),
-                    moveStatus = SelectedMoveStatus.Unavailable, defaultImportStatus = DefaultImportStatus.Unavailable)
+                publish(observed, next)
             } catch (canceled: CancellationException) {
-                if (moveMayHaveWritten.get()) reportUnconfirmedCutover(review.issuing)
+                if (cutoverMayHaveWritten.get()) reportUnconfirmedCutover(review.issuing)
                 else if (importMayHaveWritten.get()) reportUnconfirmedDefaultImport(checkNotNull(defaultImport))
                 throw canceled
             }
             catch (_: Exception) {
-                if (moveMayHaveWritten.get()) {
+                if (cutoverMayHaveWritten.get()) {
                     reportUnconfirmedCutover(review.issuing)
                     return@launch
                 }

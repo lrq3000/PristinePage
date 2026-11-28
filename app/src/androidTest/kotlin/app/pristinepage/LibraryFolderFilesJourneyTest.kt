@@ -386,6 +386,7 @@ class LibraryFolderFilesJourneyTest {
             assertTrue(prepared.preview.hasAlbums)
             assertEquals(selected, review.issuing)
             assertArrayEquals(beforeCopy, manifest.readBytes())
+            Files.write(File(app.filesDir.canonicalFile, "library-settings-import-issuer-$parent").toPath(), beforeCopy, CREATE_NEW)
             val readGrant = (witness.inventory(app).keys - withTarget.keys).single()
             assertTrue(Uri.parse(readGrant) in witness.spellings(source))
             assertEquals(withTarget + (readGrant to (true to false)), witness.inventory(app))

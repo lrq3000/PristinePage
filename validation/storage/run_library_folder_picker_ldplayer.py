@@ -1003,6 +1003,28 @@ def verify_selected_append_records(intent, completion, baseline_marker, incoming
     return fields.groups()
 
 
+def verify_settings_import_records(intent, completion, baseline_marker, incoming_marker, successor_marker, grant, issuing_pointer):
+    error = "The private Settings Import receipt does not bind its exact issuing pointer and successor"
+    baseline, _, child = map(parse_move_fixture_marker, (baseline_marker, incoming_marker, successor_marker))
+    need(child[1] == baseline[1] and child[3] == baseline[2] and child[2] not in {baseline[2], baseline[3]}, error)
+    access = re.fullmatch(rf"(pristinepage-library-grant-v1\n{UUID_TEXT}\n3\n"
+                          r"content://com\.android\.externalstorage\.documents/tree/[!-~]{1,4096}\n)([a-f0-9]{64})\n", grant)
+    need(access is not None and sha256(access[1].encode("ascii")).hexdigest() == access[2], error)
+    fields = issuing_pointer.splitlines()
+    need(len(fields) == 7 and re.fullmatch(r"[1-9][0-9]{0,18}", fields[2]) is not None, error)
+    activation = int(fields[2])
+    need(2 <= activation < 2**63 - 1 and issuing_pointer == move_pointer(baseline_marker, activation, grant), error)
+
+    markers = baseline_marker + incoming_marker + successor_marker
+    header = "pristinepage-selected-library-import-intent-v1\n"
+    proof = sha256((grant + baseline_marker).encode("ascii")).hexdigest()
+    roots = re.fullmatch(rf"([a-f0-9]{{64}})\n([a-f0-9]{{64}})\n{activation}\n{proof}\n",
+                         intent[len(header):-len(markers)])
+    need(intent.startswith(header) and intent.endswith(markers) and roots is not None and roots[1] != roots[2]
+         and completion == "pristinepage-selected-import-complete-v1\n" + intent, error)
+    return roots.groups()
+
+
 def parse_move_fixture_marker(value):
     pattern = (rf"pristinepage-library-v1\n({UUID_TEXT})\n({UUID_TEXT})\n({UUID_TEXT}|-)\n8\n"
                r"([1-9][0-9]{0,6})\n([a-f0-9]{64})\n")
