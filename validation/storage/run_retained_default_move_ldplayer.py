@@ -1,4 +1,5 @@
 """Admit one corrected ordinary Settings Move on the exact released synthetic Default store."""
+from collections import defaultdict, deque
 import json
 import os
 from pathlib import Path
@@ -12,10 +13,11 @@ from default_populated_move_readback import (RETAINED_CASE, RETAINED_CLOSE_CASE,
                                              retained_default_picker_close_command)
 from make_library_folder_picker_fixture import GENERATION
 from run_default_settings_import_ldplayer import write_inputs
+from run_default_settings_import_readback import require_unrelated_installer_or_idle
 from run_isolated_default_move_recovery_ldplayer import destination_snapshot, observe_destination, record_failed_destination
 from run_ordinary_default_move_ldplayer import (CASE, GUEST, HEX, ISOLATED_ORIGINAL, PROVISION, PURPOSE, WRITE, c, observe_success, retained_pair)
 from run_selected_recipe_death_ldplayer import (await_writer_exit_with_evidence, require_build_receipt, require_guest_documents,
-                                               require_idle_installer, require_local_transport, require_released_slot)
+                                                INSTALLER_PROBE, require_idle_installer, require_local_transport, require_released_slot)
 from run_isolated_selected_import_recovery_ldplayer import last_event, package_starts, require_instrumentation_start
 from run_settings_move_cold_handoff import require_isolated_files_manifest
 from run_settings_move_interlock_ldplayer import install_successor
@@ -25,8 +27,10 @@ from run_settings_move_ldplayer import require_clean_working_scratch
 PRIOR_REVIEW = "ordinary-default-populated-move-retained-review.json"
 PRIOR_LAUNCH = "ordinary-default-populated-move-retained-claim-v1"
 PRIOR_UNSPENT = tuple(f"ordinary-default-populated-move-retained-{step}-v1" for step in ("install", "picker-close", "confirm"))
-REVIEW = "ordinary-default-populated-move-retained-origin-review.json"
-LAUNCH = "ordinary-default-populated-move-retained-claim-v2"
+ORIGIN_REVIEW = "ordinary-default-populated-move-retained-origin-review.json"
+ORIGIN_LAUNCH = "ordinary-default-populated-move-retained-claim-v2"
+REVIEW = "ordinary-default-populated-move-retained-installer-review.json"
+LAUNCH = "ordinary-default-populated-move-retained-claim-v3"
 INSTALL = "ordinary-default-populated-move-retained-install-v2"
 PICKER = "ordinary-default-populated-move-retained-picker-close-v2"
 CONFIRM = "ordinary-default-populated-move-retained-confirm-v2"
@@ -153,6 +157,73 @@ def require_next_instrumentation_start(before, after):
     return require_instrumentation_start(after[prefix_size:])
 
 
+def admit_installer_refusal(storage, review, preceding, phase, prior_folder, old_snapshot, inventory, previous):
+    name = review["installerRefusalRun"]
+    c.need(re.fullmatch(r"picker-adapter-retained-default-move-[a-f0-9]{12}", name), "Unexpected installer refusal receipt")
+    raw = storage / name
+    manifest = raw / f"{name}-final-manifest.json"
+    anchor = c.settings_run_anchors(raw, review["installerRefusalManifestSha256"])
+    proof = json.loads(manifest.read_bytes())
+    inputs, claim, shutdown = (json.loads(anchor(f"{key}.json")) for key in ("artifacts", "claim", "shutdown"))
+    earlier, earlier_manifest, _, earlier_boot = preceding
+    original = storage / ORIGIN_REVIEW
+    spend = json.loads((storage / f"settings-retry-spent-{ORIGIN_LAUNCH}.json").read_bytes())
+    prev_review = inputs["review"]
+    c.need(json.loads(original.read_bytes()) == prev_review and
+           set(prev_review) <= set(review) and all(review[key] == prev_review[key] for key in prev_review if key != "harness") and
+           spend == dict(generation=claim["generation"], predecessor=earlier["generation"], review=c.sha(original)) and
+           Path(claim["runtime_evidence"]) == earlier_manifest.resolve() and
+           claim["ownership_history"] == earlier["ownership_history"] + [
+               dict(generation=earlier["generation"], stopped=claim["stopped"], shutdown_processes=earlier["runtime_processes"])] and
+           all(claim[key] == earlier[key] for key in ("name", "installation", "index", "created", "worktree", "purpose", "api")) and
+           all(not (storage / f"settings-retry-spent-{key}.json").exists() for key in (INSTALL, PICKER, CONFIRM)),
+           "The installer-blocked launch is not the exact unspent write continuation")
+    c.need(proof["generation"] == shutdown["generation"] == claim["generation"] and
+           shutdown["originalProcesses"] == claim["runtime_processes"] and len(shutdown["after"]) == 2 and
+           [[p["pid"], p["start"]] for p in shutdown["after"]] == claim["runtime_processes"] and
+           shutdown["ownedShutdownVerified"] is True and shutdown["storageDeleted"] is False and
+           all(p["running"] is False and p["wait"] == 0 and p["exit"] == 0 for p in shutdown["after"]),
+           "The installer-blocked claim has not verified both process exits")
+    trace = [json.loads(line) for line in anchor("commands.jsonl").splitlines()]
+    target = [str(Path(claim["installation"]) / "adb.exe"), "-s", claim["serial"]]
+    scoped = [row for row in trace if row["argv"][:3] == target]
+    last_ready = max(i for i, row in enumerate(scoped) if row["argv"][3:] == ["shell", "getprop", "sys.boot_completed"] and
+                     row["exit"] == 0 and row["stdout"].strip() == "1")
+    c.need(scoped[-1]["argv"][3:] == INSTALLER_PROBE and all(row["exit"] == 0 for row in scoped[last_ready:]) and
+           all(not {"add", "install", "instrument", "push", "mkdir", "force-stop"}.intersection(row["argv"]) for row in trace),
+           "An installer refusal did not end before guest writes")
+    boot_reads = [row["stdout"].strip() for row in scoped if row["argv"][-4:] == ["settings", "get", "global", "boot_count"]]
+    c.need(len(boot_reads) >= 2 and len(set(boot_reads)) == 1 and re.fullmatch(r"[1-9][0-9]{0,9}", boot_reads[0]) and
+           earlier_boot < int(boot_reads[0]) < 2**31, "The installer-blocked guest boot is not established")
+
+    # Replay the retained source and protected destination observations through the same bounded readers, without ADB.
+    args = [row["argv"][3:] for row in scoped]
+    first = args.index(["shell", "run-as", c.APP, "stat", "-c", "%F:%d:%i", "files/library-settings"])
+    reads = defaultdict(deque)
+    for row in scoped[first:]:
+        reads[tuple(row["argv"][3:])].append(row["stdout"])
+
+    def read(*argv, **_options):
+        queue = reads[argv]
+        c.need(queue, "The retained comparison is missing an exact read")
+        return queue.popleft()
+
+    require_retained_baseline(lambda *argv: read("shell", "run-as", c.APP, *argv), read, prior_folder, phase)
+    c.need(observe_destination(read, prior_folder, inventory) == old_snapshot, "The installer-blocked boot did not preserve the spent folder")
+    for pkg, digest in previous.items():
+        paths = {row["stdout"].strip().removeprefix("package:") for row in scoped if row["argv"][3:] == ["shell", "pm", "path", pkg]}
+        c.need(len(paths) == 1 and all(any(row["argv"][3:] == ["shell", "sha256sum", path] and
+                   row["stdout"].split() == [digest, path] for row in scoped) for path in paths),
+               "The previously installed APKs were not matched before the installer refusal")
+    result = scoped[-1]["stdout"]
+    require_unrelated_installer_or_idle(lambda *_: result, play_session=tuple(review["playUpdate"]), allow_progress=True)
+    try:
+        require_idle_installer(lambda *_: result)
+    except RuntimeError:
+        return claim, manifest, proof["recordSnapshot"], int(boot_reads[0])
+    raise RuntimeError("The retained refusal is not the distinct observed Play installer state")
+
+
 def require_retained_baseline(private, adb, folder, phase):
     settings = "files/library-settings"
     settings_node = private("stat", "-c", "%F:%d:%i", settings)
@@ -246,8 +317,9 @@ def staged_review(storage, seal):
            "The exact retained no-launch proof does not authenticate the original spent guest")
     c.need(all(c.sha(path) == checksum for path, checksum in retained_pair(storage, inputs["review"]).values()),
            "A transitive predecessor APK needed by the retained guest is missing or changed")
-    latest_claim, latest_manifest, release_snapshot, latest_boot = admit_preinstall_refusal(
-        storage, review, claim, phase, prior_folder)
+    origin = admit_preinstall_refusal(storage, review, claim, phase, prior_folder)
+    latest_claim, latest_manifest, release_snapshot, latest_boot = admit_installer_refusal(
+        storage, review, origin, phase, prior_folder, before, inputs["inventory"], previous)
     catalog = storage / apk_name
     receipt = catalog / "build-receipt.json"
     c.need(c.sha(receipt) == review["buildReceiptSha256"], "The successor build receipt changed")
@@ -280,7 +352,7 @@ def main(args):
                "A retained continuation admission is spent, changed, or lacks workspace headroom")
 
     def admit(record):
-        c.need(c.sha(manifest) == review["preflightRefusalManifestSha256"], "The exact preflight refusal manifest changed")
+        c.need(c.sha(manifest) == review["installerRefusalManifestSha256"], "The exact installer refusal manifest changed")
         require_retained_release(claim, record, manifest, release_snapshot)
         require_local_transport(record)
 
@@ -325,9 +397,11 @@ def main(args):
         preserve()
         uncertain = "install"
         try:
+            def installer(probe):
+                require_unrelated_installer_or_idle(probe, play_session=tuple(review["playUpdate"]), allow_progress=True)
             install_successor(run, adb, current, previous, pair, binaries, seal_digest, (), admission=INSTALL,
-                              require_installer=require_idle_installer)
-            require_idle_installer(adb)
+                              require_installer=installer)
+            installer(adb)
         except BaseException:
             if not (storage / f"settings-retry-spent-{INSTALL}.json").exists():
                 uncertain = None
