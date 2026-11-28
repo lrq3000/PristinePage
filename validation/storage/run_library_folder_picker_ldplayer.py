@@ -1425,11 +1425,14 @@ def verify_pending_move_private(observed, **fixture):
     return pending
 
 
-def observe_move_folders(adb, folder, source_files, destination_files, *, operation=None, baseline=None):
+def observe_move_folders(adb, folder, source_files, destination_files, *, operation=None, baseline=None,
+                         destination_first=False):
     """Observe both exact synthetic trees without staging, adopting, or changing grants."""
     error = "The exact synthetic Move folder inventory changed"
     need((operation is None and baseline is None) or (re.fullmatch(UUID_TEXT, operation or "") and baseline is not None), error)
     left, right = independent_fixture_children(folder)
+    if destination_first:
+        left, right = right, left
     parent = f"/sdcard/Documents/{folder}"
     source, destination = f"{parent}/{left}", f"{parent}/{right}"
     namespaces = {"catalogs", "generations", "objects"}
