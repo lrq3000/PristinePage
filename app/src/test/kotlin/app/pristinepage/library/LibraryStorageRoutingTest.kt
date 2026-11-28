@@ -69,6 +69,21 @@ class LibraryStorageRoutingTest {
         assertEquals(old, state.value.location)
     }
 
+    @Test fun unknownPrivateAttemptsAllowOnlyAnExactSameBindingReconnectWithRetainedAccess() = runTest {
+        for (read: suspend () -> SelectedMoveStatus in listOf(
+            suspend { throw java.io.IOException("An unexplained private stage exists") },
+            suspend { SelectedMoveStatus.Unavailable },
+        )) {
+            val policy = selectedReconnectGrantPolicy(read)
+            assertTrue(policy.retainedOnly)
+            assertFalse(policy.allowSuccessor)
+        }
+        val import = selectedReconnectGrantPolicy { SelectedMoveStatus.ImportInterrupted }
+        assertTrue(import.retainedOnly)
+        assertTrue(import.allowSuccessor)
+        assertFalse(selectedReconnectGrantPolicy { SelectedMoveStatus.Clear }.retainedOnly)
+    }
+
     @Test fun defaultLocationDoesNotInspectSelectedMoveEvidence() = runTest {
         val state = MutableStateFlow(LibraryStorageViewModel.State())
         val location = AndroidLibraryStartup.Location(active, null, false)

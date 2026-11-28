@@ -69,6 +69,7 @@ class AndroidLibraryStartup(context: Context) {
         data object Clear : SelectedMoveStatus
         data object Incomplete : SelectedMoveStatus
         data object Unavailable : SelectedMoveStatus
+        data object ImportInterrupted : SelectedMoveStatus
         data class Recoverable(val operation: String) : SelectedMoveStatus
     }
 
@@ -84,8 +85,9 @@ class AndroidLibraryStartup(context: Context) {
             val (authority, observed) = readSelectionOnIo(allowBootstrap = false) ?: activationChanged()
             val current = observed as? LocalSelectedLibraryAuthority.Selected.Folder ?: activationChanged()
             if (current.activation() != issuedAt) activationChanged()
-            val retained = RoomSelectedLibraryMerge.discoverMove(files, current, ::checkpoint)
-            val status = selectedMoveStatusFor(retained, ::selectedMoveBootCount)
+            val status = try {
+                selectedMoveStatusFor(RoomSelectedLibraryMerge.discoverMove(files, current, ::checkpoint), ::selectedMoveBootCount)
+            } catch (_: SelectedImportNeedsAttention) { SelectedMoveStatus.ImportInterrupted }
             checkpoint()
             if (authority.read() != current) activationChanged()
             checkpoint()
@@ -185,9 +187,10 @@ class AndroidLibraryStartup(context: Context) {
         return ExistingFolderPreview(issuedAt, tree, reader.verifyRecipeEditTarget(tree) { if (authority.read() != before) activationChanged() })
     }
 
-    /** Reconnect only the exact tree, at the recorded generation or its verified interrupted edit. */
+    /** Reconnect only the exact tree, at the recorded generation or its verified interrupted publication. */
     suspend fun reconnectSelectedFolder(
-        scratchDirectory: File, issuedAt: LibraryActivation, tree: Uri, beforePointerReplace: () -> Unit = {},
+        scratchDirectory: File, issuedAt: LibraryActivation, tree: Uri, allowImportRecovery: Boolean = false,
+        allowSuccessor: Boolean = true, beforePointerReplace: () -> Unit = {},
     ): LibraryActivation {
         val (authority, current) = readSelection(allowBootstrap = false) ?: folderNotSelected()
         if (current.activation() != issuedAt) activationChanged()
@@ -199,7 +202,9 @@ class AndroidLibraryStartup(context: Context) {
                 if (authority.read() != selected) activationChanged()
             }
         }, recoverVerified = {
-            reader.recoverInterruptedRecipeSuccessor(issuedAt, selected, beforePointerReplace)
+            if (!allowSuccessor) throw LibraryTreeUnavailable("The remembered library selection cannot be advanced")
+            reader.recoverInterruptedImport(selected, authority, beforePointerReplace, allowImportRecovery)
+                ?: reader.recoverInterruptedRecipeSuccessor(issuedAt, selected, beforePointerReplace)
         })
     }
 
@@ -252,6 +257,10 @@ class AndroidLibraryStartup(context: Context) {
     /** The accepted merge advances a generation in the same root; the incoming Files tree is never writable here. */
     suspend fun importIntoSelected(scratchDirectory: File, preview: SelectedImportPreview,
         beforeProviderMutation: () -> Unit = {},
+    ): LibraryActivation = importIntoSelectedBound(scratchDirectory, preview, beforeProviderMutation)
+
+    internal suspend fun importIntoSelectedBound(scratchDirectory: File, preview: SelectedImportPreview,
+        beforeProviderMutation: () -> Unit = {}, beforePointerReplace: () -> Unit = {},
     ): LibraryActivation = withContext(Dispatchers.IO) {
         val (authority, before) = readSelection(allowBootstrap = false) ?: folderNotSelected()
         val selected = preview.issuing
@@ -270,7 +279,7 @@ class AndroidLibraryStartup(context: Context) {
             val verified = reader.verifyRecipeEditTarget(preview.destination.tree, published, ::requireActive)
             reader.requireConfirmedRoot(verified, checkNotNull(preview.destination.root))
             val next = reader.openConfirmedFolder(verified, { requireLane(); requireActive() }, selected.expectedGeneration) { generation, checkDestination ->
-                authority.advanceOrReadVerifiedFolderGeneration(selected, generation) {
+                authority.advanceOrReadVerifiedFolderGeneration(selected, generation, beforePointerReplace) {
                     checkDestination()
                     receipt.requireCurrent()
                 }
@@ -282,7 +291,7 @@ class AndroidLibraryStartup(context: Context) {
     }
 
     /** Settings calls this after dispatch but before releasing its transition lock and publishing success. */
-    suspend fun confirmSelectedImportLocation(expected: LibraryActivation): Location = withContext(Dispatchers.IO) {
+    suspend fun confirmWritableFolderLocation(expected: LibraryActivation): Location = withContext(Dispatchers.IO) {
         val files = app.filesDir.toPath().toRealPath()
         withSelectedLibraryWriteLane(files) { lease ->
             val (authority, selected) = readSelectionOnIo(allowBootstrap = false) ?: activationChanged()
