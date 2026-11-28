@@ -138,15 +138,19 @@ def verify_default_populated_move(*, before_pointer, after_pointer, destination,
 
 
 def verify_returned_default_empty_move(*, origin, returned, adopted, destination, tree, operation, boot,
-                                       marker, grant, source_key, intent, complete, ack, catalog):
+                                       marker, grant, source_key, intent, complete, ack, catalog, destination_descriptor):
     """Verify the recorded Default identity after explicit Return and the subsequent Empty Move."""
     error = "The returned Default Empty Move does not match the observed pointer, initial catalog and terminal evidence"
     library = checks.require_returned_settings_pointer(returned, origin, 3)
     checks.require_bound_recipe_grant_destination(tree, destination)
     fields = sealed_fields(intent, 20, 10 * 1024)
     generation = checks.parse_move_fixture_marker(marker)
+    node = re.fullmatch(r"([1-9][0-9]{0,18}):(0|[1-9][0-9]{0,18}):([1-9][0-9]{0,18})", destination_descriptor)
+    checks.need(node is not None and all(int(value) < 2**63 for value in node.groups()), error)
+    mount, dev, inode = node.groups()
+    destination_key = digest(f"pristinepage-selected-root-v1\n{tree}\nObservation(mount={mount}, identity=Identity(device={dev}, inode={inode}))")
     checks.need(type(boot) is int and 0 < boot < 2**31 and
-                fields[:6] == ["pristinepage-empty-destination-move-intent-v1", "DEFAULT", library, "3", str(boot), source_key] and
+                fields[:7] == ["pristinepage-empty-destination-move-intent-v1", "DEFAULT", library, "3", str(boot), source_key, destination_key] and
                 all(re.fullmatch(r"[0-9a-f]{64}", v) for v in fields[5:7]) and fields[5] != fields[6] and
                 sealed_fields(grant, 5, 4352)[:4] == ["pristinepage-library-grant-v1", operation, "3", tree] and
                 lines(*fields[7:12]) == grant and lines(*fields[12:19]) == marker and
