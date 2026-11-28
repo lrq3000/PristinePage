@@ -7,6 +7,105 @@ from unittest.mock import Mock, patch
 
 
 class SelectedSettingsExportRunnerTest(unittest.TestCase):
+    def test_ended_registration_requires_the_spent_claim_and_exact_apk_review(self):
+        from hashlib import sha256
+        import run_selected_settings_export_ldplayer as runner
+
+        guest = "agent-pristinepage-tree-abcdef123456"
+        generation = "4fc39104-7ebd-4d9d-9845-288a9aef198a"
+        prior_pool = {"generation": "41d60c56-a6f1-4d6b-832f-fb9ce14f03fe", "sha256": "c" * 64, "guests": []}
+        original = {"source": "a" * 40, "receiptSha256": "b" * 64, "sha256": {"app": "d" * 64, "test": "e" * 64},
+                    "target": {"mode": "fresh", "guest": guest, "generation": prior_pool["generation"],
+                               "poolSha256": prior_pool["sha256"], "dispositions": {}}}
+        with TemporaryDirectory(prefix="selected-export-evidence-") as temporary:
+            storage = Path(temporary).resolve()
+            console = storage / "ldconsole.exe"
+            prior = storage / "picker-adapter-selected-settings-export-0123456789ab"
+            prior.mkdir()
+
+            def persist(path, document):
+                content = json.dumps(document).encode("ascii")
+                path.write_bytes(content)
+                return sha256(content).hexdigest()
+
+            old_review = persist(storage / runner.REVIEW, original)
+            trace = prior / f"{prior.name}-commands.jsonl"
+            lines = [{"argv": argv, "exit": status, "stdout": "", "stderr": ""} for argv, status in (
+                ([str(console), "list2"], 0),
+                (["pwsh", "-NoProfile", "-Command", "(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory"], 0),
+                ([str(storage / "adb.exe"), "version"], 0),
+                ([str(console), "add", "--name", guest], 5))]
+            commands = "".join(json.dumps(line) + "\n" for line in lines).encode("ascii")
+            trace.write_bytes(commands)
+            inputs = persist(prior / f"{prior.name}-artifacts.json",
+                             {"review": original, "reviewSha256": old_review, "pool": prior_pool})
+            spend = storage / f"settings-retry-spent-{runner.ADMISSION}.json"
+            spend_fields = {"guest": guest, "generation": generation, "receiptSha256": original["receiptSha256"],
+                            "reviewSha256": old_review, "mode": "fresh"}
+            spend_digest = persist(spend, spend_fields)
+            target = {"guest": guest, "generation": generation, "run": prior.name, "traceSha256": sha256(commands).hexdigest(),
+                      "inputsSha256": inputs, "originalReviewSha256": old_review, "originalSpendSha256": spend_digest,
+                      "registrationFiles": {}, "mode": "registration-recovery"}
+            review = original | {"target": target}
+            observe = lambda verdict: runner.require_recovery_evidence(storage, console, guest, verdict)
+            self.assertEqual((prior, prior_pool, [], 5), observe(review))
+            with self.assertRaisesRegex(RuntimeError, "not bound"):
+                observe(review | {"sha256": {"app": "0" * 64, "test": "e" * 64}})
+            rewritten = persist(spend, spend_fields | {"generation": prior_pool["generation"]})
+            with self.assertRaisesRegex(RuntimeError, "not bound"):
+                observe(review | {"target": target | {"originalSpendSha256": rewritten}})
+
+    def test_registration_recovery_refuses_an_add_that_did_not_end_before_launch(self):
+        import run_selected_settings_export_ldplayer as runner
+
+        console = Path("C:/isolated/ldconsole.exe")
+        guest = "agent-pristinepage-tree-abcdef123456"
+        roster = "0,other,0,0,0,-1,-1,1280,720,240\n"
+        before = {"argv": [str(console), "list2"], "exit": 0, "stdout": roster, "stderr": ""}
+        ram = {"argv": ["pwsh", "-NoProfile", "-Command",
+                        "(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory"],
+               "exit": 0, "stdout": "28562428\n", "stderr": ""}
+        protocol = {"argv": [str(console.parent / "adb.exe"), "version"], "exit": 0, "stdout": "Android Debug Bridge version 1.0.41\n", "stderr": ""}
+        add = {"argv": [str(console), "add", "--name", guest], "exit": 5, "stdout": "", "stderr": ""}
+        trace = [before, ram, protocol, add]
+        parse = lambda commands: runner.require_ended_registration_add(commands, console, guest)
+        self.assertEqual(([["0", "other", "0", "0", "0", "-1", "-1", "1280", "720", "240"]], 5), parse(trace))
+        for commands in (trace[:-1], trace + [{"argv": [str(console), "launch", "--index", "5"], "exit": 0}],
+                         [*trace[:-1], {"argv": add["argv"], "timeout": 95}],
+                         [before, ram, protocol, add | {"argv": [str(console), "add", "--name", "other"]}]):
+            with self.subTest(commands=commands), self.assertRaisesRegex(RuntimeError, "ended.*add"):
+                parse(commands)
+
+    def test_recovery_requires_the_unique_stopped_registration_and_reviewed_disk_bytes(self):
+        from hashlib import sha256
+        import run_selected_settings_export_ldplayer as runner
+
+        guest = "agent-pristinepage-tree-abcdef123456"
+        with TemporaryDirectory(prefix="selected-export-registration-") as temporary:
+            installation = Path(temporary).resolve()
+            vm = installation / "vms"
+            (vm / "config").mkdir(parents=True)
+            (vm / "leidian5").mkdir()
+            config = vm / "config/leidian5.config"
+            config.write_text(json.dumps({"statusSettings.playerName": guest}), encoding="ascii")
+            data, sdcard = (vm / "leidian5" / name for name in ("data.vmdk", "sdcard.vmdk"))
+            data.write_bytes(b"data")
+            sdcard.write_bytes(b"sdcard")
+            pins = {path.name: sha256(path.read_bytes()).hexdigest() for path in (config, data, sdcard)}
+            before = [["0", "other", "0", "0", "0", "-1", "-1", "1280", "720", "240"]]
+            added = ["5", guest, "0", "0", "0", "-1", "-1", "1280", "720", "240"]
+            confirm = lambda after: runner.require_recovered_registration(before, after, guest, 5, installation, pins)
+            self.assertEqual(5, confirm([*before, added]))
+            with self.assertRaises(RuntimeError):
+                confirm([["0", "other", "0", "0", "1", "123", "124", "1280", "720", "240"], added])
+            with self.assertRaises(RuntimeError):
+                confirm([*before, ["4", *added[1:]]])
+            with self.assertRaises(RuntimeError):
+                confirm([*before, [*added[:5], "123", *added[6:]]])
+            data.write_bytes(b"DATA")
+            with self.assertRaisesRegex(RuntimeError, "registration files changed"):
+                confirm([*before, added])
+
     def test_final_refusal_precedes_allocator_mutation_or_command_dispatch(self):
         import run_selected_settings_export_ldplayer as runner
 
