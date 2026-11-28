@@ -13,7 +13,7 @@ from uuid import uuid4
 from default_populated_move_readback import (CASE, ISOLATED_ORIGINAL, checks as c, default_populated_move_command,
     observe_default_move_attempt, verify_default_move_scan_history, verify_default_populated_move)
 from make_library_folder_picker_fixture import GENERATION, synthetic_scan
-from run_default_settings_import_ldplayer import is_exact_fresh_allocation, snapshot_pool, write_inputs
+from run_default_settings_import_ldplayer import snapshot_pool, write_inputs
 from run_isolated_default_move_recovery_ldplayer import observe_destination, record_failed_destination
 from run_isolated_selected_import_recovery_ldplayer import last_event, package_starts, require_instrumentation_start
 from run_selected_recipe_death_ldplayer import (await_writer_exit_with_evidence, ensure_guest_documents,
@@ -46,11 +46,10 @@ def copy_closed_private_catalog(target, path, destination, proof):
 
 
 def require_fresh_default(adb):
-    forbidden = ("files/library-settings", "files/store", "databases/pristinepage.db",
-                 "files/library-default-populated-move-v1", "files/library-default-import-native-seed-spent")
-    script = " && ".join(f"test ! -e {path} && test ! -L {path}" for path in forbidden)
-    c.need(adb("shell", f"run-as {c.APP} sh -c '{script} && printf fresh-default'").strip() == "fresh-default",
-           "The installed app already has Default data, an active selection, or a prior seed")
+    # The same bounded first-install check passed in the ordinary Selected Export lane.
+    leaves = adb("shell", "run-as", c.APP, "ls", "-A", "-1", ".", timeout=8).splitlines()
+    c.need(len(leaves) == len(set(leaves)) and set(leaves) <= {"cache", "code_cache"},
+           "The installed app already has private state; Default is not a fresh baseline")
 
 
 def observe_success(run, adb, private, target, boot, folder, inventory, before, fixture):
@@ -177,8 +176,12 @@ def main(args):
                min(shutil.disk_usage(path).free for path in (c.ROOT, ns["CONSOLE"].parent / "vms")) >= 16 * 1024**3,
                "Ordinary Default Move admission is spent or the fresh disk floor is unavailable")
 
+    def before_claim(generation):
+        resources()
+        c.spend_settings_retry(storage, PROVISION, dict(guest=guest, generation=generation, artifacts=pair))
+
     class Run(c.run_type(ns, purpose=PURPOSE, operation="PristinePage ordinary Default Settings Move",
-                         fresh_disk_floor_gib=16, add_statuses=(0, 1, 2, 3))):
+                         fresh_disk_floor_gib=16, add_statuses=(0, 1, 2, 3, 4), before_claim=before_claim)):
         writer_may_be_active = False
         before_registration = True
 
@@ -189,11 +192,6 @@ def main(args):
                 require_fresh_pool(guest, snapshot_pool(ns, rows), review["pool"])
                 self.before_registration = False
             return rows
-
-        def command(self, command, **kw):
-            if is_exact_fresh_allocation(command, ns["CONSOLE"], guest):
-                c.spend_settings_retry(storage, PROVISION, dict(guest=guest, generation=self.generation, artifacts=pair))
-            return super().command(command, **kw)
 
     require_released_slot(ns["COORD"])
     resources()

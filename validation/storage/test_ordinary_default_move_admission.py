@@ -1,7 +1,7 @@
 """A fresh-slot admission cannot silently move the ordinary witness onto a retained library."""
 import unittest
 
-from run_ordinary_default_move_ldplayer import require_fresh_pool
+from run_ordinary_default_move_ldplayer import require_fresh_default, require_fresh_pool
 
 
 class OrdinaryDefaultMoveAdmissionTest(unittest.TestCase):
@@ -17,6 +17,12 @@ class OrdinaryDefaultMoveAdmissionTest(unittest.TestCase):
         ):
             with self.subTest(current=current), self.assertRaisesRegex(RuntimeError, "fresh Default Move"):
                 require_fresh_pool(self.guest, current, reviewed)
+
+    def test_first_install_inspection_refuses_existing_private_state(self):
+        require_fresh_default(lambda *args, **kw: "cache\ncode_cache\n")
+        for state in ("cache\nfiles\n", "databases\n", "cache\ncache\n"):
+            with self.subTest(state=state), self.assertRaisesRegex(RuntimeError, "fresh baseline"):
+                require_fresh_default(lambda *args, **kw: state)
 
 
 if __name__ == "__main__":
