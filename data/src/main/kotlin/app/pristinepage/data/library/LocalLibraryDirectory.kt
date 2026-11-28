@@ -223,6 +223,7 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
 
     enum class EmptyMoveRecord(val leaf: String) {
         INTENT("move-empty.intent"), COMPLETE("move-empty.complete"), ACKNOWLEDGED("move-empty.ack"),
+        KEPT_DEFAULT("move-empty.keep-default"),
     }
 
     fun openEmptyMoveRecord(record: EmptyMoveRecord) = open(record.leaf)
@@ -230,12 +231,13 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
     fun createEmptyMoveRecord(record: EmptyMoveRecord, bytes: ByteArray, identity: (Path) -> Any,
         onLinked: (Any) -> Unit = {}, beforeLink: (Path) -> Unit,
     ) {
-        val discardRefusal = record == EmptyMoveRecord.ACKNOWLEDGED
+        val discardRefusal = record == EmptyMoveRecord.ACKNOWLEDGED || record == EmptyMoveRecord.KEPT_DEFAULT
         fun verify(stage: Path) = requireExactStageBytes(stage, bytes, "The forced Move record changed")
         create(record.leaf, recordIdentity = identity, verifyRecordLink = { staged ->
             beforeLink(staged)
             verify(staged)
         }, onVerifiedLink = onLinked, discardDefiniteRefusal = discardRefusal,
+            stagePrefix = if (record == EmptyMoveRecord.KEPT_DEFAULT) ".pristinepage-keep-default-" else ".pristinepage-",
             verifyRefusedStage = if (discardRefusal) ::verify else null) { it.write(bytes) }
     }
 
@@ -772,7 +774,8 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
     private fun create(relativePath: String, privateSupport: Boolean = false, beforeLink: () -> Unit = {},
         beforeStage: () -> Unit = {}, recordIdentity: ((Path) -> Any)? = null,
         verifyRecordLink: ((Path) -> Unit)? = null, onVerifiedLink: (Any) -> Unit = {},
-        discardDefiniteRefusal: Boolean = false, verifyRefusedStage: ((Path) -> Unit)? = null, write: (OutputStream) -> Unit,
+        discardDefiniteRefusal: Boolean = false, verifyRefusedStage: ((Path) -> Unit)? = null, stagePrefix: String = ".pristinepage-",
+        write: (OutputStream) -> Unit,
     ) {
         val file = paths.beneath(relativePath)
         val destination = file.toPath()
@@ -784,7 +787,7 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         val parentPath = parent.toPath()
         val prelinkOwner = if (discardDefiniteRefusal) recordIdentity?.invoke(parentPath) else null
         beforeStage()
-        val stage = Files.createTempFile(parent.toPath(), ".pristinepage-", ".part")
+        val stage = Files.createTempFile(parent.toPath(), stagePrefix, ".part")
         FileChannel.open(stage, WRITE, NOFOLLOW_LINKS).use { channel ->
             write(Channels.newOutputStream(channel))
             channel.force(true)

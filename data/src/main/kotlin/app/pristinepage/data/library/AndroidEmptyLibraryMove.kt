@@ -73,7 +73,8 @@ internal class AndroidEmptyLibraryMove(private val app: Context, scratch: File, 
                         throw LibraryTreeUnavailable("The confirmed empty Move folder changed")
                     }
                     token = stage.recordIntent(intent, requireCurrent)
-                }, initializeEmptyRoot = true, retainBeforeFirstCreate = retainDestination, requireAttempt = { token?.requireWriter() })
+                }, initializeEmptyRoot = true, retainBeforeFirstCreate = retainDestination, requireAttempt = { token?.requireWriter() },
+                verifyFirstCreate = { checkNotNull(token).requireFirstCreate() })
         }
         when (issuer) {
             is Selected.Default -> {
@@ -146,8 +147,8 @@ internal class AndroidEmptyLibraryMove(private val app: Context, scratch: File, 
                 throw IOException("The Default Move source changed")
             }
         }
-        reader.withEmptyMoveAcknowledgmentRoots(receipt.intent, ::requireSource) { requireLive ->
-            attempts.acknowledge(receipt, adopted, ::requireSource, requireLive)
+        reader.withEmptyMoveAcknowledgmentRoots(receipt.intent, ::requireSource) { destination, requireLive ->
+            attempts.acknowledge(receipt, adopted, ::requireSource, requireLive, destination)
         }
         requireSource()
     }

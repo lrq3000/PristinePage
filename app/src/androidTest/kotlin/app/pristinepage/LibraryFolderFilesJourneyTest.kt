@@ -2474,6 +2474,46 @@ class LibraryFolderFilesJourneyTest {
         }
     }
 
+    @Test fun defaultWriterContentionDoesNotCacheSkippedStartupOrRetireAnOcrWake() = runBlocking {
+        val application = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext
+        val fixture = java.nio.file.Files.createTempDirectory(application.cacheDir.toPath(), "default-move-lane-").toFile()
+        val files = File(fixture, "files").apply { check(mkdir()) }
+        val databases = File(fixture, "databases").apply { check(mkdir()) }
+        val scope = object : ContextWrapper(application) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = files
+            override fun getDatabasePath(name: String) = File(databases, name)
+        }
+        val services = ApplicationServices(scope, ApplicationImageBudget.create(64), SourceInput { error("No original was requested") })
+        var graph: ApplicationImports? = null
+        try {
+            val issuing = AndroidLibraryStartup(scope).requireDefaultActivation()
+            java.nio.channels.FileChannel.open(File(files, "library-selected-merge-v1.lock").toPath(),
+                java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE).use { channel ->
+                channel.lock().use {
+                    val refused = runCatching { services.imports().also { graph = it } }.exceptionOrNull() as RepositoryFailure
+                    assertEquals(OperationErrorCode.STORAGE_FAILED, refused.error.code)
+                    assertTrue(refused.error.retryable)
+                    assertFalse(File(databases, "pristinepage.db").exists())
+                }
+                graph = services.imports()
+                assertEquals(issuing, checkNotNull(graph).activation)
+                val wake = app.pristinepage.ocr.ActivationBoundOcrWake(issuing, SavedOcrWork.Target(
+                    app.pristinepage.data.model.PageId("aa000000-0000-4000-8000-000000000001"),
+                    app.pristinepage.data.model.JobId("aa000000-0000-4000-8000-000000000002")))
+                channel.lock().use {
+                    val result = app.pristinepage.ocr.OcrPageDelivery.deliverBound(wake.encode()) {
+                        services.recognizeDefaultOcrPage(it.activation, it.target) { _, _, _ -> error("OCR execution reached the runtime") }
+                    }
+                    assertEquals(app.pristinepage.ocr.OcrPageDelivery.Result.RETRY, result)
+                }
+            }
+        } finally {
+            graph?.close()
+            check(fixture.deleteRecursively() && !fixture.exists())
+        }
+    }
+
     @Test fun defaultMoveToAnEmptyFilesFolderReopensTheSavedScanAndPreservesTheDefaultCopy() {
         withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, bothWritable = true,
             emptyRight = true, verifiedTouchResult = true) { app, folder, trees, grants ->
@@ -2518,6 +2558,68 @@ class LibraryFolderFilesJourneyTest {
                 assertEquals(counts, provider.counts())
                 assertEquals(grants + (untouched.toString() to (true to true)) + (destination.toString() to (true to true)),
                     LibraryIndependentRootGrants.inventory(app))
+            } }
+        }
+    }
+
+    @Test fun defaultEditAfterInterruptedMoveCanKeepBothCopiesWithoutReplayingTheWriter() {
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, bothWritable = true,
+            emptyRight = true, verifiedTouchResult = true) { app, folder, trees, grants ->
+            val (untouched, destination) = trees
+            val fixture = File(app.filesDir.canonicalFile, "library-default-keep-$folder").apply { check(mkdir()) }
+            val files = File(fixture, "files").apply { check(mkdir()) }
+            val databases = File(fixture, "databases").apply { check(mkdir()) }
+            val scope = object : ContextWrapper(app) {
+                override fun getApplicationContext(): Context = this
+                override fun getFilesDir(): File = files
+                override fun getDatabasePath(name: String) = File(databases, name)
+            }
+            val services = ApplicationServices(scope, ApplicationImageBudget.create(64), SourceInput {
+                LibraryDefaultFolderExportProbe.originalPng().inputStream()
+            })
+            val scratch = File(files, "move-scratch").apply { check(mkdir()) }
+            val pointer = File(files, "library-settings/active-library")
+            LibraryProviderMutationWitness.start().use { provider -> runBlocking {
+                services.imports().use { graph ->
+                    val issuing = graph.activation
+                    val album = graph.store.documents.createDocument("Synthetic Move recovery")
+                    val batch = graph.store.imports.beginImport(album, 1, null)
+                    val page = graph.photoImports.importProviderReferences(listOf("content://fixture.documents/move-keep"), batch.parentId)
+                        .single() as IngestResult.Committed
+                    val original = graph.store.committedSources.load(page.sourceId).file
+                    val originalBytes = original.readBytes()
+                    val old = pointer.readBytes()
+                    val preview = services.inspectLibraryFolder(issuing, destination) as AndroidLibraryStartup.FolderPreview.Empty
+                    val interrupted = IOException("Stop before Default Move pointer publication")
+                    val failure = runCatching {
+                        graph.store.moveDefaultToEmptyFolder(scratch, preview, {}, beforePointerReplace = { throw interrupted })
+                    }.exceptionOrNull()
+                    assertSame(interrupted, failure)
+                    assertArrayEquals(old, pointer.readBytes())
+                    val startup = AndroidLibraryStartup(scope)
+                    val pending = startup.selectedMoveStatus(issuing) as AndroidLibraryStartup.SelectedMoveStatus.Recoverable
+                    assertTrue(pending.canKeepDefault)
+                    val publication = reconnectPublication(app.contentResolver, destination, pending.operation)
+                    val providerWrites = provider.counts()
+                    assertTrue(providerWrites.all { it > 0 })
+                    val saved = graph.store.editablePages.load(album, page.pageId)
+                    val changed = saved.recipe.copy(geometry = (saved.recipe.geometry as GeometryRecipe.None).copy(outputQuarterTurns = 1))
+                    assertTrue(services.saveDefaultEditorPage(EditorIdentity(album, page.pageId, issuing), saved.recipeRevision, changed) is SaveRecipeResult.Saved)
+                    assertTrue(runCatching { services.recoverSelectedMove(issuing, pending.operation) }.isFailure)
+                    assertArrayEquals(old, pointer.readBytes())
+                    val reads = provider.readAttemptCount()
+                    services.keepDefaultAfterMove(issuing, pending.operation)
+                    assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Clear, AndroidLibraryStartup(scope).selectedMoveStatus(issuing))
+                    assertTrue(runCatching { services.recoverSelectedMove(issuing, pending.operation) }.isFailure)
+                    assertEquals(reads, provider.readAttemptCount())
+                    assertEquals(providerWrites, provider.counts())
+                    assertEquals(changed, graph.store.editablePages.load(album, page.pageId).recipe)
+                    assertArrayEquals(old, pointer.readBytes())
+                    assertArrayEquals(originalBytes, original.readBytes())
+                    assertEquals(publication, reconnectPublication(app.contentResolver, destination, pending.operation))
+                    assertEquals(grants + (untouched.toString() to (true to true)) + (destination.toString() to (true to true)),
+                        LibraryIndependentRootGrants.inventory(app))
+                }
             } }
         }
     }

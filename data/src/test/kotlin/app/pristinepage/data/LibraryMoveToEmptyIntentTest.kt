@@ -3,6 +3,7 @@ package app.pristinepage.data
 import app.pristinepage.data.library.ActiveLibraryFence.Identity
 import app.pristinepage.data.library.ActiveLibraryFence.Location
 import app.pristinepage.data.library.ActiveLibraryFence.Selection
+import app.pristinepage.data.library.LibraryBackupRead
 import app.pristinepage.data.library.LibraryFolderGrantRecord
 import app.pristinepage.data.library.LibraryGeneration
 import app.pristinepage.data.library.LibraryMoveToEmptyIntent
@@ -10,6 +11,9 @@ import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
 import app.pristinepage.data.library.LocalSelectedLibraryAuthority
 import app.pristinepage.data.library.LocalSelectedLibraryAuthority.Selected
 import app.pristinepage.data.library.LocalMoveToEmptyAttempts
+import app.pristinepage.data.library.LocalLibraryDirectory
+import app.pristinepage.data.library.SelectedLibraryWriteLaneBusy
+import app.pristinepage.data.library.withSelectedLibraryWriteLane
 import app.pristinepage.data.files.DirectorySync
 import java.io.IOException
 import java.nio.file.Files
@@ -104,6 +108,7 @@ class LibraryMoveToEmptyIntentTest {
         val stage = staged(journal)
         val live = stage.recordIntent(intent) {}
         live.complete {}
+        val (_, reader) = publishedDestination(stage)
         val receipt = checkNotNull(journal.pending(intent.adopted) {})
         val leaf = stage.catalog.resolveSibling("move-empty.complete")
         val saved = Files.move(leaf, temporary.root.toPath().resolve("closed-completion"))
@@ -111,11 +116,11 @@ class LibraryMoveToEmptyIntentTest {
         Files.getFileAttributeView(leaf, BasicFileAttributeView::class.java).setTimes(null, null, FileTime.fromMillis(1_000_000))
         assertFalse(Files.isSameFile(saved, leaf))
         assertArrayEquals(Files.readAllBytes(saved), Files.readAllBytes(leaf))
-        assertThrows(IOException::class.java) { journal.acknowledge(receipt, intent.adopted, {}) }
+        assertThrows(IOException::class.java) { journal.acknowledge(receipt, intent.adopted, {}, {}, reader) }
         assertFalse(Files.exists(leaf.resolveSibling("move-empty.ack")))
         val replacement = checkNotNull(journal.pending(intent.adopted) {})
         stage.catalog.toFile().writeText("b".repeat(512))
-        assertThrows(IOException::class.java) { journal.acknowledge(replacement, intent.adopted, {}) }
+        assertThrows(IOException::class.java) { journal.acknowledge(replacement, intent.adopted, {}, {}, reader) }
         assertFalse(Files.exists(leaf.resolveSibling("move-empty.ack")))
     }
 
@@ -124,10 +129,14 @@ class LibraryMoveToEmptyIntentTest {
         val intent = LibraryMoveToEmptyIntent.capture(selected, "b".repeat(64), targetGrant, "c".repeat(64), generation, 11)
         val stage = staged(journal)
         stage.recordIntent(intent) {}.complete {}
+        val (_, reader) = publishedDestination(stage)
         val receipt = checkNotNull(journal.pending(selected) {})
-        assertThrows(IOException::class.java) { journal.acknowledge(receipt, selected, {}) }
+        assertThrows(IOException::class.java) { attempts().acknowledgedDestinationRoot(intent.adopted) {} }
+        assertThrows(IOException::class.java) { journal.acknowledgedDestinationRoot(intent.adopted) {} }
+        assertThrows(IOException::class.java) { journal.acknowledge(receipt, selected, {}, {}, reader) }
         assertEquals(receipt, journal.pending(intent.adopted) {})
-        journal.acknowledge(receipt, intent.adopted, {})
+        journal.acknowledge(receipt, intent.adopted, {}, {}, reader)
+        assertEquals("c".repeat(64), journal.acknowledgedDestinationRoot(intent.adopted) {})
         assertNull(journal.pending(intent.adopted) {})
         assertThrows(IOException::class.java) { journal.pending(selected) {} }
         assertTrue(Files.isRegularFile(stage.catalog))
@@ -164,25 +173,183 @@ class LibraryMoveToEmptyIntentTest {
         assertThrows(IOException::class.java) { live.requireWriter() }
     }
 
+    @Test fun firstProviderCreateRefusesAnInPlaceSameLengthCatalogEditAfterIntent() {
+        val journal = attempts()
+        val stage = staged(journal)
+        val intent = LibraryMoveToEmptyIntent.capture(default, "b".repeat(64), targetGrant, "c".repeat(64), generation, 11)
+        val live = stage.recordIntent(intent) {}
+        live.requireFirstCreate()
+        java.io.RandomAccessFile(stage.catalog.toFile(), "rw").use { file ->
+            file.writeByte('b'.code)
+            assertEquals(512L, file.length())
+        }
+        assertThrows(IOException::class.java) { live.requireFirstCreate() }
+        assertFalse(Files.exists(stage.catalog.resolveSibling("move-empty.complete")))
+    }
+
     @Test fun definiteLateAcknowledgmentRefusalKeepsTheExactCompletionRecoverable() {
         val journal = attempts()
         val stage = staged(journal)
         val intent = LibraryMoveToEmptyIntent.capture(default, "b".repeat(64), targetGrant, "c".repeat(64), generation, 11)
         val receipt = stage.recordIntent(intent) {}.complete {}
+        val (_, reader) = publishedDestination(stage)
         assertThrows(IOException::class.java) {
-            journal.acknowledge(receipt, intent.adopted, {}, requireLive = { throw IOException("Late grant loss") })
+            journal.acknowledge(receipt, intent.adopted, {}, { throw IOException("Late grant loss") }, reader)
         }
         assertEquals(receipt, journal.pending(intent.adopted) {})
         assertFalse(Files.exists(stage.catalog.resolveSibling("move-empty.ack")))
-        journal.acknowledge(receipt, intent.adopted, {})
+        journal.acknowledge(receipt, intent.adopted, {}, {}, reader)
         assertNull(journal.pending(intent.adopted) {})
     }
 
-    private fun attempts(): LocalMoveToEmptyAttempts =
-        LocalMoveToEmptyAttempts(temporary.newFolder().canonicalFile.toPath(), DirectorySync { true }) {
-            // The Windows test JVM exposes no file key; the substitution test independently proves different inodes.
-            Files.readAttributes(it, BasicFileAttributes::class.java).let { node -> node.fileKey() ?: node.creationTime() }
+    @Test fun missingDestinationMarkerAfterAdoptionCannotLinkAnAcknowledgment() {
+        val journal = attempts()
+        val stage = staged(journal)
+        val intent = LibraryMoveToEmptyIntent.capture(default, "b".repeat(64), targetGrant, "c".repeat(64), generation, 11)
+        val receipt = stage.recordIntent(intent) {}.complete {}
+        val (marker, reader) = publishedDestination(stage)
+        reader.requireCurrent(generation)
+        val retained = Files.move(marker, temporary.root.toPath().resolve("retained-marker"))
+        assertThrows(IOException::class.java) {
+            journal.acknowledge(receipt, intent.adopted, {}, {}, reader)
         }
+        assertEquals(receipt, journal.pending(intent.adopted) {})
+        assertFalse(Files.exists(stage.catalog.resolveSibling("move-empty.ack")))
+        Files.move(retained, marker)
+        journal.acknowledge(receipt, intent.adopted, {}, {}, reader)
+        assertNull(journal.pending(intent.adopted) {})
+    }
+
+    @Test fun catalogDisappearingDuringFinalRootCheckDoesNotBecomeAnAcknowledgedMove() {
+        val journal = attempts()
+        val stage = staged(journal)
+        val intent = LibraryMoveToEmptyIntent.capture(default, "b".repeat(64), targetGrant, "c".repeat(64), generation, 11)
+        val receipt = stage.recordIntent(intent) {}.complete {}
+        val (marker, reader) = publishedDestination(stage)
+        val catalog = marker.parent.parent.resolve(generation.catalogPath)
+        val retained = temporary.root.toPath().resolve("retained-destination-catalog")
+        var rootChecks = 0
+        assertThrows(IOException::class.java) {
+            journal.acknowledge(receipt, intent.adopted, {}, {
+                if (++rootChecks == 2) Files.move(catalog, retained)
+            }, reader)
+        }
+        assertTrue(Files.isRegularFile(retained))
+        assertFalse(Files.exists(stage.catalog.resolveSibling("move-empty.ack")))
+        assertEquals(receipt, journal.pending(intent.adopted) {})
+    }
+
+    @Test fun catalogLossAfterTheAcknowledgmentLinkWithholdsDeliveryWithoutRelinking() {
+        val journal = attempts()
+        val stage = staged(journal)
+        val intent = LibraryMoveToEmptyIntent.capture(default, "b".repeat(64), targetGrant, "c".repeat(64), generation, 11)
+        val receipt = stage.recordIntent(intent) {}.complete {}
+        val (marker, reader) = publishedDestination(stage)
+        val catalog = marker.parent.parent.resolve(generation.catalogPath)
+        val retained = temporary.root.toPath().resolve("retained-destination-catalog")
+        val acknowledgment = stage.catalog.resolveSibling("move-empty.ack")
+        var removed = false
+        assertThrows(IOException::class.java) {
+            journal.acknowledge(receipt, intent.adopted, {}, {
+                if (Files.exists(acknowledgment) && !removed) {
+                    Files.move(catalog, retained)
+                    removed = true
+                }
+            }, reader)
+        }
+        assertTrue(removed)
+        val linked = Files.readAllBytes(acknowledgment)
+        Files.move(retained, catalog)
+        assertThrows(IOException::class.java) { journal.acknowledge(receipt, intent.adopted, {}, {}, reader) }
+        assertArrayEquals(linked, Files.readAllBytes(acknowledgment))
+        assertFalse(Files.exists(stage.catalog.resolveSibling("move-empty.keep-default")))
+    }
+
+    @Test fun heldWriteLaneReportsRetryableContentionAndDoesNotRunTheOtherOperation() {
+        val owner = temporary.newFolder().canonicalFile.toPath()
+        withSelectedLibraryWriteLane(owner) {
+            assertThrows(SelectedLibraryWriteLaneBusy::class.java) {
+                withSelectedLibraryWriteLane(owner) { error("A second writer entered the lane") }
+            }
+        }
+        withSelectedLibraryWriteLane(owner) { it.requireCurrent(owner) }
+    }
+
+    @Test fun keepingDefaultAfterACopyRetainsBothCopiesAndPreventsLaterAdoption() {
+        val journal = attempts()
+        val stage = staged(journal)
+        val intent = LibraryMoveToEmptyIntent.capture(default, "b".repeat(64), targetGrant, "c".repeat(64), generation, 11)
+        val receipt = stage.recordIntent(intent) {}.complete {}
+        val (marker, reader) = publishedDestination(stage)
+        val markerBefore = Files.readAllBytes(marker)
+        val catalogBefore = Files.readAllBytes(stage.catalog)
+        assertThrows(IOException::class.java) { journal.keepDefault(receipt, intent.adopted) {} }
+        assertEquals(receipt, journal.pending(default) {})
+
+        journal.keepDefault(receipt, default) {}
+
+        val reopened = LocalMoveToEmptyAttempts(stage.catalog.parent.parent.parent, DirectorySync { true }, ::nodeIdentity)
+        reopened.requireClear(default) {}
+        assertNull(reopened.pending(default) {})
+        assertThrows(IOException::class.java) { reopened.pending(intent.adopted) {} }
+        assertThrows(IOException::class.java) { reopened.keepDefault(receipt, default) {} }
+        assertThrows(IOException::class.java) { reopened.allocate(generation.id) }
+        assertFalse(Files.exists(stage.catalog.resolveSibling("move-empty.ack")))
+        assertArrayEquals(catalogBefore, Files.readAllBytes(stage.catalog))
+        assertArrayEquals(markerBefore, Files.readAllBytes(marker))
+        reader.requireCurrent(generation)
+    }
+
+    @Test fun aClosedKeepDefaultStageWithoutItsLinkRemainsPendingUntilFreshConfirmation() {
+        val journal = attempts()
+        val stage = staged(journal)
+        val intent = LibraryMoveToEmptyIntent.capture(default, "b".repeat(64), targetGrant, "c".repeat(64), generation, 11)
+        stage.recordIntent(intent) {}.complete {}
+        val held = Files.write(stage.catalog.resolveSibling(".pristinepage-keep-default-fixture.part"), intent.keepDefault())
+        val observed = checkNotNull(journal.pending(default) {})
+        assertEquals(LibraryMoveToEmptyIntent.Recovery.Adopt, observed.recovery(default, 11))
+        assertFalse(observed.keptDefault)
+        assertFalse(Files.exists(held.resolveSibling("move-empty.keep-default")))
+        journal.keepDefault(observed, default) {}
+        assertNull(journal.pending(default) {})
+        assertTrue(Files.isSameFile(held, held.resolveSibling("move-empty.keep-default")))
+    }
+
+    @Test fun aTypedKeepDefaultStageCannotBeAnAliasOfTheCompletionRecord() {
+        val journal = attempts()
+        val stage = staged(journal)
+        val intent = LibraryMoveToEmptyIntent.capture(default, "b".repeat(64), targetGrant, "c".repeat(64), generation, 11)
+        val receipt = stage.recordIntent(intent) {}.complete {}
+        val completed = stage.catalog.resolveSibling("move-empty.complete")
+        val held = Files.createLink(stage.catalog.resolveSibling(".pristinepage-keep-default-fixture.part"), completed)
+        assertThrows(IOException::class.java) {
+            journal.keepDefault(checkNotNull(journal.pending(default) {}), default) {}
+        }
+        assertFalse(Files.exists(stage.catalog.resolveSibling("move-empty.keep-default")))
+        assertTrue(Files.isSameFile(held, completed))
+        assertArrayEquals(intent.completion(), Files.readAllBytes(completed))
+        assertFalse(receipt.keptDefault)
+    }
+
+    private fun publishedDestination(stage: LocalMoveToEmptyAttempts.Stage): Pair<Path, LibraryBackupRead> {
+        val destination = temporary.newFolder().canonicalFile.toPath()
+        val reader = LibraryBackupRead(LocalLibraryDirectory(destination.toFile(), DirectorySync { true }),
+            temporary.newFolder().canonicalFile.toPath(), 1024)
+        val catalog = destination.resolve("catalogs/${generation.id}.sqlite")
+        Files.createDirectory(catalog.parent)
+        Files.copy(stage.catalog, catalog)
+        val marker = destination.resolve("generations/${generation.id}.complete")
+        Files.createDirectory(marker.parent)
+        Files.write(marker, generation.encode())
+        return marker to reader
+    }
+
+    private fun attempts(): LocalMoveToEmptyAttempts =
+        LocalMoveToEmptyAttempts(temporary.newFolder().canonicalFile.toPath(), DirectorySync { true }, ::nodeIdentity)
+
+    // The Windows test JVM exposes no file key; the substitution test independently proves different inodes.
+    private fun nodeIdentity(path: Path): Any =
+        Files.readAttributes(path, BasicFileAttributes::class.java).let { node -> node.fileKey() ?: node.creationTime() }
 
     private fun staged(journal: LocalMoveToEmptyAttempts): LocalMoveToEmptyAttempts.Stage =
         journal.allocate(generation.id).also { it.catalog.toFile().writeText("a".repeat(512)) }

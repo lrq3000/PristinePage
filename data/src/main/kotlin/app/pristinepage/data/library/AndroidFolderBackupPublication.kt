@@ -14,6 +14,7 @@ internal class AndroidFolderBackupPublication(
     private val initializeEmptyRoot: Boolean = false,
     private val retainBeforeFirstCreate: () -> Unit = {},
     private val requireAttempt: () -> Unit = {},
+    private val verifyFirstCreate: () -> Unit = {},
 ) {
     fun write(provider: WritableTree, requirements: List<Requirement>, checkpoint: () -> Unit, requireOwner: () -> Unit,
         expectedParent: AndroidLibraryDescriptorAncestry.Observation? = null, verifySource: () -> Unit = requireOwner,
@@ -31,9 +32,10 @@ internal class AndroidFolderBackupPublication(
             requireAttempt()
         }
         AndroidNewLibraryBackup.create(provider, folder, required, privateIdentities, spend, recordIntent = recordIntent,
-            requireOwner = ::check, expectedParent = expectedParent,
-            beforeFirstMutation = if (expectedParent != null) verifySource else ({}),
-            retainBeforeFirstCreate = retainBeforeFirstCreate,
+             requireOwner = ::check, expectedParent = expectedParent,
+             beforeFirstMutation = if (expectedParent != null) verifySource else ({}),
+             verifyFirstCreate = verifyFirstCreate,
+             retainBeforeFirstCreate = retainBeforeFirstCreate,
         ) { target, capacity ->
             val transfer = LibraryObjectTransfer(target, checkpoint)
             transfer.prepare(requirements, input.metadataBytes(scratchCopies = 1), capacity).copyAndVerify()
