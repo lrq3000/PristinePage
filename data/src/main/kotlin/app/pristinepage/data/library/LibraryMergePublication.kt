@@ -150,8 +150,98 @@ internal class LibraryMergePublication private constructor(
         return published
     }
 
+    sealed interface ClosedDefaultPublication {
+        fun generationFor(writer: LocalDefaultPopulatedMoveJournal.LiveWriter): LibraryGeneration
+    }
+
+    sealed interface DefaultPublisher {
+        fun publish(
+            destination: Destination, scratch: Path, candidate: LibraryCatalogMerge.Candidate,
+            destinationRows: List<SourceBlobRow>, incomingRows: List<SourceBlobRow>,
+            requireRoots: () -> Unit, requireDefaultProjection: () -> Unit, openPrivateOriginal: (String) -> InputStream?,
+            maximumIncomingReadBytes: Long, availableBytes: Long, budgetedMetadataBytes: Long,
+            openStage: () -> InputStream, verifyReopened: (File) -> Unit, checkpoint: () -> Unit = {},
+        )
+    }
+
+    private class DefaultPublished(private val writer: LocalDefaultPopulatedMoveJournal.LiveWriter,
+        private val generation: LibraryGeneration,
+    ) : ClosedDefaultPublication {
+        override fun generationFor(writer: LocalDefaultPopulatedMoveJournal.LiveWriter): LibraryGeneration {
+            if (writer !== this.writer) throw IOException("The closed publication belongs to another Move writer")
+            return generation
+        }
+    }
+
+    private class ScopedDefaultPublisher(private val writer: LocalDefaultPopulatedMoveJournal.LiveWriter) : DefaultPublisher {
+        private var available = true
+        private var published: LibraryGeneration? = null
+
+        @Synchronized
+        override fun publish(
+            destination: Destination, scratch: Path, candidate: LibraryCatalogMerge.Candidate,
+            destinationRows: List<SourceBlobRow>, incomingRows: List<SourceBlobRow>,
+            requireRoots: () -> Unit, requireDefaultProjection: () -> Unit, openPrivateOriginal: (String) -> InputStream?,
+            maximumIncomingReadBytes: Long, availableBytes: Long, budgetedMetadataBytes: Long,
+            openStage: () -> InputStream, verifyReopened: (File) -> Unit, checkpoint: () -> Unit,
+        ) {
+            if (!available) throw IOException("The Default Move publisher is already spent")
+            available = false
+            writer.requireFirstMutation()
+            var startedWriting = false
+            fun requireFirstWrite() {
+                if (!startedWriting) {
+                    writer.requireFirstMutation()
+                    startedWriting = true
+                }
+            }
+            val guarded = object : Destination by destination {
+                override fun create(id: LibraryObjectTransfer.ObjectId, requireCurrent: () -> Unit, write: (OutputStream) -> Unit) {
+                    requireFirstWrite()
+                    destination.create(id, requireCurrent, write)
+                }
+
+                override fun createCatalog(generation: LibraryGeneration, write: (OutputStream) -> Unit) {
+                    requireFirstWrite()
+                    destination.createCatalog(generation, write)
+                }
+            }
+            published = publishFromDefault(guarded, scratch, writer.intent, candidate, destinationRows, incomingRows,
+                { requireRoots(); writer.requireWriter() }, requireDefaultProjection, openPrivateOriginal, maximumIncomingReadBytes,
+                availableBytes, budgetedMetadataBytes, openStage, verifyReopened, checkpoint)
+        }
+
+        @Synchronized
+        fun seal(): ClosedDefaultPublication {
+            val actual = published ?: throw IOException("The Default Move did not publish an exact child")
+            published = null
+            writer.requireWriter()
+            return DefaultPublished(writer, actual)
+        }
+
+        @Synchronized
+        fun revoke() {
+            available = false
+            published = null
+        }
+    }
+
     companion object {
-        /** Live append only. Unlike portable copies, Default supplies a live projection proof and exact private blob locators. */
+        /** Only the successful kernel can produce a publication result, and it stays private until the owning provider scope returns. */
+        suspend fun withClosedDefaultPublication(writer: LocalDefaultPopulatedMoveJournal.LiveWriter,
+            ownProvider: suspend (DefaultPublisher) -> Unit,
+        ): ClosedDefaultPublication {
+            writer.claimPublication()
+            val scope = ScopedDefaultPublisher(writer)
+            try {
+                ownProvider(scope)
+                return scope.seal()
+            } finally {
+                scope.revoke()
+            }
+        }
+
+        /** The kernel does not authorize a durable receipt by returning a generation. Live callers use the scoped entry above. */
         fun publishFromDefault(
             destination: Destination, scratch: Path, move: DefaultPopulatedMoveIntent,
             candidate: LibraryCatalogMerge.Candidate, destinationRows: List<SourceBlobRow>, incomingRows: List<SourceBlobRow>,

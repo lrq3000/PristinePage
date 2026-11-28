@@ -45,14 +45,28 @@ internal data class DefaultPopulatedMoveIntent(
     fun completion(): ByteArray =
         "$COMPLETE\n${merge.candidate.id}\n${backupSha256(encode())}\n".toByteArray(Charsets.US_ASCII)
 
-    fun requireCompletion(input: InputStream) {
-        for (byte in completion()) if (input.read() != (byte.toInt() and 255)) invalid()
+    fun requireCompletion(input: InputStream) = requireExact(input, completion())
+
+    fun acknowledgment(): ByteArray =
+        "$ACKNOWLEDGED\n${backupSha256(completion())}\n${adopted.selection.identity.activation}\n"
+            .toByteArray(Charsets.US_ASCII)
+
+    fun requireAcknowledgment(input: InputStream) = requireExact(input, acknowledgment())
+
+    fun keepDefault(): ByteArray = "$KEPT_DEFAULT\n${backupSha256(completion())}\n".toByteArray(Charsets.US_ASCII)
+
+    fun requireKeepDefault(input: InputStream) = requireExact(input, keepDefault())
+
+    private fun requireExact(input: InputStream, expected: ByteArray) {
+        for (byte in expected) if (input.read() != (byte.toInt() and 255)) invalid()
         if (input.read() != -1) invalid()
     }
 
     companion object {
         private const val INTENT = "pristinepage-default-populated-move-intent-v1"
         private const val COMPLETE = "pristinepage-default-populated-move-complete-v1"
+        private const val ACKNOWLEDGED = "pristinepage-default-populated-move-adopted-v1"
+        private const val KEPT_DEFAULT = "pristinepage-default-populated-move-kept-default-v1"
         private const val MAX_BYTES = 8 * 1024
 
         fun read(input: InputStream): DefaultPopulatedMoveIntent {

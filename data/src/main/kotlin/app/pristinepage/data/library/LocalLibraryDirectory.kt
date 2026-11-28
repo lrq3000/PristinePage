@@ -241,6 +241,30 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
             verifyRefusedStage = if (discardRefusal) ::verify else null) { it.write(bytes) }
     }
 
+    enum class DefaultPopulatedMoveLeaf(val nameOnDisk: String) {
+        SOURCE("source.sqlite"), CANDIDATE("catalog.sqlite"),
+        SOURCE_OWNER("move-default-populated.source-owner"), CANDIDATE_OWNER("move-default-populated.candidate-owner"),
+        INTENT("move-default-populated.intent"), COMPLETION("move-default-populated.complete"),
+        ACKNOWLEDGED("move-default-populated.ack"), KEPT_DEFAULT("move-default-populated.keep-default"),
+    }
+
+    fun openDefaultPopulatedMoveLeaf(leaf: DefaultPopulatedMoveLeaf) = open(leaf.nameOnDisk)
+
+    fun createDefaultPopulatedMoveRecord(leaf: DefaultPopulatedMoveLeaf, bytes: ByteArray, identity: (Path) -> Any,
+        beforeLink: (Path) -> Unit,
+    ): Any {
+        val terminal = leaf == DefaultPopulatedMoveLeaf.ACKNOWLEDGED || leaf == DefaultPopulatedMoveLeaf.KEPT_DEFAULT
+        require(terminal || leaf == DefaultPopulatedMoveLeaf.INTENT || leaf == DefaultPopulatedMoveLeaf.COMPLETION)
+        var linked: Any? = null
+        fun verify(stage: Path) = requireExactStageBytes(stage, bytes, "The forced Default Move record changed")
+        create(leaf.nameOnDisk, recordIdentity = identity, verifyRecordLink = { staged ->
+            beforeLink(staged)
+            verify(staged)
+        }, onVerifiedLink = { linked = it }, discardDefiniteRefusal = terminal,
+            verifyRefusedStage = if (terminal) ::verify else null) { it.write(bytes) }
+        return linked ?: throw IOException("The Default Move record was not linked")
+    }
+
     /** A positively refused ACK has not linked. Retire only its exact forced scratch in the same attempt. */
     fun createGuardedExportAcknowledgment(bytes: ByteArray, identity: (Path, BasicFileAttributes) -> Any, beforeLink: () -> Unit) {
         fun node(path: Path): MergeNode {
@@ -262,37 +286,55 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
     fun requireAndForceExportStage(generation: LibraryGeneration, checkpoint: () -> Unit) =
         requireAndForceClosedCatalog(generation, checkpoint)
 
-    fun requireAndForceClosedCatalog(generation: LibraryGeneration, checkpoint: () -> Unit) {
-        val stage = readPath("catalog.sqlite")
+    fun requireAndForceClosedCatalog(generation: LibraryGeneration, checkpoint: () -> Unit) =
+        requireAndForceCatalog("catalog.sqlite", generation, checkpoint)
+
+    fun requireAndForceDefaultMoveSource(generation: LibraryGeneration, checkpoint: () -> Unit) =
+        requireAndForceCatalog(DefaultPopulatedMoveLeaf.SOURCE.nameOnDisk, generation, checkpoint)
+
+    private fun requireAndForceCatalog(leaf: String, generation: LibraryGeneration, checkpoint: () -> Unit) {
+        val stage = readPath(leaf)
         if (!presentRegularFile(stage)) throw IOException("Private closed catalog is missing")
         FileChannel.open(stage, READ, WRITE, NOFOLLOW_LINKS).use {
             generation.verifyCatalog(Channels.newInputStream(it), checkpoint)
             it.force(true)
         }
         forceExportJournal()
-        verifyExportStage(generation, checkpoint)
+        verifyClosedCatalog(leaf, generation, checkpoint)
     }
 
     fun verifyExportStage(generation: LibraryGeneration, checkpoint: () -> Unit) =
-        (open("catalog.sqlite") ?: throw IOException("Private backup catalog is missing"))
+        verifyClosedCatalog("catalog.sqlite", generation, checkpoint)
+
+    private fun verifyClosedCatalog(leaf: String, generation: LibraryGeneration, checkpoint: () -> Unit) =
+        (open(leaf) ?: throw IOException("Private backup catalog is missing"))
             .use { generation.verifyCatalog(it, checkpoint) }
 
     /** The private owner name starts as an exclusive hard link to the actual staged inode, not a second catalog copy. */
     fun anchorExportStage() = anchorClosedCatalog("export.catalog.owner")
 
-    fun anchorClosedCatalog(ownerLeaf: String) {
-        val stage = readPath("catalog.sqlite")
+    fun anchorClosedCatalog(ownerLeaf: String) = anchorCatalog("catalog.sqlite", ownerLeaf)
+
+    fun anchorDefaultMoveCatalogs() {
+        anchorCatalog(DefaultPopulatedMoveLeaf.SOURCE.nameOnDisk, DefaultPopulatedMoveLeaf.SOURCE_OWNER.nameOnDisk)
+        anchorCatalog(DefaultPopulatedMoveLeaf.CANDIDATE.nameOnDisk, DefaultPopulatedMoveLeaf.CANDIDATE_OWNER.nameOnDisk)
+    }
+
+    private fun anchorCatalog(stageLeaf: String, ownerLeaf: String) {
+        val stage = readPath(stageLeaf)
         val owner = readPath(ownerLeaf)
         if (!presentRegularFile(stage)) throw IOException("Private closed catalog is missing")
         Files.createLink(owner, stage)
         forceExportJournal()
-        requireClosedCatalogOwner(ownerLeaf)
+        requireCatalogOwner(stageLeaf, ownerLeaf)
     }
 
     fun requireExportStageOwner() = requireClosedCatalogOwner("export.catalog.owner")
 
-    fun requireClosedCatalogOwner(ownerLeaf: String) {
-        val stage = readPath("catalog.sqlite")
+    fun requireClosedCatalogOwner(ownerLeaf: String) = requireCatalogOwner("catalog.sqlite", ownerLeaf)
+
+    private fun requireCatalogOwner(stageLeaf: String, ownerLeaf: String) {
+        val stage = readPath(stageLeaf)
         val owner = readPath(ownerLeaf)
         if (!presentRegularFile(stage) || !presentRegularFile(owner) || !Files.isSameFile(stage, owner)) {
             throw IOException("The closed catalog has no exact attempt owner")
