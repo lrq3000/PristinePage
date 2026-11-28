@@ -73,6 +73,11 @@ def require_source_grant_delta(prior, current, wanted_uri):
                 "The exact source grant was not retained or destination access was persisted")
 
 
+def verify_destination_parent(destination, child, witnessed_node):
+    checks.need(child["directories"].get(f"/sdcard/Documents/{destination}") == witnessed_node,
+                "The closed backup is not under its exact pre-writer destination parent")
+
+
 def observe_backup_child(adb, destination, receipt):
     """Verify one newly published child, its closed marker/catalog and every projected original in the admitted guest."""
     library, generation, extent, catalog_hash = receipt
@@ -153,6 +158,13 @@ def verify_saved_projection(source, exported, originals):
                                    capture_output=True, text=True, timeout=15, check=True)
         checks.need(integrity.stdout.splitlines() == ["ok"], "The Selected export witness catalog failed integrity")
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            version = db.execute("PRAGMA user_version").fetchone()
+            identity = db.execute("SELECT identity_hash FROM room_master_table WHERE id=42").fetchall()
+            schema = [row for row in db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name LIMIT 129")
+                      if row != ("table", "android_metadata", "android_metadata", "CREATE TABLE android_metadata (locale TEXT)")]
+            checks.need(version == (8,) and len(schema) <= 128 and len(identity) == 1 and
+                        isinstance(identity[0][0], str) and re.fullmatch(r"[0-9a-f]{32}", identity[0][0]),
+                        "The selected catalog does not have its portable SQLite schema")
             rows = {}
             for table, query in queries.items():
                 projection, order = query.split(" ORDER BY ", 1)
@@ -161,9 +173,12 @@ def verify_saved_projection(source, exported, originals):
             checks.need(all(len(items) <= 128 for items in rows.values()) and 0 < len(entries) <= 128 and
                         dict(entries) == originals and all(originals.get(name) == size for name, size in entries),
                         "The selected catalog did not project the independently verified originals")
-            return rows
+            return rows, schema, identity
 
-    expected, actual = read(source), read(exported)
+    expected, expected_schema, expected_identity = read(source)
+    actual, actual_schema, actual_identity = read(exported)
+    checks.need(expected_schema == actual_schema and expected_identity == actual_identity,
+                "The Selected backup differs from the independently generated portable SQLite schema")
     checks.need(expected["Document"] and expected["Page"] and expected["RecipeRevision"] and expected == actual,
                 "The Selected backup lost or changed saved catalog rows")
 
@@ -189,9 +204,10 @@ def exercise_selected_settings_export(run, adb, refresh_target, storage, fixture
         proofs = {}
         checks.verify_unchanged_settings_destination(adb, source_path, inventory)
         for relative in (".", "catalogs", "generations", "objects"):
-            value = shell("stat", "-c", "%F:%d:%i", f"{source_path}/{relative}").strip()
+            value = shell("stat", "-c", "%F:%d:%i", source_path if relative == "." else f"{source_path}/{relative}").strip()
             checks.need(re.fullmatch(r"directory:[0-9]+:[1-9][0-9]*", value), "Selected source directory identity is unavailable")
             proofs[relative] = value
+        checks.need(len(set(proofs.values())) == len(proofs), "Selected source directory identities overlap")
         for relative, expected in sorted(inventory.items()):
             _, proof = checks.read_stable_move_leaf(shell, f"{source_path}/{relative}", 2 * 1024 * 1024, text=False)
             checks.need(proof["sha256"] == expected, "The independent source inventory changed")
@@ -221,10 +237,10 @@ def exercise_selected_settings_export(run, adb, refresh_target, storage, fixture
     checks.need(checks.read_results(transcript, (CASE,)) == ([CASE], []), "The one-shot Settings export witness did not pass")
     witness_path = f"files/library-settings-selected-backup-evidence-{destination}"
     witness = read_private(witness_path, 1024).splitlines()
-    checks.need(len(witness) == 10 and witness[:2] == [source, destination] and
-                all(re.fullmatch(checks.UUID_TEXT, value) for value in witness[2:5]) and
-                witness[5] == f"PristinePage-backup-{witness[4]}" and re.fullmatch(HEX, witness[6]) and
-                all(re.fullmatch(r"[1-9][0-9]{0,6}", value) for value in witness[7:]),
+    checks.need(len(witness) == 11 and witness[:2] == [source, destination] and
+                 all(re.fullmatch(checks.UUID_TEXT, value) for value in witness[2:5]) and
+                 witness[5] == f"PristinePage-backup-{witness[4]}" and re.fullmatch(HEX, witness[6]) and
+                 all(re.fullmatch(r"[1-9][0-9]{0,6}", value) for value in witness[7:10]) and re.fullmatch(HEX, witness[10]),
                 "The native witness did not bind one exact Selected publication")
     operation = witness[2]
     private_settings = "files/library-settings"
@@ -235,12 +251,15 @@ def exercise_selected_settings_export(run, adb, refresh_target, storage, fixture
     grant = read_private(f"{private_settings}/folder-grants/{source_id}", 4352)
     source_marker = checks.read_stable_move_leaf(shell, f"{source_path}/{marker_leaf}", 256)[0]
     attempt = f"files/library-out-{operation}"
+    intent = read_private(f"{attempt}/export.intent", 5000)
     receipt = verify_selected_receipt(source=source, destination=destination, operation=operation, pointer=pointer,
-                                     source_grant=grant, source_marker=source_marker,
-                                     intent=read_private(f"{attempt}/export.intent", 5000),
-                                     completion=read_private(f"{attempt}/export.complete", 256))
-    checks.need(list(receipt[:2]) == witness[3:5], "The live Selected witness and private journal differ")
+                                      source_grant=grant, source_marker=source_marker,
+                                      intent=intent,
+                                      completion=read_private(f"{attempt}/export.complete", 256))
+    checks.need(list(receipt[:2]) == witness[3:5] and intent.splitlines()[21] == witness[10],
+                "The live Selected witness and the receipt's generation or source root differ")
     child = observe_backup_child(adb, destination, receipt)
+    verify_destination_parent(destination, child, destination_node)
     copied = run.path("selected-export-catalog.sqlite")
     adb("pull", child["catalogPath"], copied, timeout=25)
     original = fixture / catalog_leaf

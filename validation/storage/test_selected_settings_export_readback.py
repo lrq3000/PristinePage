@@ -86,6 +86,14 @@ class SelectedSettingsExportReadbackTest(unittest.TestCase):
             with self.subTest(current=current), self.assertRaisesRegex(RuntimeError, "exact source grant"):
                 require_source_grant_delta((old,), current, "exact-source-tree")
 
+    def test_later_child_observation_cannot_substitute_its_destination_parent(self):
+        from selected_settings_export_readback import verify_destination_parent
+
+        parent = f"/sdcard/Documents/{self.destination}"
+        verify_destination_parent(self.destination, {"directories": {parent: "directory:8:22"}}, "directory:8:22")
+        with self.assertRaisesRegex(RuntimeError, "pre-writer destination"):
+            verify_destination_parent(self.destination, {"directories": {parent: "directory:8:27"}}, "directory:8:22")
+
     def test_closed_child_readback_distinguishes_an_identical_replacement_original(self):
         with tempfile.TemporaryDirectory(prefix="selected-backup-child-") as temporary:
             parent = Path(temporary) / "destination"
@@ -156,7 +164,8 @@ class SelectedSettingsExportReadbackTest(unittest.TestCase):
             if args[1:3] == ("stat", "-c"):
                 leaf = args[4]
                 if args[3] == "%F:%d:%i":
-                    return f"directory:8:{33 if leaf == target else 22}\n"
+                    inode = {target: 33, source: 22, f"{source}/catalogs": 23, f"{source}/generations": 24, f"{source}/objects": 25}[leaf]
+                    return f"directory:8:{inode}\n"
                 return "regular file:8:44:512:1:1\n"
             if args[1] == "sha256sum":
                 leaf = args[2]
@@ -191,6 +200,14 @@ class SelectedSettingsExportReadbackTest(unittest.TestCase):
                 db.execute("UPDATE SourceBlob SET sourceCount=99")
                 db.commit()
             verify_saved_projection(before, cloned, {name: len(original)})
+            for modify in ("PRAGMA user_version=7", "UPDATE room_master_table SET identity_hash='0123456789ab0123456789ab01234567'",
+                           "CREATE INDEX extra_selected_witness ON Document(documentRevision)"):
+                shutil.copyfile(before, cloned)
+                with closing(sqlite3.connect(cloned)) as db:
+                    db.execute(modify)
+                    db.commit()
+                with self.subTest(modify=modify), self.assertRaisesRegex(RuntimeError, "portable SQLite schema"):
+                    verify_saved_projection(before, cloned, {name: len(original)})
 
 
 if __name__ == "__main__":

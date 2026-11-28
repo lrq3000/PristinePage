@@ -19,6 +19,7 @@ import android.os.Process
 import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.system.Os
+import android.system.OsConstants
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -1051,6 +1052,7 @@ class LibraryFolderFilesJourneyTest {
             ?: error("No separate synthetic source was admitted")
         val grants = LibraryIndependentRootGrants
         val baseline = grants.inventory(app)
+        assertTrue("The isolated first-use witness must have no retained grants", baseline.isEmpty())
         grants.refuseEffectiveWrite(app, grants.spellings(source) + grants.spellings(destination))
         check((grants.spellings(source) + grants.spellings(destination)).none { it.toString() in baseline })
         val files = app.filesDir.canonicalFile
@@ -1060,7 +1062,8 @@ class LibraryFolderFilesJourneyTest {
         fun attempts() = checkNotNull(files.list()).filter { it.startsWith("library-out-") }.toSet()
         val earlierAttempts = attempts()
         val original = runBlocking { app.services.storageLocation() }
-        check(original.folderLabel == null && !original.needsReconnect)
+        check(original.folderLabel == null && !original.needsReconnect && original.activation.number == 1L)
+        assertTrue("Do not overwrite an earlier private backup", earlierAttempts.isEmpty() && !File(files, "library-backup-acknowledged").exists())
         val storage = compose.runOnUiThread { ViewModelProvider(compose.activity)[LibraryStorageViewModel::class.java] }
         val backup = compose.runOnUiThread { ViewModelProvider(compose.activity)[LibraryBackupViewModel::class.java].session }
         fun enabled(tag: String) = compose.onAllNodes(hasTestTag(tag) and isEnabled()).fetchSemanticsNodes().size == 1
@@ -1080,6 +1083,7 @@ class LibraryFolderFilesJourneyTest {
         assertTrue(Uri.parse(sourceGrant) in grants.spellings(source))
         val retainedGrants = baseline + (sourceGrant to (true to true))
         assertEquals(retainedGrants, grants.inventory(app))
+        val observedRootKey = observeSelectedBackupRoot(app, Uri.parse(sourceGrant))
         val pointer = File(files, "library-settings/active-library")
         val pointerBefore = pointer.readBytes()
         val album = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000001")
@@ -1109,12 +1113,39 @@ class LibraryFolderFilesJourneyTest {
         assertEquals("pristinepage-selected-library-export-intent-v1", intent[0])
         assertEquals(listOf(completed.operationId, issuing.libraryId, issuing.number.toString()), intent.subList(1, 4))
         assertEquals(binding.subList(3, 6), intent.subList(18, 21))
+        assertEquals(observedRootKey, intent[21])
+        assertEquals(observedRootKey, observeSelectedBackupRoot(app, Uri.parse(sourceGrant)))
         assertEquals(listOf("pristinepage-selected-library-export-complete-v1", completed.operationId,
             sha256(File(attempt, "export.intent").readBytes())), terminal)
         Files.write(evidence.toPath(), (listOf(source, destination, completed.operationId, completed.libraryId,
-            completed.generationId, completed.folderName, sha256(pointerBefore)) + mutations.map(Int::toString))
+            completed.generationId, completed.folderName, sha256(pointerBefore)) + mutations.map(Int::toString) + observedRootKey)
             .joinToString("\n", postfix = "\n").toByteArray(Charsets.US_ASCII), CREATE_NEW)
         // The host must independently verify the entire source and closed child inventories and exact catalog projection.
+    }
+
+    /** Independently observe the source key through the actual grant, without asking the production writer for its key. */
+    private fun observeSelectedBackupRoot(app: Context, tree: Uri): String {
+        val document = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        return checkNotNull(app.contentResolver.openFileDescriptor(document, "r")).use { held ->
+            val stat = Os.fstat(held.fileDescriptor)
+            check(OsConstants.S_ISDIR(stat.st_mode) && stat.st_nlink > 0 && stat.st_dev >= 0 && stat.st_ino > 0)
+            val buffer = ByteArray(1025)
+            val size = File("/proc/self/fdinfo/${held.fd}").inputStream().use { input ->
+                var count = 0
+                while (count < buffer.size) {
+                    val read = input.read(buffer, count, buffer.size - count)
+                    if (read < 0) break
+                    check(read > 0)
+                    count += read
+                }
+                count
+            }
+            check(size in 1..1024 && buffer[size - 1] == '\n'.code.toByte())
+            val mount = String(buffer, 0, size, Charsets.US_ASCII).lineSequence().single { it.startsWith("mnt_id:") }
+                .substringAfter(':').trim().toLong().also { check(it > 0) }
+            val exact = "pristinepage-selected-root-v1\n$tree\nObservation(mount=$mount, identity=Identity(device=${stat.st_dev}, inode=${stat.st_ino}))"
+            sha256(exact.toByteArray(Charsets.UTF_8))
+        }
     }
 
     private fun selectHintedSettingsBackupDestination(instrumentation: Instrumentation, app: Context,
