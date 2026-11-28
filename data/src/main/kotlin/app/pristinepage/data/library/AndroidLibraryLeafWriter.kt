@@ -53,7 +53,7 @@ internal class AndroidLibraryLeafWriter(
             val publisher = LibraryNamedPublication(object : LibraryNamedPublication.Store {
                 override fun readStage() = observe(stage, name, wanted, anchor)
                 override fun readFinal() = observe(parent, name, wanted, anchor)
-                override fun consumeMoveAuthorization() = journal.consume(key, parents, proof)
+                override fun consumeMoveAuthorization() = journal.consume(key, parents, proof, requireStage)
                 override fun moveOnce() = provider.move(id, stage.id, parent.id)
                 override fun syncStageParent() = sync(stage)
                 override fun syncFinalParent() = sync(parent)

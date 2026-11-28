@@ -56,11 +56,14 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
         data class ImportFolder(val preview: AndroidLibraryStartup.SelectedImportPreview) : Prepared
         data class DefaultImportFolder(val preview: DefaultFolderImportPreview) : Prepared
         data class MoveFolder(val preview: AndroidLibraryStartup.SelectedMovePreview) : Prepared
+        data class MoveToEmpty(val preview: AndroidLibraryStartup.FolderPreview.Empty) : Prepared
     }
     class Review(val issuing: LibraryActivation, val active: String?, val picked: String, val prepared: Prepared,
         private val grant: LibraryFolderGrantHandoff.PreviewGrant) : AutoCloseable {
         fun asMove(preview: AndroidLibraryStartup.SelectedMovePreview) =
             Review(issuing, active, picked, Prepared.MoveFolder(preview), grant)
+        fun asMoveToEmpty(preview: AndroidLibraryStartup.FolderPreview.Empty) =
+            Review(issuing, active, picked, Prepared.MoveToEmpty(preview), grant)
         fun retainGrant() = grant.retain()
         fun dispose() = grant.dispose()
         override fun close() = grant.close()
@@ -93,7 +96,7 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
         val state = current.value
         val location = state.location ?: return
         if (state.busy || state.review != null || state.picker != null) return
-        if (action != Action.RECONNECT && location.folderLabel != null && state.moveStatus != SelectedMoveStatus.Clear) return
+        if (action != Action.RECONNECT && state.moveStatus != SelectedMoveStatus.Clear) return
         val gate = LibraryBackupConfirmation()
         if (action == Action.IMPORT && !state.permitsImport(location)) return
         current.value = state.copy(picker = Picker(gate, checkNotNull(gate.confirm(location.activation)), action), error = false)
@@ -233,6 +236,13 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
                         review.retainGrant()
                         cutoverMayHaveWritten.set(true)
                     }
+                    is Prepared.MoveToEmpty -> {
+                        services.confirmEmptyMove(review.issuing, prepared.preview, retainDestination = {
+                            review.retainGrant()
+                            cutoverMayHaveWritten.set(true)
+                        }) { publish(it, it.activation) }
+                        return@launch
+                    }
                 }
                 val observed = services.storageLocation()
                 if ((cutoverMayHaveWritten.get() || defaultImport != null) && (observed.activation != next || observed.needsReconnect)) {
@@ -270,13 +280,17 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
     fun reviewMove(review: Review) {
         val state = current.value
         if (state.review !== review) return
-        val target = (review.prepared as? Prepared.ChangeFolder)?.preview as? AndroidLibraryStartup.FolderPreview.Existing ?: return
+        val target = (review.prepared as? Prepared.ChangeFolder)?.preview ?: return
         if (!state.canReviewMove(review)) return
+        if (target is AndroidLibraryStartup.FolderPreview.Empty) {
+            current.value = state.copy(review = review.asMoveToEmpty(target), error = false)
+            return
+        }
         current.value = state.copy(review = null, busy = true, error = false)
         viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             var transferred = false
             try {
-                val preview = services.inspectSelectedMove(target.token)
+                val preview = services.inspectSelectedMove((target as AndroidLibraryStartup.FolderPreview.Existing).token)
                 currentCoroutineContext().ensureActive()
                 current.value = current.value.copy(review = review.asMove(preview))
                 transferred = true
@@ -354,9 +368,16 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
 }
 
 private fun LibraryStorageViewModel.State.canReviewMove(review: LibraryStorageViewModel.Review): Boolean =
-    !busy && location?.let { it.activation == review.issuing && it.selectedRecipeWritable && !it.needsReconnect } == true &&
-        moveStatus == SelectedMoveStatus.Clear &&
-        (review.prepared as? LibraryStorageViewModel.Prepared.ChangeFolder)?.preview is AndroidLibraryStartup.FolderPreview.Existing
+    !busy && moveStatus == SelectedMoveStatus.Clear && location?.let { location ->
+        location.activation == review.issuing && !location.needsReconnect &&
+            when ((review.prepared as? LibraryStorageViewModel.Prepared.ChangeFolder)?.preview) {
+                is AndroidLibraryStartup.FolderPreview.Empty -> if (location.folderLabel == null) {
+                    !defaultImportUnconfirmed && defaultImportStatus.permitsAnotherImport
+                } else location.selectedRecipeWritable
+                is AndroidLibraryStartup.FolderPreview.Existing -> location.selectedRecipeWritable
+                null -> false
+            }
+    } == true
 
 private fun LibraryStorageViewModel.State.permitsImport(location: AndroidLibraryStartup.Location): Boolean =
     !location.needsReconnect && (location.folderLabel != null || (!defaultImportUnconfirmed && defaultImportStatus.permitsAnotherImport))
@@ -404,7 +425,7 @@ internal suspend fun refreshStorageLocation(current: MutableStateFlow<LibrarySto
         val observed = read()
         currentCoroutineContext().ensureActive()
         if (current.value !== before) return
-        val status = if (observed.folderLabel == null) SelectedMoveStatus.Unavailable else try {
+        val status = try {
             readMove(observed.activation)
         } catch (canceled: CancellationException) { throw canceled }
         catch (_: Exception) { SelectedMoveStatus.Unavailable }
@@ -461,7 +482,7 @@ internal fun AndroidLibraryStartup.Location.requiresLibraryReconnect(refusedActi
     val label = location?.folderLabel?.ifBlank { fallback } ?: default
     val selectable = location != null && location.activation == active && !state.busy && state.picker == null && state.review == null && !state.returnReview &&
         !backupState.busy && !backupState.reviewing && backupState.picker == null
-    val clearForNewAction = location?.folderLabel == null || state.moveStatus == SelectedMoveStatus.Clear
+    val clearForNewAction = state.moveStatus == SelectedMoveStatus.Clear
     LaunchedEffect(owner, active, state.busy) { if (!state.busy) owner.refresh() }
     Column {
         if (location?.folderLabel != null) Text(label, style = MaterialTheme.typography.titleMedium)
@@ -480,12 +501,16 @@ internal fun AndroidLibraryStartup.Location.requiresLibraryReconnect(refusedActi
                 modifier = Modifier.heightIn(min = 48.dp).testTag("library-storage-use-default")) {
                 Text(stringResource(R.string.library_use_default))
             }
+        }
+        if (location != null) {
             when (val move = state.moveStatus) {
                 SelectedMoveStatus.Clear -> Unit
-                is SelectedMoveStatus.Recoverable -> Button(onClick = { owner.recoverMove(location.activation, move.operation) },
-                    enabled = selectable && !reconnect,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("library-storage-move-recover")) {
-                    Text(stringResource(R.string.library_move_recover))
+                is SelectedMoveStatus.Recoverable -> {
+                    if (location.folderLabel == null) Text(stringResource(R.string.library_move_default_recovery_note))
+                    Button(onClick = { owner.recoverMove(location.activation, move.operation) }, enabled = selectable && !reconnect,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("library-storage-move-recover")) {
+                        Text(stringResource(R.string.library_move_recover))
+                    }
                 }
                 SelectedMoveStatus.Incomplete -> Text(stringResource(R.string.library_move_incomplete))
                 SelectedMoveStatus.ImportInterrupted -> Text(stringResource(R.string.library_selected_import_unconfirmed))
@@ -531,9 +556,11 @@ internal fun AndroidLibraryStartup.Location.requiresLibraryReconnect(refusedActi
             else -> null
         }
         val isImport = importIntoPopulated != null
-        val isMove = review.prepared is LibraryStorageViewModel.Prepared.MoveFolder
+        val toEmpty = review.prepared is LibraryStorageViewModel.Prepared.MoveToEmpty
+        val isMove = toEmpty || review.prepared is LibraryStorageViewModel.Prepared.MoveFolder
         val existing = (review.prepared as? LibraryStorageViewModel.Prepared.ChangeFolder)?.preview is AndroidLibraryStartup.FolderPreview.Existing
         val action = when {
+            toEmpty -> R.string.library_move
             isMove -> R.string.library_move_and_merge
             importIntoPopulated == true -> R.string.library_copy_and_merge
             isImport -> R.string.library_copy
@@ -541,6 +568,7 @@ internal fun AndroidLibraryStartup.Location.requiresLibraryReconnect(refusedActi
             else -> R.string.library_empty_start
         }
         val message = when {
+            toEmpty -> R.string.library_move_to_empty_confirm
             isMove -> R.string.library_move_confirm
             isImport -> R.string.library_copy_confirm
             existing -> R.string.library_open_folder_confirm
@@ -556,7 +584,7 @@ internal fun AndroidLibraryStartup.Location.requiresLibraryReconnect(refusedActi
                     if (!reconnect && state.canReviewMove(review)) {
                         TextButton(onClick = { owner.reviewMove(review) },
                             modifier = Modifier.heightIn(min = 48.dp).testTag("library-storage-move-review")) {
-                            Text(stringResource(R.string.library_move_and_merge))
+                             Text(stringResource(if (existing) R.string.library_move_and_merge else R.string.library_move))
                         }
                     }
                 }

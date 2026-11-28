@@ -191,6 +191,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     /** Retain a read-only physical anchor through staging; the one-shot publication closes it before private completion. */
     internal suspend fun <T> useSelectedBackupSource(
         tree: Uri, generation: LibraryGeneration, destination: Uri, requireAuthority: () -> Unit,
+        emptyDestination: AndroidLibraryDescriptorAncestry.Observation? = null,
         block: suspend (RoomLibrarySavedCatalog.Snapshot, AndroidLibraryDescriptorAncestry.Observation,
             suspend (AndroidFolderBackupPublication) -> Unit) -> T,
     ): T = BackupSourceAnchor().use { anchor ->
@@ -215,7 +216,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
             // This owner is consumed before the outer writer records completion, including when descriptor close fails.
             anchor.consume().use { held ->
                 publishSelectedBackupDestination(tree, generation, root, held, originals,
-                    destination, hints, requireAuthority, publication)
+                    destination, hints, emptyDestination, requireAuthority, publication)
             }
         }
     }
@@ -232,6 +233,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     private suspend fun publishSelectedBackupDestination(
         source: Uri, generation: LibraryGeneration, sourceRoot: AndroidLibraryDescriptorAncestry.Observation,
         heldSource: ParcelFileDescriptor, originals: SelectedBackupOriginals, destination: Uri, hints: Pair<Int, Int>,
+        emptyDestination: AndroidLibraryDescriptorAncestry.Observation?,
         requireAuthority: () -> Unit, publication: AndroidFolderBackupPublication,
     ) {
         val to = localTreeDocumentId(destination) ?: throw IOException("The backup destination is unavailable")
@@ -244,11 +246,16 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                 requireAuthority()
                 checkpoint()
             }
-            val writable = backend.backupDestination(destination, to, AndroidLibraryWritableFolder.Access.LIVE_FILES_RESULT, ::requireScope)
+            val access = if (emptyDestination == null) AndroidLibraryWritableFolder.Access.LIVE_FILES_RESULT
+                else AndroidLibraryWritableFolder.Access.PERSISTED
+            val writable = backend.backupDestination(destination, to, access, ::requireScope)
             try {
                 writable.guarded { provider ->
                     provider.openDirectory(provider.root).use { heldTarget ->
                         val targetRoot = AndroidLibraryDescriptorAncestry.observe(heldTarget)
+                        if (emptyDestination != null && emptyDestination != targetRoot) {
+                            throw LibraryTreeUnavailable("The confirmed empty Move destination changed")
+                        }
                         AndroidLibraryDescriptorAncestry.withDerivedAnchor(heldSource, heldTarget, hints, ::requireScope) { requireAncestry ->
                             fun requireRoots() {
                                 requireScope()
@@ -340,27 +347,74 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         ) {
             throw IOException("Move requires two exact folder bindings")
         }
-        return withVerifiedPairOriginals(destination, source, requireAuthority, confirmedMove = move) { reopened, _, pair ->
-            val target = pair.writableDestination()
-            fun requireMoveRoots() {
-                target.requireExactAccess()
-                pair.requireBothTips()
-                target.requireExactAccess()
-            }
-            requireMoveRoots()
-            choose(reopened.generation, ::requireMoveRoots).also { target.requireExactAccess() }
+        return reopenMovePair(destination, source, move.destinationRootKey, move.sourceRootKey, move.destination, requireAuthority, choose)
+    }
+
+    /** Verify both closed catalogs and every managed original again, but never enter the provider writer. */
+    internal suspend fun <T : Any> reopenEmptySelectedMove(
+        move: LibraryMoveToEmptyIntent, requireAuthority: () -> Unit, choose: (LibraryGeneration, () -> Unit) -> T,
+    ): T {
+        val source = move.issuer as? LocalSelectedLibraryAuthority.Selected.Folder
+            ?: throw IOException("The Move source is not a Selected folder")
+        val destination = PairInput(Uri.parse(move.destination.exactUri), move.generation)
+        return reopenMovePair(destination, PairInput(Uri.parse(source.grant.exactUri), source.expectedGeneration),
+            move.destinationRootKey, move.sourceRootKey, null, requireAuthority, choose)
+    }
+
+    private data class ReopenMoveRoots(val destination: String, val source: String, val retained: LibraryGeneration?)
+
+    private suspend fun <T : Any> reopenMovePair(destination: PairInput, source: PairInput, targetKey: String, sourceKey: String,
+        retained: LibraryGeneration?, requireAuthority: () -> Unit, choose: (LibraryGeneration, () -> Unit) -> T,
+    ): T = withVerifiedPairOriginals(destination, source, requireAuthority,
+        confirmedMove = ReopenMoveRoots(targetKey, sourceKey, retained)) { reopened, _, pair ->
+        val target = pair.writableDestination()
+        fun requireMoveRoots() {
+            target.requireExactAccess()
+            pair.requireBothTips()
+            target.requireExactAccess()
         }
+        requireMoveRoots()
+        choose(reopened.generation, ::requireMoveRoots).also { target.requireExactAccess() }
     }
 
     /** The catalog verifier has closed. Hold freshly rebound, read-only physical descriptors through the private acknowledgment link. */
     internal suspend fun <T> withSelectedMoveAcknowledgmentRoots(move: SelectedLibraryMoveIntent, requireAuthority: () -> Unit,
         acknowledge: (() -> Unit) -> T,
+    ): T = withMoveAcknowledgmentRoots(Uri.parse(move.sourceGrant.exactUri), Uri.parse(move.destinationGrant.exactUri),
+        move.sourceRootKey, move.destinationRootKey, requireAuthority, acknowledge)
+
+    internal suspend fun <T : Any> withEmptyMoveAcknowledgmentRoots(move: LibraryMoveToEmptyIntent, requireAuthority: () -> Unit,
+        acknowledge: (() -> Unit) -> T,
+    ): T {
+        val target = Uri.parse(move.destination.exactUri)
+        val source = move.issuer as? LocalSelectedLibraryAuthority.Selected.Folder
+        if (source != null) return withMoveAcknowledgmentRoots(Uri.parse(source.grant.exactUri), target,
+            move.sourceRootKey, move.destinationRootKey, requireAuthority, acknowledge)
+        return withReadBackend(target, scratchDirectory, requireOwner = requireAuthority) { backend, _, checkpoint ->
+            backend.requireWritableAccess()
+            backend.openRootDirectory().use { held ->
+                val root = AndroidLibraryDescriptorAncestry.observe(held)
+                if (selectedMergeRootKey(target, root) != move.destinationRootKey) {
+                    throw LibraryTreeUnavailable("The confirmed Move destination changed before acknowledgment")
+                }
+                fun requireRoots() {
+                    checkpoint()
+                    requireAuthority()
+                    backend.requireWritableAccess()
+                    backend.rebindRoot(root)
+                }
+                requireRoots()
+                acknowledge(::requireRoots).also { requireRoots() }
+            }
+        }
+    }
+
+    private suspend fun <T> withMoveAcknowledgmentRoots(source: Uri, target: Uri, sourceKey: String, targetKey: String,
+        requireAuthority: () -> Unit, acknowledge: (() -> Unit) -> T,
     ): T = withContext(Dispatchers.IO) {
         LibraryProviderAttempt.runOwned { owner ->
             val checkpoint = owner::requireCurrent
             requireAuthority()
-            val source = Uri.parse(move.sourceGrant.exactUri)
-            val target = Uri.parse(move.destinationGrant.exactUri)
             val left = localTreeDocumentId(source) ?: throw LibraryTreeUnavailable("The Move source is unavailable")
             val right = localTreeDocumentId(target) ?: throw LibraryTreeUnavailable("The Move destination is unavailable")
             val hints = LibraryTreeAncestryHint.parentHops(left, right)
@@ -372,8 +426,8 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                     second.openRootDirectory().use { heldTarget ->
                         val sourceRoot = AndroidLibraryDescriptorAncestry.observe(heldSource)
                         val targetRoot = AndroidLibraryDescriptorAncestry.observe(heldTarget)
-                        if (selectedMergeRootKey(source, sourceRoot) != move.sourceRootKey ||
-                            selectedMergeRootKey(target, targetRoot) != move.destinationRootKey
+                        if (selectedMergeRootKey(source, sourceRoot) != sourceKey ||
+                            selectedMergeRootKey(target, targetRoot) != targetKey
                         ) throw LibraryTreeUnavailable("The confirmed Move roots changed before acknowledgment")
                         AndroidLibraryDescriptorAncestry.withDerivedAnchor(heldSource, heldTarget, hints, checkpoint) { requireAncestry ->
                             fun requireRoots() {
@@ -997,7 +1051,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     }
 
     private suspend fun <T : Any> withVerifiedPairOriginals(left: PairInput, right: PairInput, requireAuthority: () -> Unit,
-        appended: LibraryGeneration? = null, confirmedMove: SelectedLibraryMoveIntent? = null,
+        appended: LibraryGeneration? = null, confirmedMove: ReopenMoveRoots? = null,
         project: (PairMember, PairMember, PairedOriginals) -> T,
     ): T = withContext(Dispatchers.IO) {
         LibraryProviderAttempt.runOwned { owner ->
@@ -1023,8 +1077,8 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                             if (left.root?.let { it != leftIdentity } == true || right.root?.let { it != rightIdentity } == true) {
                                 throw LibraryTreeUnavailable("A confirmed library folder changed")
                             }
-                            if (confirmedMove != null && (selectedMergeRootKey(left.tree, leftIdentity) != confirmedMove.destinationRootKey ||
-                                selectedMergeRootKey(right.tree, rightIdentity) != confirmedMove.sourceRootKey)
+                             if (confirmedMove != null && (selectedMergeRootKey(left.tree, leftIdentity) != confirmedMove.destination ||
+                                 selectedMergeRootKey(right.tree, rightIdentity) != confirmedMove.source)
                             ) throw LibraryTreeUnavailable("The confirmed Move roots changed")
                             AndroidLibraryDescriptorAncestry.withDerivedAnchor(heldLeft, heldRight, hints, checkpoint) { requireAncestry ->
                                 fun requireCurrent() {
@@ -1044,7 +1098,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                                  val verifiedRight = readCatalog(rightRead, right.expected, checkpoint, second::member).value
                                  fun requireBothTips() {
                                      requireCurrent()
-                                     leftRead.requireCurrent(verifiedLeft.generation, confirmedMove?.destination, verifyRetainedCatalog = confirmedMove != null)
+                                      leftRead.requireCurrent(verifiedLeft.generation, confirmedMove?.retained, verifyRetainedCatalog = confirmedMove?.retained != null)
                                     rightRead.requireCurrent(verifiedRight.generation)
                                     requireCurrent()
                                  }

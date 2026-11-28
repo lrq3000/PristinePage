@@ -45,12 +45,14 @@ internal class RoomLibraryExportInput private constructor(
         (1L + scratchCopies) * generation.catalog.byteCount + 16L * 1024 * (requirements.size + 8L)
 
     companion object {
+        data class RootGeneration(val libraryId: String, val generationId: String)
+
         suspend fun prepare(
             application: Context, snapshot: RoomLibrarySavedCatalog.Snapshot, originals: File,
-            closed: File, checkpoint: () -> Unit,
+            closed: File, checkpoint: () -> Unit, rootGeneration: RootGeneration? = null,
         ): RoomLibraryExportInput {
             val source = SourceFiles(originals)
-            return prepare(application, snapshot, closed, checkpoint) { blob, id ->
+            return prepare(application, snapshot, closed, checkpoint, rootGeneration) { blob, id ->
                 Requirement(id) { readRegular(source.finalFile(blob.sourceBlobId)) }
             }
         }
@@ -58,16 +60,19 @@ internal class RoomLibraryExportInput private constructor(
         /** Stage only detached rows. The exact provider's synchronous loan is admitted separately at publication. */
         suspend fun prepareSelected(
             application: Context, snapshot: RoomLibrarySavedCatalog.Snapshot, closed: File, checkpoint: () -> Unit,
-        ): RoomLibraryExportInput = prepare(application, snapshot, closed, checkpoint) { _, id -> Requirement(id, null) }
+            rootGeneration: RootGeneration? = null,
+        ): RoomLibraryExportInput = prepare(application, snapshot, closed, checkpoint, rootGeneration) { _, id -> Requirement(id, null) }
 
         private suspend fun prepare(
             application: Context, snapshot: RoomLibrarySavedCatalog.Snapshot, closed: File, checkpoint: () -> Unit,
+            rootGeneration: RootGeneration? = null,
             bindOriginal: (SourceBlobRow, ObjectId) -> Requirement,
         ): RoomLibraryExportInput {
             val reader = RoomLibraryCatalogReader(application, RoomLibraryCatalogReader.MAX_PORTABLE_BYTES)
             val version = RoomLibraryCatalogStage(application).write(snapshot, closed)
             reader.verifyStagedProjection(closed, snapshot, checkpoint)
-            val generation = LibraryGeneration(UUID.randomUUID().toString(), UUID.randomUUID().toString(), null, version,
+            val generation = LibraryGeneration(rootGeneration?.libraryId ?: UUID.randomUUID().toString(),
+                rootGeneration?.generationId ?: UUID.randomUUID().toString(), null, version,
                 fingerprintClosedLibraryCatalog(closed, checkpoint))
             val requirements = snapshot.originals.map { blob ->
                 checkpoint()

@@ -10,8 +10,11 @@
     <string name="library_use_default">Use default app storage</string>
     <string name="library_open_folder">Open this library</string>
     <string name="library_move_and_merge">Move and merge</string>
+    <string name="library_move">Move library</string>
+    <string name="library_move_to_empty_confirm">Move the library in %1$s to %2$s? The old copy will be kept.</string>
     <string name="library_move_confirm">Move and merge the library in %1$s into %2$s? PristinePage will keep the source folder and its files.</string>
     <string name="library_move_recover">Recover library move</string>
+    <string name="library_move_default_recovery_note">Recover the move before editing scans in Default app storage. Changes made after the copy prevent recovery.</string>
     <string name="library_move_incomplete">An earlier move could not be verified. PristinePage did not remove the source folder.</string>
     <string name="library_check_move_status">Check move status again</string>
     <string name="library_empty_start">Start an empty library</string>

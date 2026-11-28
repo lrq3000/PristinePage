@@ -63,4 +63,14 @@ class LocalLibraryMoveAuthorizationTest {
         assertFailsWith<IOException> { LocalLibraryMoveAuthorization(root, DirectorySync { false }).consume(leaf, parents, proof) }
         assertTrue(root.list().orEmpty().isEmpty())
     }
+
+    @Test fun authorityIsCheckedAfterForcingAndBeforeCreatingASpend() {
+        val root = roots.newFolder().canonicalFile
+        var ownerPresent = true
+        val journal = LocalLibraryMoveAuthorization(root, DirectorySync { ownerPresent = false; true })
+        assertFailsWith<IOException> {
+            journal.consume(leaf, parents, proof) { if (!ownerPresent) throw IOException("The attempt changed during force") }
+        }
+        assertTrue(root.list().orEmpty().isEmpty())
+    }
 }

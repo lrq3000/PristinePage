@@ -129,8 +129,10 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
             receipt: LocalSelectedMergeAttempts.CompletedImport, checkpoint: () -> Unit,
         ) = LocalSelectedMergeAttempts(files.resolve(STORAGE)) { journal(it, files) }.requireImportRecoveryScope(issuer, receipt, checkpoint)
 
-        fun requireNoUnsettledMove(files: Path, current: LocalSelectedLibraryAuthority.Selected.Folder, checkpoint: () -> Unit) =
+        fun requireNoUnsettledMove(files: Path, current: LocalSelectedLibraryAuthority.Selected.Folder, checkpoint: () -> Unit) {
+            LocalMoveToEmptyAttempts(files, identity = ::androidPrivateLibraryNode).requireClear(current, checkpoint)
             LocalSelectedMergeAttempts(files.resolve(STORAGE)) { journal(it, files) }.requireNoUnsettledMove(current, checkpoint)
+        }
 
         fun acknowledgeMove(files: Path, receipt: LocalLibraryMergeJournal.SelectedState,
             adopted: LocalSelectedLibraryAuthority.Selected.Folder, checkpoint: () -> Unit, requireCurrent: () -> Unit,

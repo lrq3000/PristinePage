@@ -84,17 +84,19 @@ class LibraryStorageRoutingTest {
         assertFalse(selectedReconnectGrantPolicy { SelectedMoveStatus.Clear }.retainedOnly)
     }
 
-    @Test fun defaultLocationDoesNotInspectSelectedMoveEvidence() = runTest {
+    @Test fun defaultLocationShowsRecoverableEmptyDestinationMoveForItsOwnActivation() = runTest {
         val state = MutableStateFlow(LibraryStorageViewModel.State())
         val location = AndroidLibraryStartup.Location(active, null, false)
         var reads = 0
-        refreshStorageLocation(state, readMove = {
+        val pending = SelectedMoveStatus.Recoverable("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+        refreshStorageLocation(state, readMove = { issued ->
+            assertEquals(active, issued)
             reads++
-            SelectedMoveStatus.Clear
+            pending
         }) { location }
         assertEquals(location, state.value.location)
-        assertEquals(0, reads)
-        assertEquals(SelectedMoveStatus.Unavailable, state.value.moveStatus)
+        assertEquals(1, reads)
+        assertEquals(pending, state.value.moveStatus)
     }
 
     @Test fun lateDefaultImportStatusCannotHideAnUnconfirmedCopyOrReplaceASwitchedLibrary() = runTest {

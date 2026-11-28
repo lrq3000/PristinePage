@@ -2436,6 +2436,92 @@ class LibraryFolderFilesJourneyTest {
         }
     }
 
+    @Test fun moveToEmptySelectedFolderRecoversWithoutPublishingAgain() {
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, bothWritable = true,
+            emptyRight = true, verifiedTouchResult = true) { app, folder, trees, grants ->
+            val (source, destination) = trees
+            val files = File(app.filesDir.canonicalFile, "library-empty-move-$folder").apply { check(mkdir()) }
+            val scope = isolatedFolderDeathContext(app, files)
+            val scratch = File(files, "scratch").apply { check(mkdir()) }
+            val pointer = File(files, "library-settings/active-library")
+            LibraryProviderMutationWitness.start().use { provider -> runBlocking {
+                val issuing = LibraryDescriptorAncestryWitness.seedRecipeEditBinding(scope, scratch, source)
+                val startup = AndroidLibraryStartup(scope)
+                val old = pointer.readBytes()
+                val retained = reconnectPublication(app.contentResolver, source, pointer.readLines()[4])
+                val empty = startup.prepareFolder(scratch, issuing, destination) as AndroidLibraryStartup.FolderPreview.Empty
+                val interrupted = IOException("Interrupt the verified Move before pointer replacement")
+                val failure = runCatching { startup.confirmEmptySelectedMove(scratch, empty, {}, { throw interrupted }) }.exceptionOrNull()
+                assertSame(interrupted, failure)
+                assertArrayEquals(old, pointer.readBytes())
+                val afterWriter = provider.counts()
+                assertTrue(afterWriter.all { it > 0 })
+                val recoverable = startup.selectedMoveStatus(issuing) as AndroidLibraryStartup.SelectedMoveStatus.Recoverable
+                val originalCounts = provider.readCounts()
+                val freshStartup = AndroidLibraryStartup(scope)
+                val adopted = freshStartup.recoverSelectedMove(scratch, issuing, recoverable.operation)
+                assertEquals(issuing.copy(number = issuing.number + 1), adopted)
+                val reads = provider.readCounts()
+                assertTrue(reads.queries > originalCounts.queries && reads.fileOpens > originalCounts.fileOpens &&
+                    reads.assetOpens > originalCounts.assetOpens)
+                assertEquals(afterWriter, provider.counts())
+                assertEquals(retained, reconnectPublication(app.contentResolver, source, String(old, Charsets.US_ASCII).lines()[4]))
+                assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Clear, freshStartup.selectedMoveStatus(checkNotNull(adopted)))
+                assertEquals(null, freshStartup.recoverSelectedMove(scratch, adopted, recoverable.operation))
+                assertEquals(grants + (source.toString() to (true to true)) + (destination.toString() to (true to true)),
+                    LibraryIndependentRootGrants.inventory(app))
+            } }
+        }
+    }
+
+    @Test fun defaultMoveToAnEmptyFilesFolderReopensTheSavedScanAndPreservesTheDefaultCopy() {
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, bothWritable = true,
+            emptyRight = true, verifiedTouchResult = true) { app, folder, trees, grants ->
+            val (untouched, destination) = trees
+            val fixture = File(app.filesDir.canonicalFile, "library-default-empty-move-$folder").apply { check(mkdir()) }
+            val files = File(fixture, "files").apply { check(mkdir()) }
+            val databases = File(fixture, "databases").apply { check(mkdir()) }
+            val scope = object : ContextWrapper(app) {
+                override fun getApplicationContext(): Context = this
+                override fun getFilesDir(): File = files
+                override fun getDatabasePath(name: String) = File(databases, name)
+            }
+            val png = LibraryDefaultFolderExportProbe.originalPng()
+            val reference = "content://fixture.documents/default-move-original"
+            val services = ApplicationServices(scope, ApplicationImageBudget.create(64), SourceInput {
+                check(it == reference)
+                png.inputStream()
+            })
+            LibraryProviderMutationWitness.start().use { provider -> runBlocking {
+                val graph = services.imports()
+                val issuing = graph.activation
+                val album = graph.store.documents.createDocument("Synthetic Default Move")
+                val batch = graph.store.imports.beginImport(album, 1, null)
+                val page = graph.photoImports.importProviderReferences(listOf(reference), batch.parentId).single() as IngestResult.Committed
+                val original = graph.store.committedSources.load(page.sourceId).file
+                val old = graph.store.editablePages.load(album, page.pageId)
+                val rotated = old.recipe.copy(geometry = (old.recipe.geometry as GeometryRecipe.None).copy(outputQuarterTurns = 1))
+                assertTrue(graph.store.documents.saveRecipe(page.pageId, 1, rotated) is SaveRecipeResult.Saved)
+                val preview = services.inspectLibraryFolder(issuing, destination) as AndroidLibraryStartup.FolderPreview.Empty
+                val published = AtomicReference<AndroidLibraryStartup.Location>()
+                services.confirmEmptyMove(issuing, preview, retainDestination = {}, deliver = published::set)
+                val activation = checkNotNull(published.get()).activation
+                assertEquals(issuing.copy(number = issuing.number + 1), activation)
+                assertTrue(provider.counts().all { it > 0 })
+                assertEquals(rotated, services.loadLibraryEditorPage(EditorIdentity(album, page.pageId, activation)).recipe)
+                assertArrayEquals(png, original.readBytes())
+                val counts = provider.counts()
+                val returned = services.returnToDefaultLibrary(activation)
+                assertEquals(issuing.copy(number = issuing.number + 2), returned)
+                assertEquals(rotated, services.loadDefaultEditorPage(EditorIdentity(album, page.pageId, returned)).recipe)
+                assertArrayEquals(png, original.readBytes())
+                assertEquals(counts, provider.counts())
+                assertEquals(grants + (untouched.toString() to (true to true)) + (destination.toString() to (true to true)),
+                    LibraryIndependentRootGrants.inventory(app))
+            } }
+        }
+    }
+
     @Test fun coldSettingsRecoversTheExactCompletedMoveWithoutWriting() {
         val compose = if (runnerOwnsMoveActivity()) ownedMain else this.compose
         val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -2903,12 +2989,14 @@ class LibraryFolderFilesJourneyTest {
 
     private fun withIndependentFilesSelections(chooseAnchor: Boolean, writableDestination: Boolean = false, singleDestination: Boolean = false,
         nestedEmptyLeaf: String? = null, bothWritable: Boolean = false, verifiedTouchResult: Boolean = false,
+        emptyRight: Boolean = false,
         pickerCompose: AndroidComposeTestRule<*, LibraryInterruptionPickerActivity> = interruptionCompose,
         use: (Context, String, List<Uri>, Map<String, Pair<Boolean, Boolean>>) -> Unit,
     ) {
         check(!writableDestination || !chooseAnchor)
         check(!singleDestination || writableDestination)
         check(!bothWritable || (writableDestination && !chooseAnchor && !singleDestination && nestedEmptyLeaf == null))
+        check(!emptyRight || bothWritable)
         check(nestedEmptyLeaf == null || (!chooseAnchor && writableDestination && !singleDestination))
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext.applicationContext
@@ -2958,7 +3046,8 @@ class LibraryFolderFilesJourneyTest {
                             expectedChildren = paths.take(2).map { it.substringAfterLast('/') }.toSet(), allowExactWindowTitle = true)
                     } else {
                          selectSettingsDestination(instrumentation, picker, path.substringAfterLast('/'),
-                             navigateFromRoot = false, expectedChildren = if (path == nested) emptySet() else setOf("catalogs", "generations", "objects"),
+                              navigateFromRoot = false, expectedChildren = if (path == nested || emptyRight && index == 1) emptySet()
+                              else setOf("catalogs", "generations", "objects"),
                              allowExactWindowTitle = true, touchNavigation = verifiedTouchResult,
                              receivedResult = if (verifiedTouchResult) ({ result.get() != null }) else null)
                     }

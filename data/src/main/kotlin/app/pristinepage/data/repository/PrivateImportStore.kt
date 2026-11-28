@@ -90,6 +90,18 @@ class PrivateImportStore private constructor(
         }
     }
 
+    /** The caller holds the issuing Default graph exclusively through publication, adoption and graph retirement. */
+    suspend fun moveDefaultToEmptyFolder(scratch: File, preview: app.pristinepage.data.library.AndroidLibraryStartup.FolderPreview.Empty,
+        retainDestination: () -> Unit,
+    ): app.pristinepage.data.library.LibraryActivation =
+        app.pristinepage.data.library.AndroidLibraryStartup(context).confirmEmptyMove(scratch, preview, retainDestination, {},
+            app.pristinepage.data.library.DefaultEmptyMoveSource(context, database, root))
+
+    suspend fun recoverDefaultMoveToEmptyFolder(scratch: File, activation: app.pristinepage.data.library.LibraryActivation, operation: String):
+        app.pristinepage.data.library.LibraryActivation? =
+        app.pristinepage.data.library.AndroidLibraryStartup(context).recoverEmptyMove(scratch, activation, operation,
+            app.pristinepage.data.library.DefaultEmptyMoveSource(context, database, root))
+
     /** A detached review of the current Default graph and the exact read-only Files source. */
     suspend fun inspectDefaultFolderImport(activation: app.pristinepage.data.library.LibraryActivation, source: android.net.Uri, scratch: File):
         app.pristinepage.data.library.DefaultFolderImportPreview =
