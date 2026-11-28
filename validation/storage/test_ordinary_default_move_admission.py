@@ -80,31 +80,42 @@ class OrdinaryDefaultMoveAdmissionTest(unittest.TestCase):
         self.assertNotIn("libraryDefaultPopulatedMoveFixture", diagnostic)
         self.assertNotIn("libraryDestinationPredecessor", diagnostic)
 
-    def test_retained_baseline_refuses_changed_pointer_original_grant_or_journal(self):
+    def test_retained_baseline_admits_only_the_initial_default_without_an_origin(self):
+        from hashlib import sha256
         from run_retained_default_move_ldplayer import require_retained_baseline, c
 
         folder = "PristinePage-tree-123456abcdef"
-        pointer_node = {"node": ["1", "2", "139", "0", "0"], "sha256": "a" * 64}
+        body = "pristinepage-active-library-v1\naaaaaaaa-aaaa-4aaa-8aaa-000000000001\n1\n-\n-\n"
+        pointer = body + sha256(body.encode("ascii")).hexdigest() + "\n"
+        pointer_node = {"node": ["1", "2", str(len(pointer)), "0", "0"], "sha256": sha256(pointer.encode("ascii")).hexdigest()}
         original_node = {"node": ["1", "3", "81", "0", "0"], "sha256": ISOLATED_ORIGINAL[0]}
         phase = dict(pointerIdentity=pointer_node, original=original_node)
         original_path = "files/store/sources/aaaaaaaa-aaaa-4aaa-8aaa-000000000001/original.bin"
 
-        for change in ("none", "pointer", "original", "grant", "journal"):
+        for change in ("none", "origin", "pending", "settings redirected", "pointer", "original", "grant", "journal"):
             def leaf(command, path, bound, *, text=True):
+                if path.endswith("/default-origin") and change != "origin":
+                    raise RuntimeError(f"No such file: {path}")
                 proof = original_node if path == original_path else pointer_node
                 node = tuple(proof["node"])
                 if change == "original" and path == original_path:
                     node = ("1", "5", *node[2:])
-                content = "changed" if change == "pointer" and path.endswith("/active-library") else "default\n"
+                content = "changed" if change == "pointer" and path.endswith("/active-library") else pointer
                 return content if text else None, dict(proof, node=node)
 
             def private(*cmd):
-                if cmd[-1] == "files":
+                if cmd == ("ls", "-A", "-1", "files"):
                     return "library-default-import-native-seed-spent\n" + ("library-empty-move-v1\n" if change == "journal" else "")
-                return "aaaaaaaa-aaaa-4aaa-8aaa-000000000001\n"
+                if cmd == ("ls", "-A", "-1", "files/store/sources"):
+                    return "aaaaaaaa-aaaa-4aaa-8aaa-000000000001\n"
+                if cmd == ("stat", "-c", "%F:%d:%i", "files/library-settings"):
+                    return "symbolic link:1:4\n" if change == "settings redirected" else "directory:1:4\n"
+                if cmd == ("ls", "-A", "-1", "files/library-settings"):
+                    extra = {"origin": "default-origin\n", "pending": ".active-library-pending\n"}
+                    return "active-library\n" + extra.get(change, "")
+                self.fail(f"Unexpected private observation: {cmd}")
 
             with self.subTest(change=change), patch.object(c, "read_stable_move_leaf", side_effect=leaf), \
-                    patch.object(c, "default_settings_pointer_id", return_value="default"), \
                     patch.object(c, "read_app_persisted_grants", return_value=(("unexpected",),) if change == "grant" else ()):
                 if change == "none":
                     self.assertEqual((original_path, dict(original_node, node=tuple(original_node["node"]))),
@@ -133,6 +144,76 @@ class OrdinaryDefaultMoveAdmissionTest(unittest.TestCase):
                         dict(stopped, cleanup_attempt=dict(stopped["cleanup_attempt"], token="replacement"))):
             with self.assertRaises(RuntimeError):
                 require_retained_release(claim, changed, manifest, snapshot)
+
+    def test_preflight_refusal_allows_only_the_recorded_read_only_command_prefix(self):
+        from hashlib import sha256
+        from pathlib import Path
+        from run_retained_default_move_ldplayer import require_preinstall_refusal_trace, c
+
+        target = [str(Path("LDPlayer") / "adb.exe"), "-s", "emulator-5566"]
+        claim = dict(installation="LDPlayer", serial="emulator-5566", index=6, supported_abis=["x86_64", "arm64-v8a"])
+        console = str(Path("LDPlayer") / "ldconsole.exe")
+        launch = dict(argv=[console, "launch", "--index", "6"], exit=0, stdout="", stderr="")
+        serial = dict(argv=[console, "adb", "--index", "6", "--command", "get-serialno"], exit=0, stdout="emulator-5566\n\n", stderr="")
+        quit = dict(argv=[console, "quit", "--index", "6"], exit=0, stdout="", stderr="")
+        path = "files/library-settings/default-origin"
+        private = ["shell", "run-as", c.APP]
+        stat = ["stat", "-c", "%F:%d:%i:%s:%Y:%Z"]
+        leaf = lambda path: [[*private, *stat, path], [*private, "head", "-c", "321", path],
+                             [*private, "sha256sum", path], [*private, *stat, path]]
+        boot = ["shell", "settings", "get", "global", "boot_count"]
+        absent = list(c.selected_process_absence_command(None)[0])
+        log = ["shell", 'events=$(logcat -b events -d -t 1500 -v epoch -s am_proc_start:I) || exit 72; printf "%s\\n" "$events" | tail -n 1']
+        folder = "PristinePage-tree-123456abcdef"
+        commands = [["get-state"], ["shell", "getprop", "sys.boot_completed"], ["shell", "pm", "path", "android"],
+                    ["shell", "getprop", "ro.build.version.sdk"], ["shell", "getprop", "ro.product.cpu.abilist"],
+                    boot, boot, absent, log, *leaf("files/library-settings/active-library"),
+                    *leaf(f"files/library-default-populated-move-witness-{folder}"), [*private, *stat, path]]
+        trace = [dict(argv=target + command, exit=0, stdout="", stderr="") for command in commands]
+        for row, text in zip(trace, ("device", "1", "package:/system/framework/framework-res.apk", "28", "x86_64,arm64-v8a")):
+            row["stdout"] = text + "\n"
+        trace[5]["stdout"] = trace[6]["stdout"] = "3\n"
+        trace[7]["stdout"] = "selected-processes-absent:package\n"
+        trace[8]["stdout"] = "1795878693.633  1606  1622 I am_proc_start: [0,5439,10060,other,added application,other]\n"
+        body = "pristinepage-active-library-v1\naaaaaaaa-aaaa-4aaa-8aaa-000000000001\n1\n-\n-\n"
+        text = body + sha256(body.encode("ascii")).hexdigest() + "\n"
+        digest = sha256(text.encode("ascii")).hexdigest()
+        phase = dict(newBoot="2", pointerIdentity={"node": ["1", "2", str(len(text)), "4", "5"], "sha256": digest})
+        for start, inode in ((9, 2), (13, 3)):
+            trace[start]["stdout"] = trace[start + 3]["stdout"] = f"regular file:1:{inode}:{len(text)}:4:5\n"
+            trace[start + 1]["stdout"] = text
+            trace[start + 2]["stdout"] = f'{digest}  {commands[start + 2][-1]}\n'
+        trace[-1].update(exit=1, stderr=f"stat: '{path}': No such file or directory\n")
+        run = lambda rows: [launch, serial, *rows, quit]
+        self.assertEqual(3, require_preinstall_refusal_trace(run(trace), claim, folder, phase))
+        for changed in (
+                [launch, *run(trace)],
+                [launch, *run(trace)[2:]],
+                run(trace + [dict(argv=target + ["install", "-r", "unexpected.apk"])]),
+                run(trace + [dict(argv=["other/adb.exe", "-s", "emulator-5566", "shell", "mkdir", "/unexpected"])]),
+                run([dict(trace[0], stdout="")] + trace[1:]),
+                run(trace[:6] + [dict(trace[6], stdout="4\n")] + trace[7:]),
+                run(trace[:7] + [dict(trace[7], stdout="")] + trace[8:]),
+                run(trace[:10] + [dict(trace[10], stdout="")] + trace[11:]),
+                run(trace[:-1] + [dict(trace[-1], stderr="permission denied\n")]),
+                run(trace[:-1])):
+            with self.assertRaises(RuntimeError):
+                require_preinstall_refusal_trace(changed, claim, folder, phase)
+
+    def test_corrected_admission_cannot_replace_the_qualified_app_or_earlier_receipts(self):
+        from run_retained_default_move_ldplayer import require_origin_successor, c
+
+        prior = dict(guest="guest", failedRun="earlier-move", failedInputsSha256="inputs", failedSnapshotSha256="snapshot",
+                     failedTranscriptSha256="transcript", readbackRun="preservation", readbackManifestSha256="preservation manifest",
+                     sha256={c.APP: "app", c.TEST: "old-test"})
+        review = dict(prior, sha256={c.APP: "app", c.TEST: "new-test"})
+        require_origin_successor(prior, review)
+        for key in prior.keys() - {"sha256"}:
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                require_origin_successor(prior, dict(review, **{key: "unrelated"}))
+        for pair in ({c.APP: "different", c.TEST: "new-test"}, prior["sha256"]):
+            with self.assertRaises(RuntimeError):
+                require_origin_successor(prior, dict(review, sha256=pair))
 
     def test_terminal_observation_cannot_clear_partial_destination_or_private_uncertainty(self):
         import json

@@ -22,17 +22,129 @@ from run_settings_move_interlock_ldplayer import install_successor
 from run_settings_move_ldplayer import require_clean_working_scratch
 
 
-REVIEW = "ordinary-default-populated-move-retained-review.json"
-LAUNCH = "ordinary-default-populated-move-retained-claim-v1"
-INSTALL = "ordinary-default-populated-move-retained-install-v1"
-PICKER = "ordinary-default-populated-move-retained-picker-close-v1"
-CONFIRM = "ordinary-default-populated-move-retained-confirm-v1"
+PRIOR_REVIEW = "ordinary-default-populated-move-retained-review.json"
+PRIOR_LAUNCH = "ordinary-default-populated-move-retained-claim-v1"
+PRIOR_UNSPENT = tuple(f"ordinary-default-populated-move-retained-{step}-v1" for step in ("install", "picker-close", "confirm"))
+REVIEW = "ordinary-default-populated-move-retained-origin-review.json"
+LAUNCH = "ordinary-default-populated-move-retained-claim-v2"
+INSTALL = "ordinary-default-populated-move-retained-install-v2"
+PICKER = "ordinary-default-populated-move-retained-picker-close-v2"
+CONFIRM = "ordinary-default-populated-move-retained-confirm-v2"
 ABSENT_JOURNALS = {"library-empty-move-v1", "library-default-populated-move-v1", "library-selected-merge-v1"}
 
 
 def require_retained_release(claim, stopped, manifest, snapshot):
     c.need(snapshot.get("owner") == claim["owner"], "The sealed shutdown snapshot has a different owner")
     c.verify_bound_recipe_release(claim, stopped, manifest, snapshot)
+
+
+def require_preinstall_refusal_trace(trace, claim, folder, phase):
+    """Recognize only the actual read-only boundary before the missing-origin refusal."""
+    c.independent_fixture_children(folder)
+    adb = Path(claim["installation"]) / "adb.exe"
+    target = [str(adb), "-s", claim["serial"]]
+    # ADB's host-only version check is permitted. All other ADB calls must target this guest and match the observed sequence.
+    calls = [row for row in trace if row["argv"][:3] == target]
+    console = str(Path(claim["installation"]) / "ldconsole.exe")
+    index = str(claim["index"])
+    launch, quit = ([console, action, "--index", index] for action in ("launch", "quit"))
+    serial = [console, "adb", "--index", index, "--command", "get-serialno"]
+    allowed_host = {(str(adb), "version"), (console, "list2"),
+                    (console, "adb", "--index", index, "--command", "get-serialno"),
+                    (console, "launch", "--index", index), (console, "quit", "--index", index),
+                    (console, "isrunning", "--index", index),
+                    ("pwsh", "-NoProfile", "-Command", "(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory")}
+    host_prefix = [["get-state"], ["shell", "getprop", "sys.boot_completed"], ["shell", "pm", "path", "android"],
+                   ["shell", "getprop", "ro.build.version.sdk"], ["shell", "getprop", "ro.product.cpu.abilist"]]
+    private = ["shell", "run-as", c.APP]
+    stat = [*private, "stat", "-c", "%F:%d:%i:%s:%Y:%Z"]
+
+    def leaf(path):
+        return [stat + [path], private + ["head", "-c", "321", path], private + ["sha256sum", path], stat + [path]]
+
+    boot = ["shell", "settings", "get", "global", "boot_count"]
+    absence = list(c.selected_process_absence_command(None)[0])
+    origin = "files/library-settings/default-origin"
+    expected = [boot, boot, absence,
+                ["shell", 'events=$(logcat -b events -d -t 1500 -v epoch -s am_proc_start:I) || exit 72; printf "%s\\n" "$events" | tail -n 1'],
+                *leaf("files/library-settings/active-library"),
+                *leaf(f"files/library-default-populated-move-witness-{folder}"), stat + [origin]]
+    scoped = [row["argv"][3:] for row in calls]
+    c.need(all(row["argv"][:3] == target or tuple(row["argv"]) in allowed_host for row in trace) and scoped == host_prefix + expected and
+           all(row["exit"] == 0 for row in calls[:-1]), "Unexpected command in the retained pre-install refusal")
+    argv = [row["argv"] for row in trace]
+    c.need(argv.count(launch) == argv.count(quit) == 1, "Expected one recorded retained launch and shutdown")
+    start, end = argv.index(launch), argv.index(quit)
+    first, last = argv.index(calls[0]["argv"]), argv.index(calls[-1]["argv"])
+    c.need(start < first <= last < end and trace[start]["exit"] == trace[end]["exit"] == 0 and
+           any(row["argv"] == serial and row["stdout"].strip() == claim["serial"] and row["exit"] == 0
+               for row in trace[start + 1:first]) and
+           [row["stdout"].strip() for row in calls[:len(host_prefix)]] ==
+           ["device", "1", "package:/system/framework/framework-res.apk", "28", ",".join(claim["supported_abis"])],
+           "The retained launch did not positively identify the guest and its Android readiness")
+    observations = calls[len(host_prefix):]
+    old = observations[0]["stdout"].strip()
+    failed = observations[-1]
+    c.need(re.fullmatch(r"[1-9][0-9]{0,9}", old) and int(phase["newBoot"]) < int(old) < 2**31 and
+           observations[1]["stdout"].strip() == old and observations[2]["stdout"] == "selected-processes-absent:package\n" and
+           re.fullmatch(r"\s*[0-9]+\.[0-9]+\s+.*\bI am_proc_start:[^\r\n]+\n", observations[3]["stdout"]) and
+           failed["exit"] == 1 and failed["stdout"] == "" and
+           failed["stderr"] == f"stat: '{origin}': No such file or directory\n",
+           "The retained launch did not stop at the known missing-origin preflight")
+    # Run the live leaf verifier against the exact recorded responses, including extent, transport digest and both stat calls.
+    captured = iter(observations[4:-1])
+
+    def private_read(*args):
+        row = next(captured)
+        c.need(row["argv"] == target + private + list(args), "Unexpected recorded pointer read")
+        return row["stdout"]
+
+    pointer, bound = c.read_stable_move_leaf(private_read, "files/library-settings/active-library", 320)
+    prior, _ = c.read_stable_move_leaf(private_read, f"files/library-default-populated-move-witness-{folder}", 320)
+    c.need(pointer == prior and c.default_settings_pointer_id(pointer, 1) and
+           bound == dict(phase["pointerIdentity"], node=tuple(phase["pointerIdentity"]["node"])),
+           "The refused preflight did not observe the exact preserved initial Default pointer")
+    return int(old)
+
+
+def require_origin_successor(prior, review):
+    keys = ("guest", "failedRun", "failedInputsSha256", "failedSnapshotSha256", "failedTranscriptSha256",
+            "readbackRun", "readbackManifestSha256")
+    old, successor = prior["sha256"], review["sha256"]
+    c.need(all(review[k] == prior[k] for k in keys) and set(old) == set(successor) == {c.APP, c.TEST} and
+           old[c.APP] == successor[c.APP] and old[c.TEST] != successor[c.TEST],
+           "The corrected admission changed the qualified app or earlier receipts, or did not replace the test APK")
+
+
+def admit_preinstall_refusal(storage, review, preceding_claim, phase, folder):
+    name = review["preflightRefusalRun"]
+    c.need(re.fullmatch(r"picker-adapter-retained-default-move-[a-f0-9]{12}", name), "Unexpected retained preflight receipt")
+    raw = storage / name
+    manifest = raw / f"{name}-final-manifest.json"
+    anchor = c.settings_run_anchors(raw, review["preflightRefusalManifestSha256"])
+    proof = json.loads(manifest.read_bytes())
+    claim, shutdown, inputs = (json.loads(anchor(f"{key}.json")) for key in ("claim", "shutdown", "artifacts"))
+    snapshot = proof["recordSnapshot"]
+    prior_seal = storage / PRIOR_REVIEW
+    launch = json.loads((storage / f"settings-retry-spent-{PRIOR_LAUNCH}.json").read_bytes())
+    c.need(launch == dict(generation=claim["generation"], predecessor=preceding_claim["generation"], review=c.sha(prior_seal)) and
+           json.loads(prior_seal.read_bytes()) == inputs["review"] and
+           inputs["review"]["guest"] == claim["name"] == preceding_claim["name"] == review["guest"] and
+           all(claim[k] == preceding_claim[k] for k in ("installation", "index", "created", "worktree", "purpose", "api")) and
+           claim["ownership_history"][-1]["generation"] == preceding_claim["generation"] and
+           all(not (storage / f"settings-retry-spent-{key}.json").exists() for key in PRIOR_UNSPENT),
+           "The exact intervening read-only claim and its unspent write gates could not be established")
+    require_origin_successor(inputs["review"], review)
+    processes = shutdown["after"]
+    c.need(proof["generation"] == shutdown["generation"] == claim["generation"] and
+           shutdown["ownedShutdownVerified"] is True and shutdown["storageDeleted"] is False and
+           shutdown["originalProcesses"] == claim["runtime_processes"] and len(processes) == 2 and
+           [[p["pid"], p["start"]] for p in processes] == claim["runtime_processes"] and
+           all(p["running"] is False and p["wait"] == 0 and p["exit"] == 0 for p in processes),
+           "The intervening preflight release does not prove both owned processes exited")
+    trace = [json.loads(line) for line in anchor("commands.jsonl").splitlines()]
+    boot = require_preinstall_refusal_trace(trace, claim, folder, phase)
+    return claim, manifest, snapshot, boot
 
 
 def require_next_instrumentation_start(before, after):
@@ -42,11 +154,16 @@ def require_next_instrumentation_start(before, after):
 
 
 def require_retained_baseline(private, adb, folder, phase):
+    settings = "files/library-settings"
+    settings_node = private("stat", "-c", "%F:%d:%i", settings)
+    c.need(re.fullmatch(r"directory:[0-9]+:[1-9][0-9]*\n", settings_node),
+           "The retained Default settings directory is not a real directory")
     old_path = f"files/library-default-populated-move-witness-{folder}"
-    pointer, proof = c.read_stable_move_leaf(private, "files/library-settings/active-library", 320)
+    pointer, proof = c.read_stable_move_leaf(private, f"{settings}/active-library", 320)
     prior, _ = c.read_stable_move_leaf(private, old_path, 320)
-    origin, _ = c.read_stable_move_leaf(private, "files/library-settings/default-origin", 320)
-    c.need(pointer == prior == origin and c.default_settings_pointer_id(pointer, 1) is not None and
+    # Initial Default has only its active pointer. The cutover creates the origin; a failed lookup is not proof of absence.
+    c.require_initial_settings_pointer(pointer, private("ls", "-A", "-1", settings).splitlines())
+    c.need(pointer == prior and private("stat", "-c", "%F:%d:%i", settings) == settings_node and
            proof == dict(phase["pointerIdentity"], node=tuple(phase["pointerIdentity"]["node"])),
            "The unchanged one-activation Default pointer is not independently established")
     names = private("ls", "-A", "-1", "files").splitlines()
@@ -113,7 +230,6 @@ def staged_review(storage, seal):
     prior_folder = inputs["folder"]
     manifest = storage / readback_name / f"{readback_name}-final-manifest.json"
     anchor = c.settings_run_anchors(manifest.parent, review["readbackManifestSha256"])
-    release_snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
     observations = {k: json.loads(anchor(f"{k}.json")) for k in ("artifacts", "claim", "shutdown", "phase")}
     no_launch, claim, shutdown, phase = (observations[k] for k in ("artifacts", "claim", "shutdown", "phase"))
     previous = inputs["review"]["sha256"]
@@ -130,6 +246,8 @@ def staged_review(storage, seal):
            "The exact retained no-launch proof does not authenticate the original spent guest")
     c.need(all(c.sha(path) == checksum for path, checksum in retained_pair(storage, inputs["review"]).values()),
            "A transitive predecessor APK needed by the retained guest is missing or changed")
+    latest_claim, latest_manifest, release_snapshot, latest_boot = admit_preinstall_refusal(
+        storage, review, claim, phase, prior_folder)
     catalog = storage / apk_name
     receipt = catalog / "build-receipt.json"
     c.need(c.sha(receipt) == review["buildReceiptSha256"], "The successor build receipt changed")
@@ -139,7 +257,7 @@ def staged_review(storage, seal):
                   for name, path in binaries.items()}
     c.require_independent_manifests(inspection.values())
     require_isolated_files_manifest(inspection[c.TEST]["manifest"])
-    return review, previous, binaries, inspection, inputs, before, claim, phase, manifest, release_snapshot
+    return review, previous, binaries, inspection, inputs, before, latest_claim, phase, latest_manifest, release_snapshot, latest_boot
 
 
 def main(args):
@@ -149,7 +267,7 @@ def main(args):
     seal = storage / REVIEW
     c.need(0 < seal.stat().st_size <= 8192, "No retained Settings Move review")
     seal_digest = c.sha(seal)
-    review, previous, binaries, inspection, prior, old_snapshot, claim, phase, manifest, release_snapshot = staged_review(storage, seal)
+    review, previous, binaries, inspection, prior, old_snapshot, claim, phase, manifest, release_snapshot, previous_boot = staged_review(storage, seal)
     floor = 13 * 1024**3
     pair = review["sha256"]
     label = "picker-adapter-retained-default-move-" + uuid4().hex[:12]
@@ -158,11 +276,11 @@ def main(args):
 
     def resources():
         c.need(c.sha(seal) == seal_digest and not any((storage / f"settings-retry-spent-{a}.json").exists()
-               for a in (LAUNCH, INSTALL, PICKER, CONFIRM)) and all(shutil.disk_usage(p).free >= floor for p in (c.ROOT, ns["CONSOLE"].parent / "vms")),
+               for a in (*PRIOR_UNSPENT, LAUNCH, INSTALL, PICKER, CONFIRM)) and all(shutil.disk_usage(p).free >= floor for p in (c.ROOT, ns["CONSOLE"].parent / "vms")),
                "A retained continuation admission is spent, changed, or lacks workspace headroom")
 
     def admit(record):
-        c.need(c.sha(manifest) == review["readbackManifestSha256"], "The exact no-launch manifest changed")
+        c.need(c.sha(manifest) == review["preflightRefusalManifestSha256"], "The exact preflight refusal manifest changed")
         require_retained_release(claim, record, manifest, release_snapshot)
         require_local_transport(record)
 
@@ -193,7 +311,7 @@ def main(args):
         def current():
             c.recheck_target(run, ns)
             c.need(run.owned()["api"] == 28 and re.fullmatch(r"[1-9][0-9]{0,9}", boot) and
-                   int(phase["newBoot"]) < int(boot) < 2**31 and adb("shell", "settings", "get", "global", "boot_count").strip() == boot,
+                   previous_boot < int(boot) < 2**31 and adb("shell", "settings", "get", "global", "boot_count").strip() == boot,
                    "The retained claim is not on the positively verified new API 28 boot")
 
         def preserve():
