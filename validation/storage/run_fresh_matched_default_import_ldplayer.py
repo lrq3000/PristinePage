@@ -1,0 +1,440 @@
+"""One fresh synthetic Default baseline and same-boot Import delivery lane; never resume an old admission."""
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from uuid import uuid4
+from zipfile import ZipFile
+
+from default_populated_move_readback import read_synthetic_move_history
+from matched_default_import_fixture import MAX_CATALOG, make_matched_import_fixture
+from matched_default_import_readback import INTENTS, STAGES, observe_attempts
+from retain_test_apk import inventory as apk_inventory
+from run_default_settings_import_ldplayer import observe_source, write_inputs
+from run_matched_default_import_ldplayer import MATCH_CASE, ORIGINAL, READ_CASE, TEST_CLASS, WITHHOLD_CASE, closing_matched_guest
+from run_ordinary_default_move_ldplayer import c, default_move_source_identity, require_add_registration, require_fresh_default
+from run_retained_default_move_ldplayer import last_event, package_starts, require_next_instrumentation_start
+from run_selected_recipe_death_ldplayer import (
+    await_writer_exit_with_evidence, ensure_guest_documents, install_exact_absent_pair, require_build_receipt, require_headless_test_successor,
+    require_guest_documents, require_idle_installer, require_released_slot,
+)
+from run_settings_move_cold_handoff import require_isolated_files_manifest
+from selected_import_picker_diagnostic import CASE as PICKER_CASE, run_picker_result_diagnostic
+
+
+LANE = "fresh-matched-default-v1"
+REVIEW = f"{LANE}-review.json"
+SEED_CASE = f"{TEST_CLASS}#settingsExportsTheFreshMatchedDefaultBaseline"
+MIN_FREE = 23 * 1024**3  # 16 GiB provisioning floor plus up to 7 GiB for this run's single new guest.
+HEX = r"[a-f0-9]{64}"
+PHASES = ("provision", "install", "stage-baseline", "seed-and-export", "stage-source", "two-confirmations", "withhold-delivery",
+          "read-settings", "stage-picker", "two-picker-no-writer")
+
+
+class NativePhases:
+    def __init__(self, spend):
+        self.spend = spend
+        self.pending = self.last = None
+
+    def start(self, phase, boot):
+        c.need(self.pending is None, "A prior native phase did not end")
+        self.spend(phase, boot)
+        self.pending = self.last = phase
+
+    def end(self, phase):
+        c.need(self.pending == phase, "Cannot clear a different or inactive native phase")
+        self.pending = None
+
+
+def require_empty_pool(guest, current, reviewed, disk_dirs):
+    c.need(re.fullmatch(r"agent-pristinepage-tree-[0-9a-f]{12}", guest) and current == reviewed == [] and not disk_dirs,
+           "The reviewed empty pool or its guest disk inventory changed")
+
+
+def owned_scratch_is_empty(private, *, allow_absent=False):
+    scratch = "files/library-working-scratch"
+    status = private("sh", "-c", f"'if test ! -e {scratch} && test ! -L {scratch}; then echo absent; "
+                    f"elif test -d {scratch} && test ! -L {scratch}; then echo present; else exit 71; fi'").strip()
+    return (allow_absent and status == "absent") or (status == "present" and private("ls", "-A", "-1", scratch).splitlines() == [])
+
+
+def witness_fields(witness, library):
+    lines = witness.splitlines(keepends=True)
+    c.need(len(lines) == 8 and lines[0] == "fresh-matched-default-v1\n" and
+           lines[1] == library + "\n" and all(re.fullmatch(c.UUID_TEXT + "\n", field) for field in lines[1:7]) and
+           len(set(lines[1:7])) == 6 and lines[7] == f"PristinePage-backup-{lines[6]}",
+           "The fresh Default baseline witness is not bound to the exact pointer and backup")
+    return [line[:-1] for line in lines[2:]]
+
+
+def baseline_fields(witness, marker, library):
+    doc, page, source, backup, generation, name = witness_fields(witness, library)
+    fields = marker.splitlines(keepends=True)
+    c.need(len(fields) == 7 and fields[:5] == ["pristinepage-library-v1\n", backup + "\n", generation + "\n", "-\n", "8\n"] and
+           re.fullmatch(r"[1-9][0-9]{0,6}\n", fields[5]) and int(fields[5]) <= MAX_CATALOG and
+           re.fullmatch(HEX + "\n", fields[6]), "The exact fresh backup marker is unavailable")
+    return [doc, page, source], name, generation, int(fields[5]), fields[6][:-1]
+
+
+def qualify(storage, review, head):
+    def git(*args):
+        return subprocess.check_output(["git", "--no-optional-locks", *args], text=True, timeout=15).strip()
+
+    pair, source = review["sha256"], review["source"]
+    # The existing sealed local review identifies the exact previously qualified bundle without publishing private pins.
+    previous_digest = review.get("previousReceiptSha256")
+    c.need(isinstance(previous_digest, str) and re.fullmatch(HEX, previous_digest), "Missing reviewed predecessor receipt digest")
+    previous = storage / f"picker-adapter-apk-qualification-{previous_digest[:12]}"
+    with (previous / "build-receipt.json").open("rb") as receipt:
+        prior_bytes = receipt.read(64 * 1024 + 1)
+    c.need(0 < len(prior_bytes) <= 64 * 1024 and sha256(prior_bytes).hexdigest() == previous_digest,
+           "Prior independently qualified build receipt changed")
+    prior = json.loads(prior_bytes)
+    require_headless_test_successor(prior["sha256"], pair)
+    c.need(prior["source"] == review["appSource"] and
+           all(c.sha(previous / f"{name}.apk") == digest for name, digest in prior["sha256"].items()),
+           "The unchanged application or its exact qualified predecessor is unavailable")
+    c.need(head == git("rev-parse", "HEAD") and not git("status", "--porcelain") and
+           re.fullmatch(r"[0-9a-f]{40}", source) and re.fullmatch(r"[0-9a-f]{40}", review["appSource"]) and
+           not git("diff", "--name-only", source, head, "--", *c.INPUTS) and
+           not git("diff", "--name-only", review["appSource"], source, "--", *c.INPUTS,
+                   ":(exclude)app/src/androidTest", ":(exclude)data/src/androidTest") and
+           set(pair) == {c.APP, c.TEST} and all(re.fullmatch(HEX, digest) for digest in pair.values()) and
+           re.fullmatch(r"picker-adapter-apk-qualification-[0-9a-f]{12}", review["apkRun"]),
+           "The exact clean harness and test-only Android candidate changed")
+    package = storage / review["apkRun"]
+    receipt = package / "build-receipt.json"
+    c.need(c.sha(receipt) == review["buildReceiptSha256"], "The exact build receipt changed")
+    require_build_receipt(receipt.read_bytes(), source, pair)
+    apks = {name: (package / f"{name}.apk", pair[name]) for name in (c.APP, c.TEST)}
+    pins = json.loads((storage / "apk-pins.json").read_bytes())
+    measured = apk_inventory(storage)
+    c.need(not measured["locked"] and not measured["overdue"] and not measured["stages"] and measured["unpinned_bytes"] <= 1 << 30 and
+           all(pins.get(path.relative_to(storage).as_posix(), {}).get("sha256") == digest for path, digest in apks.values()),
+           "Exact app/test pins or retained APK headroom are unavailable")
+    proof = {name: c.exact_apk(path, digest, c.ROOT / "validation/raw/providers/ocr-app-standard-full", name == c.TEST)
+             for name, (path, digest) in apks.items()}
+    c.require_independent_manifests(proof.values())
+    require_isolated_files_manifest(proof[c.TEST]["manifest"])
+    wanted = {case.split("#")[1].encode("ascii") + b"\0" for case in (SEED_CASE, MATCH_CASE, WITHHOLD_CASE, READ_CASE, PICKER_CASE)}
+    with ZipFile(apks[c.TEST][0]) as archive:
+        for leaf in archive.namelist():
+            if wanted and re.fullmatch(r"classes(?:[1-9][0-9]*)?\.dex", leaf):
+                dex = archive.read(leaf)
+                wanted = {name for name in wanted if name not in dex}
+    c.need(not wanted, "The planned provider-free instrumentation entries are absent")
+    return apks, proof
+
+
+def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks):
+    target = (ns["ADB"], "-s", run.serial)
+    adb = lambda *args, **kw: run.command([*target, *args], **kw)
+    private = lambda *args: adb("shell", "run-as", c.APP, *args)
+    boot = adb("shell", "settings", "get", "global", "boot_count").strip()
+    c.need(run.owned()["api"] == 28 and re.fullmatch(r"[1-9][0-9]{0,9}", boot) and int(boot) < 2**31,
+           "The exact API 28 boot is unavailable")
+    pair = {name: digest for name, (_, digest) in apks.items()}
+    starts, pids = [], set()
+
+    def current():
+        c.recheck_target(run, ns)
+        c.need(adb("shell", "settings", "get", "global", "boot_count").strip() == boot, "The exact Android boot changed")
+
+    def quiet():
+        current()
+        require_idle_installer(adb)
+        c.require_selected_cold_process(adb, None)
+        c.need(package_starts(adb, anchor) == starts, "An unexpected app or test process started")
+
+    def instrument(phase, case, *args):
+        nonlocal starts
+        quiet()
+        phases.start(phase, boot)
+        output = adb("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", case,
+                     "-e", "libraryFreshMatchedDefault", "1", *args, c.RUNNER,
+                     timeout={"seed-and-export": 260, "two-confirmations": 480}.get(phase, 260), allowed=(0, 1))
+        run.path(f"{phase}-instrumentation.txt").write_text(output, encoding="utf8")
+        current()
+        after = package_starts(adb, anchor)
+        pid = str(require_next_instrumentation_start(starts, after))
+        c.need(pid not in pids, "The next case must run in a different app process on the same boot")
+        await_writer_exit_with_evidence(run, adb, pid, current, f"{phase}-process-refusal.json")
+        starts = after
+        quiet()
+        run.save(run.path(f"{phase}-process.json"), dict(pid=pid, boot=boot, starts=starts), durable=True)
+        pids.add(pid)
+        result = c.read_results(output, (case,))
+        c.need(result in (([case], []), ([], [case])), f"{phase} has no exact terminal result")
+        phases.end(phase)
+        c.need(result == ([case], []), f"{phase} did not pass; do not replay it")
+
+    current()
+    require_idle_installer(adb)
+    anchor = last_event(adb)
+    quiet()
+    phases.start("install", boot)
+    install_exact_absent_pair(adb, run.installed_hash, apks, current)
+    quiet()
+    phases.end("install")
+    c.need(adb("shell", "pm", "list", "instrumentation", c.APP).strip() == f"instrumentation:{c.RUNNER} (target={c.APP})" and
+           c.read_app_persisted_grants(adb, with_created=True) == (), "Expected the exact grant-free first installation")
+    require_fresh_default(adb)
+    phases.start("stage-baseline", boot)
+    documents = ensure_guest_documents(adb)
+    backup_parent = f"/sdcard/Documents/{backup_folder}"
+    adb("shell", "mkdir", backup_parent)
+    c.need(require_guest_documents(adb) == documents and not adb("shell", "ls", "-A", "-1", backup_parent).strip(),
+           "The new Settings backup parent is not empty")
+    phases.end("stage-baseline")
+    instrument("seed-and-export", SEED_CASE, "-e", "libraryFixtureFolder", backup_folder)
+    pointer_path = "files/library-settings/active-library"
+    pointer = c.read_stable_move_leaf(private, pointer_path, 320)
+    c.require_initial_settings_pointer(pointer[0], private("ls", "-A", "-1", "files/library-settings").splitlines())
+    library = c.default_settings_pointer_id(pointer[0], 1)
+    physical = default_move_source_identity(private)
+    sources = private("ls", "-A", "-1", "files/store/sources").splitlines()
+    c.need(len(sources) == 1 and re.fullmatch(c.UUID_TEXT, sources[0]), "Expected one owned synthetic Default original")
+    original_path = f"files/store/sources/{sources[0]}/original.bin"
+    original = c.read_stable_move_leaf(private, original_path, len(ORIGINAL), text=False)[1]
+    c.need((int(original["node"][2]), original["sha256"]) == (len(ORIGINAL), sha256(ORIGINAL).hexdigest()),
+           "The original native Default bytes differ")
+    base_witness = c.read_stable_move_leaf(private, f"files/library-fresh-matched-baseline-{backup_folder}", 512)[0]
+    *_, generation, backup_name = witness_fields(base_witness, library)
+    backup_root = f"{backup_parent}/{backup_name}"
+    marker_path = f"{backup_root}/generations/{generation}.complete"
+    c.need(adb("shell", "ls", "-A", "-1", backup_parent).splitlines() == [backup_name] and
+           re.fullmatch(r"regular file:(?:[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-6])",
+                        adb("shell", "stat", "-c", "%F:%s", marker_path).strip()), "Missing exact closed synthetic backup")
+    baseline_marker = adb("shell", "cat", marker_path)
+    identity, _, _, extent, digest = baseline_fields(base_witness, baseline_marker, library)
+    baseline = run.path("fresh-baseline.sqlite")
+    c.verify_closed_backup(adb, backup_root, generation, baseline_marker)
+    adb("pull", f"{backup_root}/catalogs/{generation}.sqlite", baseline, timeout=20)
+    c.need((baseline.stat().st_size, c.sha(baseline)) == (extent, digest), "The pulled closed catalog changed")
+    rows, objects = read_synthetic_move_history(baseline, (2,), "Invalid fresh Default history")
+    c.need([rows[0][i] for i in (1, 2, 12)] == identity and objects == {original["sha256"]: len(ORIGINAL)} and
+           not {"library-default-import-intents", "library-default-import-stages"}.intersection(
+               private("ls", "-A", "-1", "files/store").splitlines()), "The fresh Default catalog or operation baseline differs")
+    run.save(run.path("baseline.json"), dict(boot=boot, pointer=pointer, physical=physical, source=identity,
+                                           original=original, witness=base_witness, exportMarker=baseline_marker), durable=True)
+
+    incoming = run.raw / "synthetic-matched-backup"
+    incoming_id, incoming_generation = str(uuid4()), str(uuid4())
+    files = make_matched_import_fixture(incoming, baseline, digest, ORIGINAL, incoming_id, incoming_generation,
+                                       replace_saved_ocr=True)
+    marker = (incoming / "generations" / f"{incoming_generation}.complete").read_text("ascii")
+    parent = f"/sdcard/Documents/{folder}"
+    left, _ = c.independent_fixture_children(folder)
+    quiet()
+    phases.start("stage-source", boot)
+    c.need(require_guest_documents(adb) == documents, "The guest-local Documents parent changed")
+    adb("shell", "mkdir", parent)
+    c.stage_synthetic_files(adb, incoming, f"{parent}/{left}", files)
+    nodes = observe_source(adb, folder, files)
+    phases.end("stage-source")
+
+    def stable(*, allow_absent_scratch=False):
+        quiet()
+        c.need(c.read_stable_move_leaf(private, pointer_path, 320) == pointer and
+               private("ls", "-A", "-1", "files/library-settings").splitlines() == ["active-library"] and
+               default_move_source_identity(private) == physical and require_guest_documents(adb) == documents and
+               c.read_app_persisted_grants(adb, with_created=True) == () and
+               private("ls", "-A", "-1", "files/store/sources").splitlines() == sources and
+               c.read_stable_move_leaf(private, original_path, len(ORIGINAL), text=False)[1] == original and
+               owned_scratch_is_empty(private, allow_absent=allow_absent_scratch) and
+               observe_source(adb, folder, files) == nodes and c.sha(baseline) == digest,
+               "The initial Default, exact grant inventory, originals, source or owned scratch changed")
+        c.verify_closed_backup(adb, backup_root, generation, baseline_marker)
+
+    def observe(operations):
+        now = adb("shell", "date", "+%s").strip()
+        c.need(re.fullmatch(r"[1-9][0-9]{9}", now), "Require the observed guest clock for Undo expiry")
+        return observe_attempts(run, private, target, operations, library, marker, baseline, int(now) * 1000 + 999, activation=1)
+
+    stable(allow_absent_scratch=True)
+    args = ("-e", "libraryFixtureFolder", folder, "-e", "libraryExpectedDefaultId", library)
+    instrument("two-confirmations", MATCH_CASE, *args)
+    matched = c.read_stable_move_leaf(private, f"files/library-matched-import-witness-{folder}", 768)[0].splitlines()
+    c.need(len(matched) == 10 and matched[:4] == ["matched-default-import-v1", *identity] and
+           all(re.fullmatch(c.UUID_TEXT, token) for token in (matched[4], *matched[6:])) and re.fullmatch(HEX, matched[5]),
+           "The two Settings confirmations did not name the native Default baseline")
+    operations = matched[6:8]
+    twice = observe(operations)
+    c.need([twice[op]["producer"] for op in operations] == matched[8:], "Live and closed confirmed OCR producers differ")
+    stable()
+    run.save(run.path("matched-repeated.json"), dict(witness=matched, attempts=twice, sourceNodes=nodes), durable=True)
+    instrument("withhold-delivery", WITHHOLD_CASE, *args)
+    lost = c.read_stable_move_leaf(private, f"files/library-matched-import-delivery-{folder}", 38)[0]
+    c.need(re.fullmatch(c.UUID_TEXT + r"\n", lost) and lost[:-1] not in operations, "The third operation is not distinct")
+    operations.append(lost[:-1])
+    triple = observe(operations)
+    c.need(all(triple[op] == value for op, value in twice.items()), "An earlier confirmed attempt changed")
+    stable()
+    run.save(run.path("undelivered-commit.json"), dict(operation=lost[:-1], attempts=triple), durable=True)
+    instrument("read-settings", READ_CASE, "-e", "libraryExpectedDefaultId", library,
+               "-e", "libraryExpectedImportOperation", operations[-1], "-e", "libraryExpectedImportProducer",
+               triple[operations[-1]]["producer"], "-e", "libraryExpectedImportDocument", identity[0],
+               "-e", "libraryExpectedImportPage", identity[1], "-e", "libraryExpectedImportSource", identity[2])
+    stable()
+    c.need(observe(operations) == triple and {name: run.installed_hash(name) for name in pair} == pair,
+           "The cold Settings visit replayed the Import or the exact package pair changed")
+    run.save(run.path("outcome.json"), dict(boot=boot, library=library, activation=1, operations=operations, attempts=triple,
+             settingsConfirmations=2, callerCanceledAfterCommit=True, coldSettingsWithoutProvider=True, replayPermitted=False), durable=True)
+
+    # A separate no-writer admission uses two disjoint trees; neither tree can become the later Selected writer's input.
+    fixtures = []
+    for side in ("left", "right"):
+        fixture = run.raw / f"synthetic-picker-{side}"
+        fixtures.append((fixture, c.make_fixture(fixture, with_scan=True, library=str(uuid4()))))
+    picker_root = f"/sdcard/Documents/{picker_folder}"
+    c.stage_independent_fixture_pair(adb, picker_root, picker_folder, fixtures, lambda: phases.start("stage-picker", boot))
+    phases.end("stage-picker")
+    quiet()
+    diagnostic_anchor = last_event(adb)
+
+    def picker_ended():
+        nonlocal starts
+        after = package_starts(adb, anchor)
+        need_pid = str(require_next_instrumentation_start(starts, after))
+        c.need(need_pid not in pids, "The picker diagnostic did not use its own app process")
+        starts = after
+        pids.add(need_pid)
+        phases.end("two-picker-no-writer")
+
+    run_picker_result_diagnostic(run, adb, private, current, boot, diagnostic_anchor, picker_folder,
+                                 tuple(files for _, files in fixtures), str(uuid4()),
+                                 lambda: phases.start("two-picker-no-writer", boot), picker_ended, stable)
+    c.need(observe(operations) == triple, "The no-writer picker changed a previously verified private Import record")
+
+
+def main(args):
+    c.need(__debug__ and Path.cwd().resolve() == c.ROOT and len(args) == 1 and re.fullmatch(HEX, args[0]) and
+           not any(os.environ.get(key) for key in c.LOCAL_ADB_OVERRIDES) and shutil.which("sqlite3"),
+           "Require the sealed fresh local run and the retained SQLite CLI")
+    storage = c.ROOT / "validation/raw/storage"
+    seal = storage / REVIEW
+    raw_review = seal.read_bytes()
+    c.need(0 < len(raw_review) <= 4096 and sha256(raw_review).hexdigest() == args[0], "The fresh native review changed")
+    review = json.loads(raw_review)
+    guest = review["guest"]
+    apks, proof = qualify(storage, review, review["harness"])
+    label = "picker-adapter-fresh-matched-default-" + uuid4().hex[:12]
+    raw = storage / label
+    ns = c.load_allocator(c.ROOT, guest, raw, "pristinepage-fresh-matched-" + os.environ["OPENCODE_SESSION_ID"])
+    vms = ns["CONSOLE"].parent / "vms"
+    context = dict(guest=guest, review=args[0])
+    spend_keys = tuple(f"{LANE}-{phase}" for phase in PHASES)
+
+    def resources():
+        c.need(not any((storage / f"settings-retry-spent-{key}.json").exists() for key in spend_keys) and
+               min(shutil.disk_usage(path).free for path in (c.ROOT, vms)) >= MIN_FREE,
+               "The fresh admission is spent or lacks its 16 GiB floor plus guest growth reserve")
+
+    def validate_pool(rows):
+        require_released_slot(ns["COORD"])
+        slot = json.loads((ns["COORD"] / "allocation-owner.json").read_bytes())
+        c.need(slot["generation"] == review["allocatorGeneration"] and re.fullmatch(c.UUID_TEXT, slot["generation"]),
+               "The exact reviewed allocator release changed")
+        require_empty_pool(guest, rows, review["pool"], {path.name for path in vms.glob("leidian*")})
+
+    def before_claim(generation):
+        resources()
+        c.spend_settings_retry(storage, spend_keys[0], dict(context, generation=generation))
+
+    class Run(c.run_type(ns, purpose=LANE, operation="PristinePage fresh matched Default", fresh_disk_floor_gib=23,
+                         add_statuses=range(256), before_claim=before_claim)):
+        seen_initial = False
+        add_status = None
+
+        def inventory(self):
+            rows = super().inventory()
+            if not self.seen_initial:
+                resources()
+                validate_pool(rows)
+                self.seen_initial = True
+            elif self.add_status is not None:
+                require_add_registration([], rows, guest, self.add_status)
+                self.add_status = None
+            return rows
+
+        def command(self, argv, **kw):
+            if list(argv) != [ns["CONSOLE"], "add", "--name", guest]:
+                return super().command(argv, **kw)
+            position = self.transcript.stat().st_size
+            result = super().command(argv, **kw)
+            with self.transcript.open("rb") as log:
+                log.seek(position)
+                ended = json.loads(log.read(8192))
+            c.need(ended["argv"] == list(map(str, argv)) and type(ended["exit"]) is int, "Unknown one-shot registration status")
+            self.add_status = ended["exit"]
+            return result
+
+    resources()
+    require_released_slot(ns["COORD"])
+    raw.mkdir()
+    print(f"Fresh native evidence: {raw}", flush=True)
+    folder, backup_folder, picker_folder = ("PristinePage-tree-" + uuid4().hex[:12] for _ in range(3))
+    write_inputs(raw, label, dict(review=review, sdkProof=proof, folder=folder, backupFolder=backup_folder, pickerFolder=picker_folder))
+    run = Run(label, None, 0)
+
+    def admit(phase, boot):
+        c.spend_settings_retry(storage, f"{LANE}-{phase}", dict(context, generation=run.generation, boot=boot))
+
+    phases = NativePhases(admit)
+
+    growth = [sys.executable, "-X", "utf8", "-B", str(c.ROOT / "validation/storage/report_build_growth.py"),
+              "app/build/outputs", "data/build/outputs", raw.relative_to(c.ROOT).as_posix(),
+              "--external", str(vms), "--external", os.environ["PRISTINEPAGE_FRESH_RUN_TEMP"],
+              "--apk-budget-bytes", str(1 << 30)]
+    before = raw.with_name(f"{label}-growth-before.json")
+    after = raw.with_name(f"{label}-growth-after.json")
+    with before.open("xb") as report:
+        subprocess.run([*growth, "--min-free-bytes", str(MIN_FREE)], stdout=report, timeout=60, check=True)
+
+    try:
+        try:
+            c.wait_for_allocator(run, lambda: run.prepare(True, None, True), before_claim=True)
+            exercise(run, ns, phases, folder, backup_folder, picker_folder, apks)
+        except BaseException:
+            if run.claimed:
+                run.save(run.path("stopped-before-full-acceptance.json"),
+                         dict(generation=run.generation, lastSpentPhase=phases.last, pending=phases.pending, replayPermitted=False), durable=True)
+            raise
+        finally:
+            if run.claimed:
+                close(run, ns, phases)
+    finally:
+        with after.open("xb") as report:
+            subprocess.run([*growth, "--baseline", str(before), "--min-free-bytes", str(8 << 30)],
+                           stdout=report, timeout=60, check=True)
+
+
+def close(run, ns, phases):
+    # Never release based on a timeout or an old process observation.
+    if phases.pending:
+        run.save(run.path("cleanup-pending.json"), dict(generation=run.generation, phase=phases.pending,
+                 reason="native-dispatch-not-terminal", replayPermitted=False), durable=True)
+        raise RuntimeError("Native dispatch not reconciled; retained the exclusive guest claim")
+    if not phases.last:
+        c.close_owned(run)
+        return
+    adb = lambda *argv, **kw: run.command([ns["ADB"], "-s", run.serial, *argv], **kw)
+
+    def absent():
+        c.recheck_target(run, ns)
+        require_idle_installer(adb)
+        c.require_selected_cold_process(adb, None)
+
+    closing_matched_guest(absent, lambda: run.save(run.path("cleanup-pending.json"),
+        dict(generation=run.generation, phase=phases.last, reason="process-absence-or-shutdown-lock-not-verified"), durable=True),
+        run.close_owned)
+    from run_library_restore_ldplayer import release_proof
+    release_proof(run)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

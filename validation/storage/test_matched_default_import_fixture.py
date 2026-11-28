@@ -101,10 +101,55 @@ class MatchedDefaultImportFixtureTest(unittest.TestCase):
         header = f"pristinepage-default-import-intent-v1\n{'a' * 64}\n"
         self.assertEqual((4096, "b" * 64), verify_match_intent(header + "0\n" + completion, operation, library, marker))
         for changed in (header + "0\n" + completion.replace("\n5\n", "\n1\n"),
-                        header + f"1\n{library}\n81\n{'d' * 64}\n" + completion,
-                        header + "0\n" + completion.replace(generation, operation)):
+                         header + f"1\n{library}\n81\n{'d' * 64}\n" + completion,
+                         header + "0\n" + completion.replace(generation, operation)):
             with self.subTest(intent=changed), self.assertRaises(RuntimeError):
                 verify_match_intent(changed, operation, library, marker)
+
+    def test_fresh_default_requires_activation_one_not_the_historical_return(self):
+        from matched_default_import_fixture import verify_match_intent
+
+        operation = "aaaaaaaa-aaaa-4aaa-8aaa-000000000083"
+        library = "aaaaaaaa-aaaa-4aaa-8aaa-000000000081"
+        generation = "aaaaaaaa-aaaa-4aaa-8aaa-000000000082"
+        marker = f"pristinepage-library-v1\n{library}\n{generation}\n-\n8\n4096\n{'c' * 64}\n"
+        raw = (f"pristinepage-default-import-intent-v1\n{'a' * 64}\n0\n"
+               f"pristinepage-default-import-complete-v1\n{operation}\n{library}\n1\n4096\n{'b' * 64}\n{marker}")
+        self.assertEqual((4096, "b" * 64), verify_match_intent(raw, operation, library, marker, activation=1))
+        with self.assertRaisesRegex(RuntimeError, "exact owner"):
+            verify_match_intent(raw.replace("\n1\n4096", "\n5\n4096"), operation, library, marker, activation=1)
+
+    def test_replaces_only_the_bound_ocr_on_the_disposable_copy(self):
+        from matched_default_import_fixture import make_matched_import_fixture
+
+        with TemporaryDirectory(prefix="pristinepage-matched-default-ocr-") as scratch:
+            root = Path(scratch)
+            base = root / "base"
+            inventory = make_fixture(base, with_scan=True, title="Synthetic Settings backup")
+            catalog_key = f"catalogs/{GENERATION}.sqlite"
+            original = max((base / "objects").iterdir(), key=lambda leaf: leaf.stat().st_size).read_bytes()
+            old_id = "aaaaaaaa-aaaa-4aaa-8aaa-000000000101"
+            old_generation = "aaaaaaaa-aaaa-4aaa-8aaa-000000000102"
+            old = root / "old"
+            make_matched_import_fixture(old, base / catalog_key, inventory[catalog_key], original, old_id, old_generation)
+            anchor = old / "catalogs" / f"{old_generation}.sqlite"
+            cli = shutil.which("sqlite3")
+            subprocess.run([cli, "-batch", "-bail", anchor, "UPDATE OcrResult SET indexedText='prior',verbatimText=NULL;"],
+                           check=True, timeout=15)
+            expected = sha256(anchor.read_bytes()).hexdigest()
+            fresh = root / "fresh"
+            generation = "aaaaaaaa-aaaa-4aaa-8aaa-000000000104"
+            make_matched_import_fixture(fresh, anchor, expected, original, "aaaaaaaa-aaaa-4aaa-8aaa-000000000103",
+                                        generation, replace_saved_ocr=True)
+            self.assertEqual(expected, sha256(anchor.read_bytes()).hexdigest())
+            self.assertEqual(["1|Synthetic archive café|Synthetic archive cafe\u0301"], subprocess.run(
+                [cli, "-batch", "-bail", "-readonly", fresh / "catalogs" / f"{generation}.sqlite",
+                 "SELECT (SELECT count(*) FROM Job),indexedText,verbatimText FROM OcrResult;"],
+                check=True, timeout=15, capture_output=True, encoding="utf-8").stdout.splitlines())
+            refused = root / "refused"
+            with self.assertRaises(RuntimeError):
+                make_matched_import_fixture(refused, anchor, expected, original, "aaaaaaaa-aaaa-4aaa-8aaa-000000000103", generation)
+            self.assertFalse(refused.exists())
 
     def test_preserves_recipe_bindings_and_builds_a_separate_searchable_saved_result(self):
         from matched_default_import_fixture import make_matched_import_fixture

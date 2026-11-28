@@ -16,12 +16,13 @@ PRODUCER = "53cb80f3-4d57-46cb-becc-40da329ea70f"
 MAX_CATALOG = 2 * 1024 * 1024
 
 
-def verify_match_intent(intent, operation, library, expected_marker):
+def verify_match_intent(intent, operation, library, expected_marker, *, activation=5):
     """A matched confirmation can append history but must not authorize any original copy."""
     rows = intent.splitlines(keepends=True)
     if not (len(rows) == 16 and rows[0] == "pristinepage-default-import-intent-v1\n" and
             re.fullmatch(r"[a-f0-9]{64}\n", rows[1]) and rows[2] == "0\n" and
-            rows[3:7] == ["pristinepage-default-import-complete-v1\n", operation + "\n", library + "\n", "5\n"] and
+            type(activation) is int and activation in (1, 5) and
+            rows[3:7] == ["pristinepage-default-import-complete-v1\n", operation + "\n", library + "\n", f"{activation}\n"] and
             all(re.fullmatch(UUID, token) for token in (operation, library)) and
             re.fullmatch(r"[1-9][0-9]{0,6}\n", rows[7]) and int(rows[7]) <= MAX_CATALOG and
             re.fullmatch(r"[a-f0-9]{64}\n", rows[8]) and "".join(rows[9:]) == expected_marker):
@@ -29,8 +30,9 @@ def verify_match_intent(intent, operation, library, expected_marker):
     return int(rows[7]), rows[8][:-1]
 
 
-def make_matched_import_fixture(destination: Path, closed: Path, expected: str, original: bytes, library: str, generation: str):
-    """Keep the exact page/source/recipe rows, omit the synthetic incoming Undo window and add one bound OCR result."""
+def make_matched_import_fixture(destination: Path, closed: Path, expected: str, original: bytes, library: str, generation: str,
+                                *, replace_saved_ocr=False):
+    """Preserve page, source and recipes; omit incoming Undo and supply one bound synthetic saved OCR result."""
     def need(condition):
         if not condition:
             raise RuntimeError("The exact synthetic matched Default Import fixture did not verify")
@@ -45,9 +47,7 @@ def make_matched_import_fixture(destination: Path, closed: Path, expected: str, 
     with closing(sqlite3.connect(closed.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
         need(db.execute("PRAGMA user_version").fetchone() == (8,) and
              db.execute("SELECT title FROM Document LIMIT 2").fetchall() == [("Synthetic Settings backup",)] and
-             db.execute("SELECT byteSha256,byteCount FROM SourceBlob LIMIT 2").fetchall() == [(digest, len(original))] and
-             db.execute("SELECT count(*) FROM Job").fetchone() == (0,) and
-             db.execute("SELECT count(*) FROM OcrResult").fetchone() == (0,))
+             db.execute("SELECT byteSha256,byteCount FROM SourceBlob LIMIT 2").fetchall() == [(digest, len(original))])
         rows = db.execute("""
             SELECT p.documentId,p.pageId,p.sourceId,r.recipeRevision,r.recipeSha256,s.pixelSha256,s.refCount
             FROM Page p JOIN RecipeRevision r ON r.pageId=p.pageId AND r.sourceId=p.sourceId
@@ -59,6 +59,18 @@ def make_matched_import_fixture(destination: Path, closed: Path, expected: str, 
         doc, page, source, revision, recipe, pixels, references = rows[0]
         need(all(re.fullmatch(UUID, field) for field in (doc, page, source)) and revision == 2 and
              all(re.fullmatch(r"[a-f0-9]{64}", field) for field in (recipe, pixels)))
+        counts = tuple(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in ("Job", "OcrPageWork", "OcrResult"))
+        if replace_saved_ocr and counts == (1, 1, 1):
+            # A real baseline export may already hold a saved result. Only its exact, sole producing chain may be superseded, and only in the disposable derivative.
+            need(db.execute("""
+                SELECT w.pageId,r.recipeRevision,r.sourcePixelSha256
+                FROM OcrPageWork w JOIN Job j ON w.jobId=j.jobId AND w.resultJobId=j.jobId
+                JOIN OcrResult r ON w.pageId=r.pageId
+                WHERE j.kind='PAGE_OCR' AND j.state='SUCCEEDED' AND j.canonicalInputSha256=w.inputSha256
+                LIMIT 2
+            """).fetchall() == [(page, revision, pixels)])
+        else:
+            need(counts == (0, 0, 0))
         undo = db.execute("SELECT documentId,action FROM UndoEntry LIMIT 2").fetchall()
         counts = db.execute("SELECT ownerType,count(*) FROM SourceReference WHERE sourceId=? GROUP BY ownerType", (source,)).fetchall()
         need(undo in ([], [(doc, "RECIPE_EDIT")]) and counts == [("PAGE", 1), ("RECIPE_HISTORY", 2)] + ([("UNDO", 1)] if undo else []) and
@@ -78,6 +90,9 @@ def make_matched_import_fixture(destination: Path, closed: Path, expected: str, 
     commands = f'''.restore "{closed.as_posix()}"
 PRAGMA foreign_keys=ON;
 BEGIN;
+DELETE FROM OcrResult;
+DELETE FROM OcrPageWork;
+DELETE FROM Job WHERE kind='PAGE_OCR';
 DELETE FROM SourceReference WHERE ownerType='UNDO' AND sourceId='{source}';
 DELETE FROM UndoEntry WHERE documentId='{doc}';
 UPDATE Source SET refCount=3 WHERE sourceId='{source}' AND refCount={references};

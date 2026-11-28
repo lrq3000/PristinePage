@@ -18,7 +18,7 @@ STAGES = "files/store/library-default-import-stages"
 UNDO_ROW = "SELECT undoId,documentId,beforeState,afterState,action,appliedDocumentRevision,expiresAt,state FROM UndoEntry LIMIT 2"
 
 
-def observe_attempts(run, private, target, operations, library, marker, baseline, observed_by_ms):
+def observe_attempts(run, private, target, operations, library, marker, baseline, observed_by_ms, *, activation=5):
     expected = set(operations)
     c.need(len(expected) == len(operations) in (2, 3) and all(re.fullmatch(c.UUID_TEXT, op) for op in operations),
            "The two fresh confirmations and any interrupted operation must be distinct")
@@ -39,7 +39,7 @@ def observe_attempts(run, private, target, operations, library, marker, baseline
                "Unexpected private matched-import entries")
         text, intent = c.read_stable_move_leaf(private, intent_path, 512)
         candidate = c.read_stable_move_leaf(private, stage_path, MAX_CATALOG, text=False)[1]
-        bound = verify_match_intent(text, op, library, marker)
+        bound = verify_match_intent(text, op, library, marker, activation=activation)
         c.need((int(candidate["node"][2]), candidate["sha256"]) == bound, "The private candidate changed")
         output = run.path(f"matched-candidate-{op}.sqlite")
         if not output.exists():
