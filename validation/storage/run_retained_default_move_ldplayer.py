@@ -415,8 +415,13 @@ def main(args):
         preserve()
         uncertain = "install"
         try:
+            session = tuple(review["playUpdate"])
+            await_idle_move_installer(adb, session, current)
+
             def installer(probe):
-                await_idle_move_installer(probe, tuple(review["playUpdate"]), current)
+                observed = require_unrelated_installer_or_idle(probe, play_session=session, allow_progress=True, observe_commit=True)
+                c.need(observed == "idle", "The installer is no longer idle; no further install admitted")
+
             install_successor(run, adb, current, previous, pair, binaries, seal_digest, (), admission=INSTALL,
                               require_installer=installer)
             installer(adb)

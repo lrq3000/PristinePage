@@ -765,11 +765,13 @@ def install_successor(run, adb, require_current, previous, pair, retained, diges
            all(run.installed_hash(name) == previous[name] for name in pair), "The exact replacement scope or installed pair changed")
     for name in names:
         require_current()
-        c.need(run.installed_hash(name) == previous[name] and c.sha(retained[name]) == pair[name],
+        c.need(run.installed_hash(name) == previous[name],
                "A package or retained APK changed before the exact qualified update")
         flags = c.install_flags(name, previous[name], pair[name], previous[c.TEST], previous[c.APP], require_installed=True)
         if require_installer is not None:
             require_installer(adb)
+        # Rehash after the last external observation, before the one-shot spend or handoff of the immutable file.
+        c.need(c.sha(retained[name]) == pair[name], "A package or retained APK changed before the exact qualified update")
         if name == names[0]:
             c.spend_settings_retry(run.raw.parent, admission,
                                    dict(generation=run.generation, receiptSha256=digest))

@@ -148,6 +148,33 @@ class DefaultSettingsImportReadbackTest(unittest.TestCase):
             self.assertTrue((root / f"settings-retry-spent-{INSTALL}.json").is_file())
         self.assertFalse(Path(directory).exists())
 
+    def test_retained_apk_replaced_during_installer_probe_is_never_dispatched_or_spent(self):
+        from run_default_settings_import_readback import INSTALL, install_successor
+        from types import SimpleNamespace
+
+        with TemporaryDirectory(prefix="pristinepage-default-install-fence-") as directory:
+            root = Path(directory)
+            raw = root / "run"
+            raw.mkdir()
+            previous = {c.APP: "a" * 64, c.TEST: "b" * 64}
+            files = {name: raw / f"{name}.apk" for name in previous}
+            for name, path in files.items():
+                path.write_bytes(name.encode("ascii"))
+            pair = {name: c.sha(path) for name, path in files.items()}
+            trial = SimpleNamespace(raw=raw, generation=self.operation, installed_hash=previous.__getitem__)
+
+            def adb(*args, **options):
+                self.fail(f"A changed successor must not be passed to ADB: {args[0]}")
+
+            def replace_during_probe(_):
+                files[c.APP].write_bytes(b"changed after preflight")
+
+            with self.assertRaisesRegex(RuntimeError, "retained APK changed"):
+                install_successor(trial, adb, lambda: None, previous, pair, files, "e" * 64, (),
+                                  admission=INSTALL, require_installer=replace_during_probe)
+            self.assertFalse((root / f"settings-retry-spent-{INSTALL}.json").exists())
+        self.assertFalse(Path(directory).exists())
+
     def test_locked_admission_refuses_replaced_review_or_spent_run_at_full_capacity(self):
         from run_default_settings_import_readback import require_readback_admission
 
