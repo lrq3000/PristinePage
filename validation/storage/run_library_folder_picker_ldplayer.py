@@ -15,6 +15,7 @@ from urllib.parse import quote, unquote
 import uuid
 
 from make_library_folder_picker_fixture import make_fixture, synthetic_scan
+from retain_test_apk import retain_apk
 from run_library_restore_ldplayer import close_owned, inspect_prior_pid, read_results, wait_for_allocator
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -3231,9 +3232,7 @@ def run(args):
     retained = {}
     for package, path in built.items():
         saved = raw / f"{package}.apk"
-        with path.open("rb") as incoming, saved.open("xb") as outgoing:
-            shutil.copyfileobj(incoming, outgoing)
-        need(sha(saved) == hashes[package], "Retained candidate APK changed")
+        retain_apk(path, saved, hashes[package])
         retained[package] = saved
     fixture = raw / "synthetic-library"
     if apply_retry:

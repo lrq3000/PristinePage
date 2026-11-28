@@ -8,6 +8,7 @@ import subprocess
 import sys
 from uuid import uuid4
 
+from retain_test_apk import retain_apk
 from run_default_settings_import_ldplayer import read_pool_before_admission, snapshot_pool, write_inputs
 from run_local_ocr_guest import inspect_fresh_registration
 from run_selected_recipe_death_ldplayer import (
@@ -206,8 +207,7 @@ def main(args):
     proof, sealed = {}, {}
     for package, apk in built.items():
         retained = raw / f"{package}.apk"
-        with apk.open("rb") as origin, retained.open("xb") as copy:
-            shutil.copyfileobj(origin, copy)
+        retain_apk(apk, retained, pair[package])
         proof[package] = c.exact_apk(retained, pair[package], c.ROOT / "validation/raw/providers/ocr-app-standard-full", package == c.TEST)
         sealed[package] = retained, pair[package]
     c.require_independent_manifests(proof.values())

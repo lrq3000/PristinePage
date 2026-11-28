@@ -10,6 +10,7 @@ import subprocess
 import sys
 from uuid import uuid4
 
+from retain_test_apk import retain_apk
 from run_recipe_process_diagnostic_ldplayer import READBACK_RELEASE, reconciled_grant_inventory
 from run_retained_recipe_readback_ldplayer import (
     COLD_RECIPE_REFUSAL, COLD_RUN, LATEST_RELEASE, LATEST_RUN, ORIGINAL_RUN, RECIPE_DEATH_RELEASE, verify_publication,
@@ -250,9 +251,7 @@ def main(receipt, digest, manifest, *, corrected=False):
     retained = {}
     for name, origin in files.items():
         retained[name] = evidence / f"{name}.apk"
-        with origin.open("rb") as data, retained[name].open("xb") as output:
-            shutil.copyfileobj(data, output)
-        c.need(c.sha(retained[name]) == pair[name], "The retained Settings candidate changed")
+        retain_apk(origin, retained[name], pair[name])
     fixtures = []
     for name, alternate in (("source", True), ("destination", False)):
         path = evidence / f"synthetic-{name}"

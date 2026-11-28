@@ -10,6 +10,7 @@ import subprocess
 import sys
 from uuid import uuid4
 
+from retain_test_apk import retain_apk
 from run_retained_recipe_readback_ldplayer import LATEST_RELEASE, LATEST_RUN
 from run_selected_recipe_death_ldplayer import (
     GUEST_PURPOSE, MOVE_SPEND, PROCESS_DIAGNOSTIC_CASE, await_writer_exit_with_evidence, c,
@@ -84,9 +85,7 @@ def run_diagnostic(receipt, receipt_sha, manifest):
 
     evidence.mkdir()
     retained = evidence / f"{c.TEST}.apk"
-    with successor.open("rb") as origin, retained.open("xb") as output:
-        shutil.copyfileobj(origin, output)
-    c.need(c.sha(retained) == pair[c.TEST], "Diagnostic test copy changed")
+    retain_apk(successor, retained, pair[c.TEST])
     with (evidence / f"{prefix}-artifacts.json").open("x", encoding="utf8") as record:
         json.dump(dict(source=source, priorRelease=READBACK_RELEASE, proof=proof, receiptSha256=receipt_sha), record)
         record.flush()

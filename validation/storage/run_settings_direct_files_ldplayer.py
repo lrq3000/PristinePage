@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+from retain_test_apk import retain_apk
 import subprocess
 import time
 import uuid
@@ -153,7 +154,7 @@ def run(app_sha, test_sha, manifest, predecessor_sha, *, qualify_pointer_recover
     saved = {package: (manifest.parent if continued_recovery else raw) / f"{package}.apk" for package in paths}
     for package, path in paths.items():
         if not continued_recovery:
-            shutil.copyfile(path, saved[package])
+            retain_apk(path, saved[package], pair[package])
         checks.need(checks.sha(saved[package]) == pair[package], "APK changed while retaining evidence")
     ns = checks.load_allocator(root, guest, raw, "pristinepage-tree-" + os.environ["OPENCODE_SESSION_ID"])
     base = checks.run_type(ns, purpose="pristinepage-library-app-tree",

@@ -10,6 +10,7 @@ import subprocess
 import sys
 from uuid import uuid4
 
+from retain_test_apk import retain_apk
 from run_selected_recipe_death_ldplayer import (
     c, ensure_guest_documents, install_exact_absent_pair, require_build_receipt, require_guest_documents,
     require_idle_installer, require_released_slot,
@@ -205,8 +206,7 @@ def main(args):
     for package, path in built.items():
         target = (retained if recovering else raw) / f"{package}.apk"
         if not recovering:
-            with path.open("rb") as old, target.open("xb") as copied:
-                shutil.copyfileobj(old, copied)
+            retain_apk(path, target, pair[package])
         proof[package] = c.exact_apk(target, pair[package], c.ROOT / "validation/raw/providers/ocr-app-standard-full", package == c.TEST)
         artifacts[package] = (target, pair[package])
     c.require_independent_manifests(proof.values())
