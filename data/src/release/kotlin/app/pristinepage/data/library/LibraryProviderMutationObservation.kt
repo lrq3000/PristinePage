@@ -6,5 +6,7 @@ internal object LibraryProviderMutationObservation {
     inline fun create() = Unit
     inline fun move() = Unit
     inline fun writeOpen() = Unit
-    inline fun readAttempt() = Unit
+    inline fun query() = Unit
+    inline fun readOpen() = Unit
+    inline fun assetOpen() = Unit
 }

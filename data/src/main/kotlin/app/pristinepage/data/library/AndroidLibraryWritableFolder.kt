@@ -128,7 +128,7 @@ class AndroidLibraryWritableFolder(context: Context) {
             requireExactAccess()
             val leaf = document(id)
             val descriptor = resolverCall {
-                if (mode == "r") LibraryProviderMutationObservation.readAttempt()
+                if (mode == "r") LibraryProviderMutationObservation.readOpen()
                 else LibraryProviderMutationObservation.writeOpen()
                 resolver.openFileDescriptor(leaf, mode, signal)
             }
@@ -147,7 +147,7 @@ class AndroidLibraryWritableFolder(context: Context) {
         private fun query(uri: Uri, limit: Int): List<LibraryTreeReadSource.Entry> {
             requireExactAccess()
             val rows = resolverCall {
-                LibraryProviderMutationObservation.readAttempt()
+                LibraryProviderMutationObservation.query()
                 resolver.query(uri, LibraryTreeProviderRows.projection, null, null, null, signal).use {
                     LibraryTreeProviderRows.read(it, limit, checkpoint)
                 }

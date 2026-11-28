@@ -1181,7 +1181,6 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         block: (Backend, LibraryBackupRead, () -> Unit) -> T,
     ): T = withContext(Dispatchers.IO) {
         val checkpoint = { coroutineContext.ensureActive() }
-        LibraryProviderMutationObservation.readAttempt()
         LibraryProviderAttempt.run {
             withLibraryProviderSignal { signal ->
                 val root = localTreeDocumentId(tree) ?: throw LibraryTreeUnavailable("This folder provider is not supported")
@@ -1227,6 +1226,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         fun openRootDirectory(): ParcelFileDescriptor {
             requireRoot()
             val descriptor = try {
+                LibraryProviderMutationObservation.readOpen()
                 resolver.openFileDescriptor(document(rootId), "r", signal)
             } catch (_: SecurityException) {
                 throw LibraryTreeUnavailable("The selected library directory is unavailable")
@@ -1275,7 +1275,10 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
             checkAccess()
             val item = admitted[id] ?: throw IOException("The library file was not enumerated in the selected tree")
             if (item.entry.directory) throw IOException("The enumerated library entry is not a file")
-            val descriptor = try { resolver.openAssetFileDescriptor(document(id), "r", signal) } catch (_: SecurityException) {
+            val descriptor = try {
+                LibraryProviderMutationObservation.assetOpen()
+                resolver.openAssetFileDescriptor(document(id), "r", signal)
+            } catch (_: SecurityException) {
                 throw LibraryTreeUnavailable("The selected library file is unavailable")
             } catch (_: OperationCanceledException) {
                 checkpoint()
@@ -1295,6 +1298,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         private fun query(uri: Uri, maximum: Int, checkpoint: () -> Unit): List<LibraryTreeReadSource.Entry> {
             checkpoint()
             val entries = try {
+                LibraryProviderMutationObservation.query()
                 resolver.query(uri, LibraryTreeProviderRows.projection, null, null, null, signal).use {
                     LibraryTreeProviderRows.read(it, maximum, checkpoint)
                 }
