@@ -151,7 +151,9 @@ def main(args):
         current()
         c.need({pkg: run.installed_hash(pkg) for pkg in (c.APP, c.TEST)} == assets["review"]["sha256"], "Exact installed pair changed")
         run.save(run.path("outcome.json"), dict(outcome, writerBoot=writer_boot, readbackBoot=int(boot),
-                 appLaunched=False, packagesInstalled=False, providerWriterLaunched=False, separateSpentDestinationPreserved=True), durable=True)
+                 appLaunchDispatched=False, installDispatched=False, providerWriterDispatched=False,
+                 scopedProcessesAbsentDuringObservation=True, bootWideProcessAbsenceEstablished=False,
+                 separateSpentDestinationPreserved=True), durable=True)
     finally:
         if run.claimed:
             c.close_owned(run)

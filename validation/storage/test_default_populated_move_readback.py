@@ -96,6 +96,30 @@ class DefaultPopulatedMoveReadbackTest(unittest.TestCase):
     def test_binds_independent_catalogs_and_exact_adopted_pointer(self):
         self.assertEqual(self.operation, verify_default_populated_move(**self.evidence()))
 
+    def test_empty_move_requires_returned_default_and_a_new_initial_generation(self):
+        from default_populated_move_readback import verify_returned_default_empty_move
+
+        marker = f"pristinepage-library-v1\n{self.default}\n{self.operation}\n-\n8\n4096\n{'1' * 64}\n"
+        grant = self.sealed(f"pristinepage-library-grant-v1\n{self.operation}\n3\n{self.uri}\n")
+        returned = self.sealed(f"pristinepage-active-library-v1\n{self.default}\n3\n-\n-\n")
+        origin = self.sealed(f"pristinepage-active-library-v1\n{self.default}\n1\n-\n-\n")
+        intent = self.sealed(f"pristinepage-empty-destination-move-intent-v1\nDEFAULT\n{self.default}\n3\n24\n"
+                             f"{'5' * 64}\n{'6' * 64}\n" + grant + marker)
+        complete = f"pristinepage-empty-destination-move-complete-v1\n{self.operation}\n{self.digest(intent)}\n"
+        ack = f"pristinepage-empty-destination-move-adopted-v1\n{self.operation}\n{self.digest(complete)}\n4\n"
+        adopted = self.sealed(f"pristinepage-active-library-v2\n{self.default}\n4\n{self.operation}\n"
+                              f"{self.operation}\n{self.digest(grant + marker)}\n")
+        args = dict(origin=origin, returned=returned, adopted=adopted, destination=self.folder, tree=self.uri,
+                    operation=self.operation, boot=24, marker=marker, grant=grant, source_key="5" * 64,
+                    intent=intent, complete=complete, ack=ack, catalog=(4096, "1" * 64))
+        self.assertEqual(self.default, verify_returned_default_empty_move(**args))
+        for field, changed in (("returned", origin), ("source_key", "4" * 64), ("boot", 25),
+                               ("catalog", (8192, "1" * 64)), ("ack", ack.replace("\n4\n", "\n3\n")),
+                               ("marker", marker.replace("\n-\n", f"\n{self.predecessor}\n")),
+                               ("grant", grant.replace("\n3\n", "\n1\n")), ("adopted", returned)):
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                verify_returned_default_empty_move(**(args | {field: changed}))
+
     def test_live_attempt_readback_requires_closed_owned_catalogs_and_exact_spends(self):
         with TemporaryDirectory(prefix="pristinepage-ordinary-move-attempt-") as temp:
             root = Path(temp)
