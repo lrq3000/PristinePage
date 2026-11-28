@@ -1,0 +1,46 @@
+import unittest
+
+
+class FreshMatchedDefaultImportTest(unittest.TestCase):
+    def test_only_exact_terminal_phase_clears_cleanup_block(self):
+        from run_fresh_matched_default_import_ldplayer import NativePhases
+
+        spent = []
+        active = NativePhases(lambda phase, boot: spent.append((phase, boot)))
+        active.start("install", "1")
+        self.assertEqual("install", active.pending)
+        with self.assertRaises(RuntimeError):
+            active.start("seed-and-export", "1")
+        with self.assertRaises(RuntimeError):
+            active.end("seed-and-export")
+        self.assertEqual([("install", "1")], spent)
+        self.assertEqual("install", active.pending)
+        active.end("install")
+        self.assertIsNone(active.pending)
+        self.assertEqual("install", active.last)
+
+    def test_pool_does_not_treat_a_stopped_registration_as_fresh(self):
+        from run_fresh_matched_default_import_ldplayer import require_empty_pool
+
+        guest = "agent-pristinepage-tree-0123456789ab"
+        require_empty_pool(guest, [], [], set())
+        unrelated = ["0", "retained", "0", "0", "0", "-1", "-1"]
+        for rows, disks in (([unrelated], set()), ([], {"leidian0"})):
+            with self.subTest(rows=rows, disks=disks), self.assertRaisesRegex(RuntimeError, "pool"):
+                require_empty_pool(guest, rows, [], disks)
+
+    def test_backup_witness_must_name_exact_initial_pointer_and_generation(self):
+        from run_fresh_matched_default_import_ldplayer import baseline_fields
+
+        library, doc, page, source, backup, generation = (f"aaaaaaaa-aaaa-4aaa-8aaa-{i:012d}" for i in range(1, 7))
+        name = f"PristinePage-backup-{generation}"
+        witness = f"fresh-matched-default-v1\n{library}\n{doc}\n{page}\n{source}\n{backup}\n{generation}\n{name}\n"
+        marker = f"pristinepage-library-v1\n{backup}\n{generation}\n-\n8\n4096\n{'a' * 64}\n"
+        self.assertEqual(([doc, page, source], name, generation, 4096, "a" * 64),
+                         baseline_fields(witness, marker, library))
+        for wrong_witness, wrong_marker in ((witness, marker.replace(backup, library)),
+                                            (witness.replace(library, backup), marker),
+                                            (witness.rstrip("\n"), marker),
+                                            (witness.replace(name, "../elsewhere"), marker)):
+            with self.subTest(witness=wrong_witness, marker=wrong_marker), self.assertRaises(RuntimeError):
+                baseline_fields(wrong_witness, wrong_marker, library)

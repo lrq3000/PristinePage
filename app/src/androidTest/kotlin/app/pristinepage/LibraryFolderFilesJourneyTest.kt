@@ -211,6 +211,7 @@ class LibraryFolderFilesJourneyTest {
                 "settingsMovesTheRetainedSyntheticDefaultIntoANewFilesLibrary",
                 "settingsReturnsToTheRetainedDefaultAfterPopulatedMove", "settingsMovesTheReturnedDefaultIntoAnEmptyFilesFolder",
                 "settingsReturnsToTheRetainedDefaultAfterEmptyMove", "settingsConfirmsTheSameMatchedDefaultBackupTwice",
+                "settingsExportsTheFreshMatchedDefaultBaseline",
                 "cancelsMatchedDefaultImportCallerAfterItsExactCommit", undeliveredDefaultReadback)) {
             return@TestRule retainedMain.apply(next, description)
         }
@@ -891,16 +892,70 @@ class LibraryFolderFilesJourneyTest {
         }
     }
 
+    @Test fun settingsExportsTheFreshMatchedDefaultBaseline() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        val folder = settingsFixtureFolder()
+        check(InstrumentationRegistry.getArguments().getString("libraryFreshMatchedDefault") == "1")
+        val graph = runBlocking { app.services.imports() }
+        seedDefaultImportFixture(app, graph)
+        val activation = graph.activation
+        val (document, page, original) = requireReturnedDefaultFixture(app, activation)
+        val appFiles = app.filesDir.canonicalFile
+        val settings = File(appFiles, "library-settings")
+        val pointer = File(settings, "active-library")
+        val before = pointer.readBytes()
+        assertEquals(listOf("active-library"), settings.list()?.toList())
+        assertEquals(DefaultImportStatus.Clear, runBlocking { app.services.defaultImportStatus(activation, null) })
+        val ui = retainedMain
+        app.savedOcrSignals.requireStartupReconciliation(activation)
+        app.savedOcrSignals.onStartup(activation)
+        ui.waitUntil(45_000) {
+            app.savedOcrSignals.isStartupComplete(activation) &&
+                runBlocking { graph.store.savedOcr.readStatus(document, page, 2) }?.phase in
+                    setOf(SavedOcrWork.PagePhase.READY, SavedOcrWork.PagePhase.FAILED, SavedOcrWork.PagePhase.CANCELED)
+        }
+        val backup = ui.runOnUiThread { ViewModelProvider(ui.activity)[LibraryBackupViewModel::class.java].session }
+        check(runBlocking { app.services.discoverDefaultBackups(activation) }.let { it.receipts.isEmpty() && it.unresolvedCount == 0 })
+        ui.onNodeWithTag("atelier-settings").performClick()
+        ui.onNodeWithTag("settings-open-library_storage").performClick()
+        ui.waitUntil(20_000) {
+            backup.state.value.issuedAt == activation &&
+                ui.onAllNodes(hasTestTag("library-backup-export") and isEnabled()).fetchSemanticsNodes().size == 1
+        }
+        ui.onNodeWithTag("library-backup-export").performScrollTo().performClick()
+        selectHintedSettingsBackupDestination(instrumentation, app, backup, activation, folder, ui)
+        ui.waitUntil(40_000) { ui.onAllNodes(hasTestTag("library-backup-completed")).fetchSemanticsNodes().size == 1 }
+        val history = runBlocking { app.services.discoverDefaultBackups(activation) }
+        assertEquals(0, history.unresolvedCount)
+        val receipt = (history.receipts.single() as LibraryFolderExportState.Completed).receipt
+        val source = runBlocking { graph.store.editablePages.load(document, page) }.sourceId
+        assertArrayEquals(before, pointer.readBytes())
+        assertEquals(emptyMap<String, Pair<Boolean, Boolean>>(), LibraryIndependentRootGrants.inventory(app))
+        assertArrayEquals(LibraryDefaultFolderExportProbe.originalPng(), original.readBytes())
+        Files.write(File(appFiles, "library-fresh-matched-baseline-$folder").toPath(),
+            listOf("fresh-matched-default-v1", activation.libraryId, document.value, page.value, source.value,
+                receipt.libraryId, receipt.generationId, receipt.folderName)
+                .joinToString("\n", postfix = "\n").toByteArray(Charsets.US_ASCII), CREATE_NEW)
+    }
+
+    private fun matchedDefaultActivation() = retainedMoveActivation("libraryExpectedDefaultId",
+        when (InstrumentationRegistry.getArguments().getString("libraryFreshMatchedDefault")) {
+            null -> 5L
+            "1" -> 1L
+            else -> error("Unknown matched Default baseline")
+        })
+
     @Test fun settingsConfirmsTheSameMatchedDefaultBackupTwice() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext.applicationContext as PristinePageApplication
-        val expected = retainedMoveActivation("libraryExpectedDefaultId", 5)
+        val expected = matchedDefaultActivation()
         val (document, page, original) = requireReturnedDefaultFixture(app, expected)
         val folder = settingsFixtureFolder()
         val witness = LibraryIndependentRootGrants
         val (source, _) = witness.paths(folder)
         val grants = witness.inventory(app)
-        assertEquals(List(2) { true to true }, grants.values.toList())
+        assertEquals(if (expected.number == 1L) emptyList() else List(2) { true to true }, grants.values.toList())
         witness.refuseEffectiveWrite(app, witness.spellings(source))
         witness.refuseParentAccess(app, folder)
         val graph = runBlocking { app.services.imports() }
@@ -1054,7 +1109,7 @@ class LibraryFolderFilesJourneyTest {
     @Test fun cancelsMatchedDefaultImportCallerAfterItsExactCommit() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext.applicationContext as PristinePageApplication
-        val activation = retainedMoveActivation("libraryExpectedDefaultId", 5)
+        val activation = matchedDefaultActivation()
         val folder = settingsFixtureFolder()
         val witness = LibraryIndependentRootGrants
         val (source, _) = witness.paths(folder)
@@ -1131,7 +1186,7 @@ class LibraryFolderFilesJourneyTest {
     @Test fun settingsFindsTheUndeliveredMatchedDefaultImport() {
         val args = InstrumentationRegistry.getArguments()
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as PristinePageApplication
-        val activation = retainedMoveActivation("libraryExpectedDefaultId", 5)
+        val activation = matchedDefaultActivation()
         val operation = checkNotNull(args.getString("libraryExpectedImportOperation"))
         val expectedProducer = checkNotNull(args.getString("libraryExpectedImportProducer"))
         val document = DocumentId(checkNotNull(args.getString("libraryExpectedImportDocument")))
@@ -1774,6 +1829,7 @@ class LibraryFolderFilesJourneyTest {
 
     private fun selectHintedSettingsBackupDestination(instrumentation: Instrumentation, app: Context,
         backup: LibraryBackupSession, issuing: LibraryActivation, destination: String,
+        ui: AndroidComposeTestRule<*, MainActivity> = compose,
     ) {
         val expected = LibraryFolderPickerContract(writable = true).createIntent(app, Unit)
         val component = checkNotNull(expected.component)
@@ -1793,8 +1849,8 @@ class LibraryFolderFilesJourneyTest {
         }
         instrumentation.addMonitor(monitor)
         try {
-            compose.onNodeWithTag("library-backup-choose-folder").performClick()
-            compose.waitUntil(12_000) { invalid.get() || backup.state.value.notice != null ||
+            ui.onNodeWithTag("library-backup-choose-folder").performClick()
+            ui.waitUntil(12_000) { invalid.get() || backup.state.value.notice != null ||
                 instrumentation.uiAutomation.rootInActiveWindow?.packageName?.toString() == component.packageName }
             assertFalse(invalid.get())
             assertEquals(1, launches.get())
