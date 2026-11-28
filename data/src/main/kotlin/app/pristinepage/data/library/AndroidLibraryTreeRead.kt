@@ -512,6 +512,78 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         return verifiedChild
     }
 
+    /** Reopen the completed Import's exact destination. The incoming grant and the provider writer are never needed again. */
+    internal suspend fun recoverInterruptedImport(
+        issuing: LocalSelectedLibraryAuthority.Selected.Folder, authority: LocalSelectedLibraryAuthority,
+        beforePointerReplace: () -> Unit, allowRecovery: Boolean,
+    ): LibraryActivation? = withContext(Dispatchers.IO) {
+        val files = app.filesDir.toPath().toRealPath()
+        withSelectedLibraryWriteLane(files) { lane ->
+            var expected = issuing
+            fun requireSelection() {
+                coroutineContext.ensureActive()
+                lane.requireCurrent(files)
+                if (authority.read() != expected) throw LibraryTreeUnavailable("The interrupted Import selection changed")
+            }
+            requireSelection()
+            try {
+                RoomSelectedLibraryMerge.discoverMove(files, issuing, ::requireSelection)
+                return@withSelectedLibraryWriteLane null
+            } catch (_: SelectedImportNeedsAttention) { /* Only typed unresolved evidence can enter the Import reader. */ }
+            if (!allowRecovery) throw SelectedImportNeedsAttention()
+
+            val tree = Uri.parse(issuing.grant.exactUri)
+            val predecessor = issuing.expectedGeneration
+            val adopted = withReadBackend(tree, scratchDirectory, ::requireSelection, bindAcrossChecks = true) { backend, read, checkpoint ->
+                backend.requireWritableAccess()
+                backend.openRootDirectory().use { held ->
+                    val root = AndroidLibraryDescriptorAncestry.observe(held)
+                    fun requireRoot() {
+                        requireSelection()
+                        backend.requireWritableAccess()
+                        backend.rebindRoot(root)
+                        backend.requireWritableAccess()
+                    }
+                    val observed = read.observeTip(predecessor)
+                    if (observed.libraryId != predecessor.libraryId || observed.predecessorId != predecessor.id ||
+                        observed.catalogSchema != predecessor.catalogSchema
+                    ) throw SelectedImportNeedsAttention()
+                    val receipt = RoomSelectedLibraryMerge.inspectCompletedImport(files, observed.id, issuing, ::requireSelection)
+                        ?: throw SelectedImportNeedsAttention()
+                    if (receipt.intent.candidate != observed || receipt.intent.destinationRootKey != selectedMergeRootKey(tree, root)) {
+                        throw SelectedImportNeedsAttention()
+                    }
+                    fun requireEvidence() {
+                        // No recipe attempt (including a spent ID) may be settled through the Import route.
+                        LocalLibraryDirectory(files.toFile()).requireUnspentCatalogRevision(observed.id)
+                        if (androidRecipeAttempts(files, checkpoint).find(observed.id) != null) throw SelectedImportNeedsAttention()
+                        RoomSelectedLibraryMerge.requireImportRecoveryScope(files, issuing, receipt, ::requireSelection)
+                    }
+                    requireEvidence()
+                    requireRoot()
+                    readCatalog(read, observed, checkpoint) { _, _ -> Unit }
+                    val next = authority.advanceOrReadVerifiedFolderGeneration(issuing, observed, beforePointerReplace) {
+                        requireImportCutoverEvidence(requirePrivate = ::requireEvidence, requireProvider = {
+                            requireRoot()
+                            read.requireCurrent(observed, predecessor, verifyRetainedCatalog = true)
+                            requireRoot()
+                        })
+                    }
+                    expected = next
+                    requireRoot()
+                    read.requireCurrent(observed, predecessor)
+                    requireRoot()
+                    next
+                }.also {
+                    requireSelection()
+                    backend.requireWritableAccess()
+                }
+            }
+            requireSelection()
+            adopted.selection.identity.let { LibraryActivation(it.libraryId, it.activation) }
+        }
+    }
+
     /** Scope a cold read to the exact selected folder and one completed direct successor. */
     internal suspend fun observeInterruptedRecipeSuccessor(issuedAt: LibraryActivation): LibraryGeneration? =
         reconcileInterruptedRecipe(issuedAt, advancePointer = false)?.generation

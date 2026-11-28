@@ -179,8 +179,14 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     internal suspend fun recoverSelectedMove(activation: LibraryActivation, operation: String): LibraryActivation? =
         withSelectedLibraryLane { libraryStartup.recoverSelectedMove(selectedLibraryScratch(), activation, operation) }
 
-    internal suspend fun reconnectLibrary(activation: LibraryActivation, tree: Uri, beforePointerReplace: () -> Unit): LibraryActivation =
-        withSelectedLibraryLane { libraryStartup.reconnectSelectedFolder(selectedLibraryScratch(), activation, tree, beforePointerReplace) }
+    internal suspend fun reconnectLibrary(activation: LibraryActivation, tree: Uri, alreadyHadWritableGrant: Boolean, allowSuccessor: Boolean,
+        beforePointerReplace: () -> Unit,
+        deliver: (AndroidLibraryStartup.Location) -> Unit,
+    ) = withSelectedLibraryLane {
+        val next = libraryStartup.reconnectSelectedFolder(selectedLibraryScratch(), activation, tree,
+            allowImportRecovery = alreadyHadWritableGrant, allowSuccessor = allowSuccessor, beforePointerReplace = beforePointerReplace)
+        deliverVerifiedSelectedLocation(next, deliver)
+    }
 
     internal suspend fun returnToDefaultLibrary(activation: LibraryActivation): LibraryActivation =
         withSelectedLibraryLane { libraryStartup.returnToDefault(activation) }
@@ -192,7 +198,11 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
         beforeProviderMutation: () -> Unit, deliver: (AndroidLibraryStartup.Location) -> Unit,
     ) = withSelectedLibraryLane {
         val next = libraryStartup.importIntoSelected(selectedLibraryScratch(), preview, beforeProviderMutation)
-        val observed = libraryStartup.confirmSelectedImportLocation(next)
+        deliverVerifiedSelectedLocation(next, deliver)
+    }
+
+    private suspend fun deliverVerifiedSelectedLocation(next: LibraryActivation, deliver: (AndroidLibraryStartup.Location) -> Unit) {
+        val observed = libraryStartup.confirmWritableFolderLocation(next)
         currentCoroutineContext().ensureActive()
         deliver(observed)
     }

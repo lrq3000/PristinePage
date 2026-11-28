@@ -13,3 +13,9 @@ internal fun <T> confirmSelectedImportPresentation(read: () -> Selected?, expect
     requireExact()
     return result
 }
+
+/** The private check can force directories; do not carry an earlier grant/root observation through that wait into a swap. */
+internal fun requireImportCutoverEvidence(requirePrivate: () -> Unit, requireProvider: () -> Unit) {
+    requirePrivate()
+    requireProvider()
+}

@@ -142,6 +142,14 @@ object LibraryDescriptorAncestryWitness {
     suspend fun recoverSelectedMove(context: Context, scratch: File, operation: String): LibraryActivation? =
         AndroidLibraryStartup(context).recoverSelectedMove(scratch, operation)
 
+    suspend fun interruptSelectedImportBeforePointer(context: Context, scratch: File, issued: LibraryActivation, source: Uri,
+        interrupt: (String) -> Nothing,
+    ): LibraryActivation {
+        val startup = AndroidLibraryStartup(context)
+        val preview = startup.prepareSelectedImport(scratch, issued, source)
+        return startup.importIntoSelectedBound(scratch, preview, beforePointerReplace = { interrupt(preview.operation) })
+    }
+
     suspend fun observeSelectedMovePointer(context: Context, scratch: File, issuing: LibraryActivation, destination: Uri,
         onPointerVerified: (LibraryActivation) -> Unit,
     ): LibraryActivation {

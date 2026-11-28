@@ -133,6 +133,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.RuleChain
@@ -2361,6 +2362,76 @@ class LibraryFolderFilesJourneyTest {
                 assertArrayEquals(checkNotNull(switched), pointer.readBytes())
                 assertFalse(File(attempt, "move.ack").exists())
                 assertEquals(retained, reconnectPublication(app.contentResolver, destination, operation))
+            } }
+        }
+    }
+
+    @Test fun reconnectAdoptsACompletedSelectedImportWithoutReplayingTheWriter() {
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, verifiedTouchResult = true) { app, folder, trees, before ->
+            val (destination, source) = trees
+            val files = File(app.filesDir.canonicalFile, "library-import-cutover-$folder").apply { check(mkdir()) }
+            val scope = isolatedFolderDeathContext(app, files)
+            val scratch = File(files, "scratch").apply { check(mkdir()) }
+            val selected = LibraryDescriptorAncestryWitness
+            val pointer = File(files, "library-settings/active-library")
+            val journal = File(files, "library-selected-merge-v1/merge-stages")
+            LibraryProviderMutationWitness.start().use { provider -> runBlocking {
+                val issuing = selected.seedRecipeEditBinding(scope, scratch, destination)
+                val original = pointer.readBytes()
+                val previous = pointer.readLines()[4]
+                val previousPublication = reconnectPublication(app.contentResolver, destination, previous)
+                val incoming = AndroidLibraryTreeRead(scope, scratch).verify(source).generationId
+                val incomingPublication = reconnectPublication(app.contentResolver, source, incoming)
+                fun retainedAttempt(operation: String): Map<String, String> {
+                    val leaves = checkNotNull(File(journal, operation).listFiles())
+                    assertTrue(leaves.size in 5..8 && leaves.any { it.name == "selected-merge.complete" })
+                    return leaves.associate { it.name to sha256(it.readBytes()) }
+                }
+                var exactOperation: String? = null
+                val interrupted = IOException("Stop delivery before the Selected Import pointer swap")
+                val refusal = runCatching {
+                    selected.interruptSelectedImportBeforePointer(scope, scratch, issuing, source) { operation ->
+                        exactOperation = operation
+                        assertArrayEquals(original, pointer.readBytes())
+                        assertTrue(File(journal, "$operation/selected-merge.complete").isFile)
+                        assertTrue(provider.counts().all { it > 0 })
+                        throw interrupted
+                    }
+                }.exceptionOrNull()
+                assertSame(interrupted, refusal)
+                val operation = checkNotNull(exactOperation)
+                val writerCounts = provider.counts()
+                val published = reconnectPublication(app.contentResolver, destination, operation)
+                val retained = retainedAttempt(operation)
+                assertEquals(incomingPublication, reconnectPublication(app.contentResolver, source, incoming))
+                app.contentResolver.releasePersistableUriPermission(source, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                val grants = before + (destination.toString() to (true to true))
+                assertEquals(grants, LibraryIndependentRootGrants.inventory(app))
+                val startup = AndroidLibraryStartup(scope)
+                assertEquals(AndroidLibraryStartup.SelectedMoveStatus.ImportInterrupted, startup.selectedMoveStatus(issuing))
+                assertTrue(runCatching { startup.returnToDefault(issuing) }.isFailure)
+                assertTrue(runCatching {
+                    startup.reconnectSelectedFolder(scratch, issuing, destination, allowImportRecovery = false)
+                }.isFailure)
+                assertTrue(runCatching {
+                    startup.reconnectSelectedFolder(scratch, issuing, destination, allowImportRecovery = true, allowSuccessor = false)
+                }.isFailure)
+                assertArrayEquals(original, pointer.readBytes())
+                assertEquals(writerCounts, provider.counts())
+                val beforeRecovery = provider.readCounts()
+                val adopted = startup.reconnectSelectedFolder(scratch, issuing, destination, allowImportRecovery = true)
+                val recovered = provider.readCounts()
+                assertTrue(recovered.queries > beforeRecovery.queries && recovered.fileOpens > beforeRecovery.fileOpens &&
+                    recovered.assetOpens > beforeRecovery.assetOpens)
+                assertEquals(issuing.copy(number = issuing.number + 1), adopted)
+                assertEquals(operation, pointer.readLines()[4])
+                assertEquals(adopted, startup.reconnectSelectedFolder(scratch, adopted, destination, allowSuccessor = false))
+                assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Clear, startup.selectedMoveStatus(adopted))
+                assertEquals(writerCounts, provider.counts())
+                assertEquals(published, reconnectPublication(app.contentResolver, destination, operation))
+                assertEquals(previousPublication, reconnectPublication(app.contentResolver, destination, previous))
+                assertEquals(retained, retainedAttempt(operation))
+                assertEquals(grants, LibraryIndependentRootGrants.inventory(app))
             } }
         }
     }

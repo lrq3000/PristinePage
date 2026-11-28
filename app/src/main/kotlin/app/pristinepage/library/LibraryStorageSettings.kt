@@ -133,19 +133,25 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
                 if (!delivery.consume(location.activation)) return@launch
                 val destination = checkNotNull(AndroidLibraryTreeReadLabel.forUri(picked.uri))
                 // Register the provisional grant inside IO before dispatch can lose its cleanup owner.
+                val reconnectPolicy = if (picker.action == Action.RECONNECT) {
+                    selectedReconnectGrantPolicy { services.selectedMoveStatus(location.activation) }
+                } else null
                 withContext(Dispatchers.IO) {
-                    grant = LibraryFolderGrantHandoff(app).previewGrant(picked, writable = picker.action != Action.IMPORT)
+                    grant = LibraryFolderGrantHandoff(app).previewGrant(picked, writable = picker.action != Action.IMPORT,
+                        retainedOnly = reconnectPolicy?.retainedOnly == true)
                 }
                 val acquired = checkNotNull(grant)
                 if (picker.action == Action.RECONNECT) {
-                    val verified = services.reconnectLibrary(location.activation, acquired.tree) {
+                    services.reconnectLibrary(location.activation, acquired.tree, acquired.alreadyHeldRequestedModes,
+                        allowSuccessor = checkNotNull(reconnectPolicy).allowSuccessor, beforePointerReplace = {
                         // An uncertain pointer swap may already rely on the reintroduced exact grant.
                         acquired.retain()
                         replacingPointer.set(true)
+                    }) { observed ->
+                        acquired.retain()
+                        current.value = current.value.copy(location = observed, change = Change(location.activation, observed.activation),
+                            moveStatus = SelectedMoveStatus.Unavailable)
                     }
-                    acquired.retain()
-                    current.value = current.value.copy(location = services.storageLocation(), change = Change(location.activation, verified),
-                        moveStatus = SelectedMoveStatus.Unavailable)
                 } else {
                     val preview = when (picker.action) {
                         Action.IMPORT -> if (location.folderLabel == null) {
@@ -449,7 +455,7 @@ internal fun AndroidLibraryStartup.Location.requiresLibraryReconnect(refusedActi
     val backupState by backup.state.collectAsStateWithLifecycle()
     val location = state.location
     // A persisted grant only proves its modes, not that the exact root or accepted generation still opens.
-    val reconnect = location?.requiresLibraryReconnect(refusedActivation) == true
+    val reconnect = location?.requiresLibraryReconnect(refusedActivation) == true || state.moveStatus == SelectedMoveStatus.ImportInterrupted
     val fallback = stringResource(R.string.library_selected_folder)
     val default = stringResource(R.string.library_default_location)
     val label = location?.folderLabel?.ifBlank { fallback } ?: default
@@ -482,6 +488,7 @@ internal fun AndroidLibraryStartup.Location.requiresLibraryReconnect(refusedActi
                     Text(stringResource(R.string.library_move_recover))
                 }
                 SelectedMoveStatus.Incomplete -> Text(stringResource(R.string.library_move_incomplete))
+                SelectedMoveStatus.ImportInterrupted -> Text(stringResource(R.string.library_selected_import_unconfirmed))
                 SelectedMoveStatus.Unavailable -> TextButton(onClick = owner::refresh, enabled = selectable,
                     modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.library_check_move_status)) }
             }

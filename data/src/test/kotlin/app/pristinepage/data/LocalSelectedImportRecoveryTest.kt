@@ -10,6 +10,7 @@ import app.pristinepage.data.library.LocalLibraryMergeJournal
 import app.pristinepage.data.library.LocalSelectedLibraryAuthority
 import app.pristinepage.data.library.LocalSelectedMergeAttempts
 import app.pristinepage.data.library.confirmSelectedImportPresentation
+import app.pristinepage.data.library.requireImportCutoverEvidence
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -41,6 +42,7 @@ class LocalSelectedImportRecoveryTest {
         live.recordCompletion(child)
         val evidence = checkNotNull(attempts.inspectCompletedImport(child.id, issuer))
         assertEquals(imported, evidence.intent)
+        attempts.requireImportRecoveryScope(issuer, evidence) {}
         assertThrows(IOException::class.java) { attempts.inspectCompletedImport(child.id, issuerAt(3)) }
         assertThrows(IOException::class.java) { attempts.requireNoUnsettledMove(issuer) }
     }
@@ -67,6 +69,20 @@ class LocalSelectedImportRecoveryTest {
         assertFalse(Files.isSameFile(saved, leaf))
         assertArrayEquals(Files.readAllBytes(saved), Files.readAllBytes(leaf))
         assertNotEquals(receipt, replaced)
+        assertThrows(IOException::class.java) { attempts.requireImportRecoveryScope(issuer, receipt) {} }
+    }
+
+    @Test fun aSecondCompletionAtTheSameIssuingPointerDisqualifiesRecovery() {
+        val attempts = attempts()
+        fun record(intent: LibraryMergeIntent) {
+            val stage = attempts.allocate(intent.candidate.id)
+            stage.stage.resolve("catalog.sqlite").toFile().writeText("a".repeat(512))
+            stage.journal.startSelected(intent, importIssuer = issuer, requireImportOwner = {}).recordCompletion(intent.candidate)
+        }
+        record(imported)
+        val evidence = checkNotNull(attempts.inspectCompletedImport(child.id, issuer))
+        record(imported.copy(candidate = child.copy(id = id(7))))
+        assertThrows(IOException::class.java) { attempts.requireImportRecoveryScope(issuer, evidence) {} }
     }
 
     @Test fun lateGrantObservationCannotDeliverASupersededImportSelection() {
@@ -82,6 +98,18 @@ class LocalSelectedImportRecoveryTest {
         assertEquals("Current available location", confirmSelectedImportPresentation(read = { selectable }, expected = selectable) {
             "Current available location"
         })
+    }
+
+    @Test fun lossOfWriteAccessDuringThePrivateBarrierPreventsPointerReplacement() {
+        var writable = true
+        var pointer = previous
+        assertThrows(IOException::class.java) {
+            requireImportCutoverEvidence(requirePrivate = { writable = false }, requireProvider = {
+                if (!writable) throw IOException("The retained destination grant was lost")
+            })
+            pointer = child
+        }
+        assertEquals(previous, pointer)
     }
 
     private fun attempts(): LocalSelectedMergeAttempts {

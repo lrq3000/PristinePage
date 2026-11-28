@@ -68,7 +68,7 @@ internal class LibraryFolderGrantHandoff(context: Context) {
         persist(picked, write = true, checkpoint)
 
     /** Settings owns this one preview. Cancel returns only modes introduced by this preview, never an earlier grant. */
-    fun previewGrant(picked: LibraryFolderPickerContract.Picked, writable: Boolean): PreviewGrant {
+    fun previewGrant(picked: LibraryFolderPickerContract.Picked, writable: Boolean, retainedOnly: Boolean = false): PreviewGrant {
         val exact = picked.uri
         val claim = previews.claim(exact.toString())
         var owner: PreviewGrant? = null
@@ -76,9 +76,11 @@ internal class LibraryFolderGrantHandoff(context: Context) {
             val previous = held().singleOrNull { it.exactUri == exact.toString() }
             val added = (if (previous?.read == true) 0 else Intent.FLAG_GRANT_READ_URI_PERMISSION) or
                 (if (!writable || previous?.write == true) 0 else Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-            return PreviewGrant(exact, added, claim).also {
+            if (retainedOnly && added != 0) throw IOException("The interrupted import requires its retained permission")
+            return PreviewGrant(exact, added == 0, claim).also {
                 owner = it
-                if (writable) persistWrite(picked) else persistRead(picked)
+                // Do not silently reacquire a mode lost after the snapshot, or claim that this preview already held it.
+                persist(picked, write = writable, checkpoint = {}, expectedMissing = added, beforeAcquire = it::noteAcquisition)
             }
         } catch (failure: Throwable) {
             try { owner?.close() ?: claim.finish {} }
@@ -87,9 +89,11 @@ internal class LibraryFolderGrantHandoff(context: Context) {
         }
     }
 
-    internal inner class PreviewGrant(val tree: Uri, private val introduced: Int,
+    internal inner class PreviewGrant(val tree: Uri, val alreadyHeldRequestedModes: Boolean,
         private val claim: ProvisionalFolderGrants.Claim,
     ) : AutoCloseable {
+        private var introduced = 0
+        internal fun noteAcquisition(modes: Int) { introduced = modes }
         fun retain() = claim.finish {}
         override fun close() = claim.finish {
             if (introduced == 0) return@finish
@@ -121,7 +125,9 @@ internal class LibraryFolderGrantHandoff(context: Context) {
         return picked.uri.also(::resolveRoot)
     }
 
-    private fun persist(picked: LibraryFolderPickerContract.Picked, write: Boolean, checkpoint: () -> Unit): Uri {
+    private fun persist(picked: LibraryFolderPickerContract.Picked, write: Boolean, checkpoint: () -> Unit,
+        expectedMissing: Int? = null, beforeAcquire: (Int) -> Unit = {},
+    ): Uri {
         val tree = picked.uri
         if (tree.toString() != picked.grant.exactUri) throw IOException("The selected folder capability changed")
         checkpoint()
@@ -130,7 +136,11 @@ internal class LibraryFolderGrantHandoff(context: Context) {
             val current = held()
             val missing = if (write) picked.grant.missingWriteModes(current)
                 else if (picked.grant.needsReadGrant(current)) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0
-            picked.grant.persistMissing(missing, checkpoint) { resolver.takePersistableUriPermission(tree, it) }
+            if (expectedMissing != null && missing != expectedMissing) throw IOException("The selected folder grant changed during preview")
+            picked.grant.persistMissing(missing, checkpoint) {
+                beforeAcquire(it)
+                resolver.takePersistableUriPermission(tree, it)
+            }
         } catch (_: SecurityException) {
             throw IOException("The selected folder could not retain the requested permission")
         }
