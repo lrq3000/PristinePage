@@ -55,15 +55,13 @@ def run_selected_ack_witness(run, adb, current, command, preserve):
     run_selected_export_witness(run, adb, current, command, preserve, case=CASE, prefix="selected-ack", timeout=100)
 
 
-def exercise_acknowledgment(run, adb, current, storage, inputs, outcome, baseline):
+def observe_retained_selected_export(adb, current, inputs, outcome, baseline):
+    """Recheck the independently verified external and private writer bindings, without accessing the attempt's live/archive state."""
+    current()
     source, destination = (inputs[key] for key in ("source", "destination"))
     inventory = inputs["fixture"]
-    operation = outcome["operation"]
-    c.need(all(re.fullmatch(FOLDER, folder) for folder in (source, destination)) and source != destination and
-           re.fullmatch(c.UUID_TEXT, operation), "The retained Selected Export has invalid witness paths")
-    stage_name = f"library-out-{operation}"
-    active = f"files/{stage_name}"
-    archived = f"files/library-backup-acknowledged/{stage_name}"
+    c.need(all(re.fullmatch(FOLDER, folder) for folder in (source, destination)) and source != destination,
+           "The retained Selected Export has invalid witness paths")
     source_root = f"/sdcard/Documents/{source}"
     marker_leaf, = (leaf for leaf in inventory if leaf.startswith("generations/"))
 
@@ -76,36 +74,48 @@ def exercise_acknowledgment(run, adb, current, storage, inputs, outcome, baselin
     def read_private(file, budget):
         return c.read_stable_move_leaf(private, file, budget)
 
+    c.verify_unchanged_settings_destination(adb, source_root, inventory)
+    expected = baseline["source"]
+    for relative, proof in expected.items():
+        if relative in inventory:
+            _, actual = c.read_stable_move_leaf(guest, f"{source_root}/{relative}", 2 * 1024 * 1024, text=False)
+            c.need(preserved_json(actual) == proof, "The selected source leaf changed")
+        else:
+            c.need(guest("stat", "-c", "%F:%d:%i", source_root if relative == "." else f"{source_root}/{relative}").strip() == proof,
+                    "The selected source directory changed")
+    child = observe_backup_child(adb, destination, outcome["receipt"])
+    c.need(preserved_json(child) == outcome["child"] and
+           child["directories"][f"/sdcard/Documents/{destination}"] == baseline["destinationNode"],
+            "The exact published child or destination changed")
+    c.need(preserved_json(c.read_app_persisted_grants(adb, with_created=True)) == outcome["grants"],
+            "The exact grant inventory changed")
+    pointer, pointer_proof = read_private("files/library-settings/active-library", 320)
+    c.need(preserved_json(pointer_proof) == outcome["privateBindings"]["pointer"], "The exact Selected pointer changed")
+    source_grant = pointer.splitlines()[3]
+    c.need(re.fullmatch(c.UUID_TEXT, source_grant), "The current Selected grant is not exact")
+    grant, grant_proof = read_private(f"files/library-settings/folder-grants/{source_grant}", 4352)
+    marker = c.read_stable_move_leaf(guest, f"{source_root}/{marker_leaf}", 256)[0]
+    _, verification = observe_selected_source_verification(private, pointer, marker)
+    witness, witness_proof = read_private(f"files/library-settings-selected-backup-evidence-{destination}", 1024)
+    c.need(preserved_json(grant_proof) == outcome["privateBindings"]["grant"] and
+           preserved_json(verification) == outcome["privateBindings"]["verification"] and
+           preserved_json(witness_proof) == outcome["privateBindings"]["witness"],
+            "The exact Selected source grant or native writer witness changed")
+    return pointer, grant, witness, marker
+
+
+def exercise_acknowledgment(run, adb, current, storage, inputs, outcome, baseline):
+    destination, operation = inputs["destination"], outcome["operation"]
+    c.need(re.fullmatch(c.UUID_TEXT, operation), "The retained Selected Export has an invalid operation")
+    stage_name = f"library-out-{operation}"
+    active = f"files/{stage_name}"
+    archived = f"files/library-backup-acknowledged/{stage_name}"
+
+    def private(*args):
+        return adb("shell", "run-as", c.APP, *args)
+
     def observe():
-        current()
-        c.verify_unchanged_settings_destination(adb, source_root, inventory)
-        expected = baseline["source"]
-        for relative, proof in expected.items():
-            if relative in inventory:
-                _, actual = c.read_stable_move_leaf(guest, f"{source_root}/{relative}", 2 * 1024 * 1024, text=False)
-                c.need(preserved_json(actual) == proof, "The selected source leaf changed")
-            else:
-                c.need(guest("stat", "-c", "%F:%d:%i", source_root if relative == "." else f"{source_root}/{relative}").strip() == proof,
-                       "The selected source directory changed")
-        child = observe_backup_child(adb, destination, outcome["receipt"])
-        c.need(preserved_json(child) == outcome["child"] and
-               child["directories"][f"/sdcard/Documents/{destination}"] == baseline["destinationNode"],
-               "The exact published child or destination changed")
-        c.need(preserved_json(c.read_app_persisted_grants(adb, with_created=True)) == outcome["grants"],
-               "The exact grant inventory changed")
-        pointer, pointer_proof = read_private("files/library-settings/active-library", 320)
-        c.need(preserved_json(pointer_proof) == outcome["privateBindings"]["pointer"], "The exact Selected pointer changed")
-        source_grant = pointer.splitlines()[3]
-        c.need(re.fullmatch(c.UUID_TEXT, source_grant), "The current Selected grant is not exact")
-        grant, grant_proof = read_private(f"files/library-settings/folder-grants/{source_grant}", 4352)
-        marker = c.read_stable_move_leaf(guest, f"{source_root}/{marker_leaf}", 256)[0]
-        _, verification = observe_selected_source_verification(private, pointer, marker)
-        witness, witness_proof = read_private(f"files/library-settings-selected-backup-evidence-{destination}", 1024)
-        c.need(preserved_json(grant_proof) == outcome["privateBindings"]["grant"] and
-               preserved_json(verification) == outcome["privateBindings"]["verification"] and
-               preserved_json(witness_proof) == outcome["privateBindings"]["witness"],
-                "The exact Selected source grant or native writer witness changed")
-        return pointer, grant, witness, marker
+        return observe_retained_selected_export(adb, current, inputs, outcome, baseline)
 
     c.require_selected_cold_process(adb, None)
     pointer, grant, witness, marker = observe()
@@ -114,11 +124,11 @@ def exercise_acknowledgment(run, adb, current, storage, inputs, outcome, baselin
     writer = outcome["privateAttempt"]
     c.need(before["node"] == writer["node"], "The exact writer attempt directory changed")
     require_unacknowledged_attempt(preserved_json(records), outcome["receipt"], writer["leaves"])
-    intent, _ = read_private(f"{active}/export.intent", 5000)
-    completion, _ = read_private(f"{active}/export.complete", 256)
+    intent, _ = c.read_stable_move_leaf(private, f"{active}/export.intent", 5000)
+    completion, _ = c.read_stable_move_leaf(private, f"{active}/export.complete", 256)
     intent_hash = digest(intent)
     c.need(intent_hash == records["export.intent"]["sha256"] and digest(completion) == records["export.complete"]["sha256"] and
-           list(verify_selected_receipt(source=source, destination=destination, operation=operation, pointer=pointer,
+           list(verify_selected_receipt(source=inputs["source"], destination=destination, operation=operation, pointer=pointer,
                                         source_grant=grant, source_marker=marker, intent=intent, completion=completion)) == outcome["receipt"],
            "The exact Selected receipt is no longer bound to the verified export")
     run.save(run.path("selected-ack-before.json"), before, durable=True)

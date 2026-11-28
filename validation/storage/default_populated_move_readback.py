@@ -7,14 +7,33 @@ import sqlite3
 from selected_settings_export_readback import checks, digest, lines, sealed_fields
 
 CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#settingsMovesTheSyntheticDefaultIntoAPopulatedFilesLibrary"
+ISOLATED_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#defaultMoveToPopulatedFilesFolderRecoversWithoutReplayingTheWriter"
+ISOLATED_ORIGINAL = ("ebd602840377a3b3cf763cb6828fee67861ff77c444e8fe5894457ef6d99a24d", 81)
 
 
 def default_populated_move_command(folder, predecessor):
+    command = move_command(CASE, folder, predecessor)
+    return (*command[:-1], "-e", "libraryDefaultPopulatedMoveFixture", "fresh-synthetic", command[-1])
+
+
+def isolated_default_move_command(folder, predecessor):
+    return move_command(ISOLATED_CASE, folder, predecessor)
+
+
+def move_command(case, folder, predecessor):
     checks.independent_fixture_children(folder)
     checks.need(re.fullmatch(checks.UUID_TEXT, predecessor), "Require the exact synthetic Move predecessor")
-    return ("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", CASE,
-            "-e", "libraryFixtureFolder", folder, "-e", "libraryDestinationPredecessor", predecessor,
-            "-e", "libraryDefaultPopulatedMoveFixture", "fresh-synthetic", checks.RUNNER)
+    return ("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", case,
+            "-e", "libraryFixtureFolder", folder, "-e", "libraryDestinationPredecessor", predecessor, checks.RUNNER)
+
+
+def verify_isolated_move_child(predecessor_marker, generation_names, child_marker):
+    error = "The exact Default Move successor is not the single direct child of the staged predecessor"
+    before, child = map(checks.parse_move_fixture_marker, (predecessor_marker, child_marker))
+    checks.need(before[3] == "-" and child[1] == before[1] and child[2] != before[2] and child[3] == before[2] and
+                sorted(generation_names) == sorted((before[2] + ".complete", child[2] + ".complete")),
+                error)
+    return child[2], int(child[4]), child[5]
 
 
 def require_owned_move_catalog(stage, owner, link_stats):
@@ -47,39 +66,58 @@ def verify_default_populated_move(*, before_pointer, after_pointer, destination,
     return operation
 
 
+def read_synthetic_move_history(path, recipe_counts, error):
+    path = Path(path).resolve(strict=True)
+    checks.need(0 < path.stat().st_size <= 2 * 1024 * 1024 and
+                not any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")), error)
+    document_count = len(recipe_counts)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        checks.need(db.execute("PRAGMA user_version").fetchone() == (8,) and
+                    db.execute("PRAGMA foreign_key_check").fetchone() is None and
+                    db.execute("SELECT count(*) FROM Document").fetchone() == (document_count,) and
+                    db.execute("SELECT count(*) FROM Page").fetchone() == (document_count,) and
+                    db.execute("SELECT count(*) FROM RecipeRevision").fetchone() == (sum(recipe_counts),), error)
+        rows = db.execute("""
+            SELECT d.title, d.documentId, p.pageId, n.filename, p.ordinal, p.currentRecipeRevision,
+                   b.byteSha256, b.byteCount, r.recipeRevision, r.parentRevision, r.canonicalRecipe, r.recipeSha256,
+                   p.sourceId, r.sourceId
+            FROM Document d JOIN Page p USING(documentId) JOIN LibraryScanName n USING(pageId)
+            JOIN Source s USING(sourceId) JOIN SourceBlob b USING(sourceBlobId) JOIN RecipeRevision r ON p.pageId=r.pageId
+            ORDER BY d.title, r.recipeRevision LIMIT 5
+        """).fetchall()
+        entries = db.execute("SELECT byteSha256,byteCount FROM SourceBlob LIMIT 3").fetchall()
+    checks.need(len(rows) == sum(recipe_counts) and all(row[12] == row[13] for row in rows), error)
+    offset = 0
+    for count in recipe_counts:
+        history = rows[offset:offset + count]
+        checks.need(all(row[:8] == history[0][:8] and row[4:6] == (0, count) and
+                        row[8:10] == (revision, revision - 1 if revision > 1 else None)
+                        for revision, row in enumerate(history, 1)), error)
+        offset += count
+    checks.need(len(entries) == document_count and dict(entries) == {row[6]: row[7] for row in rows}, error)
+    return rows, dict(entries)
+
+
 def verify_default_move_scan_history(source, predecessor, child, originals):
-    """The synthetic inputs are separate one-page albums; they must retain both exact recipes and original byte identities."""
+    """The ordinary Settings Move seeds a saved revision in the Default album and preserves both complete inputs."""
     error = "The reopened Default Move catalog did not preserve the two complete synthetic scan histories"
-
-    def read(path, document_count):
-        path = Path(path).resolve(strict=True)
-        checks.need(0 < path.stat().st_size <= 2 * 1024 * 1024 and
-                    not any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")), error)
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-            checks.need(db.execute("PRAGMA user_version").fetchone() == (8,) and
-                        db.execute("PRAGMA foreign_key_check").fetchone() is None and
-                        db.execute("SELECT count(*) FROM Document").fetchone() == (document_count,) and
-                        db.execute("SELECT count(*) FROM Page").fetchone() == (document_count,) and
-                        db.execute("SELECT count(*) FROM RecipeRevision").fetchone() == (2 * document_count,), error)
-            rows = db.execute("""
-                SELECT d.title, d.documentId, p.pageId, n.filename, p.ordinal, p.currentRecipeRevision,
-                       b.byteSha256, b.byteCount, r.recipeRevision, r.parentRevision, r.canonicalRecipe, r.recipeSha256,
-                       p.sourceId, r.sourceId
-                FROM Document d JOIN Page p USING(documentId) JOIN LibraryScanName n USING(pageId)
-                JOIN Source s USING(sourceId) JOIN SourceBlob b USING(sourceBlobId) JOIN RecipeRevision r ON p.pageId=r.pageId
-                ORDER BY d.title, r.recipeRevision LIMIT 5
-            """).fetchall()
-            entries = db.execute("SELECT byteSha256,byteCount FROM SourceBlob LIMIT 3").fetchall()
-        checks.need(len(rows) == 2 * document_count and all(row[12] == row[13] for row in rows) and all(
-            first[:8] == second[:8] and first[4:6] == (0, 2) and first[8:10] == (1, None) and second[8:10] == (2, 1)
-            for first, second in zip(rows[::2], rows[1::2], strict=True)), error)
-        checks.need(len(entries) == document_count and dict(entries) == {row[6]: row[7] for row in rows}, error)
-        return rows, dict(entries)
-
-    default_rows, default_originals = read(source, 1)
-    predecessor_rows, predecessor_originals = read(predecessor, 1)
-    child_rows, child_originals = read(child, 2)
+    default_rows, default_originals = read_synthetic_move_history(source, (2,), error)
+    predecessor_rows, predecessor_originals = read_synthetic_move_history(predecessor, (2,), error)
+    child_rows, child_originals = read_synthetic_move_history(child, (2, 2), error)
     checks.need(default_rows[0][0] == "Synthetic Settings backup" and predecessor_rows[0][0] == "Synthetic folder test" and
                 default_originals.keys().isdisjoint(predecessor_originals) and
                 child_rows == sorted(default_rows + predecessor_rows, key=lambda row: (row[0], row[8])) and
                 child_originals == default_originals | predecessor_originals == originals, error)
+
+
+def verify_isolated_default_move_history(predecessor, child, originals):
+    """The isolated recovery case uses one unedited Default page; its test-owned private graph is disposed after readback."""
+    error = "The isolated Default Move history did not preserve the two exact synthetic scans"
+    added = dict((ISOLATED_ORIGINAL,))
+    prior_rows, prior_originals = read_synthetic_move_history(predecessor, (2,), error)
+    child_rows, child_originals = read_synthetic_move_history(child, (1, 2), error)
+    new_page = child_rows[0]
+    checks.need(new_page[0] == "Saved in Default before Move" and {new_page[6]: new_page[7]} == added and
+                prior_rows[0][0] == "Synthetic folder test" and child_rows[1:] == prior_rows and
+                prior_originals.keys().isdisjoint(added) and child_originals == prior_originals | added == originals and
+                all(new_page[i] != prior_rows[0][i] for i in (1, 2, 12)), error)
