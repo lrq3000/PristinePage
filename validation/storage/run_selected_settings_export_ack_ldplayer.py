@@ -12,7 +12,7 @@ from run_default_settings_import_ldplayer import write_inputs
 from run_selected_recipe_death_ldplayer import GUEST_PURPOSE, require_local_transport, require_released_slot
 from selected_settings_export_readback import (
     CASE as WRITER_CASE, FOLDER, HEX, checks as c, digest, observe_backup_child, observe_private_backup_attempt,
-    require_private_catalog_anchor, verify_selected_receipt,
+    observe_selected_source_verification, require_private_catalog_anchor, verify_selected_receipt,
 )
 
 
@@ -61,6 +61,7 @@ def exercise_acknowledgment(run, adb, current, storage, inputs, outcome, baselin
     active = f"files/{stage_name}"
     archived = f"files/library-backup-acknowledged/{stage_name}"
     source_root = f"/sdcard/Documents/{source}"
+    marker_leaf, = (leaf for leaf in inventory if leaf.startswith("generations/"))
 
     def guest(*args):
         return adb("shell", *args)
@@ -93,21 +94,22 @@ def exercise_acknowledgment(run, adb, current, storage, inputs, outcome, baselin
         source_grant = pointer.splitlines()[3]
         c.need(re.fullmatch(c.UUID_TEXT, source_grant), "The current Selected grant is not exact")
         grant, grant_proof = read_private(f"files/library-settings/folder-grants/{source_grant}", 4352)
+        marker = c.read_stable_move_leaf(guest, f"{source_root}/{marker_leaf}", 256)[0]
+        _, verification = observe_selected_source_verification(private, pointer, marker)
         witness, witness_proof = read_private(f"files/library-settings-selected-backup-evidence-{destination}", 1024)
         c.need(preserved_json(grant_proof) == outcome["privateBindings"]["grant"] and
+               preserved_json(verification) == outcome["privateBindings"]["verification"] and
                preserved_json(witness_proof) == outcome["privateBindings"]["witness"],
-               "The exact Selected source grant or native writer witness changed")
-        return pointer, grant, witness
+                "The exact Selected source grant or native writer witness changed")
+        return pointer, grant, witness, marker
 
     c.require_selected_cold_process(adb, None)
-    pointer, grant, witness = observe()
+    pointer, grant, witness, marker = observe()
     before = observe_private_backup_attempt(private, active)
     records = before["leaves"]
     writer = outcome["privateAttempt"]
     c.need(before["node"] == writer["node"], "The exact writer attempt directory changed")
     require_unacknowledged_attempt(preserved_json(records), outcome["receipt"], writer["leaves"])
-    marker_leaf, = (leaf for leaf in inventory if leaf.startswith("generations/"))
-    marker = c.read_stable_move_leaf(guest, f"{source_root}/{marker_leaf}", 256)[0]
     intent, _ = read_private(f"{active}/export.intent", 5000)
     completion, _ = read_private(f"{active}/export.complete", 256)
     intent_hash = digest(intent)
@@ -125,7 +127,7 @@ def exercise_acknowledgment(run, adb, current, storage, inputs, outcome, baselin
         output = adb(*acknowledgment_command(destination, operation, intent_hash), timeout=100, allowed=(0, 1))
         run.path("selected-ack-instrumentation.txt").write_text(output, encoding="utf-8")
     finally:
-        c.need(observe() == (pointer, grant, witness), "Acknowledgment changed the selected pointer, grant, or writer evidence")
+        c.need(observe() == (pointer, grant, witness, marker), "Acknowledgment changed the selected pointer, grant, or writer evidence")
     c.need(c.read_results(output, (CASE,)) == ([CASE], []), "The exact acknowledgment was not verified; do not replay")
     c.need(stage_name not in private("ls", "-A", "-1", "files").splitlines(), "The active attempt still exists")
     after = observe_private_backup_attempt(private, archived)

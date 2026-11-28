@@ -1,9 +1,62 @@
 """Host controls for one-shot Selected Export allocation and fixture routing."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
 
 class SelectedSettingsExportRunnerTest(unittest.TestCase):
+    def test_final_refusal_precedes_allocator_mutation_or_command_dispatch(self):
+        import run_selected_settings_export_ldplayer as runner
+
+        with TemporaryDirectory(prefix="selected-export-claim-") as temporary:
+            root = Path(temporary)
+            slot = root / "allocation-owner.json"
+            stopped = {"state": "released", "generation": "prior"}
+            slot.write_text(json.dumps(stopped), encoding="utf-8")
+            console = root / "ldconsole.exe"
+            (root / "vms").mkdir()
+            adb = root / "adb.exe"
+
+            class Host:
+                lock = root / "allocation.lock"
+                record = root / "fresh.json"
+                generation = "new-claim"
+                claimed = False
+                inventory = lambda self: []
+                protocol = lambda self, allow_absent: 41
+
+                def command(self, args, **_options):
+                    if args[0] == "pwsh":
+                        return str(32 * 1024 * 1024)
+                    if args == [adb, "version"]:
+                        return "1.0.41"
+                    self.fail_unexpected_command(args)
+
+                @staticmethod
+                def fail_unexpected_command(args):
+                    raise AssertionError(f"Unexpected allocator mutation: {args}")
+
+                @staticmethod
+                def save(path, value, **_options):
+                    path.write_text(json.dumps(value), encoding="utf-8")
+
+            Host.slot = slot
+            ns = dict(PickerAdapterRun=Host, CONSOLE=console, ADB=adb, now=lambda: "utc", ROOT=root, COORD=root,
+                      NAME="fresh", OWNER="exact-runner")
+            refused = Mock(side_effect=RuntimeError("Capacity lost before claim"))
+            Run = runner.c.run_type(ns, before_claim=refused)
+            run = Run()
+            with patch("run_local_ocr_guest.shutil.disk_usage", return_value=type("Disk", (), {"free": 20 * 2**30})()):
+                with self.assertRaisesRegex(RuntimeError, "Capacity lost"):
+                    run.prepare(True, None, True)
+            refused.assert_called_once_with("new-claim")
+            self.assertFalse(run.claimed)
+            self.assertFalse(run.lock.exists())
+            self.assertFalse(run.record.exists())
+            self.assertEqual(stopped, json.loads(slot.read_bytes()))
+
     def test_complete_review_envelope_including_target_is_pinned(self):
         from hashlib import sha256
         from run_selected_settings_export_ldplayer import require_review_envelope
