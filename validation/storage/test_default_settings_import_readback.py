@@ -89,6 +89,65 @@ class DefaultSettingsImportReadbackTest(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaisesRegex(RuntimeError, "before installation"):
                 require_preinstall_readback_trace([*commands, {"argv": [*prefix, *mutation], "exit": 0}], "emulator-5562", scope)
 
+    def test_exact_unrelated_update_does_not_admit_any_other_installer_session(self):
+        from run_default_settings_import_readback import require_unrelated_installer_or_idle
+
+        header = "Active install sessions:\n"
+        footer = "\nHistorical install sessions:\n\nLegacy install sessions:\n  {}\n"
+        staged = ("  Session 413828705:\n"
+                  "    userId=0 mOriginalInstallerUid=10031 mInstallerPackageName=com.android.vending mInstallerUid=10031 \n"
+                  "    createdMillis=1795806987667 stageDir=/data/app/vmdl413828705.tmp stageCid=null \n"
+                  "    mode=1 installFlags=0x4012 installLocation=1 sizeBytes=-1 appPackageName=com.google.android.gms appIcon=false \n"
+                  "    appLabel=Services Google Play originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null \n"
+                  "    volumeUuid=null grantedRuntimePermissions=null installerPackageName=null \n"
+                  "    mClientProgress=0.0 mProgress=0.0 mSealed=false mPermissionsManuallyAccepted=false mRelinquished=false \n"
+                  "    mDestroyed=false mFds=0 mBridges=0 mFinalStatus=0 mFinalMessage=null \n")
+        for acceptable in ("", staged):
+            require_unrelated_installer_or_idle(lambda *args: header + acceptable + footer)
+        for forbidden in (staged.replace("com.google.android.gms", c.APP),
+                          staged.replace("mSealed=false", "mSealed=true"),
+                          staged.replace("mInstallerUid=10031", "mInstallerUid=2000"),
+                          staged.replace("1795806987667", "1795806987668"), staged + "\n" + staged):
+            with self.subTest(case=forbidden), self.assertRaisesRegex(RuntimeError, "installer"):
+                require_unrelated_installer_or_idle(lambda *args: header + forbidden + footer)
+
+    def test_installer_change_after_the_first_update_leaves_the_second_unrun_and_the_admission_spent(self):
+        from run_default_settings_import_readback import INSTALL, install_successor
+        from types import SimpleNamespace
+
+        with TemporaryDirectory(prefix="pristinepage-default-install-fence-") as directory:
+            root = Path(directory)
+            raw = root / "run"
+            raw.mkdir()
+            trial = SimpleNamespace(raw=raw, generation=self.operation)
+            current = {c.APP: "a" * 64, c.TEST: "b" * 64}
+            installed = dict(current)
+            files = {name: raw / f"{name}.apk" for name in current}
+            for name, path in files.items():
+                path.write_bytes(name.encode("ascii"))
+            pair = {name: c.sha(path) for name, path in files.items()}
+            trial.installed_hash = installed.__getitem__
+            updates = []
+
+            def adb(*args, **options):
+                self.assertEqual("install", args[0])
+                name, = (name for name, path in files.items() if path == args[-1])
+                installed[name] = pair[name]
+                updates.append(name)
+                return "Success\n"
+
+            def check_installer(_):
+                if updates:
+                    raise RuntimeError("New installer session")
+
+            with self.assertRaisesRegex(RuntimeError, "New installer"):
+                install_successor(trial, adb, lambda: None, current, pair, files, "e" * 64, (),
+                                  admission=INSTALL, require_installer=check_installer)
+            self.assertEqual([c.APP], updates)
+            self.assertEqual(current[c.TEST], installed[c.TEST])
+            self.assertTrue((root / f"settings-retry-spent-{INSTALL}.json").is_file())
+        self.assertFalse(Path(directory).exists())
+
     def test_locked_admission_refuses_replaced_review_or_spent_run_at_full_capacity(self):
         from run_default_settings_import_readback import require_readback_admission
 

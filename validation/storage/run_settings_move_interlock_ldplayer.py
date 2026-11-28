@@ -754,20 +754,24 @@ def check_successor(receipt, digest, installed, review_path, *, retained_app=Non
 
 
 def install_successor(run, adb, require_current, previous, pair, retained, digest, grants, *, admission=INSTALL_ADMISSION,
-                      test_only=False):
+                       test_only=False, require_installer=None):
     require_current()
-    require_idle_installer(adb)
+    if require_installer is None:
+        require_idle_installer(adb)
     names = (c.TEST,) if test_only else (c.APP, c.TEST)
     c.need(set(previous) == set(pair) == {c.APP, c.TEST} and
            all((pair[name] != previous[name]) == (name in names) for name in pair) and
            all(run.installed_hash(name) == previous[name] for name in pair), "The exact replacement scope or installed pair changed")
-    c.spend_settings_retry(run.raw.parent, admission,
-                            dict(generation=run.generation, receiptSha256=digest))
     for name in names:
         require_current()
         c.need(run.installed_hash(name) == previous[name] and c.sha(retained[name]) == pair[name],
                "A package or retained APK changed before the exact qualified update")
         flags = c.install_flags(name, previous[name], pair[name], previous[c.TEST], previous[c.APP], require_installed=True)
+        if require_installer is not None:
+            require_installer(adb)
+        if name == names[0]:
+            c.spend_settings_retry(run.raw.parent, admission,
+                                   dict(generation=run.generation, receiptSha256=digest))
         c.need(adb("install", *flags, "--no-streaming", retained[name], timeout=145).strip().splitlines()[-1:] == ["Success"],
                "The exact update could not be confirmed")
         c.need(run.installed_hash(name) == pair[name], "Installed successor bytes did not match")
