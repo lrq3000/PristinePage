@@ -70,6 +70,7 @@ import app.pristinepage.data.library.LibraryFolderExportState
 import app.pristinepage.data.model.DocumentId
 import app.pristinepage.data.model.IngestResult
 import app.pristinepage.data.model.OperationErrorCode
+import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.repository.RecipeAdmission
 import app.pristinepage.data.model.SaveRecipeResult
@@ -190,7 +191,8 @@ class LibraryFolderFilesJourneyTest {
     }
     private val chooseHost = TestRule { next, description ->
         if (description.methodName in setOf("retainedDefaultSettingsCancelsFilesWithoutStartingAMove",
-                "settingsMovesTheRetainedSyntheticDefaultIntoANewFilesLibrary")) {
+                "settingsMovesTheRetainedSyntheticDefaultIntoANewFilesLibrary",
+                "settingsReturnsToTheRetainedDefaultAfterPopulatedMove", "settingsMovesTheReturnedDefaultIntoAnEmptyFilesFolder")) {
             return@TestRule retainedMain.apply(next, description)
         }
         if (description.methodName in setOf("runnerOwnedFilesCancelsWithoutSelection", pickerDeathControl, isolatedImportRecovery)) {
@@ -824,6 +826,113 @@ class LibraryFolderFilesJourneyTest {
         }
     }
 
+    @Test fun settingsReturnsToTheRetainedDefaultAfterPopulatedMove() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as PristinePageApplication
+        val expected = retainedMoveActivation("libraryExpectedDefaultId", 3)
+        val selected = retainedMoveActivation("libraryExpectedSelectedId", 2)
+        check(selected.libraryId != expected.libraryId)
+        val prior = runBlocking { app.services.storageLocation() }
+        assertEquals(selected, prior.activation)
+        assertTrue(prior.folderLabel != null && !prior.needsReconnect)
+        val grants = LibraryIndependentRootGrants.inventory(app)
+        assertEquals(listOf(true to true), grants.values.toList())
+        val pointer = File(app.filesDir.canonicalFile, "library-settings/active-library")
+        val before = pointer.readBytes()
+        val ui = retainedMain
+        val owner = ui.runOnUiThread { ViewModelProvider(ui.activity)[LibraryStorageViewModel::class.java] }
+        LibraryProviderMutationWitness.start().use { changes ->
+            ui.onNodeWithTag("atelier-settings").performClick()
+            ui.onNodeWithTag("settings-open-library_storage").performClick()
+            ui.waitUntil(20_000) { ui.onAllNodes(hasTestTag("library-storage-use-default") and isEnabled()).fetchSemanticsNodes().size == 1 }
+            ui.onNodeWithTag("library-storage-use-default").performScrollTo().performClick()
+            assertTrue(owner.state.value.returnReview)
+            assertArrayEquals(before, pointer.readBytes())
+            assertEquals(selected, owner.state.value.location?.activation)
+            assertEquals(grants, LibraryIndependentRootGrants.inventory(app))
+            ui.onNode(hasTestTag("library-storage-use-default").not() and hasText(app.getString(R.string.library_use_default)) and hasClickAction())
+                .performClick()
+            ui.waitUntil(20_000) { owner.state.value.let { !it.busy && (it.error || it.location?.activation == expected) } }
+            assertFalse(owner.state.value.error)
+            assertEquals(null, owner.state.value.location?.folderLabel)
+            requireReturnedDefaultFixture(app, expected)
+            assertEquals(grants, LibraryIndependentRootGrants.inventory(app))
+            assertEquals(listOf(0, 0, 0), changes.counts())
+        }
+    }
+
+    @Test fun settingsMovesTheReturnedDefaultIntoAnEmptyFilesFolder() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        val issuing = retainedMoveActivation("libraryExpectedDefaultId", 3)
+        val (album, page, original) = requireReturnedDefaultFixture(app, issuing)
+        val folder = settingsFixtureFolder()
+        val witness = LibraryIndependentRootGrants
+        val (destination, _) = witness.paths(folder)
+        val grants = witness.inventory(app)
+        assertEquals(listOf(true to true), grants.values.toList())
+        witness.refuseEffectiveWrite(app, witness.spellings(destination))
+        witness.refuseParentAccess(app, folder)
+        val pointer = File(app.filesDir.canonicalFile, "library-settings/active-library")
+        val before = pointer.readBytes()
+        val ui = retainedMain
+        val owner = ui.runOnUiThread { ViewModelProvider(ui.activity)[LibraryStorageViewModel::class.java] }
+        LibraryProviderMutationWitness.start().use { changes ->
+            ui.onNodeWithTag("atelier-settings").performClick()
+            ui.onNodeWithTag("settings-open-library_storage").performClick()
+            selectHintedSettingsFiles(instrumentation, app, owner, issuing, destination, select = true, ui = ui, emptyFolder = true)
+            ui.waitUntil(30_000) { owner.state.value.let { !it.busy && (it.review != null || it.error) } }
+            val review = checkNotNull(owner.state.value.review)
+            assertTrue((review.prepared as LibraryStorageViewModel.Prepared.ChangeFolder).preview is AndroidLibraryStartup.FolderPreview.Empty)
+            ui.onNodeWithTag("library-storage-move-review").assertIsEnabled().performClick()
+            val confirmation = checkNotNull(owner.state.value.review)
+            assertTrue(confirmation.prepared is LibraryStorageViewModel.Prepared.MoveToEmpty)
+            ui.onNodeWithText(app.getString(R.string.library_move_to_empty_confirm,
+                app.getString(R.string.library_default_location), confirmation.picked)).assertIsDisplayed()
+            assertEquals(listOf(0, 0, 0), changes.counts())
+            assertArrayEquals(before, pointer.readBytes())
+            val grant = (witness.inventory(app).keys - grants.keys).single()
+            val tree = Uri.parse(grant)
+            assertTrue(tree in witness.spellings(destination))
+            val root = importProofRoot(app, tree)
+            Files.write(File(app.filesDir.canonicalFile, "library-default-empty-move-settings-witness-$folder").toPath(), before, CREATE_NEW)
+            val descriptorEvidence = File(app.filesDir.canonicalFile, "library-default-empty-move-descriptor-$folder")
+            Files.write(descriptorEvidence.toPath(), "empty-move-descriptor-v1\n$tree\n$root\n".toByteArray(Charsets.US_ASCII), CREATE_NEW)
+            ui.onNodeWithTag("library-storage-move-confirm").assertTextEquals(app.getString(R.string.library_move)).performClick()
+            val adopted = issuing.copy(number = issuing.number + 1)
+            ui.waitUntil(65_000) { owner.state.value.let { !it.busy && (it.error || it.location?.activation == adopted) } }
+            assertFalse(owner.state.value.error)
+            assertEquals(adopted, owner.state.value.location?.activation)
+            assertTrue(owner.state.value.location?.folderLabel != null)
+            val opened = runBlocking { app.services.loadLibraryEditorPage(EditorIdentity(album, page, adopted)) }
+            assertEquals(2L, opened.recipeRevision)
+            assertEquals(1, opened.recipe.geometry.outputQuarterTurns)
+            assertArrayEquals(LibraryDefaultFolderExportProbe.originalPng(), original.readBytes())
+            assertEquals(root, importProofRoot(app, tree))
+            assertEquals(grants + (grant to (true to true)), witness.inventory(app))
+            assertTrue(changes.counts().all { it > 0 })
+        }
+    }
+
+    private fun retainedMoveActivation(argument: String, number: Long): LibraryActivation {
+        val id = checkNotNull(InstrumentationRegistry.getArguments().getString(argument))
+        check(UUID.fromString(id).toString() == id)
+        return LibraryActivation(id, number)
+    }
+
+    private fun requireReturnedDefaultFixture(app: PristinePageApplication, expected: LibraryActivation): Triple<DocumentId, PageId, File> = runBlocking {
+        val graph = app.services.imports()
+        assertEquals(expected, graph.activation)
+        val album = graph.store.catalog.list(null, 2).single()
+        check(album.title == "Synthetic Settings backup" && !album.hasPendingImport)
+        val page = graph.store.catalog.load(album.documentId).pages.single()
+        val recipe = graph.store.editablePages.load(album.documentId, page.pageId)
+        assertEquals(2L, recipe.recipeRevision)
+        assertEquals(1, recipe.recipe.geometry.outputQuarterTurns)
+        val original = graph.store.committedSources.load(page.sourceId).file
+        assertArrayEquals(LibraryDefaultFolderExportProbe.originalPng(), original.readBytes())
+        Triple(album.documentId, page.pageId, original)
+    }
+
     @Test fun mainSettingsReconnectsAnInterruptedEditWithoutRepublishingIt() =
         mainSettingsJourney(applyEdit = false, reconnectEdit = true)
 
@@ -854,6 +963,7 @@ class LibraryFolderFilesJourneyTest {
         activation: LibraryActivation, folder: String, select: Boolean,
         action: LibraryStorageViewModel.Action = LibraryStorageViewModel.Action.CHANGE,
         ui: AndroidComposeTestRule<*, MainActivity> = compose,
+        emptyFolder: Boolean = false,
     ) {
         val expected = LibraryFolderPickerContract(writable = action != LibraryStorageViewModel.Action.IMPORT).createIntent(app, Unit)
         val component = checkNotNull(expected.component)
@@ -900,7 +1010,8 @@ class LibraryFolderFilesJourneyTest {
             }
             if (select) requirePendingAction()
             selectSettingsDestination(instrumentation, component.packageName, folder.substringAfterLast('/'), selectFolder = select,
-                navigateFromRoot = false, allowExactWindowTitle = true)
+                navigateFromRoot = false, expectedChildren = if (emptyFolder) emptySet() else setOf("catalogs", "generations", "objects"),
+                allowExactWindowTitle = true)
             if (!select) {
                 requirePendingAction()
                 assertTrue("The Files chooser did not receive Back", cancelExactFiles(instrumentation, component.packageName, app.packageName) > 0)

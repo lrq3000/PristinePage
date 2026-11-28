@@ -96,6 +96,20 @@ class DefaultPopulatedMoveReadbackTest(unittest.TestCase):
     def test_binds_independent_catalogs_and_exact_adopted_pointer(self):
         self.assertEqual(self.operation, verify_default_populated_move(**self.evidence()))
 
+    def test_return_refuses_a_substitute_origin_or_database_on_the_retained_guest(self):
+        from run_returned_default_empty_move import retained_default_binding
+
+        evidence = self.evidence()
+        intent = evidence["intent"]
+        outcome = {"private": {"intent": intent}, "writerBoot": evidence["boot"]}
+        original = evidence["before_pointer"]
+        exact_source = {"sourceKey": intent.splitlines()[11]}
+        self.assertEqual(self.default, retained_default_binding(outcome, original, exact_source))
+        alternate = self.sealed(f"pristinepage-active-library-v1\n{self.incoming}\n1\n-\n-\n")
+        for pointer, source in ((alternate, exact_source), (original, {"sourceKey": "a" * 64})):
+            with self.subTest(pointer=pointer, source=source), self.assertRaises(RuntimeError):
+                retained_default_binding(outcome, pointer, source)
+
     def test_empty_move_requires_returned_default_and_a_new_initial_generation(self):
         from default_populated_move_readback import verify_returned_default_empty_move
 
@@ -103,22 +117,59 @@ class DefaultPopulatedMoveReadbackTest(unittest.TestCase):
         grant = self.sealed(f"pristinepage-library-grant-v1\n{self.operation}\n3\n{self.uri}\n")
         returned = self.sealed(f"pristinepage-active-library-v1\n{self.default}\n3\n-\n-\n")
         origin = self.sealed(f"pristinepage-active-library-v1\n{self.default}\n1\n-\n-\n")
-        intent = self.sealed(f"pristinepage-empty-destination-move-intent-v1\nDEFAULT\n{self.default}\n3\n24\n"
-                             f"{'5' * 64}\n{'6' * 64}\n" + grant + marker)
+        descriptor = "7:10:11"
+        key = self.digest(f"pristinepage-selected-root-v1\n{self.uri}\nObservation(mount=7, identity=Identity(device=10, inode=11))")
+        body = f"pristinepage-empty-destination-move-intent-v1\nDEFAULT\n{self.default}\n3\n24\n{'5' * 64}\n{key}\n"
+        intent = self.sealed(body + grant + marker)
         complete = f"pristinepage-empty-destination-move-complete-v1\n{self.operation}\n{self.digest(intent)}\n"
         ack = f"pristinepage-empty-destination-move-adopted-v1\n{self.operation}\n{self.digest(complete)}\n4\n"
         adopted = self.sealed(f"pristinepage-active-library-v2\n{self.default}\n4\n{self.operation}\n"
                               f"{self.operation}\n{self.digest(grant + marker)}\n")
         args = dict(origin=origin, returned=returned, adopted=adopted, destination=self.folder, tree=self.uri,
                     operation=self.operation, boot=24, marker=marker, grant=grant, source_key="5" * 64,
-                    intent=intent, complete=complete, ack=ack, catalog=(4096, "1" * 64))
+                    intent=intent, complete=complete, ack=ack, catalog=(4096, "1" * 64), destination_descriptor=descriptor)
         self.assertEqual(self.default, verify_returned_default_empty_move(**args))
         for field, changed in (("returned", origin), ("source_key", "4" * 64), ("boot", 25),
                                ("catalog", (8192, "1" * 64)), ("ack", ack.replace("\n4\n", "\n3\n")),
                                ("marker", marker.replace("\n-\n", f"\n{self.predecessor}\n")),
-                               ("grant", grant.replace("\n3\n", "\n1\n")), ("adopted", returned)):
+                               ("grant", grant.replace("\n3\n", "\n1\n")), ("adopted", returned),
+                               ("destination_descriptor", "7:10:12")):
             with self.subTest(field=field), self.assertRaises(RuntimeError):
                 verify_returned_default_empty_move(**(args | {field: changed}))
+
+        changed_intent = self.sealed(body.replace(key, "7" * 64) + grant + marker)
+        changed_complete = complete.replace(self.digest(intent), self.digest(changed_intent))
+        with self.assertRaises(RuntimeError):
+            verify_returned_default_empty_move(**(args | dict(intent=changed_intent, complete=changed_complete,
+                ack=ack.replace(self.digest(complete), self.digest(changed_complete)))))
+
+    def test_empty_fixture_check_requires_successful_exact_listing_and_distinct_nodes(self):
+        from default_empty_move_readback import note_empty_directory
+
+        folder = "PristinePage-tree-123456abcdef"
+        child, _ = checks.independent_fixture_children(folder)
+        root = f"/sdcard/Documents/{folder}"
+        keys = {
+            ("stat", "-c", "%F:%d:%i", root): "directory:2:10\n",
+            ("stat", "-c", "%F:%d:%i", f"{root}/{child}"): "directory:2:11\n",
+            ("ls", "-A", "-1", root): f"{child}\n",
+            ("ls", "-A", "-1", f"{root}/{child}"): "",
+        }
+
+        def observe(supplement):
+            def adb(shell, *argv):
+                self.assertEqual("shell", shell)
+                return (keys | supplement)[argv]
+            return note_empty_directory(adb, folder)
+
+        self.assertEqual(f"{root}/{child}", observe({})[0])
+        for command, output in (
+            (("ls", "-A", "-1", root), f"{child}\n{child}\n"),
+            (("ls", "-A", "-1", f"{root}/{child}"), "unexpected.txt\n"),
+            (("stat", "-c", "%F:%d:%i", f"{root}/{child}"), "directory:2:10\n"),
+        ):
+            with self.subTest(command=command, output=output), self.assertRaises(RuntimeError):
+                observe({command: output})
 
     def test_live_attempt_readback_requires_closed_owned_catalogs_and_exact_spends(self):
         with TemporaryDirectory(prefix="pristinepage-ordinary-move-attempt-") as temp:
