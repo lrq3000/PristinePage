@@ -2,14 +2,21 @@ package app.pristinepage.data
 
 import app.pristinepage.data.db.SourceBlobRow
 import app.pristinepage.data.files.DirectorySync
+import app.pristinepage.data.library.ActiveLibraryFence.Identity
+import app.pristinepage.data.library.ActiveLibraryFence.Location
+import app.pristinepage.data.library.ActiveLibraryFence.Selection
+import app.pristinepage.data.library.DefaultPopulatedMoveIntent
 import app.pristinepage.data.library.LibraryCatalogMerge
+import app.pristinepage.data.library.LibraryFolderGrantRecord
 import app.pristinepage.data.library.LibraryGeneration
 import app.pristinepage.data.library.LibraryGenerationChain
 import app.pristinepage.data.library.LibraryMergeIntent
+import app.pristinepage.data.library.LibraryMergePublication
 import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
 import app.pristinepage.data.library.LocalLibraryDirectory
 import app.pristinepage.data.library.LocalLibraryMergeCommit
 import app.pristinepage.data.library.LocalLibraryMergeJournal
+import app.pristinepage.data.library.LocalSelectedLibraryAuthority.Selected
 import app.pristinepage.data.library.RoomLibrarySavedCatalog.Snapshot
 import java.io.File
 import java.io.IOException
@@ -20,7 +27,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class LocalLibraryMergeCommitTest {
-    @get:Rule val temporary = TemporaryFolder()
+    @get:Rule val temporary = TemporaryFolder.builder().assureDeletion().build()
     private val abc = ObjectId("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", 3)
     private val hello = ObjectId("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", 5)
     private val placeholder = ObjectId("471be6558b665e4f6dd49f1184814d1491b0315d466beea768c153cc5500c836", 512)
@@ -178,6 +185,95 @@ class LocalLibraryMergeCommitTest {
         assertEquals(baseline, f.destination.readTip())
     }
 
+    @Test fun changedLiveDefaultProjectionDuringMarkerStagingCannotAdoptOrPublish() {
+        var admittingMarker = false
+        var projection = "exact Default rows"
+        var target: File? = null
+        val f = Fixture(DirectorySync { dir ->
+            if (admittingMarker && dir == File(target, "generations")) projection = "edited Default rows"
+            true
+        })
+        target = f.targetRoot
+        val issuer = Selected.Default(Selection(Location.Default, Identity(source.libraryId, 3)))
+        val grant = LibraryFolderGrantRecord(id(10), "content://com.android.externalstorage.documents/tree/home%3ADestination", 3)
+        val move = DefaultPopulatedMoveIntent(issuer, grant, intent, 19)
+        var sourceChecks = 0
+        assertThrows(IOException::class.java) {
+            LibraryMergePublication.publishFromDefault(f.destination, temporary.newFolder().canonicalFile.toPath(), move,
+                candidate, listOf(retained), listOf(added),
+                requireRoots = {}, requireDefaultProjection = {
+                    sourceChecks++
+                    if (projection != "exact Default rows") throw IOException("The private Default projection changed")
+                }, openPrivateOriginal = { blob ->
+                    assertEquals(added.sourceBlobId, blob)
+                    f.backup.open(hello)
+                }, maximumIncomingReadBytes = 15, availableBytes = 2048, budgetedMetadataBytes = 1024,
+                openStage = { stageText.byteInputStream() }, verifyReopened = {
+                    assertEquals(stageText, it.readText())
+                    if (File(f.targetRoot, next.catalogPath).isFile) admittingMarker = true
+                })
+        }
+        assertTrue(admittingMarker)
+        assertTrue(sourceChecks > 1)
+        assertEquals("edited Default rows", projection)
+        assertEquals(baseline, f.destination.readTip())
+        assertFalse(File(f.targetRoot, "generations/${next.id}.complete").exists())
+        assertEquals("hello", f.destination.open(hello)?.use { it.readBytes().decodeToString() })
+    }
+
+    @Test fun defaultProjectionDriftAtTheFinalDestinationInventoryWithholdsSuccessWithoutReplayingTheChild() {
+        val f = Fixture()
+        val marker = File(f.targetRoot, "generations/${next.id}.complete")
+        var sourceChanged = false
+        var publishedInventories = 0
+        val destination = object : LibraryMergePublication.Destination by f.destination {
+            override fun generationInventory(checkpoint: () -> Unit) =
+                f.destination.generationInventory(checkpoint).also {
+                    if (it.tip == next && ++publishedInventories == 2) sourceChanged = true
+                }
+        }
+        assertThrows(IOException::class.java) {
+            f.publishDefault(destination, requireProjection = {
+                if (sourceChanged) throw IOException("Edited Default projection")
+            })
+        }
+        assertTrue(sourceChanged)
+        assertArrayEquals(next.encode(), marker.readBytes())
+        assertEquals(next, f.destination.readTip())
+        assertEquals("hello", f.destination.open(hello)?.use { it.readBytes().decodeToString() })
+        val beforeReplay = inventory(f.targetRoot)
+        assertThrows(IOException::class.java) { f.publishDefault() }
+        assertEquals(beforeReplay, inventory(f.targetRoot))
+    }
+
+    @Test fun defaultMoveRefusesAnUnreadableUnionBeforeOpeningEitherInputsOriginals() {
+        val f = Fixture()
+        val oversized = retained.copy(byteCount = 8L * 1024 * 1024 * 1024)
+        val before = inventory(f.targetRoot)
+        val destination = object : LibraryMergePublication.Destination by f.destination {
+            override fun open(id: ObjectId): Nothing = error("Aggregate admission must precede original opens")
+        }
+        val refusal = assertThrows(IOException::class.java) {
+            f.publishDefault(destination, candidate = LibraryCatalogMerge.Candidate(
+                Snapshot(emptyList(), emptyList(), listOf(oversized, added), emptyList()),
+                emptyList(), mapOf(added.sourceBlobId to added.sourceBlobId)), baselineRows = listOf(oversized),
+                openOriginal = { error("Aggregate admission must precede private original opens") })
+        }
+        assertTrue(refusal.message.orEmpty().contains("verification budget"))
+        assertEquals(before, inventory(f.targetRoot))
+    }
+
+    @Test fun aByteIdenticalOccupiedDefaultChildCatalogDoesNotAuthorizePublication() {
+        val f = Fixture()
+        f.destination.createCatalog(next) { it.write(stageText.encodeToByteArray()) }
+        val before = inventory(f.targetRoot)
+        assertThrows(IOException::class.java) {
+            f.publishDefault(openOriginal = { error("An occupied candidate must refuse before original opens") })
+        }
+        assertEquals(baseline, f.destination.readTip())
+        assertEquals(before, inventory(f.targetRoot))
+    }
+
     @Test fun aChangedChildCatalogDuringPayloadSyncCannotBecomeTheTip() {
         var changeAtBarrier: ((File) -> Unit)? = null
         val f = Fixture(DirectorySync { dir -> changeAtBarrier?.invoke(dir); true })
@@ -238,6 +334,26 @@ class LocalLibraryMergeCommitTest {
 
         fun commit(verify: (File) -> Unit) = LocalLibraryMergeCommit(destination, backup, journal)
             .commit(next.id, localKey, incomingKey, 8, candidate, listOf(retained), listOf(added), verify)
+
+        fun publishDefault(
+            target: LibraryMergePublication.Destination = destination,
+            candidate: LibraryCatalogMerge.Candidate = this@LocalLibraryMergeCommitTest.candidate,
+            baselineRows: List<SourceBlobRow> = listOf(retained),
+            requireProjection: () -> Unit = {},
+            openOriginal: (String) -> java.io.InputStream? = { blob ->
+                assertEquals(added.sourceBlobId, blob)
+                backup.open(hello)
+            },
+        ): LibraryGeneration {
+            val issuer = Selected.Default(Selection(Location.Default, Identity(source.libraryId, 3)))
+            val grant = LibraryFolderGrantRecord(id(10), "content://com.android.externalstorage.documents/tree/home%3ADestination", 3)
+            val move = DefaultPopulatedMoveIntent(issuer, grant, intent, 19)
+            return LibraryMergePublication.publishFromDefault(target, work.toPath(), move, candidate, baselineRows,
+                listOf(added), requireRoots = {}, requireDefaultProjection = requireProjection,
+                openPrivateOriginal = openOriginal, maximumIncomingReadBytes = 15, availableBytes = 2048,
+                budgetedMetadataBytes = 1024, openStage = { stageText.byteInputStream() },
+                verifyReopened = { assertEquals(stageText, it.readText()) })
+        }
     }
 
     private fun id(value: Int) = UUID(0, value.toLong()).toString()
