@@ -4,6 +4,20 @@ import json
 from unittest.mock import Mock, patch
 
 
+PLAY_UPDATE = (
+    "Active install sessions:\n"
+    "  Session 123456789:\n"
+    "    userId=0 mOriginalInstallerUid=10031 mInstallerPackageName=com.android.vending mInstallerUid=10031\n"
+    "    createdMillis=1795904153495 stageDir=/data/app/vmdl123456789.tmp stageCid=null\n"
+    "    mode=1 installFlags=0x4012 installLocation=1 sizeBytes=-1 appPackageName=com.google.android.gms appIcon=false\n"
+    "    appLabel=Services Google Play originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null\n"
+    "    volumeUuid=null grantedRuntimePermissions=null installerPackageName=null\n"
+    "    mClientProgress=0.01953287 mProgress=0.015626296 mSealed=false mPermissionsManuallyAccepted=false\n"
+    "    mRelinquished=false mDestroyed=false mFds=0 mBridges=3 mFinalStatus=0 mFinalMessage=null\n"
+    "Historical install sessions:\n\nLegacy install sessions:\n  {}\n"
+)
+
+
 class FreshMatchedDefaultImportTest(unittest.TestCase):
     def test_sealed_review_nominates_the_exact_local_predecessor_receipt(self):
         from hashlib import sha256
@@ -43,18 +57,7 @@ class FreshMatchedDefaultImportTest(unittest.TestCase):
     def test_background_play_services_update_is_not_a_candidate_installer(self):
         from run_fresh_matched_default_import_ldplayer import require_no_candidate_install
 
-        update = (
-            "Active install sessions:\n"
-            "  Session 123456789:\n"
-            "    userId=0 mOriginalInstallerUid=10031 mInstallerPackageName=com.android.vending mInstallerUid=10031\n"
-            "    createdMillis=1795904153495 stageDir=/data/app/vmdl123456789.tmp stageCid=null\n"
-            "    mode=1 installFlags=0x4012 installLocation=1 sizeBytes=-1 appPackageName=com.google.android.gms appIcon=false\n"
-            "    appLabel=Services Google Play originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null\n"
-            "    volumeUuid=null grantedRuntimePermissions=null installerPackageName=null\n"
-            "    mClientProgress=0.01953287 mProgress=0.015626296 mSealed=false mPermissionsManuallyAccepted=false\n"
-            "    mRelinquished=false mDestroyed=false mFds=0 mBridges=3 mFinalStatus=0 mFinalMessage=null\n"
-            "Historical install sessions:\n\nLegacy install sessions:\n  {}\n"
-        )
+        update = PLAY_UPDATE
         require_no_candidate_install(lambda *_: update)
         for changed in (update.replace("com.google.android.gms", "app.pristinepage.debug"),
                         update.replace("com.google.android.gms", "null"),
@@ -62,6 +65,25 @@ class FreshMatchedDefaultImportTest(unittest.TestCase):
                         update.replace("mOriginalInstallerUid=10031", "mOriginalInstallerUid=2000")):
             with self.subTest(payload=changed), self.assertRaises(RuntimeError):
                 require_no_candidate_install(lambda *_: changed)
+
+    def test_committing_play_services_waits_only_for_the_exact_session_to_close(self):
+        from run_fresh_matched_default_import_ldplayer import require_no_candidate_install
+
+        committing = (PLAY_UPDATE.replace("0.01953287", "1.0").replace("mSealed=false", "mSealed=true")
+                      .replace("mRelinquished=false", "mRelinquished=true").replace("mBridges=3", "mBridges=4"))
+        idle = "Active install sessions:\n\nHistorical install sessions:\n\nLegacy install sessions:\n  {}\n"
+        probe = Mock(side_effect=[committing, idle])
+        require_no_candidate_install(probe, pause=lambda _: None)
+        self.assertEqual(2, probe.call_count)
+        for drift in (committing.replace("123456789", "123456780"), committing.replace("com.google.android.gms", "app.pristinepage.debug")):
+            probe = Mock(side_effect=[committing, drift, idle])
+            with self.subTest(drift=drift), self.assertRaises(RuntimeError):
+                require_no_candidate_install(probe, pause=lambda _: None)
+            self.assertEqual(2, probe.call_count)
+        probe = Mock(return_value=committing)
+        with self.assertRaisesRegex(RuntimeError, "did not close"):
+            require_no_candidate_install(probe, pause=lambda _: None)
+        self.assertEqual(9, probe.call_count)
 
     def test_only_exact_terminal_phase_clears_cleanup_block(self):
         from run_fresh_matched_default_import_ldplayer import NativePhases
