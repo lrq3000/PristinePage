@@ -29,9 +29,11 @@ from run_settings_move_interlock_ldplayer import install_successor
 STEM = "matched-default-import"
 REVIEW = f"ordinary-{STEM}-review.json"
 RESUME_REVIEW = f"ordinary-{STEM}-delivery-review.json"
+RECOVERED_REVIEW = f"ordinary-{STEM}-delivery-after-stopped-review.json"
 CLAIM, INSTALL, RESTORE, MATCH, WITHHOLD, READ = (f"{STEM}-{phase}-v1"
     for phase in ("claim", "install", "return", "two-confirmations", "post-commit-delivery", "retained-settings"))
 RESUME_CLAIM = f"{STEM}-delivery-claim-v1"
+RECOVERED_CLAIM = f"{STEM}-delivery-after-stopped-claim-v1"
 TEST_CLASS = "app.pristinepage.LibraryFolderFilesJourneyTest"
 RESTORE_CASE, MATCH_CASE, WITHHOLD_CASE, READ_CASE = (f"{TEST_CLASS}#{case}" for case in
     ("settingsReturnsToTheRetainedDefaultAfterEmptyMove", "settingsConfirmsTheSameMatchedDefaultBackupTwice",
@@ -86,12 +88,23 @@ def require_resume_spends(spends, prior_review, generation, prior_release, folde
 
 def spent_records(storage):
     records = {}
-    for phase in (CLAIM, INSTALL, RESTORE, MATCH, RESUME_CLAIM, WITHHOLD, READ):
+    for phase in (CLAIM, INSTALL, RESTORE, MATCH, RESUME_CLAIM, RECOVERED_CLAIM, WITHHOLD, READ):
         path = storage / f"settings-retry-spent-{phase}.json"
         if path.exists():
             c.need(path.resolve(strict=True) == path and 0 < path.stat().st_size <= 2048, "Invalid Import spend record")
             records[phase] = json.loads(path.read_bytes())
     return records
+
+
+def require_stopped_resume_spend(spends, first_start):
+    c.need(not {READ, WITHHOLD, RECOVERED_CLAIM}.intersection(spends) and spends.get(RESUME_CLAIM) == first_start,
+           "The exact verification-only startup spend changed or the delivery suffix is no longer fresh")
+    return {phase: value for phase, value in spends.items() if phase != RESUME_CLAIM}
+
+
+def require_launch_headroom(workspace_free, guest_free, *, after_stopped):
+    c.need(min(workspace_free, guest_free) >= (14 if after_stopped else 13) * 1024**3,
+           "The workspace or guest volume lacks the required readback headroom")
 
 
 def closing_matched_guest(require_absent, record_blocked, shutdown):
@@ -137,8 +150,19 @@ def bound_match_resume(storage, resume, review, original_claim):
            incomplete == dict(generation=generation, phase=MATCH, replayPermitted=False) and
            re.fullmatch(r"[1-9][0-9]{0,9}", boot), "The preserved partial run is not the exact stopped Import prefix")
 
+    stopped_after = resume.get("verificationOnly")
+    first_start = None
+    if stopped_after is not None:
+        claim, manifest, boot_floor, first_start = bound_stopped_resume(
+            storage, stopped_after, claim, resume, folder, old_boot=int(boot))
+    else:
+        boot_floor = int(boot)
+
     def unspent():
-        require_resume_spends(spent_records(storage), resume["priorReview"], generation, original_claim["generation"], folder, boot)
+        spends = spent_records(storage)
+        if first_start is not None:
+            spends = require_stopped_resume_spend(spends, first_start)
+        require_resume_spends(spends, resume["priorReview"], generation, original_claim["generation"], folder, boot)
 
     unspent()
     trace = anchor("commands.jsonl")
@@ -159,22 +183,65 @@ def bound_match_resume(storage, resume, review, original_claim):
     first = fields[6]
     first_intent = c.read_stable_move_leaf(read_record, f"{INTENTS}/{first}/intent", 512)[1]
     first_candidate = c.read_stable_move_leaf(read_record, f"{STAGES}/{first}/candidate.sqlite", MAX_CATALOG, text=False)[1]
-    return dict(raw=raw, claim=claim, manifest=manifest, snapshot=json.loads(manifest.read_bytes())["recordSnapshot"],
+    return dict(raw=raw, claim=claim, manifest=manifest, snapshot=json.loads(manifest.read_bytes())["recordSnapshot"], boot_floor=boot_floor,
                 returned=returned, folder=folder, inventory=artifacts["source"], nodes=json.loads(anchor("source-before.json")),
                 witness=(text, proof), first=(first, first_intent, first_candidate), require_unspent=unspent)
 
 
+def bound_stopped_resume(storage, ended, predecessor, resume, folder, *, old_boot):
+    name, digest = ended["releaseRun"], ended["release"]
+    c.need(re.fullmatch(r"picker-adapter-matched-default-stopped-[a-f0-9]{12}", name) and re.fullmatch(r"[a-f0-9]{64}", digest),
+           "Invalid verification-only release identity")
+    previous_seal = storage / RESUME_REVIEW
+    c.need(0 < previous_seal.stat().st_size <= 8192 and c.sha(previous_seal) == ended["review"],
+           "The intervening read-only startup review changed")
+    earlier = json.loads(previous_seal.read_bytes())
+    c.need(all(earlier[key] == resume[key] for key in ("priorReview", "stoppedRun", "stoppedRelease")) and
+           "verificationOnly" not in earlier, "The prior delivery admission bound a different original prefix")
+    raw = storage / name
+    anchor = c.settings_run_anchors(raw, digest)
+    retained = json.loads(anchor("retained-pre-writer.json"))
+    stopped_proof = json.loads(anchor("shutdown.json"))
+    original = retained["run"]
+    # This is a separately reviewed exact trace, not a classifier for arbitrary shell commands.
+    c.need(original == ended["readOnlyRun"] and re.fullmatch(rf"picker-adapter-{STEM}-[a-f0-9]{{12}}", original) and
+           retained["digest"]["trace"] == ended["readOnlyTrace"] and retained["stoppedBeforeAnyNewWriter"] is True,
+           "This is not a retained pre-writer refusal")
+    ended_raw = storage / original
+    observed = {}
+    for key, leaf in (("trace", "commands.jsonl"), ("claim", "claim.json"), ("pending", "cleanup-pending.json")):
+        path = ended_raw / f"{original}-{leaf}"
+        c.need(path.resolve(strict=True) == path and 0 < path.stat().st_size <= 512 * 1024 and
+               c.sha(path) == retained["digest"][key], "The retained failed boot admission changed")
+        observed[key] = path.read_bytes()
+    claim, pending = map(json.loads, (observed["claim"], observed["pending"]))
+    c.need(claim["name"] == predecessor["name"] and claim["installation"] == predecessor["installation"] and
+           claim["index"] == predecessor["index"] and claim["serial"] == predecessor["serial"] and
+           stopped_proof["verificationOnly"] is True and stopped_proof["ownedShutdownVerified"] is True and
+           stopped_proof["storageDeleted"] is False and stopped_proof["generation"] == pending["generation"] == claim["generation"] and
+           stopped_proof["originalProcesses"] == claim["runtime_processes"] and len(stopped_proof["after"]) == 2 and
+           all(p is None or (p["wait"] == 0 and not p["running"]) for p in stopped_proof["after"]) and
+           pending["phase"] is None and pending["replayPermitted"] is False and
+           re.fullmatch(r"[1-9][0-9]{0,9}", pending["boot"]) and int(pending["boot"]) > old_boot,
+           "The intervening release is not exact pre-writer process exit proof")
+    return claim, raw / f"{name}-final-manifest.json", int(pending["boot"]), dict(
+        generation=claim["generation"], review=ended["review"], folder=folder, prior=predecessor["generation"])
+
+
 def main(args):
-    c.need(__debug__ and len(args) in (1, 2) and (len(args) == 1 or args[0] == "--delivery-only") and
+    continuation = {"--delivery-only": RESUME_REVIEW, "--delivery-after-stopped": RECOVERED_REVIEW}
+    c.need(__debug__ and len(args) in (1, 2) and (len(args) == 1 or args[0] in continuation) and
            re.fullmatch(r"[a-f0-9]{64}", args[-1]) and Path.cwd().resolve() == c.ROOT and
            not any(os.environ.get(key) for key in c.LOCAL_ADB_OVERRIDES) and shutil.which("sqlite3"), "Require exact reviewed local Import")
     digest = args[-1]
     storage = c.ROOT / "validation/raw/storage"
-    seal = storage / (RESUME_REVIEW if len(args) == 2 else REVIEW)
+    seal = storage / (continuation[args[0]] if len(args) == 2 else REVIEW)
     c.need(0 < seal.stat().st_size <= 8192 and c.sha(seal) == digest, "The exact Import seal changed")
     review = json.loads(seal.read_bytes())
     resume = review if len(args) == 2 else None
     if resume is not None:
+        c.need(("verificationOnly" in resume) == (args[0] == "--delivery-after-stopped"),
+               "The reviewed delivery route does not match its release")
         prior_seal = storage / REVIEW
         c.need(0 < prior_seal.stat().st_size <= 8192 and c.sha(prior_seal) == resume["priorReview"],
                "The original matched Import approval changed")
@@ -195,7 +262,8 @@ def main(args):
     label = f"picker-adapter-{STEM}-" + uuid4().hex[:12]
     raw = storage / label
     ns = c.load_allocator(c.ROOT, review["guest"], raw, f"pristinepage-{STEM}-" + os.environ["OPENCODE_SESSION_ID"])
-    spent = {phase: storage / f"settings-retry-spent-{phase}.json" for phase in (CLAIM, INSTALL, RESTORE, MATCH, RESUME_CLAIM, WITHHOLD, READ)}
+    spent = {phase: storage / f"settings-retry-spent-{phase}.json" for phase in
+             (CLAIM, INSTALL, RESTORE, MATCH, RESUME_CLAIM, RECOVERED_CLAIM, WITHHOLD, READ)}
     library = empty["library"]
     grants = tuple(tuple(grant) for grant in empty["grants"])
     original = empty["original"]
@@ -210,10 +278,11 @@ def main(args):
     def admit(stopped):
         if retained:
             retained["require_unspent"]()
-        c.need(c.sha(seal) == digest and c.sha(manifest) == (resume["stoppedRelease"] if resume else review["emptyRelease"]) and
-               (retained or not any(path.exists() for path in spent.values())) and
-               min(shutil.disk_usage(p).free for p in (c.ROOT, ns["CONSOLE"].parent / "vms")) >= 13 * 1024**3,
-               "Missing exact fresh operation spends, evidence or disk reserve")
+        expected_release = (resume.get("verificationOnly", {}).get("release", resume["stoppedRelease"]) if resume else review["emptyRelease"])
+        c.need(c.sha(seal) == digest and c.sha(manifest) == expected_release and
+               (retained or not any(path.exists() for path in spent.values())), "Missing exact fresh operation spends or evidence")
+        require_launch_headroom(*(shutil.disk_usage(p).free for p in (c.ROOT, ns["CONSOLE"].parent / "vms")),
+                                after_stopped=bool(resume and "verificationOnly" in resume))
         c.verify_bound_recipe_release(claim, stopped, manifest, snapshot)
         require_local_transport(stopped)
 
@@ -231,8 +300,9 @@ def main(args):
         marker_leaf = f"generations/{generation}.complete"
     marker = (fixture / marker_leaf).read_bytes().decode("ascii")
     write_inputs(raw, label, dict(review=review, folder=folder, source=source_inventory, **({"continuation": resume} if resume else {})))
+    claim_phase = RECOVERED_CLAIM if resume and "verificationOnly" in resume else RESUME_CLAIM if retained else CLAIM
     Run = c.run_type(ns, purpose=PURPOSE, operation="PristinePage retained matched Default Settings Import",
-                     admit_released=admit, before_claim=lambda generation: spend(RESUME_CLAIM if retained else CLAIM, generation, prior=claim["generation"]))
+                     admit_released=admit, before_claim=lambda generation: spend(claim_phase, generation, prior=claim["generation"]))
     run = Run(label, None, 0)
     uncertain = exited = None
     require_absent = None
@@ -256,7 +326,7 @@ def main(args):
         count = adb(*boot_cmd).strip()
         c.need(re.fullmatch(r"[1-9][0-9]{0,9}", count) and int(count) < 2**31, "No exact current Android boot")
         boot = count
-        c.need(int(retained["returned"]["boot"] if retained else stage["boot"]) < int(boot), "No exact later retained boot")
+        c.need((retained["boot_floor"] if retained else int(stage["boot"])) < int(boot), "No exact later retained boot")
         anchor = last_event(adb)
         starts = []
         pids = set()

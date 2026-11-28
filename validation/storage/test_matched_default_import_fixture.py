@@ -64,6 +64,29 @@ class MatchedDefaultImportResumeTest(unittest.TestCase):
             with self.subTest(wrong=changed), self.assertRaises(RuntimeError):
                 check(dict(spends, **{MATCH: changed}))
 
+    def test_ended_boot_allows_only_the_exact_read_only_startup_spend(self):
+        from run_matched_default_import_ldplayer import RESUME_CLAIM, READ, RECOVERED_CLAIM, WITHHOLD, require_stopped_resume_spend
+
+        base = {str(key): {} for key in ("initial-claim", "install", "return", "match")}
+        first_start = dict(generation="aaaaaaaa-aaaa-4aaa-8aaa-000000000080", review="b" * 64,
+                           folder="PristinePage-tree-aaaaaaaaaaaa", prior="aaaaaaaa-aaaa-4aaa-8aaa-000000000081")
+        observed = dict(base, **{RESUME_CLAIM: first_start})
+        self.assertEqual(base, require_stopped_resume_spend(observed, first_start))
+        for phase in (RECOVERED_CLAIM, READ, WITHHOLD):
+            with self.subTest(spent=phase), self.assertRaises(RuntimeError):
+                require_stopped_resume_spend(dict(observed, **{phase: {}}), first_start)
+        with self.assertRaises(RuntimeError):
+            require_stopped_resume_spend(dict(observed, **{RESUME_CLAIM: dict(first_start, review="c" * 64)}), first_start)
+
+    def test_after_stopped_launch_requires_fourteen_gib_on_both_volumes(self):
+        from run_matched_default_import_ldplayer import require_launch_headroom
+
+        floor = 14 * 2**30
+        require_launch_headroom(floor, floor, after_stopped=True)
+        for workspace, guest in ((floor - 1, floor), (floor, floor - 1)):
+            with self.subTest(workspace=workspace, guest=guest), self.assertRaisesRegex(RuntimeError, "headroom"):
+                require_launch_headroom(workspace, guest, after_stopped=True)
+
 
 @unittest.skipUnless(shutil.which("sqlite3"), "The existing FTS4 SQLite CLI is required")
 class MatchedDefaultImportFixtureTest(unittest.TestCase):
