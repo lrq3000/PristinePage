@@ -215,6 +215,34 @@ class OrdinaryDefaultMoveAdmissionTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 require_origin_successor(prior, dict(review, sha256=pair))
 
+    def test_exact_unrelated_installer_does_not_block_or_admit_an_unknown_writer(self):
+        from run_default_settings_import_readback import require_unrelated_installer_or_idle
+
+        active = """Active install sessions:
+  Session 1431855450:
+    userId=0 mOriginalInstallerUid=10031 mInstallerPackageName=com.android.vending mInstallerUid=10031
+    createdMillis=1795878701968 stageDir=/data/app/vmdl1431855450.tmp stageCid=null
+    mode=1 installFlags=0x4012 installLocation=1 sizeBytes=-1 appPackageName=com.google.android.gms appIcon=false
+    appLabel=Services Google Play originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null
+    volumeUuid=null grantedRuntimePermissions=null installerPackageName=null
+    mClientProgress=0.60998976 mProgress=0.4879918 mSealed=false mPermissionsManuallyAccepted=false mRelinquished=false
+    mDestroyed=false mFds=0 mBridges=0 mFinalStatus=0 mFinalMessage=null
+
+Historical install sessions:
+Legacy install sessions:
+  {}
+"""
+        args = dict(play_session=("1431855450", "1795878701968"), allow_progress=True)
+        require_unrelated_installer_or_idle(lambda *_: active, **args)
+        wrapped = active.replace("false mRelinquished=", "false \n    mRelinquished=").replace("mRelinquished=false\n    mDestroyed", "mRelinquished=false mDestroyed")
+        require_unrelated_installer_or_idle(lambda *_: wrapped, **args)
+        require_unrelated_installer_or_idle(lambda *_: "Active install sessions:\nHistorical install sessions:\nLegacy install sessions:\n  {}\n", **args)
+        for old, new in (("com.google.android.gms", "app.pristinepage.debug"), ("mSealed=false", "mSealed=true"),
+                         ("mFds=0", "mFds=1"), ("1431855450", "1234567"), ("1795878701968", "1795878701967"),
+                         ("0.60998976", "2.0")):
+            with self.subTest(field=old), self.assertRaises(RuntimeError):
+                require_unrelated_installer_or_idle(lambda *_: active.replace(old, new), **args)
+
     def test_terminal_observation_cannot_clear_partial_destination_or_private_uncertainty(self):
         import json
         from unittest.mock import Mock

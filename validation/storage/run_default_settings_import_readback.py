@@ -172,8 +172,8 @@ def require_preinstall_readback_trace(rows, serial, folder, *, installer=False):
     c.need(last_probe == expected, "The retained readback did not stop at the expected observation")
 
 
-def require_unrelated_installer_or_idle(adb):
-    """One precise, unsealed Play update was observed on this retained synthetic guest; never cancel it or admit a candidate-package session."""
+def require_unrelated_installer_or_idle(adb, *, play_session=("413828705", "1795806987667"), allow_progress=False):
+    """Admit only the exact reviewed unsealed Play update; never cancel it or admit a candidate-package session."""
     result = adb(*INSTALLER_PROBE)
     try:
         require_idle_installer(lambda *_: result)
@@ -183,15 +183,21 @@ def require_unrelated_installer_or_idle(adb):
                              r"^Legacy install sessions:[ \t]*\n[ \t]*\{\}[ \t]*\s*", result, re.MULTILINE | re.DOTALL)
         c.need(len(result) <= 256 * 1024 and parts and all(result.count(f"{kind} install sessions:") == 1
                for kind in ("Active", "Historical", "Legacy")), error)
+        session, created = play_session
+        c.need(re.fullmatch(r"[1-9][0-9]{0,9}", session) and re.fullmatch(r"[1-9][0-9]{12}", created), error)
+        # A reviewed unrelated staged update may make forward progress. All writer/closure flags must still be exact.
+        progress = r"(?:0(?:\.[0-9]{1,10})?|1(?:\.0{1,10})?)" if allow_progress else r"0\.0"
+        separator = r"(?: | +\n    )" if allow_progress else " "
+        remainder = r"(?: | *\n    )" if allow_progress else r" *\n    "
         c.need(re.fullmatch(
-            r"  Session 413828705:\n"
+            rf"  Session {session}:\n"
             r"    userId=0 mOriginalInstallerUid=10031 mInstallerPackageName=com\.android\.vending mInstallerUid=10031 *\n"
-            r"    createdMillis=1795806987667 stageDir=/data/app/vmdl413828705\.tmp stageCid=null *\n"
+            rf"    createdMillis={created} stageDir=/data/app/vmdl{session}\.tmp stageCid=null *\n"
             r"    mode=1 installFlags=0x4012 installLocation=1 sizeBytes=-1 appPackageName=com\.google\.android\.gms appIcon=false *\n"
             r"    appLabel=[^=\n]{1,100} originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null *\n"
             r"    volumeUuid=null grantedRuntimePermissions=null installerPackageName=null *\n"
-            r"    mClientProgress=0\.0 mProgress=0\.0 mSealed=false mPermissionsManuallyAccepted=false mRelinquished=false *\n"
-            r"    mDestroyed=false mFds=0 mBridges=0 mFinalStatus=0 mFinalMessage=null *\n\s*",
+            rf"    mClientProgress={progress} mProgress={progress} mSealed=false mPermissionsManuallyAccepted=false{separator}"
+            rf"mRelinquished=false{remainder}mDestroyed=false mFds=0 mBridges=0 mFinalStatus=0 mFinalMessage=null *\n\s*",
             parts[1]), error)
 
 
