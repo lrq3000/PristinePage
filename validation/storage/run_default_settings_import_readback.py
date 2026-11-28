@@ -175,30 +175,35 @@ def require_preinstall_readback_trace(rows, serial, folder, *, installer=False):
 def require_unrelated_installer_or_idle(adb, *, play_session=("413828705", "1795806987667"), allow_progress=False):
     """Admit only the exact reviewed unsealed Play update; never cancel it or admit a candidate-package session."""
     result = adb(*INSTALLER_PROBE)
-    try:
-        require_idle_installer(lambda *_: result)
-    except RuntimeError:
-        error = "Cannot establish an idle installer or the exact unrelated staged Play services update"
-        parts = re.fullmatch(r"\s*Active install sessions:[ \t]*\n(.*?)^Historical install sessions:[ \t]*\n.*?"
-                             r"^Legacy install sessions:[ \t]*\n[ \t]*\{\}[ \t]*\s*", result, re.MULTILINE | re.DOTALL)
-        c.need(len(result) <= 256 * 1024 and parts and all(result.count(f"{kind} install sessions:") == 1
-               for kind in ("Active", "Historical", "Legacy")), error)
-        session, created = play_session
-        c.need(re.fullmatch(r"[1-9][0-9]{0,9}", session) and re.fullmatch(r"[1-9][0-9]{12}", created), error)
-        # A reviewed unrelated staged update may make forward progress. All writer/closure flags must still be exact.
-        progress = r"(?:0(?:\.[0-9]{1,10})?|1(?:\.0{1,10})?)" if allow_progress else r"0\.0"
-        separator = r"(?: | +\n    )" if allow_progress else " "
-        remainder = r"(?: | *\n    )" if allow_progress else r" *\n    "
-        c.need(re.fullmatch(
-            rf"  Session {session}:\n"
-            r"    userId=0 mOriginalInstallerUid=10031 mInstallerPackageName=com\.android\.vending mInstallerUid=10031 *\n"
-            rf"    createdMillis={created} stageDir=/data/app/vmdl{session}\.tmp stageCid=null *\n"
-            r"    mode=1 installFlags=0x4012 installLocation=1 sizeBytes=-1 appPackageName=com\.google\.android\.gms appIcon=false *\n"
-            r"    appLabel=[^=\n]{1,100} originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null *\n"
-            r"    volumeUuid=null grantedRuntimePermissions=null installerPackageName=null *\n"
-            rf"    mClientProgress={progress} mProgress={progress} mSealed=false mPermissionsManuallyAccepted=false{separator}"
-            rf"mRelinquished=false{remainder}mDestroyed=false mFds=0 mBridges=0 mFinalStatus=0 mFinalMessage=null *\n\s*",
-            parts[1]), error)
+    if not allow_progress:
+        # Preserve the separate historical readback policy. It is not the live Move's stricter install admission.
+        try:
+            return require_idle_installer(lambda *_: result)
+        except RuntimeError:
+            pass
+    error = "Cannot establish an idle installer or the exact unrelated staged Play services update"
+    parts = re.fullmatch(r"\s*Active install sessions:[ \t]*\n(.*?)^Historical install sessions:[ \t]*\n.*?"
+                         r"^Legacy install sessions:[ \t]*\n[ \t]*\{\}[ \t]*\s*", result, re.MULTILINE | re.DOTALL)
+    c.need(len(result) <= 256 * 1024 and parts and all(result.count(f"{kind} install sessions:") == 1
+           for kind in ("Active", "Historical", "Legacy")), error)
+    if not parts[1].strip():
+        return
+    session, created = play_session
+    c.need(re.fullmatch(r"[1-9][0-9]{0,9}", session) and re.fullmatch(r"[1-9][0-9]{12}", created), error)
+    # A reviewed unrelated staged update may make forward progress. All writer/closure flags must still be exact.
+    progress = r"(?:0(?:\.[0-9]{1,10})?|1(?:\.0{1,10})?)" if allow_progress else r"0\.0"
+    separator = r"(?: | +\n    )" if allow_progress else " "
+    remainder = r"(?: | *\n    )" if allow_progress else r" *\n    "
+    c.need(re.fullmatch(
+        rf"  Session {session}:\n"
+        r"    userId=0 mOriginalInstallerUid=10031 mInstallerPackageName=com\.android\.vending mInstallerUid=10031 *\n"
+        rf"    createdMillis={created} stageDir=/data/app/vmdl{session}\.tmp stageCid=null *\n"
+        r"    mode=1 installFlags=0x4012 installLocation=1 sizeBytes=-1 appPackageName=com\.google\.android\.gms appIcon=false *\n"
+        r"    appLabel=[^=\n]{1,100} originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null *\n"
+        r"    volumeUuid=null grantedRuntimePermissions=null installerPackageName=null *\n"
+        rf"    mClientProgress={progress} mProgress={progress} mSealed=false mPermissionsManuallyAccepted=false{separator}"
+        rf"mRelinquished=false{remainder}mDestroyed=false mFds=0 mBridges=0 mFinalStatus=0 mFinalMessage=null *\n\s*",
+        parts[1]), error)
 
 
 def preinstall_readback_release(storage, prior, source, installed, reviewed, *, installer=False):
