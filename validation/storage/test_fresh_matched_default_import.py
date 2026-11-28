@@ -2,6 +2,29 @@ import unittest
 
 
 class FreshMatchedDefaultImportTest(unittest.TestCase):
+    def test_background_play_services_update_is_not_a_candidate_installer(self):
+        from run_fresh_matched_default_import_ldplayer import require_no_candidate_install
+
+        update = (
+            "Active install sessions:\n"
+            "  Session 123456789:\n"
+            "    userId=0 mOriginalInstallerUid=10031 mInstallerPackageName=com.android.vending mInstallerUid=10031\n"
+            "    createdMillis=1795904153495 stageDir=/data/app/vmdl123456789.tmp stageCid=null\n"
+            "    mode=1 installFlags=0x4012 installLocation=1 sizeBytes=-1 appPackageName=com.google.android.gms appIcon=false\n"
+            "    appLabel=Services Google Play originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null\n"
+            "    volumeUuid=null grantedRuntimePermissions=null installerPackageName=null\n"
+            "    mClientProgress=0.01953287 mProgress=0.015626296 mSealed=false mPermissionsManuallyAccepted=false\n"
+            "    mRelinquished=false mDestroyed=false mFds=0 mBridges=3 mFinalStatus=0 mFinalMessage=null\n"
+            "Historical install sessions:\n\nLegacy install sessions:\n  {}\n"
+        )
+        require_no_candidate_install(lambda *_: update)
+        for changed in (update.replace("com.google.android.gms", "app.pristinepage.debug"),
+                        update.replace("com.google.android.gms", "null"),
+                        update.replace("vmdl123456789", "vmdl123456780"),
+                        update.replace("mOriginalInstallerUid=10031", "mOriginalInstallerUid=2000")):
+            with self.subTest(payload=changed), self.assertRaises(RuntimeError):
+                require_no_candidate_install(lambda *_: changed)
+
     def test_only_exact_terminal_phase_clears_cleanup_block(self):
         from run_fresh_matched_default_import_ldplayer import NativePhases
 
