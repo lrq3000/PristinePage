@@ -9,7 +9,7 @@ import sys
 from uuid import uuid4
 
 from run_default_settings_import_ldplayer import CASE as PRIOR_CASE, PURPOSE, c, observe_source, write_inputs
-from run_selected_recipe_death_ldplayer import require_local_transport, require_released_slot
+from run_selected_recipe_death_ldplayer import INSTALLER_PROBE, require_idle_installer, require_local_transport, require_released_slot
 from run_settings_move_interlock_ldplayer import check_successor, install_successor
 
 
@@ -18,6 +18,8 @@ PRIOR = "picker-adapter-default-folder-import-325fde9f73c6"
 RELEASE = "20b3373e25d3c5be1138877e7ec73ee843718a0de6a3b334ec80ab94ef5dcbff"
 PREINSTALL_REFUSAL = "picker-adapter-default-import-readback-505b8fdd3463"
 PREINSTALL_RELEASE = "7920d62ea272bc8ff25321d36c98158fbc9a587812736bb01f843bf08a95fa4f"
+INSTALLER_REFUSAL = "picker-adapter-default-import-readback-23b7f08888fc"
+INSTALLER_RELEASE = "081396c3a26441cfede49226c72606b6238a0bcbdef74d613e4aebc603dc859f"
 REVIEW = "default-settings-import-readback-review.json"
 INSTALL = "default-settings-import-readback-install-v1"
 READ = "default-settings-import-readback-v1"
@@ -142,12 +144,14 @@ def require_source_observation(source, nodes, grants):
     c.need(grants == tuple(tuple(grant) for grant in source["grants"]), "The retained source grants changed")
 
 
-def require_preinstall_readback_trace(rows, serial, folder):
+def require_preinstall_readback_trace(rows, serial, folder, *, installer=False):
     """Accept only the bounded read-only ADB commands from an aborted preinstall scan."""
     process_probe, _ = c.selected_process_absence_command(None)
     probes = {("get-state",), ("shell", "pm", "path", "android"),
               ("shell", c.APP_PERSISTED_GRANTS_COMMAND), process_probe}
     probes.update(("shell", "getprop", name) for name in ("sys.boot_completed", "ro.build.version.sdk", "ro.product.cpu.abilist"))
+    if installer:
+        probes.add(tuple(INSTALLER_PROBE))
     last_probe = None
     for row in rows:
         args = row["argv"]
@@ -157,15 +161,43 @@ def require_preinstall_readback_trace(rows, serial, folder):
         file_probe = (suffix[:-1] in (("shell", "ls", "-A", "-1"), ("shell", "sha256sum"),
                                       ("shell", "stat", "-c", "%F:%d:%i"))
                       and (suffix[-1] == folder or suffix[-1].startswith(folder + "/")))
-        c.need(args[1:3] == ["-s", serial] and row["exit"] == 0 and (suffix in probes or file_probe),
+        private_probe = installer and suffix[:3] == ("shell", "run-as", c.APP) and suffix[-1].startswith(
+            ("files/library-settings", "files/store/library-default-import-", "files/store/sources/", "databases/pristinepage.db")) and suffix[3:-1] in (
+                ("ls", "-A", "-1"), ("stat", "-c", "%F:%s:%d:%i"), ("cat",), ("sha256sum",))
+        c.need(args[1:3] == ["-s", serial] and row["exit"] == 0 and (suffix in probes or file_probe or private_probe),
                "The retained readback did not stop before installation or fixture mutation")
         last_probe = suffix
-    c.need(last_probe == ("shell", c.APP_PERSISTED_GRANTS_COMMAND), "The retained readback did not stop at the grants observation")
+    expected = tuple(INSTALLER_PROBE) if installer else ("shell", c.APP_PERSISTED_GRANTS_COMMAND)
+    c.need(last_probe == expected, "The retained readback did not stop at the expected observation")
 
 
-def preinstall_readback_release(storage, prior, source, installed, reviewed):
-    raw = storage / PREINSTALL_REFUSAL
-    anchor = c.settings_run_anchors(raw, PREINSTALL_RELEASE)
+def require_unrelated_installer_or_idle(adb):
+    """One precise, unsealed Play update was observed on this retained synthetic guest; never cancel it or admit a candidate-package session."""
+    result = adb(*INSTALLER_PROBE)
+    try:
+        require_idle_installer(lambda *_: result)
+    except RuntimeError:
+        error = "Cannot establish an idle installer or the exact unrelated staged Play services update"
+        parts = re.fullmatch(r"\s*Active install sessions:[ \t]*\n(.*?)^Historical install sessions:[ \t]*\n.*?"
+                             r"^Legacy install sessions:[ \t]*\n[ \t]*\{\}[ \t]*\s*", result, re.MULTILINE | re.DOTALL)
+        c.need(len(result) <= 256 * 1024 and parts and all(result.count(f"{kind} install sessions:") == 1
+               for kind in ("Active", "Historical", "Legacy")), error)
+        c.need(re.fullmatch(
+            r"  Session 413828705:\n"
+            r"    userId=0 mOriginalInstallerUid=10031 mInstallerPackageName=com\.android\.vending mInstallerUid=10031 *\n"
+            r"    createdMillis=1795806987667 stageDir=/data/app/vmdl413828705\.tmp stageCid=null *\n"
+            r"    mode=1 installFlags=0x4012 installLocation=1 sizeBytes=-1 appPackageName=com\.google\.android\.gms appIcon=false *\n"
+            r"    appLabel=[^=\n]{1,100} originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null *\n"
+            r"    volumeUuid=null grantedRuntimePermissions=null installerPackageName=null *\n"
+            r"    mClientProgress=0\.0 mProgress=0\.0 mSealed=false mPermissionsManuallyAccepted=false mRelinquished=false *\n"
+            r"    mDestroyed=false mFds=0 mBridges=0 mFinalStatus=0 mFinalMessage=null *\n\s*",
+            parts[1]), error)
+
+
+def preinstall_readback_release(storage, prior, source, installed, reviewed, *, installer=False):
+    run, digest = (INSTALLER_REFUSAL, INSTALLER_RELEASE) if installer else (PREINSTALL_REFUSAL, PREINSTALL_RELEASE)
+    raw = storage / run
+    anchor = c.settings_run_anchors(raw, digest)
     manifest = raw / f"{raw.name}-final-manifest.json"
     snapshot = json.loads(manifest.read_bytes())["recordSnapshot"]
     claim, shutdown, artifact = (json.loads(anchor(name)) for name in ("claim.json", "shutdown.json", "artifacts.json"))
@@ -178,18 +210,24 @@ def preinstall_readback_release(storage, prior, source, installed, reviewed):
            claim["runtime_processes"] == shutdown["originalProcesses"] and shutdown["ownedShutdownVerified"] is True and
            shutdown["storageDeleted"] is False and artifact["priorRelease"] == RELEASE and artifact["installedSha256"] == installed and
            all(artifact["review"][key] == reviewed[key] for key in ("source", "sha256", "receiptSha256")) and
-           not (raw / f"{raw.name}-default-before.json").exists(), "The exact preinstall refusal no longer matches")
+           (raw / f"{raw.name}-default-before.json").exists() == installer, "The exact preinstall refusal no longer matches")
     trace = [json.loads(line) for line in anchor("commands.jsonl").splitlines()]
-    require_preinstall_readback_trace(trace, claim["serial"], f"/sdcard/Documents/{source['folder']}")
-    return manifest, snapshot, claim
+    require_preinstall_readback_trace(trace, claim["serial"], f"/sdcard/Documents/{source['folder']}", installer=installer)
+    if installer:
+        require_unrelated_installer_or_idle(lambda *_: next(row["stdout"] for row in trace if row["argv"][3:] == INSTALLER_PROBE))
+        prior_private = json.loads(anchor("default-before.json"))
+    else:
+        prior_private = None
+    return manifest, snapshot, claim, prior_private
 
 
 def main(args):
     c.need(__debug__ and Path.cwd().resolve() == c.ROOT and not any(os.environ.get(key) for key in c.LOCAL_ADB_OVERRIDES),
            "Require the assigned worktree and existing scoped local ADB")
     continue_preinstall = args[:1] == ["--continue-exact-preinstall"]
-    args = args[1:] if continue_preinstall else args
-    c.need(len(args) == 2, "Usage: run_default_settings_import_readback.py [--continue-exact-preinstall] RECEIPT SHA256")
+    continue_installer = args[:1] == ["--continue-exact-installer-refusal"]
+    args = args[1:] if continue_preinstall or continue_installer else args
+    c.need(len(args) == 2, "Usage: run_default_settings_import_readback.py [--continue-exact-preinstall|--continue-exact-installer-refusal] RECEIPT SHA256")
     storage = c.ROOT / "validation/raw/storage"
     manifest, snapshot, previous, source, marker, installed = prior_readback(storage)
     receipt, digest = Path(args[0]), args[1]
@@ -199,8 +237,11 @@ def main(args):
     seal_digest = sha256(seal_bytes).hexdigest()
     pair, inputs, inspection, reviewed = check_successor(receipt, digest, installed, seal)
     c.need(json.loads(seal_bytes) == reviewed, "The exact Default readback review seal changed during artifact inspection")
-    if continue_preinstall:
-        manifest, snapshot, previous = preinstall_readback_release(storage, previous, source, installed, reviewed)
+    prior_private = None
+    if continue_preinstall or continue_installer:
+        manifest, snapshot, previous, _ = preinstall_readback_release(storage, previous, source, installed, reviewed)
+        if continue_installer:
+            manifest, snapshot, previous, prior_private = preinstall_readback_release(storage, previous, source, installed, reviewed, installer=True)
     label = "picker-adapter-default-import-readback-" + uuid4().hex[:12]
     raw = storage / label
     ns = c.load_allocator(c.ROOT, previous["name"], raw, "pristinepage-default-readback-" + os.environ["OPENCODE_SESSION_ID"])
@@ -228,7 +269,7 @@ def main(args):
         c.need(c.sha(retained[name]) == pair[name], "The exact checked APK changed before retention")
     write_inputs(raw, label, dict(priorRelease=RELEASE, installedSha256=installed, proof=inspection,
                                  review=reviewed, reviewSha256=seal_digest,
-                                 preinstallRefusal=PREINSTALL_RELEASE if continue_preinstall else None))
+                                 preinstallRefusal=INSTALLER_RELEASE if continue_installer else PREINSTALL_RELEASE if continue_preinstall else None))
 
     run = Run(label, None, 0)
     try:
@@ -252,10 +293,12 @@ def main(args):
             return observe_private(adb, marker, source["original"], source["extent"])
 
         before = private_snapshot()
+        c.need(prior_private is None or before == prior_private, "The exact private evidence from the preinstall refusal changed")
         run.save(run.path("default-before.json"), before, durable=True)
         require_readback_admission(volumes, spends, seal, seal_digest)
         install_successor(run, adb, current, installed, pair, retained, digest,
-                          tuple(tuple(grant) for grant in source["grants"]), admission=INSTALL)
+                          tuple(tuple(grant) for grant in source["grants"]), admission=INSTALL,
+                          require_installer=require_unrelated_installer_or_idle if continue_installer else None)
         current()
         c.require_selected_cold_process(adb, None)
         verify_source()
