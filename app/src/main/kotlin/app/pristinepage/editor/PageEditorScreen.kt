@@ -449,6 +449,7 @@ private fun executedLabel(id: String): Int? = when (id) {
     "natural_l_v1" -> R.string.editor_look_natural
     "document_color_v1" -> R.string.editor_look_document_color
     "paper_shadow_v1" -> R.string.editor_look_paper_shadow
+    "color_boost_v1" -> R.string.editor_look_color_boost
     "grayscale_v1" -> R.string.editor_look_gray
     "sauvola_v1" -> R.string.editor_look_binary
     else -> null

@@ -198,6 +198,10 @@ The independently versioned [Document color](../../validation/appearance/atelier
 
 [Paper shadow](../../validation/appearance/atelier-paper-shadow.md) is a separate opt-in edge-aligned correction for one well-supported, nearly uniform, axis-aligned illumination step on light paper. It derives paired local RGB references, preserves the lit region exactly, and uses a guarded additive correction on the shaded region. It does not whiten the lit paper or run before or after another appearance recipe. The linked contract specifies support, refusal, composition and validation limits.
 
+### 4.7 Optional `color_boost_v1`
+
+[Color Boost](../superpowers/specs/2026-11-28-color-boost-design.md) is an independent, opt-in color-separation recipe. It operates on encoded RGB8 and has no neighborhood, paper estimate, white lift, or implicit finishing. Compute the gray reference `floor((38R + 75G + 15B) / 128)` and each candidate `min(255, floor(max(0, 3c − gray) / 2))` before the single strength/protection blend. The default strength is 1.0. Equal-channel input is exact identity. Near-saturated colors can clip, and tinted paper or lighting can become more vivid rather than neutral. The core computes in O(N) time with a checked `6N` incremental allowance for the packed working RGB and its owned copy; image ownership and final detachment are charged separately by the existing renderer. This is not a claim of pixel parity with a proprietary Look.
+
 ## 5. Optional `local_max_gain_v1` baseline
 
 This deliberately simple, model-free reference estimates each paper channel as `P_c(x,y)=max(input_c(x+dx,y+dy))` over the **clipped** square `dx,dy∈[−radius,+radius]`. The square includes its center. Compute separate channel maxima; unlike §3 it does not share a luma-selected color sample set. Use `gain_c=float32(clamp(target/max(1,P_c),1,maxGain))`, byte candidate `roundByte(float32(input_c*gain_c))`, then the common blend. There is no blur, median, global tone curve or subsequent ink darkening.

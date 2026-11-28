@@ -42,6 +42,7 @@ internal enum class EditorLookCard(val id: String, val label: Int, val sample: I
     BINARY("binary", R.string.editor_look_binary, R.drawable.editor_look_sample_binary),
     DOCUMENT_COLOR("document-color", R.string.editor_look_document_color, null, R.string.editor_look_document_color_description),
     PAPER_SHADOW("paper-shadow", R.string.editor_look_paper_shadow, null, R.string.editor_look_paper_shadow_description),
+    COLOR_BOOST("color-boost", R.string.editor_look_color_boost, null, R.string.editor_look_color_boost_description),
 }
 
 internal fun adjacentLook(selected: EditorLookCard?, delta: Int): EditorLookCard? {

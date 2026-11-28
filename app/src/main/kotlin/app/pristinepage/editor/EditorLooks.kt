@@ -12,6 +12,7 @@ object EditorLooks {
         "natural" -> recipe.copy(appearance = AppearanceRecipe.NaturalLV1(), binary = null)
         "document-color" -> recipe.copy(appearance = recipe.appearance as? AppearanceRecipe.DocumentColorV1 ?: AppearanceRecipe.DocumentColorV1(), binary = null)
         "paper-shadow" -> recipe.copy(appearance = recipe.appearance as? AppearanceRecipe.PaperShadowV1 ?: AppearanceRecipe.PaperShadowV1(), binary = null)
+        "color-boost" -> recipe.copy(appearance = recipe.appearance as? AppearanceRecipe.ColorBoostV1 ?: AppearanceRecipe.ColorBoostV1(), binary = null)
         "gray" -> recipe.copy(appearance = AppearanceRecipe.NoneV1, binary = BinaryRecipe.GrayscaleV1)
         "binary" -> recipe.copy(appearance = AppearanceRecipe.NoneV1, detail = null, binary = BinaryRecipe.SauvolaV1())
         else -> throw IllegalArgumentException("Unknown editor Look")

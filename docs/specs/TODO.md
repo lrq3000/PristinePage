@@ -2,6 +2,12 @@
 
 This checklist is the live PristinePage application task-state authority, not the historical documentation receipt. The operator approved local implementation under [P-01](OPERATIONAL_PLAN.md) on 2026-11-14. All acceptance checkboxes remain unimplemented/unverified at setup. Use [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) for exact files, interfaces, test steps and commands. Claim metadata belongs here; cross-file requirements/test links belong in [REQUIREMENTS_TRACEABILITY.md](REQUIREMENTS_TRACEABILITY.md).
 
+### Classical appearance — T-07 / COLOR-BOOST-01
+
+`feat/color-boost` from public `909219b`: [standalone Color Boost](../superpowers/specs/2026-11-28-color-boost-design.md). Reuse the existing recipe codec, renderer and editor. Scope: the versioned RGB operation, renderer dispatch, Look and labels, scoped specification and regression tests. The rest of T-07, device testing and publication are not claimed by this feature.
+
+[Host and independent-review checkpoint](../../validation/appearance/color-boost.md): four intended REDs, all affected app and renderer tests passed, and the unrelated data cleanup failure passed its focused rerun. The candidate does not change any existing Look or default. Native and representative-page comparison remain open.
+
 ### Library storage and backup — T-03 / LIBRARY-PORTABILITY-01
 
 Current execution order and per-batch test budget are in the [remaining portability checklist](../../validation/storage/library-portability-remaining-plan.md). It reuses exact prior receipts and does not replace the accepted implementation plan or grant runtime authority.

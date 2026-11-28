@@ -104,6 +104,7 @@ internal class BatchEditSession(pages: List<EditablePage>,
                 is AppearanceRecipe.NaturalLV1 -> appearance.copy(strength = strength)
                 is AppearanceRecipe.DocumentColorV1 -> appearance.copy(strength = strength)
                 is AppearanceRecipe.PaperShadowV1 -> appearance.copy(strength = strength)
+                is AppearanceRecipe.ColorBoostV1 -> appearance.copy(strength = strength)
                 else -> error("Strength command was not preflighted")
             }
             recipe.copy(appearance = next)
@@ -183,5 +184,6 @@ internal fun AppearanceRecipe.classicalStrength(): Double? = when (this) {
     is AppearanceRecipe.NaturalLV1 -> strength
     is AppearanceRecipe.DocumentColorV1 -> strength
     is AppearanceRecipe.PaperShadowV1 -> strength
+    is AppearanceRecipe.ColorBoostV1 -> strength
     else -> null
 }

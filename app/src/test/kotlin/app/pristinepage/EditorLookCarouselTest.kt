@@ -27,7 +27,9 @@ class EditorLookCarouselTest {
         assertEquals(EditorLookCard.GRAY, adjacentLook(EditorLookCard.BINARY, -1))
         assertEquals(EditorLookCard.DOCUMENT_COLOR, adjacentLook(EditorLookCard.BINARY, 1))
         assertEquals("paper-shadow", adjacentLook(EditorLookCard.DOCUMENT_COLOR, 1)?.id)
-        assertNull(adjacentLook(adjacentLook(EditorLookCard.DOCUMENT_COLOR, 1), 1))
+        val colorBoost = adjacentLook(adjacentLook(EditorLookCard.DOCUMENT_COLOR, 1), 1)
+        assertEquals("color-boost", colorBoost?.id)
+        assertNull(adjacentLook(colorBoost, 1))
         assertEquals(EditorLookCard.NONE, adjacentLook(null, 1))
     }
 
@@ -70,7 +72,7 @@ class EditorLookCarouselTest {
                 Triple("binary", R.string.editor_look_binary, R.drawable.editor_look_sample_binary),
                 Triple("document-color", R.string.editor_look_document_color, null),
             ),
-            EditorLookCard.entries.filterNot { it.id == "paper-shadow" }.map { Triple(it.id, it.label, it.sample) },
+            EditorLookCard.entries.filterNot { it.id in setOf("paper-shadow", "color-boost") }.map { Triple(it.id, it.label, it.sample) },
         )
         assertNull("The shadow card must not use another method's precomputed image", EditorLookCard.entries.single { it.id == "paper-shadow" }.sample)
         val samples = DocumentFixtures.generate("F03-smooth").use { fixture ->
@@ -103,6 +105,33 @@ class EditorLookCarouselTest {
             assertTrue("Missing precomputed Look sample: $id", Files.isRegularFile(path))
             assertArrayEquals("$id must show its own production result", expected, png.read(PixelSize(144, 216), path.toFile()))
         }
+    }
+
+    @Test fun colorBoostCardReplacesBinaryAndRendersItsOwnPixelsAfterRecipeReopen() {
+        val card = EditorLookCard.entries.firstOrNull { it.id == "color-boost" }
+        assertNotNull("The editor must offer the Color Boost Look", card)
+        assertNull(card!!.sample)
+        assertNotNull(card.description)
+        // This first pixel distinguishes the recipe's gray coefficients and truncation from ordinary luma or rounding.
+        val original = intArrayOf(182, 100, 70, 104, 104, 104, 250, 50, 3).map(Int::toByte).toByteArray()
+        val budget = ImageAllocationBudget(2_000_000)
+        RgbImage(3, 1, 9, original).use { image ->
+            val base = Recipe(geometry = GeometryRecipe.None(binding(image), outputQuarterTurns = 1), binary = BinaryRecipe.GrayscaleV1)
+            val draft = EditorLooks.select(base, card.id)
+            val restored = RecipeCodec.decode(RecipeCodec.encode(draft))
+            assertEquals(draft, restored)
+            assertEquals(card, restored.matchingLook())
+            assertEquals(base.geometry, restored.geometry)
+            assertNull(restored.binary)
+            assertNull(restored.detail)
+            assertNull(restored.denoise)
+            render(budget, image, restored, OutputSpec(PixelSize(1, 3), RenderPurpose.PREVIEW)).use { result ->
+                assertEquals(listOf("color_boost_v1"), result.stages.map { it.stageId })
+                assertArrayEquals(intArrayOf(213, 90, 45, 104, 104, 104, 255, 23, 0).map(Int::toByte).toByteArray(), result.image.toPackedByteArray())
+            }
+            assertArrayEquals(original, image.toPackedByteArray())
+        }
+        assertEquals(0L, budget.usedBytes)
     }
 
     @Test fun selectingGrayFromOriginalPublishesActualGrayPixelsWithTheExistingSourceAndTurns() = runTest {

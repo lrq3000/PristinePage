@@ -232,6 +232,7 @@ internal fun ocrPlannedDiagnostics(enabled: Boolean, accepted: Recipe?): OcrPlan
         is AppearanceRecipe.NaturalLV1 -> R.string.editor_look_natural
         is AppearanceRecipe.DocumentColorV1 -> R.string.editor_look_document_color
         is AppearanceRecipe.PaperShadowV1 -> R.string.editor_look_paper_shadow
+        is AppearanceRecipe.ColorBoostV1 -> R.string.editor_look_color_boost
         is AppearanceRecipe.LocalMaxGainV1 -> R.string.ocr_details_local_gain
         is AppearanceRecipe.ProviderAppearanceV1 -> R.string.ocr_details_model_appearance
     }

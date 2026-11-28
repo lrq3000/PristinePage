@@ -28,6 +28,51 @@ class AppearanceEngineTest {
     private fun neutrals(vararg values: Int) = RgbImage(values.size, 1, values.size * 3, ByteArray(values.size * 3) { values[it / 3].toByte() })
     private fun expectNeutrals(result: Any, vararg values: Int) = assertArrayEquals(ByteArray(values.size * 3) { values[it / 3].toByte() }, image(result).toPackedByteArray())
 
+    private fun colorBoostRecipe(strength: Double): Recipe {
+        val baseline = recipe(3, 1, AppearanceRecipe.DocumentColorV1(strength))
+        val encoded = RecipeCodec.encode(baseline).decodeToString().replace("document_color_v1", "color_boost_v1").encodeToByteArray()
+        return try { RecipeCodec.decode(encoded) }
+        catch (error: IllegalArgumentException) { throw AssertionError("Color Boost must be a registered recipe", error) }
+    }
+
+    @Test fun colorBoostClipsBeforeBlendingStrengthAndProtectionOnce() {
+        val budget = ImageAllocationBudget(2_000_000)
+        val pixel = byteArrayOf(250.toByte(), 50, 3)
+        val source = ByteArray(9) { pixel[it % 3] }
+        val recipe = colorBoostRecipe(.5)
+        assertEquals(recipe, RecipeCodec.decode(RecipeCodec.encode(recipe)))
+        RgbImage(3, 1, 9, source).use { input ->
+            ProtectionMask(3, 1, floatArrayOf(0f, .5f, 1f)).use { protection ->
+                render(engine(budget), input, recipe, protection).use { result ->
+                    // Full-strength candidate is (255,23,0), before the strength and protection blend.
+                    assertEquals("color_boost_v1", stages(result).single().stageId)
+                    assertArrayEquals(intArrayOf(253, 37, 2, 251, 43, 2, 250, 50, 3).map(Int::toByte).toByteArray(), image(result).toPackedByteArray())
+                }
+            }
+            render(engine(budget), input, colorBoostRecipe(0.0)).use { result ->
+                assertEquals("EXACT_IDENTITY", stages(result).single().outcome)
+                assertArrayEquals(source, image(result).toPackedByteArray())
+            }
+            assertArrayEquals(source, input.toPackedByteArray())
+        }
+        assertEquals(0L, budget.usedBytes)
+    }
+
+    @Test fun colorBoostCancellationReleasesTheAppearanceBudget() {
+        val budget = ImageAllocationBudget(2_000_000)
+        neutrals(200, 210, 220).use { input ->
+            val request = colorBoostRecipe(1.0)
+            var checks = 0
+            assertThrows(CancellationException::class.java) {
+                render(engine(budget), input, request, checkpoint = {
+                    if (budget.usedBytes > 0 && ++checks == 3) throw CancellationException("Color Boost render canceled")
+                }).close()
+            }
+            assertEquals(200, input.getUnsigned(0, 0, 0))
+        }
+        assertEquals(0L, budget.usedBytes)
+    }
+
     @Test fun paperStrengthIsAppliedExactlyOnceAndTheCandidateIsNotBlendedAgain() {
         val budget = ImageAllocationBudget(2_000_000); val engine = engine(budget)
         neutrals(200, 200, 200, 195).use { input ->
