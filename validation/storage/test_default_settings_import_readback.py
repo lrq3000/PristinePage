@@ -64,6 +64,31 @@ class DefaultSettingsImportReadbackTest(unittest.TestCase):
                     require_readback_admission(volumes, (), seal, fingerprint)
         self.assertFalse(Path(directory).exists())
 
+    def test_empty_runtime_grants_match_the_json_empty_list_without_relaxing_node_checks(self):
+        from run_default_settings_import_readback import require_source_observation
+
+        source = {"nodes": {".": "directory:29:1310758"}, "grants": []}
+        require_source_observation(source, {".": "directory:29:1310758"}, ())
+        with self.assertRaisesRegex(RuntimeError, "source"):
+            require_source_observation(source, {".": "directory:29:1310759"}, ())
+        with self.assertRaisesRegex(RuntimeError, "grants"):
+            require_source_observation(source, {".": "directory:29:1310758"},
+                                       (("content://fixture/root", True, "fixture", 1, 320),))
+
+    def test_preinstall_refusal_cannot_be_reused_after_package_or_fixture_changes(self):
+        from run_default_settings_import_readback import require_preinstall_readback_trace
+
+        prefix = ["adb.exe", "-s", "emulator-5562"]
+        scope = "/sdcard/Documents/PristinePage-tree-a0b1c2d3e4f5"
+        process_probe, _ = c.selected_process_absence_command(None)
+        commands = [{"argv": [*prefix, *process_probe], "exit": 0},
+                    {"argv": [*prefix, "shell", "ls", "-A", "-1", scope], "exit": 0},
+                    {"argv": [*prefix, "shell", c.APP_PERSISTED_GRANTS_COMMAND], "exit": 0}]
+        require_preinstall_readback_trace(commands, "emulator-5562", scope)
+        for mutation in (["install", "old.apk"], ["shell", "am", "instrument"], ["shell", "rm", scope], ["push", "owned", scope]):
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(RuntimeError, "before installation"):
+                require_preinstall_readback_trace([*commands, {"argv": [*prefix, *mutation], "exit": 0}], "emulator-5562", scope)
+
     def test_locked_admission_refuses_replaced_review_or_spent_run_at_full_capacity(self):
         from run_default_settings_import_readback import require_readback_admission
 
