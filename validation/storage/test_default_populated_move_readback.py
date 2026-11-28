@@ -3,8 +3,10 @@ from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 import sqlite3
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock, patch
 
 from default_populated_move_readback import (
     CASE, checks, default_populated_move_command, require_owned_move_catalog, verify_default_move_scan_history,
@@ -20,6 +22,32 @@ class DefaultPopulatedMoveReadbackTest(unittest.TestCase):
     operation = "aaaaaaaa-aaaa-4aaa-8aaa-000000000005"
     folder = "/sdcard/Documents/PristinePage-tree-123456abcdef/Library-Left"
     uri = "content://com.android.externalstorage.documents/tree/home%3APristinePage-tree-123456abcdef%2FLibrary-Left"
+
+    def test_witness_captures_failure_inventory_only_after_a_matched_terminal_result(self):
+        from selected_settings_export_readback import run_selected_export_witness
+
+        for ended in (True, False):
+            with self.subTest(ended=ended):
+                run = Mock()
+                run.writer_may_be_active = False
+                command = ("shell", "am", "instrument")
+                preserve, observe_failure = Mock(), Mock()
+
+                def adb(*args, **options):
+                    if args == command:
+                        if ended:
+                            return "terminal synthetic result"
+                        raise subprocess.TimeoutExpired(args, options["timeout"])
+                    return "4\n"
+
+                with patch("selected_settings_export_readback.checks.read_results", return_value=([], ["isolated"])), \
+                        patch("selected_settings_export_readback.await_writer_exit_with_evidence"), \
+                        self.assertRaises(RuntimeError if ended else subprocess.TimeoutExpired):
+                    run_selected_export_witness(run, adb, Mock(), command, preserve, case="isolated",
+                                                on_terminal_failure=observe_failure)
+                self.assertEqual(ended, observe_failure.called)
+                self.assertEqual(ended, preserve.called)
+                self.assertEqual(not ended, run.writer_may_be_active)
 
     @staticmethod
     def digest(text):
@@ -212,18 +240,43 @@ class DefaultPopulatedMoveReadbackTest(unittest.TestCase):
                      "ebd602840377a3b3cf763cb6828fee67861ff77c444e8fe5894457ef6d99a24d", 81)
             self.write_catalog(retained, [predecessor])
             self.write_catalog(child, [predecessor, added])
+            conversion = "android-imagedecoder-v2/api28/0123456789abcdef/srgb-straight-white-exif-v1"
+            pixels = bytes.fromhex("ff000000ff000000ff3c3c3c787878ffffff")
+            binding = conversion.encode("ascii")
+            pixel = sha256(b"pristinepage-source-pixels-v1\0" + len(binding).to_bytes(4, "big") + binding +
+                           bytes.fromhex("00000003000000020000000000000012") + pixels).hexdigest()
+            recipe = ('{"appearance":{"kind":"none_v1"},"binary":null,"denoise":null,"detail":null,"geometry":'
+                      '{"kind":"none_v1","outputQuarterTurns":0,"schemaVersion":1,"source":'
+                      f'{{"orientationColorConversionVersion":"{conversion}","sourcePixelHash":"{pixel}",'
+                      '"sourceSize":{"height":2,"width":3}}},"schemaVersion":1}').encode("ascii")
+
+            def bind_recipe(db, encoded):
+                recipe_hash = sha256(b"pristinepage-recipe-json-v1\0" + len(encoded).to_bytes(4, "big") + encoded).hexdigest()
+                db.execute("UPDATE RecipeRevision SET canonicalRecipe=?,recipeSha256=? WHERE pageId=?", (encoded, recipe_hash, added[2]))
+
             with closing(sqlite3.connect(child)) as db, db:
                 db.execute("DELETE FROM RecipeRevision WHERE pageId=? AND recipeRevision=2", (added[2],))
                 db.execute("UPDATE Page SET currentRecipeRevision=1 WHERE pageId=?", (added[2],))
+                db.execute("UPDATE Source SET pixelSha256=?,width=3,height=2,conversionFingerprint=? WHERE sourceId=?",
+                           (pixel, conversion, added[2]))
+                bind_recipe(db, recipe)
             objects = {"2" * 64: 70106, added[4]: 81}
-            verify_isolated_default_move_history(retained, child, objects)
+            verify_isolated_default_move_history(retained, child, objects, conversion)
+            with closing(sqlite3.connect(child)) as db, db:
+                bind_recipe(db, recipe.replace(b'"outputQuarterTurns":0', b'"outputQuarterTurns":1'))
             with self.assertRaisesRegex(RuntimeError, "isolated Default Move history"):
-                verify_isolated_default_move_history(retained, child, {"2" * 64: 70106, added[4]: 80})
+                verify_isolated_default_move_history(retained, child, objects, conversion)
+            with closing(sqlite3.connect(child)) as db, db:
+                bind_recipe(db, recipe)
+            with self.assertRaisesRegex(RuntimeError, "isolated Default Move history"):
+                verify_isolated_default_move_history(retained, child, {"2" * 64: 70106, added[4]: 80}, conversion)
+            with self.assertRaisesRegex(RuntimeError, "isolated Default Move history"):
+                verify_isolated_default_move_history(retained, child, objects, conversion.replace("0123", "4321"))
             with closing(sqlite3.connect(child)) as db, db:
                 db.execute("UPDATE RecipeRevision SET canonicalRecipe=? WHERE pageId=? AND recipeRevision=2",
                            (b"changed predecessor", predecessor[2]))
             with self.assertRaisesRegex(RuntimeError, "isolated Default Move history"):
-                verify_isolated_default_move_history(retained, child, objects)
+                verify_isolated_default_move_history(retained, child, objects, conversion)
         self.assertFalse(root.exists())
 
     @staticmethod
@@ -234,7 +287,7 @@ class DefaultPopulatedMoveReadbackTest(unittest.TestCase):
                 CREATE TABLE IF NOT EXISTS Document(documentId TEXT, title TEXT);
                 CREATE TABLE IF NOT EXISTS Page(pageId TEXT, documentId TEXT, sourceId TEXT, ordinal INT, currentRecipeRevision INT);
                 CREATE TABLE IF NOT EXISTS LibraryScanName(pageId TEXT, filename TEXT);
-                CREATE TABLE IF NOT EXISTS Source(sourceId TEXT, sourceBlobId TEXT);
+                CREATE TABLE IF NOT EXISTS Source(sourceId TEXT, sourceBlobId TEXT, pixelSha256 TEXT, width INT, height INT, conversionFingerprint TEXT);
                 CREATE TABLE IF NOT EXISTS SourceBlob(sourceBlobId TEXT, byteSha256 TEXT, byteCount INT);
                 CREATE TABLE IF NOT EXISTS RecipeRevision(pageId TEXT, sourceId TEXT, recipeRevision INT, parentRevision INT,
                     canonicalRecipe BLOB, recipeSha256 TEXT);
@@ -245,7 +298,7 @@ class DefaultPopulatedMoveReadbackTest(unittest.TestCase):
                 db.execute("INSERT INTO Document VALUES (?,?)", (album, title))
                 db.execute("INSERT INTO Page VALUES (?,?,?,0,2)", (page, album, page))
                 db.execute("INSERT INTO LibraryScanName VALUES (?,?)", (page, name))
-                db.execute("INSERT INTO Source VALUES (?,?)", (page, page))
+                db.execute("INSERT INTO Source(sourceId,sourceBlobId) VALUES (?,?)", (page, page))
                 db.execute("INSERT INTO SourceBlob VALUES (?,?,?)", (page, digest, extent))
                 producing_source = scans[1][2] if rebind_predecessor_recipe and title == "Synthetic folder test" else page
                 db.execute("INSERT INTO RecipeRevision VALUES (?,?,2,1,?,?)", (page, producing_source, b"turn once", "c" * 64))

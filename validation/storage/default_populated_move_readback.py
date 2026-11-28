@@ -1,8 +1,12 @@
 """Independent read-only oracle for the Settings Move from Default into a populated Files folder."""
 from contextlib import closing
+import json
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+from struct import pack
+import subprocess
 
 from selected_settings_export_readback import checks, digest, lines, sealed_fields
 
@@ -80,7 +84,7 @@ def read_synthetic_move_history(path, recipe_counts, error):
         rows = db.execute("""
             SELECT d.title, d.documentId, p.pageId, n.filename, p.ordinal, p.currentRecipeRevision,
                    b.byteSha256, b.byteCount, r.recipeRevision, r.parentRevision, r.canonicalRecipe, r.recipeSha256,
-                   p.sourceId, r.sourceId
+                   p.sourceId, r.sourceId, s.pixelSha256, s.width, s.height, s.conversionFingerprint
             FROM Document d JOIN Page p USING(documentId) JOIN LibraryScanName n USING(pageId)
             JOIN Source s USING(sourceId) JOIN SourceBlob b USING(sourceBlobId) JOIN RecipeRevision r ON p.pageId=r.pageId
             ORDER BY d.title, r.recipeRevision LIMIT 5
@@ -110,14 +114,33 @@ def verify_default_move_scan_history(source, predecessor, child, originals):
                 child_originals == default_originals | predecessor_originals == originals, error)
 
 
-def verify_isolated_default_move_history(predecessor, child, originals):
+def verify_isolated_default_move_history(predecessor, child, originals, conversion):
     """The isolated recovery case uses one unedited Default page; its test-owned private graph is disposed after readback."""
     error = "The isolated Default Move history did not preserve the two exact synthetic scans"
     added = dict((ISOLATED_ORIGINAL,))
     prior_rows, prior_originals = read_synthetic_move_history(predecessor, (2,), error)
     child_rows, child_originals = read_synthetic_move_history(child, (1, 2), error)
     new_page = child_rows[0]
+    checks.need(re.fullmatch(r"android-imagedecoder-v2/api28/[0-9a-f]{16}/srgb-straight-white-exif-v1", conversion), error)
+    # Independently derive the normalized RGB for the exact unprofiled 3×2 fixture.
+    rgb = bytes.fromhex("ff000000ff000000ff3c3c3c787878ffffff")
+    policy = conversion.encode("ascii")
+    pixels = checks.sha256(b"pristinepage-source-pixels-v1\0" + pack(">I", len(policy)) + policy +
+                           pack(">IIQ", 3, 2, len(rgb)) + rgb).hexdigest()
+    recipe = json.dumps(dict(appearance={"kind": "none_v1"}, binary=None, denoise=None, detail=None, schemaVersion=1,
+                             geometry=dict(kind="none_v1", outputQuarterTurns=0, schemaVersion=1,
+                                           source=dict(orientationColorConversionVersion=conversion, sourcePixelHash=pixels,
+                                                       sourceSize=dict(height=2, width=3)))),
+                        sort_keys=True, separators=(",", ":")).encode("ascii")
+    recipe_hash = checks.sha256(b"pristinepage-recipe-json-v1\0" + pack(">I", len(recipe)) + recipe).hexdigest()
     checks.need(new_page[0] == "Saved in Default before Move" and {new_page[6]: new_page[7]} == added and
+                new_page[10:12] == (recipe, recipe_hash) and new_page[14:] == (pixels, 3, 2, conversion) and
                 prior_rows[0][0] == "Synthetic folder test" and child_rows[1:] == prior_rows and
                 prior_originals.keys().isdisjoint(added) and child_originals == prior_originals | added == originals and
                 all(new_page[i] != prior_rows[0][i] for i in (1, 2, 12)), error)
+    cli = shutil.which("sqlite3")
+    checks.need(cli is not None, error)
+    for path in (predecessor, child):
+        observed = subprocess.run([cli, "-batch", "-bail", "-readonly", path, "PRAGMA integrity_check; PRAGMA foreign_key_check;"],
+                                  capture_output=True, text=True, timeout=15, check=False)
+        checks.need(observed.returncode == 0 and observed.stdout.splitlines() == ["ok"] and not observed.stderr, error)

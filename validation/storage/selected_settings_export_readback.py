@@ -250,7 +250,7 @@ def verify_saved_projection(source, exported, originals):
 
 
 def run_selected_export_witness(run, adb, refresh_target, command, preserve, *,
-                                case=CASE, prefix="selected-export", timeout=300):
+                                case=CASE, prefix="selected-export", timeout=300, on_terminal_failure=None):
     def read_boot():
         result = adb("shell", "settings", "get", "global", "boot_count").strip()
         checks.need(re.fullmatch(r"[1-9][0-9]{0,9}", result) and int(result) < 2**31, "The exact writer boot is unavailable")
@@ -283,7 +283,11 @@ def run_selected_export_witness(run, adb, refresh_target, command, preserve, *,
         failure.add_note("Exact instrumentation termination is unproved; no normal readback or shutdown is admitted.")
         raise
     run.writer_may_be_active = False
-    preserve()
+    try:
+        if result == ([], [case]) and on_terminal_failure is not None:
+            on_terminal_failure()
+    finally:
+        preserve()
     checks.need(result == ([case], []), f"The one-shot {prefix} witness did not pass; do not replay")
 
 
