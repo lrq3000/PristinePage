@@ -260,6 +260,23 @@ COMMIT;
             with self.assertRaises(RuntimeError):
                 verify()
             self.assertEqual(PRODUCER, verify(expiry))
+            successor = encoded.replace(b"\x004\x00", b"\x0010\x00", 1)
+            successor_hash = sha256(successor).hexdigest()
+            for revision in range(5, 11):
+                parent = "NULL" if revision % 2 else str(revision - 1)
+                execute(f"""
+                    INSERT INTO RecipeRevision SELECT pageId,{revision},sourceId,recipeSchemaVersion,
+                        canonicalRecipe,recipeSha256,{parent},createdAt FROM RecipeRevision WHERE recipeRevision={2 - revision % 2};
+                    INSERT INTO SourceReference VALUES ('RECIPE_HISTORY','recipe-v1/{page}/{revision}','{sid}',0);
+                """)
+            execute(f"""
+                UPDATE Page SET currentRecipeRevision=10;
+                UPDATE Source SET refCount=12;
+                UPDATE OcrResult SET recipeRevision=10;
+                UPDATE OcrPageWork SET inputBytes={len(successor)},inputSha256='{successor_hash}';
+                UPDATE Job SET input=X'{successor.hex()}',canonicalInputSha256='{successor_hash}';
+            """)
+            self.assertEqual(PRODUCER, verify_matched_history(candidate, rows, objects, 4, retained_undo, expiry))
             execute("UPDATE RecipeRevision SET parentRevision=2 WHERE recipeRevision=4;")
             with self.assertRaises(RuntimeError):
-                verify(expiry)
+                verify_matched_history(candidate, rows, objects, 4, retained_undo, expiry)

@@ -20,7 +20,7 @@ UNDO_ROW = "SELECT undoId,documentId,beforeState,afterState,action,appliedDocume
 
 def observe_attempts(run, private, target, operations, library, marker, baseline, observed_by_ms, *, activation=5):
     expected = set(operations)
-    c.need(len(expected) == len(operations) in (2, 3) and all(re.fullmatch(c.UUID_TEXT, op) for op in operations),
+    c.need(len(expected) == len(operations) in (2, 3, 4) and all(re.fullmatch(c.UUID_TEXT, op) for op in operations),
            "The two fresh confirmations and any interrupted operation must be distinct")
     c.need(all(private("ls", "-A", "-1", folder).splitlines() == sorted(expected) for folder in (INTENTS, STAGES)),
            "Unexpected Default Import operation inventory")
@@ -59,7 +59,7 @@ def verify_matched_history(catalog, baseline_rows, baseline_objects, confirmatio
     error = "The closed matched catalog did not preserve scan identity and appended history"
     revision = 2 + 2 * confirmations
     catalog = Path(catalog).resolve(strict=True)
-    c.need(type(confirmations) is int and 1 <= confirmations <= 3 and 0 < catalog.stat().st_size <= MAX_CATALOG and
+    c.need(type(confirmations) is int and 1 <= confirmations <= 4 and 0 < catalog.stat().st_size <= MAX_CATALOG and
            not any(Path(str(catalog) + ext).exists() for ext in ("-wal", "-shm", "-journal")), error)
     first, second = baseline_rows
     with closing(sqlite3.connect(catalog.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
@@ -76,13 +76,13 @@ def verify_matched_history(catalog, baseline_rows, baseline_objects, confirmatio
         c.need(rows == [(*first[:5], revision, *first[6:8], first[12], *first[14:18])] and
                db.execute("SELECT byteSha256,byteCount FROM SourceBlob").fetchall() == list(baseline_objects.items()), error)
         history = db.execute("""
-            SELECT recipeRevision,parentRevision,recipeSha256,canonicalRecipe,pageId,sourceId FROM RecipeRevision ORDER BY recipeRevision LIMIT 9
+            SELECT recipeRevision,parentRevision,recipeSha256,canonicalRecipe,pageId,sourceId FROM RecipeRevision ORDER BY recipeRevision LIMIT 11
         """).fetchall()
         c.need(history == [
             (i, i - 1 if i % 2 == 0 else None, prior[11], prior[10], prior[2], prior[12])
             for i in range(1, revision + 1) for prior in (first if i % 2 else second,)
         ], error)
-        pins = db.execute("SELECT ownerType,ownerId,sourceId FROM SourceReference ORDER BY ownerType,ownerId LIMIT 12").fetchall()
+        pins = db.execute("SELECT ownerType,ownerId,sourceId FROM SourceReference ORDER BY ownerType,ownerId LIMIT 13").fetchall()
         undo, = db.execute(UNDO_ROW).fetchall()
         expected = sorted([("PAGE", first[2], first[12]), ("UNDO", retained_undo[0], first[12])] +
                           [("RECIPE_HISTORY", f"recipe-v1/{first[2]}/{i}", first[12]) for i in range(1, revision + 1)])
