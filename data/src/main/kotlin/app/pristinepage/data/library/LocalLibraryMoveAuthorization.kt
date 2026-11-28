@@ -21,10 +21,13 @@ internal class LocalLibraryMoveAuthorization(directory: File, private val sync: 
     private val root = directory.absoluteFile.toPath()
 
     /** A spend neither proves that the move ran nor authorizes replay. On write/force failure preserve any visible record. */
-    fun consume(leaf: String, parents: String, proof: FileProof) {
+    fun consume(leaf: String, parents: String, proof: FileProof) = consume(leaf, parents, proof) {}
+
+    fun consume(leaf: String, parents: String, proof: FileProof, requireOwner: () -> Unit) {
         val path = record(leaf)
         val expected = encode(leaf, parents, proof)
         forceRoot()
+        requireOwner()
         FileChannel.open(path, CREATE_NEW, WRITE, NOFOLLOW_LINKS).use { channel ->
             val bytes = ByteBuffer.wrap(expected)
             while (bytes.hasRemaining()) {
@@ -33,6 +36,7 @@ internal class LocalLibraryMoveAuthorization(directory: File, private val sync: 
             channel.force(true)
         }
         forceRoot()
+        requireOwner()
         requireExact(path, expected)
     }
 

@@ -85,6 +85,7 @@ internal class RoomDefaultFolderImport(context: Context, private val database: P
                 }
             }
             current()
+            startup.requireNoDefaultMoveOnIo(files, preview.issuedAt, ::current)
             if (!preview.claim()) throw IOException("The confirmed library import was already used")
             val origin = startup.observeDefaultImportOrigin(files, preview.issuedAt)
             // Settings' detached status may predate this confirmation. Recheck under the writer lane without forcing for every historical read.

@@ -51,6 +51,14 @@ class AndroidLibraryStartup(context: Context) {
     suspend fun recordedDefaultActivation(): LibraryActivation? =
         (readSelection(allowBootstrap = false)?.selected as? LocalSelectedLibraryAuthority.Selected.Default)?.activation()
 
+    /** Used by Default Import under the already-held selected-write lease. */
+    internal fun requireNoDefaultMoveOnIo(files: Path, activation: LibraryActivation, checkpoint: () -> Unit) {
+        val selected = readSelectionOnIo(allowBootstrap = false)?.selected as? LocalSelectedLibraryAuthority.Selected.Default
+            ?: activationChanged()
+        if (selected.activation() != activation) activationChanged()
+        LocalMoveToEmptyAttempts(files, identity = ::androidPrivateLibraryNode).requireClear(selected, checkpoint)
+    }
+
     /** The recorded activation is a presentation fence, not a statement of present provider access. */
     suspend fun recordedActivation(): LibraryActivation? = readSelection(allowBootstrap = false)?.selected?.activation()
 
@@ -83,13 +91,20 @@ class AndroidLibraryStartup(context: Context) {
             }
             checkpoint()
             val (authority, observed) = readSelectionOnIo(allowBootstrap = false) ?: activationChanged()
-            val current = observed as? LocalSelectedLibraryAuthority.Selected.Folder ?: activationChanged()
-            if (current.activation() != issuedAt) activationChanged()
+            if (observed.activation() != issuedAt) activationChanged()
             val status = try {
-                selectedMoveStatusFor(RoomSelectedLibraryMerge.discoverMove(files, current, ::checkpoint), ::selectedMoveBootCount)
+                val empty = LocalMoveToEmptyAttempts(files, identity = ::androidPrivateLibraryNode).pending(observed, ::checkpoint)
+                when {
+                    empty != null -> if (empty.recovery(observed, selectedMoveBootCount()) != null)
+                        SelectedMoveStatus.Recoverable(empty.intent.generation.id) else SelectedMoveStatus.Incomplete
+                    observed is LocalSelectedLibraryAuthority.Selected.Folder ->
+                        selectedMoveStatusFor(RoomSelectedLibraryMerge.discoverMove(files, observed, ::checkpoint), ::selectedMoveBootCount)
+                    observed is LocalSelectedLibraryAuthority.Selected.Default -> SelectedMoveStatus.Clear
+                    else -> SelectedMoveStatus.Unavailable
+                }
             } catch (_: SelectedImportNeedsAttention) { SelectedMoveStatus.ImportInterrupted }
             checkpoint()
-            if (authority.read() != current) activationChanged()
+            if (authority.read() != observed) activationChanged()
             checkpoint()
             status
         }
@@ -405,7 +420,8 @@ class AndroidLibraryStartup(context: Context) {
 
     /** An explicit Settings recovery consumes only the exact retained receipt, not a new Files selection. */
     suspend fun recoverSelectedMove(scratchDirectory: File, issuedAt: LibraryActivation, operation: String): LibraryActivation? =
-        recoverSelectedMoveBound(scratchDirectory, operation, issuedAt)
+        recoverEmptyMove(scratchDirectory, issuedAt, operation, null)
+            ?: recoverSelectedMoveBound(scratchDirectory, operation, issuedAt)
 
     internal suspend fun recoverSelectedMove(scratchDirectory: File, operation: String): LibraryActivation? =
         recoverSelectedMoveBound(scratchDirectory, operation, null)
@@ -479,6 +495,105 @@ class AndroidLibraryStartup(context: Context) {
         Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT, 0).takeIf { it > 0 }
     } catch (_: SecurityException) { null }
 
+    suspend fun confirmEmptySelectedMove(scratch: File, preview: FolderPreview.Empty, retainDestination: () -> Unit,
+        beforePointerReplace: () -> Unit = {},
+    ): LibraryActivation = confirmEmptyMove(scratch, preview, retainDestination, beforePointerReplace, null)
+
+    internal suspend fun confirmEmptyMove(scratch: File, preview: FolderPreview.Empty, retainDestination: () -> Unit,
+        beforePointerReplace: () -> Unit, defaultSource: DefaultEmptyMoveSource?,
+    ): LibraryActivation = withContext(Dispatchers.IO) {
+        val (authority, before) = readSelectionOnIo(allowBootstrap = false) ?: activationChanged()
+        if (before.activation() != preview.issuing || preview.issuing.number == Long.MAX_VALUE ||
+            (before is LocalSelectedLibraryAuthority.Selected.Default) != (defaultSource != null)
+        ) activationChanged()
+        if (before is LocalSelectedLibraryAuthority.Selected.Reconnect) reconnect()
+        val boot = selectedMoveBootCount() ?: throw IOException("Cannot observe the current Android boot")
+        val files = app.filesDir.toPath().toRealPath()
+        withSelectedLibraryWriteLane(files) { lane ->
+            fun requireIssuer() {
+                coroutineContext.ensureActive()
+                lane.requireCurrent(files)
+                if (authority.read() != before || selectedMoveBootCount() != boot) activationChanged()
+                if (before is LocalSelectedLibraryAuthority.Selected.Folder && !canUseRecordedGrant(before.grant)) reconnect()
+            }
+            requireIssuer()
+            val mover = AndroidEmptyLibraryMove(app, scratch, files)
+            if (mover.attempts.pending(before, ::requireIssuer) != null) throw IOException("An earlier Move needs attention")
+            if (before is LocalSelectedLibraryAuthority.Selected.Folder) {
+                RoomSelectedLibraryMerge.requireNoUnsettledMove(files, before, ::requireIssuer)
+                val prior = Uri.parse(before.grant.exactUri)
+                AndroidLibraryTreeRead.selectedBackupSeparationHint(prior, preview.tree)
+                AndroidLibraryTreeRead(app, scratch).requireCurrentRecipeSettlement(before, authority, lane, ::requireIssuer)
+            }
+            if (AndroidEmptyLibraryFolder(app, scratch).observeEmpty(preview.tree) != preview.root) {
+                throw IOException("The confirmed empty folder changed")
+            }
+            if (!preview.claim()) throw IOException("The Move confirmation was already used")
+            val receipt = mover.publish(before, preview, UUID.randomUUID().toString(), boot, defaultSource, ::requireIssuer, retainDestination)
+            finishEmptyMove(mover, authority, before, receipt, lane, defaultSource, beforePointerReplace)
+        }
+    }
+
+    internal suspend fun recoverEmptyMove(scratch: File, issuedAt: LibraryActivation, operation: String, defaultSource: DefaultEmptyMoveSource?):
+        LibraryActivation? = withContext(Dispatchers.IO) {
+        requireOpaqueId(operation)
+        val (authority, current) = readSelectionOnIo(allowBootstrap = false) ?: return@withContext null
+        if (current.activation() != issuedAt) activationChanged()
+        val files = app.filesDir.toPath().toRealPath()
+        withSelectedLibraryWriteLane(files) { lane ->
+            val mover = AndroidEmptyLibraryMove(app, scratch, files)
+            val receipt = mover.attempts.pending(current) { coroutineContext.ensureActive(); lane.requireCurrent(files) }
+                ?: return@withSelectedLibraryWriteLane null
+            if (receipt.intent.generation.id != operation) throw IOException("A different Move needs attention")
+            finishEmptyMove(mover, authority, current, receipt, lane, defaultSource) {}
+        }
+    }
+
+    private suspend fun finishEmptyMove(mover: AndroidEmptyLibraryMove, authority: LocalSelectedLibraryAuthority,
+        current: LocalSelectedLibraryAuthority.Selected, receipt: LocalMoveToEmptyAttempts.Receipt,
+        lane: SelectedLibraryWriteLease, defaultSource: DefaultEmptyMoveSource?, beforePointerReplace: () -> Unit,
+    ): LibraryActivation {
+        val intent = receipt.intent
+        val boot = selectedMoveBootCount()
+        val recovery = receipt.recovery(current, boot) ?: throw IOException("The retained Move cannot be completed on this boot")
+        val files = app.filesDir.toPath().toRealPath()
+        var expected = current
+        val job = kotlinx.coroutines.currentCoroutineContext()
+        fun requireCurrent() {
+            job.ensureActive()
+            lane.requireCurrent(files)
+            if (authority.read() != expected || selectedMoveBootCount() != boot) activationChanged()
+            if (!canUseRecordedGrant(intent.destination) ||
+                (intent.issuer as? LocalSelectedLibraryAuthority.Selected.Folder)?.let { !canUseRecordedGrant(it.grant) } == true) reconnect()
+        }
+        val stillIssuing = recovery == LibraryMoveToEmptyIntent.Recovery.Adopt
+        if (stillIssuing && intent.issuer is LocalSelectedLibraryAuthority.Selected.Default && defaultSource == null) {
+            throw IOException("The issuing Default graph is not held")
+        }
+        val adopted = mover.independentlyReopen(receipt, stillIssuing, defaultSource, ::requireCurrent) { generation, requireLive ->
+            fun requireCutover() {
+                mover.attempts.requireExact(receipt, ::requireCurrent)
+                requireLive()
+            }
+            requireCutover()
+            if (stillIssuing) {
+                try {
+                    authority.chooseFolder(current.selection, intent.adopted.selection, intent.destination, generation, beforePointerReplace,
+                        ::androidPrivateLibraryNode, ::requireCutover)
+                } catch (failure: IOException) {
+                    if (authority.read() != intent.adopted) throw failure
+                }
+                expected = intent.adopted
+            }
+            requireCurrent()
+            intent.adopted
+        }
+        // Rebind the physical roots under a fresh descriptor-only scope after the catalog verifier closes.
+        mover.acknowledge(receipt, adopted, ::requireCurrent)
+        requireCurrent()
+        return adopted.activation()
+    }
+
     /** Select the existing root without moving, copying or altering it. The foreground caller must drain the previous graph. */
     suspend fun openVerifiedExistingFolder(scratchDirectory: File, preview: ExistingFolderPreview,
         beforePointerReplace: () -> Unit = {},
@@ -519,7 +634,8 @@ class AndroidLibraryStartup(context: Context) {
             when (before) {
                 is LocalSelectedLibraryAuthority.Selected.Folder -> RoomSelectedLibraryMerge.requireNoUnsettledMove(files, before, ::requireCurrent)
                 is LocalSelectedLibraryAuthority.Selected.Reconnect -> reconnect()
-                is LocalSelectedLibraryAuthority.Selected.Default -> Unit
+                is LocalSelectedLibraryAuthority.Selected.Default ->
+                    LocalMoveToEmptyAttempts(files, identity = ::androidPrivateLibraryNode).requireClear(before, ::requireCurrent)
             }
             val verified = admit(before, ::requireCurrent)
             val next = AndroidLibraryTreeRead(app, scratchDirectory).openConfirmedFolder(verified, ::requireCurrent) { generation, checkDestination ->

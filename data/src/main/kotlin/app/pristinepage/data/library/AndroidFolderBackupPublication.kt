@@ -11,6 +11,9 @@ internal class AndroidFolderBackupPublication(
     private val attempt: Path, private val input: RoomLibraryExportInput, private val required: Long,
     private val privateIdentities: Set<Pair<Long, Long>>, private val recordIntent: (Pair<Long, Long>) -> Unit,
     private val beforeMarker: ((LibraryGeneration) -> Unit)? = null,
+    private val initializeEmptyRoot: Boolean = false,
+    private val retainBeforeFirstCreate: () -> Unit = {},
+    private val requireAttempt: () -> Unit = {},
 ) {
     fun write(provider: WritableTree, requirements: List<Requirement>, checkpoint: () -> Unit, requireOwner: () -> Unit,
         expectedParent: AndroidLibraryDescriptorAncestry.Observation? = null, verifySource: () -> Unit = requireOwner,
@@ -20,11 +23,17 @@ internal class AndroidFolderBackupPublication(
             if (requirements.any { it.openIncoming == null }) throw IOException("The selected backup original has no active read loan")
         }
         val generation = input.generation
-        val folder = "PristinePage-backup-${generation.id}"
+        val folder = if (initializeEmptyRoot) null else "PristinePage-backup-${generation.id}"
+        if (initializeEmptyRoot && expectedParent == null) throw IOException("Move requires the confirmed empty root")
         val spend = LocalLibraryMoveAuthorization(attempt.toFile())
+        fun check() {
+            requireOwner()
+            requireAttempt()
+        }
         AndroidNewLibraryBackup.create(provider, folder, required, privateIdentities, spend, recordIntent = recordIntent,
-            requireOwner = requireOwner, expectedParent = expectedParent,
+            requireOwner = ::check, expectedParent = expectedParent,
             beforeFirstMutation = if (expectedParent != null) verifySource else ({}),
+            retainBeforeFirstCreate = retainBeforeFirstCreate,
         ) { target, capacity ->
             val transfer = LibraryObjectTransfer(target, checkpoint)
             transfer.prepare(requirements, input.metadataBytes(scratchCopies = 1), capacity).copyAndVerify()
@@ -37,7 +46,7 @@ internal class AndroidFolderBackupPublication(
             ) { candidate ->
                 input.verifyCatalog(candidate)
                 transfer.prepare(requirements.map { Requirement(it.id, null) }, 0L, 0L)
-                requireOwner()
+                check()
             }
             target.requireCompleteLayout()
             verifySource()

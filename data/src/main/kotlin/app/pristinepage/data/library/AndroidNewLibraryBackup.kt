@@ -136,6 +136,7 @@ internal class AndroidNewLibraryBackup private constructor(
             requireOwner: () -> Unit = {},
             expectedParent: AndroidLibraryDescriptorAncestry.Observation? = null,
             beforeFirstMutation: () -> Unit = {},
+            retainBeforeFirstCreate: () -> Unit = {},
             block: (AndroidNewLibraryBackup, Long) -> T,
         ): T {
             val seenIdentities = privateIdentities.toMutableSet()
@@ -162,9 +163,16 @@ internal class AndroidNewLibraryBackup private constructor(
                             if (exactChild(provider, parent.id, leaf, true, limit) != null) {
                                 throw IOException("The backup folder name already exists")
                             }
+                            if (name == null) {
+                                requireEmptyRoot(parent)
+                                if (provider.children(parent.id, 1).isNotEmpty()) throw IOException("The selected folder is not empty")
+                                AndroidLibraryDescriptorAncestry.requirePhysicallyEmpty(parent.descriptor)
+                            }
                             provider.requireExactAccess()
                             AndroidLibraryDescriptorAncestry.requireVacantName(parent.descriptor, leaf)
                         }
+                        requireOwner()
+                        retainBeforeFirstCreate()
                         firstMutation = false
                     }
                 }

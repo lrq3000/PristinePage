@@ -221,6 +221,24 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
     fun createExportRecord(record: ExportRecord, bytes: ByteArray, beforeLink: () -> Unit) =
         create(record.nameOnDisk, beforeLink = beforeLink) { it.write(bytes) }
 
+    enum class EmptyMoveRecord(val leaf: String) {
+        INTENT("move-empty.intent"), COMPLETE("move-empty.complete"), ACKNOWLEDGED("move-empty.ack"),
+    }
+
+    fun openEmptyMoveRecord(record: EmptyMoveRecord) = open(record.leaf)
+
+    fun createEmptyMoveRecord(record: EmptyMoveRecord, bytes: ByteArray, identity: (Path) -> Any,
+        onLinked: (Any) -> Unit = {}, beforeLink: (Path) -> Unit,
+    ) {
+        val discardRefusal = record == EmptyMoveRecord.ACKNOWLEDGED
+        fun verify(stage: Path) = requireExactStageBytes(stage, bytes, "The forced Move record changed")
+        create(record.leaf, recordIdentity = identity, verifyRecordLink = { staged ->
+            beforeLink(staged)
+            verify(staged)
+        }, onVerifiedLink = onLinked, discardDefiniteRefusal = discardRefusal,
+            verifyRefusedStage = if (discardRefusal) ::verify else null) { it.write(bytes) }
+    }
+
     /** A positively refused ACK has not linked. Retire only its exact forced scratch in the same attempt. */
     fun createGuardedExportAcknowledgment(bytes: ByteArray, identity: (Path, BasicFileAttributes) -> Any, beforeLink: () -> Unit) {
         fun node(path: Path): MergeNode {

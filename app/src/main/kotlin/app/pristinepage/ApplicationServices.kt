@@ -176,8 +176,30 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
         libraryStartup.confirmSelectedMove(selectedLibraryScratch(), preview, retainDestination)
     }
 
-    internal suspend fun recoverSelectedMove(activation: LibraryActivation, operation: String): LibraryActivation? =
-        withSelectedLibraryLane { libraryStartup.recoverSelectedMove(selectedLibraryScratch(), activation, operation) }
+    internal suspend fun confirmEmptyMove(activation: LibraryActivation, preview: AndroidLibraryStartup.FolderPreview.Empty,
+        retainDestination: () -> Unit, deliver: (AndroidLibraryStartup.Location) -> Unit,
+    ) = withSelectedLibraryLane {
+        val current = storageLocation()
+        if (current.activation != activation) activationChanged()
+        val scratch = selectedLibraryScratch()
+        val next = if (current.folderLabel == null) departDefault(activation) { graph ->
+            if (!graph.store.defaultFolderImportStatus(activation, null).permitsAnotherImport) {
+                throw IOException("An earlier Import needs attention")
+            }
+            graph.store.moveDefaultToEmptyFolder(scratch, preview, retainDestination)
+        } else libraryStartup.confirmEmptySelectedMove(scratch, preview, retainDestination)
+        deliverVerifiedSelectedLocation(next, deliver)
+    }
+
+    internal suspend fun recoverSelectedMove(activation: LibraryActivation, operation: String): LibraryActivation? = withSelectedLibraryLane {
+        val current = storageLocation()
+        if (current.activation != activation) activationChanged()
+        val scratch = selectedLibraryScratch()
+        if (current.folderLabel == null) departDefault(activation) { graph ->
+            graph.store.recoverDefaultMoveToEmptyFolder(scratch, activation, operation)
+                ?: throw IOException("The retained Move could not be verified")
+        } else libraryStartup.recoverSelectedMove(scratch, activation, operation)
+    }
 
     internal suspend fun reconnectLibrary(activation: LibraryActivation, tree: Uri, alreadyHadWritableGrant: Boolean, allowSuccessor: Boolean,
         beforePointerReplace: () -> Unit,
@@ -243,23 +265,26 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
                 is AndroidLibraryStartup.FolderPreview.Empty -> libraryStartup.startVerifiedEmptyFolder(scratch, preview, beforePointerReplace)
             }
             if (old.folderLabel != null) return@withSelectedLibraryLane adopt()
-            initialization.withLock {
-                requireSameDefault(activation)
-                requireDefaultGraphReady()
-                val graph = initialized ?: openDefault(activation)
-                val oldOperations = checkNotNull(defaultOperations)
-                try {
-                    oldOperations.cutoverAndRetire(activation, hasLeft = { libraryStartup.recordedDefaultActivation() != activation }) {
-                        graph.store.requireNoUnfinishedLibraryWork()
-                        adopt()
-                    } ?: throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "library_busy", null))
-                } finally {
-                    if (oldOperations.isRetired() && !oldOperations.hasPendingGraphClose()) {
-                        initialized = null
-                        defaultOperations = null
-                    }
-                    // An unacknowledged close retains its old owner and blocks another ordinary graph in this process.
+            departDefault(activation) { adopt() }
+        }
+
+    private suspend fun <T : Any> departDefault(activation: LibraryActivation, change: suspend (ApplicationImports) -> T): T =
+        initialization.withLock {
+            requireSameDefault(activation)
+            requireDefaultGraphReady()
+            val graph = initialized ?: openDefault(activation)
+            val oldOperations = checkNotNull(defaultOperations)
+            try {
+                oldOperations.cutoverAndRetire(activation, hasLeft = { libraryStartup.recordedDefaultActivation() != activation }) {
+                    graph.store.requireNoUnfinishedLibraryWork()
+                    change(graph)
+                } ?: throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "library_busy", null))
+            } finally {
+                if (oldOperations.isRetired() && !oldOperations.hasPendingGraphClose()) {
+                    initialized = null
+                    defaultOperations = null
                 }
+                // An unacknowledged close retains its old owner and blocks another ordinary graph in this process.
             }
         }
 
@@ -509,23 +534,26 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     internal suspend fun reconcileDefaultOcrBatch(
         issuedAt: LibraryActivation, configuration: OcrConfiguration?, after: SavedOcrWork.Continuation?, limit: Int,
     ): SavedOcrWork.Reconciliation? = withDefaultLibrary(issuedAt) { graph ->
-        graph.store.savedOcr.reconcile(configuration, after, limit)
-    }
+        OperationDelivery(if (canRunDefaultAutomaticWork(issuedAt)) graph.store.savedOcr.reconcile(configuration, after, limit) else null)
+    }?.value
 
     /** A refused lease is not an admitted Room lookup with no pending target. The scheduler must leave a refused pass incomplete. */
     internal suspend fun reconcileDefaultOcrPage(
         issuedAt: LibraryActivation, document: DocumentId, page: PageId, configuration: OcrConfiguration?,
     ): SavedOcrWork.Target? {
         val observed = withDefaultLibrary(issuedAt) { graph ->
-            ReconciledPage(graph.store.savedOcr.reconcilePage(document, page, configuration))
-        } ?: throw RepositoryFailure(OperationError(OperationErrorCode.SOURCE_UNAVAILABLE, false, "library_activation_changed", null))
+            OperationDelivery(if (!canRunDefaultAutomaticWork(issuedAt)) null
+                else ReconciledPage(graph.store.savedOcr.reconcilePage(document, page, configuration)))
+        }?.value ?: throw RepositoryFailure(OperationError(OperationErrorCode.SOURCE_UNAVAILABLE, false, "library_activation_changed", null))
         return observed.target
     }
 
     internal suspend fun recognizeDefaultOcrPage(
         issuedAt: LibraryActivation, target: SavedOcrWork.Target, sessions: SavedOcrPreparer.SessionFactory,
     ): SavedOcrWork.Outcome = withDefaultLibrary(issuedAt) { graph ->
-        graph.store.savedOcr.execute(target, SavedOcrPreparer(graph.renderer, graph.budget, sessions))
+        if (canRunDefaultAutomaticWork(issuedAt)) {
+            graph.store.savedOcr.execute(target, SavedOcrPreparer(graph.renderer, graph.budget, sessions))
+        } else SavedOcrWork.Outcome.OBSOLETE
     } ?: SavedOcrWork.Outcome.OBSOLETE
 
     internal suspend fun reserveDefaultPhotoBatch(issuedAt: LibraryActivation, album: DocumentId, revision: Long): ImportSessionId =
@@ -1011,7 +1039,10 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
         }
         val store = PrivateImportStore.open(context, provider, ingress, ClassicalRecipeAdmission())
         try {
-            val report = store.documents.reconcile()
+            // A verified completed Move may still need its exact source projection. Do not run background startup repairs ahead of the explicit recovery action.
+            val report = if (!canRunDefaultAutomaticWork(activation)) {
+                RecoveryReport(0, 0, 0, 0, 0, emptyList())
+            } else store.documents.reconcile()
             currentCoroutineContext().ensureActive()
             return ApplicationImports(store, PhotoImportController(store.selections, store.sources), SourceDecoder(store.committedSources, normalizer), budget, report, activation, decodeQueue)
                 .also {
@@ -1023,6 +1054,14 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
             throw failure
         }
     }
+
+    private suspend fun canRunDefaultAutomaticWork(activation: LibraryActivation): Boolean =
+        when (try { libraryStartup.selectedMoveStatus(activation) }
+            catch (canceled: kotlinx.coroutines.CancellationException) { throw canceled }
+            catch (_: Exception) { AndroidLibraryStartup.SelectedMoveStatus.Unavailable }) {
+            AndroidLibraryStartup.SelectedMoveStatus.Clear, AndroidLibraryStartup.SelectedMoveStatus.Incomplete -> true
+            else -> false
+        }
 }
 
 /** One identity/lifetime for foreground import and later source consumption. Reports describe implemented recovery domains only; a blocked report is not successful provider resumption or all-domain integrity proof. */
