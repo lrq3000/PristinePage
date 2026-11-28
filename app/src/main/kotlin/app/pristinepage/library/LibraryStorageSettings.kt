@@ -72,6 +72,7 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
         val review: Review? = null, val returnReview: Boolean = false, val busy: Boolean = false, val error: Boolean = false,
         val change: Change? = null, val moveStatus: SelectedMoveStatus = SelectedMoveStatus.Unavailable,
         val pendingDefaultImport: PendingDefaultImport? = null, val defaultImportStatus: DefaultImportStatus = DefaultImportStatus.Unavailable,
+        val locationRefreshFailed: Boolean = false,
     ) {
         val defaultImportUnconfirmed: Boolean get() = pendingDefaultImport != null
     }
@@ -395,10 +396,11 @@ internal suspend fun refreshStorageLocation(current: MutableStateFlow<LibrarySto
         catch (_: Exception) { SelectedMoveStatus.Unavailable }
         val importStatus = readDefaultImportStatus(before, observed, readDefaultImport)
         currentCoroutineContext().ensureActive()
-        if (current.value === before) current.value = before.withDefaultImportStatus(observed, importStatus).copy(location = observed, moveStatus = status)
+        if (current.value === before) current.value = before.withDefaultImportStatus(observed, importStatus)
+            .copy(location = observed, moveStatus = status, locationRefreshFailed = false)
     } catch (canceled: CancellationException) { throw canceled }
     catch (_: Exception) {
-        if (current.value === before) current.value = before.copy(error = true, moveStatus = SelectedMoveStatus.Unavailable,
+        if (current.value === before) current.value = before.copy(locationRefreshFailed = true, moveStatus = SelectedMoveStatus.Unavailable,
             defaultImportStatus = DefaultImportStatus.Unavailable)
     }
 }
@@ -490,7 +492,7 @@ internal fun AndroidLibraryStartup.Location.requiresLibraryReconnect(refusedActi
                 }
             }
         }
-        if (state.error) Text(stringResource(R.string.library_folder_unavailable))
+        if (state.error || state.locationRefreshFailed) Text(stringResource(R.string.library_folder_unavailable))
         LibraryBackupSettings(backup, allowExport = location != null && location.activation == active && backupState.issuedAt == active && !reconnect &&
             clearForNewAction && !state.busy && state.picker == null && state.review == null && !state.returnReview,
             selectedSource = location?.folderLabel?.let { label })
