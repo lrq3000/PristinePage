@@ -708,6 +708,7 @@ class LibraryFolderFilesJourneyTest {
         val app = instrumentation.targetContext.applicationContext as PristinePageApplication
         check(InstrumentationRegistry.getArguments().getString("libraryDefaultPopulatedMoveFixture") == null)
         val folder = settingsFixtureFolder()
+        val (destination, _) = LibraryIndependentRootGrants.paths(folder)
         val location = runBlocking { app.services.storageLocation() }
         check(location.folderLabel == null && !location.needsReconnect && location.activation.number == 1L)
         val inventory = LibraryIndependentRootGrants.inventory(app)
@@ -718,7 +719,7 @@ class LibraryFolderFilesJourneyTest {
         LibraryProviderMutationWitness.start().use { mutation ->
             retainedMain.onNodeWithTag("atelier-settings").performClick()
             retainedMain.onNodeWithTag("settings-open-library_storage").performClick()
-            selectHintedSettingsFiles(instrumentation, app, storage, location.activation, folder, select = false, ui = retainedMain)
+            selectHintedSettingsFiles(instrumentation, app, storage, location.activation, destination, select = false, ui = retainedMain)
             retainedMain.waitUntil(10_000) { storage.state.value.let { it.picker == null && !it.busy } }
             val outcome = storage.state.value
             assertFalse(outcome.error)
@@ -739,8 +740,8 @@ class LibraryFolderFilesJourneyTest {
         val predecessor = UUID.fromString(requireNotNull(args.getString("libraryDestinationPredecessor"))).toString()
         val folder = settingsFixtureFolder()
         val files = app.filesDir.canonicalFile
-        val pointer = File(files, "library-settings/active-library")
-        val origin = File(files, "library-settings/default-origin")
+        val settings = File(files, "library-settings")
+        val pointer = File(settings, "active-library")
         val oldWitness = if (retained) {
             val prior = requireNotNull(args.getString("libraryPriorMoveFixture"))
             check(prior.matches(Regex("PristinePage-tree-[a-f0-9]{12}")) && !prior.equals(folder, ignoreCase = true))
@@ -750,8 +751,12 @@ class LibraryFolderFilesJourneyTest {
                 check(listOf("library-empty-move-v1", "library-default-populated-move-v1").all { name ->
                     Files.notExists(File(files, name).toPath(), NOFOLLOW_LINKS)
                 })
+                // Before the first cutover, the initial Default pointer is the only selection record.
+                check(Files.isDirectory(settings.toPath(), NOFOLLOW_LINKS))
+                check(Files.newDirectoryStream(settings.toPath()).use { entries ->
+                    entries.asSequence().take(2).map { entry -> entry.fileName.toString() }.toList()
+                } == listOf("active-library"))
                 assertArrayEquals(it.readBytes(), pointer.readBytes())
-                assertArrayEquals(it.readBytes(), origin.readBytes())
             }
         } else null
         val (destination, _) = LibraryIndependentRootGrants.paths(folder)
