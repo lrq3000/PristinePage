@@ -76,6 +76,31 @@ def observe_destination(adb, folder, inventory, *, before=None):
     return dict(marker=marker, directories=directories, proofs=proofs, payload=payload)
 
 
+def record_failed_destination(run, adb, current, folder, inventory, before):
+    left, _ = c.independent_fixture_children(folder)
+    parent = f"/sdcard/Documents/{folder}"
+    root = f"{parent}/{left}"
+    result = dict(fixture=folder, terminalFailure=True, replayPermitted=False, state="partial-or-unverified", listings={})
+    try:
+        current()
+        for path in (parent, root, *(f"{root}/{name}" for name in ("catalogs", "generations", "objects"))):
+            # Bound provider-controlled filenames in diagnostics without interpreting them as paths or actions.
+            result["listings"][path] = adb("shell", f"ls -A -1 {path} 2>&1 | head -c 8192", timeout=10)
+        if any(len(value.encode("utf-8")) >= 8192 or len(value.splitlines()) > 16 for value in result["listings"].values()):
+            return
+        try:
+            if observe_destination(adb, folder, inventory) == before:
+                result["state"] = "unchanged"
+        except (RuntimeError, AssertionError, subprocess.TimeoutExpired):
+            try:
+                result["observation"] = observe_destination(adb, folder, inventory, before=before)
+                result["state"] = "published-child-observed"
+            except (RuntimeError, AssertionError, subprocess.TimeoutExpired) as failure:
+                result["readbackRefusal"] = type(failure).__name__
+    finally:
+        run.save(run.path("isolated-move-terminal-failure.json"), result, durable=True)
+
+
 def main(args):
     c.need(__debug__ and Path.cwd().resolve() == c.ROOT and not any(os.environ.get(key) for key in c.LOCAL_ADB_OVERRIDES)
            and len(args) == 4 and re.fullmatch(r"picker-adapter-selected-settings-export-ack-[a-f0-9]{12}", args[0]) and
@@ -160,6 +185,9 @@ def main(args):
                adb("shell", "pm", "list", "instrumentation", c.APP).strip() == f"instrumentation:{c.RUNNER} (target={c.APP})",
                "The retained recovery runner or installed pair changed")
         retained = protected()
+        fingerprint = adb("shell", "getprop", "ro.build.fingerprint").strip()
+        c.need(re.fullmatch(r"[A-Za-z0-9_./:-]{12,256}", fingerprint), "The exact Android decode fingerprint is unavailable")
+        conversion = f"android-imagedecoder-v2/api28/{c.sha256(fingerprint.encode('ascii')).hexdigest()[:16]}/srgb-straight-white-exif-v1"
         private_before = private("ls", "-A", "-1", "files").splitlines()
         c.need(not any(leaf.startswith("default-populated-move-") for leaf in private_before), "Existing isolated recovery scratch needs reconciliation")
         documents = require_guest_documents(adb)
@@ -181,7 +209,8 @@ def main(args):
                    "The isolated Move changed an unrelated private attempt, Files scope, or retained Selected proof")
 
         run_selected_export_witness(run, adb, current, isolated_default_move_command(folder, GENERATION), preserve,
-                                    case=ISOLATED_CASE, prefix="isolated-default-move", timeout=275)
+                                    case=ISOLATED_CASE, prefix="isolated-default-move", timeout=275,
+                                    on_terminal_failure=lambda: record_failed_destination(run, adb, current, folder, inventory, before))
         after = observe_destination(adb, folder, inventory, before=before)
         result = after["payload"]
         pulled = run.path("isolated-move-child.sqlite")
@@ -190,7 +219,7 @@ def main(args):
         c.need(pulled.stat().st_size == result["extent"] and c.sha(pulled) == result["sha256"] and
                c.sha(prior) == inventory[f"catalogs/{GENERATION}.sqlite"], "The closed catalog changed across independent readback")
         first_name, first_payload, _ = synthetic_scan()
-        verify_isolated_default_move_history(prior, pulled, dict((ISOLATED_ORIGINAL, (first_name, len(first_payload)))))
+        verify_isolated_default_move_history(prior, pulled, dict((ISOLATED_ORIGINAL, (first_name, len(first_payload)))), conversion)
         c.need(observe_destination(adb, folder, inventory, before=before) == after, "The exact recovered publication changed")
         preserve()
         c.need({name: run.installed_hash(name) for name in pair} == pair, "The retained installed bytes changed")
