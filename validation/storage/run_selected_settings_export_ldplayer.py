@@ -9,6 +9,7 @@ import sys
 from uuid import uuid4
 
 from run_default_settings_import_ldplayer import read_pool_before_admission, snapshot_pool, write_inputs
+from run_local_ocr_guest import inspect_fresh_registration
 from run_selected_recipe_death_ldplayer import (
     GUEST_PURPOSE, ensure_guest_documents, install_exact_absent_pair, require_build_receipt, require_guest_documents,
     require_idle_installer, require_local_transport, require_released_slot,
@@ -17,7 +18,9 @@ from selected_settings_export_readback import checks as c, exercise_selected_set
 
 
 REVIEW = "selected-settings-export-native-review.json"
+RECOVERY_REVIEW = "selected-settings-export-registration-review.json"
 ADMISSION = "selected-settings-export-target-v1"
+RECOVERY = "selected-settings-export-registration-recovery-v1"
 WRITER = "selected-settings-export-v1"
 GUEST = r"agent-pristinepage-tree-[a-f0-9]{12}"
 HEX = r"[a-f0-9]{64}"
@@ -63,6 +66,69 @@ def require_reviewed_target(review, guest, pool):
     return mode
 
 
+def require_ended_registration_add(commands, console, guest):
+    """This recovery admits only an ended add, with no subsequent configuration, launch or Android command."""
+    error = "No exact ended Selected Export add without further dispatch"
+    expected = ([str(console), "list2"],
+                ["pwsh", "-NoProfile", "-Command", "(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory"],
+                [str(console.parent / "adb.exe"), "version"], [str(console), "add", "--name", guest])
+    c.need(len(commands) == 4 and tuple(row.get("argv") for row in commands) == expected and
+           all(row.get("exit") == 0 for row in commands[:3]), error)
+    added = commands[-1]
+    status = added.get("exit")
+    c.need(type(status) is int and 0 < status < 256 and added.get("stdout") == added.get("stderr") == "" and
+           "timeout" not in added, error)
+    before = [line.split(",") for line in commands[0]["stdout"].splitlines()]
+    c.need(all(len(row) >= 7 for row in before), error)
+    return before, status
+
+
+def require_recovered_registration(before, after, guest, status, installation, pins):
+    c.need(sorted(row for row in after if row[1] != guest) == sorted(before),
+           "The original Selected Export registration roster changed")
+    index = inspect_fresh_registration(before, after, guest, installation)
+    # The reviewed nonzero exit is consistent with this observed new index. Neither fact alone establishes a guest.
+    c.need(index == status, "The observed registration does not match the ended add")
+    vms = installation / "vms"
+    config = vms / "config" / f"leidian{index}.config"
+    disks = [vms / f"leidian{index}" / disk for disk in ("data.vmdk", "sdcard.vmdk")]
+    c.need(config.resolve(strict=True) == config and 0 < config.stat().st_size <= 64 * 1024 and
+           all(disk.stat().st_size <= 128 * 1024**2 for disk in disks), "Unexpected stopped registration extent or path")
+    fields = json.loads(config.read_bytes())
+    c.need(fields.get("statusSettings.playerName") == guest and fields.get("basicSettings.adbDebug", 0) == 0,
+           "The stopped Selected Export guest was configured outside this recovery")
+    c.need({path.name: c.sha(path) for path in (config, *disks)} == pins,
+           "The independently reviewed stopped registration files changed")
+    return index
+
+
+def require_recovery_evidence(storage, console, guest, review):
+    target = review["target"]
+    hashes = ("traceSha256", "inputsSha256", "originalReviewSha256", "originalSpendSha256")
+    c.need(set(target) == {"mode", "guest", "generation", "run", "registrationFiles", *hashes} and target["guest"] == guest and
+           re.fullmatch(c.UUID_TEXT, target["generation"]) and
+           re.fullmatch(r"picker-adapter-selected-settings-export-[a-f0-9]{12}", target["run"]) and
+           all(re.fullmatch(HEX, target[key]) for key in hashes), "No exact Selected Export registration recovery review")
+    prior = storage / target["run"]
+    trace = prior / f"{prior.name}-commands.jsonl"
+    inputs = prior / f"{prior.name}-artifacts.json"
+    spend = storage / f"settings-retry-spent-{ADMISSION}.json"
+    c.need(all(p.resolve(strict=True) == p and 0 < p.stat().st_size <= 65536 and c.sha(p) == target[key]
+               for p, key in ((trace, "traceSha256"), (inputs, "inputsSha256"), (spend, "originalSpendSha256"))),
+           "The original Selected Export registration evidence changed")
+    original = require_review_envelope((storage / REVIEW).read_bytes(), target["originalReviewSha256"])
+    saved = json.loads(inputs.read_bytes())
+    pool = saved["pool"]
+    c.need(saved["review"] == original and saved["reviewSha256"] == target["originalReviewSha256"] and
+           all(original[key] == review[key] for key in ("source", "sha256", "receiptSha256")) and
+           require_reviewed_target(original["target"], guest, pool) == "fresh" and
+           json.loads(spend.read_bytes()) == dict(guest=guest, generation=target["generation"], receiptSha256=review["receiptSha256"],
+                                                   reviewSha256=target["originalReviewSha256"], mode="fresh"),
+           "The spent Selected Export registration is not bound to this guest and package pair")
+    before, status = require_ended_registration_add([json.loads(line) for line in trace.read_text("utf-8").splitlines()], console, guest)
+    return prior, pool, before, status
+
+
 def exercise_on_installed_pair(run, adb, require_current, storage, fixture, inventory, source, destination):
     selected_settings_export_command(source, destination)
     require_current()
@@ -84,8 +150,9 @@ def main(args):
     c.need(__debug__ and Path.cwd().resolve() == c.ROOT and not any(os.environ.get(key) for key in c.LOCAL_ADB_OVERRIDES),
            "Require the assigned checkout and existing local-only ADB")
     inventory_only = args == ["--inventory-only"]
-    c.need(inventory_only or len(args) == 4 and args[0] == "--reviewed" and re.fullmatch(GUEST, args[1]),
-           "Use --inventory-only or --reviewed GUEST BUILD_RECEIPT REVIEW_SHA256")
+    recovering = len(args) == 4 and args[0] == "--recover-reviewed-registration"
+    c.need(inventory_only or len(args) == 4 and (recovering or args[0] == "--reviewed") and re.fullmatch(GUEST, args[1]),
+           "Use --inventory-only, --reviewed GUEST BUILD_RECEIPT REVIEW_SHA256, or --recover-reviewed-registration with those arguments")
     storage = c.ROOT / "validation/raw/storage"
     label = "picker-adapter-selected-settings-export-" + uuid4().hex[:12]
     raw = storage / label
@@ -99,7 +166,7 @@ def main(args):
         return
 
     receipt, review_hash = Path(args[2]), args[3]
-    seal = storage / REVIEW
+    seal = storage / (RECOVERY_REVIEW if recovering else REVIEW)
     c.need(0 < receipt.stat().st_size <= 65536 and 0 < seal.stat().st_size <= 8192,
            "No exact independently reviewed Selected Export pair")
     candidate = receipt.read_bytes()
@@ -116,19 +183,26 @@ def main(args):
     pair = review["sha256"]
     c.need(set(pair) == {c.APP, c.TEST} and all(re.fullmatch(HEX, value) for value in pair.values()), "Invalid exact package identities")
     require_build_receipt(candidate, review["source"], pair)
-    built = {c.APP: c.ROOT / "app/build/outputs/apk/debug/app-debug.apk",
-             c.TEST: c.ROOT / "app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"}
     mode = review["target"]["mode"]
-    c.need(mode in ("fresh", "released"), "Unknown Selected Export target mode")
-    floor = 16 if mode == "fresh" else 13
-    spends = [storage / f"settings-retry-spent-{token}.json" for token in (ADMISSION, WRITER)]
+    c.need(mode == "registration-recovery" if recovering else mode in ("fresh", "released"), "Unknown Selected Export target mode")
+    floor = 13 if mode == "released" else 16
+    admission = RECOVERY if recovering else ADMISSION
+    spends = [storage / f"settings-retry-spent-{token}.json" for token in (admission, WRITER)]
     volumes = c.ROOT, ns["CONSOLE"].parent / "vms"
+    if recovering:
+        prior, pool, before_add, add_status = require_recovery_evidence(storage, ns["CONSOLE"], guest, review)
+        built = {package: prior / f"{package}.apk" for package in pair}
+        inventory_prefix = prior.name
+    else:
+        built = {c.APP: c.ROOT / "app/build/outputs/apk/debug/app-debug.apk",
+                 c.TEST: c.ROOT / "app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"}
 
     require_capacity(volumes, spends, floor, extra=sum(path.stat().st_size for path in built.values()))
     raw.mkdir()
-    pool = read_pool_before_admission(ns, c.run_type(ns), raw, label)
-    inventory_prefix = pool.pop("inventoryPrefix")
-    require_reviewed_target(review["target"], guest, pool)
+    if not recovering:
+        pool = read_pool_before_admission(ns, c.run_type(ns), raw, label)
+        inventory_prefix = pool.pop("inventoryPrefix")
+        require_reviewed_target(review["target"], guest, pool)
     proof, sealed = {}, {}
     for package, apk in built.items():
         retained = raw / f"{package}.apk"
@@ -145,8 +219,10 @@ def main(args):
 
     def before_claim(generation):
         require_capacity(volumes, spends, floor)
-        c.spend_settings_retry(storage, ADMISSION, dict(guest=guest, generation=generation,
-                                                        receiptSha256=expected_hash, reviewSha256=review_hash, mode=mode))
+        spent = dict(guest=guest, generation=generation, receiptSha256=expected_hash, reviewSha256=review_hash, mode=mode)
+        if recovering:
+            spent["priorGeneration"] = review["target"]["generation"]
+        c.spend_settings_retry(storage, admission, spent)
 
     class Run(c.run_type(ns, purpose=GUEST_PURPOSE, operation="PristinePage Selected Settings Export",
                           fresh_disk_floor_gib=16, add_statuses=(0, 1, 2, 3, 4), admit_released=require_local_transport,
@@ -156,12 +232,26 @@ def main(args):
 
         def inventory(self):
             rows = super().inventory()
-            if self.check_initial_inventory:
+            if self.check_initial_inventory and not recovering:
                 # The allocator's first inventory is inside its existing lock and precedes any guest mutation.
                 require_capacity(volumes, spends, floor)
                 require_reviewed_target(review["target"], guest, snapshot_pool(ns, rows))
                 self.check_initial_inventory = False
             return rows
+
+        def command(self, command, **options):
+            if recovering:
+                c.need(tuple(map(str, command[:2])) != (str(ns["CONSOLE"]), "add"), "The spent Selected Export add must not replay")
+            return super().command(command, **options)
+
+        def owned_provision(self, rows, generation, console):
+            c.need(recovering and generation == review["target"]["generation"] and
+                   snapshot_pool(ns, before_add, prior_generation=pool["generation"]) == pool,
+                   "The spent Selected Export generation or other pool ownership changed")
+            index = require_recovered_registration(before_add, rows, guest, add_status, console.parent, review["target"]["registrationFiles"])
+            owned = super().owned_provision(rows, generation, console)
+            c.need(owned["index"] == index, "The reviewed stopped registration changed during allocator recovery")
+            return owned
 
         def process(self, pid):
             return c.inspect_prior_pid(super().process, pid)
@@ -169,7 +259,8 @@ def main(args):
     run = Run(label, None, 0)
     fresh = mode == "fresh"
     try:
-        c.wait_for_allocator(run, lambda: run.prepare(fresh, None, fresh), before_claim=True)
+        recovered_generation = review["target"]["generation"] if recovering else None
+        c.wait_for_allocator(run, lambda: run.prepare(fresh, recovered_generation, fresh or recovering), before_claim=True)
 
         def current():
             c.recheck_target(run, ns)
