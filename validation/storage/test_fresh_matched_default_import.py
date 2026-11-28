@@ -79,6 +79,26 @@ class FreshMatchedDefaultImportTest(unittest.TestCase):
             with self.subTest(phases=phases, terminal=terminal, boot=boot), self.assertRaises(RuntimeError):
                 require_seed_continuation(phases, terminal, boot)
 
+    def test_system_image_staged_package_and_staged_play_services_are_not_candidate_installs(self):
+        from run_fresh_matched_default_import_ldplayer import require_no_candidate_install
+
+        core = (
+            "  Session 1620610321:\n"
+            "    userId=0 mOriginalInstallerUid=1000 mInstallerPackageName=com.android.coreservice mInstallerUid=1000\n"
+            "    createdMillis=1795908344481 stageDir=/data/app/vmdl1620610321.tmp stageCid=null\n"
+            "    mode=1 installFlags=0x12 installLocation=1 sizeBytes=7667712 appPackageName=null appIcon=false appLabel=null\n"
+            "    originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null\n"
+            "    volumeUuid=null grantedRuntimePermissions=null installerPackageName=null\n"
+            "    mClientProgress=0.0 mProgress=0.0 mSealed=false mPermissionsManuallyAccepted=false mRelinquished=false\n"
+            "    mDestroyed=false mFds=0 mBridges=1 mFinalStatus=0 mFinalMessage=null\n"
+        )
+        output = PLAY_UPDATE.replace("Historical install sessions:", core + "Historical install sessions:")
+        require_no_candidate_install(lambda *_: output, pause=lambda _: self.fail("Neither updater is committing"))
+        for change in (core.replace("7667712", "224618537"), core.replace("mInstallerUid=1000", "mInstallerUid=2000"),
+                       core.replace("appPackageName=null", "appPackageName=app.pristinepage.debug.test")):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                require_no_candidate_install(lambda *_: output.replace(core, change), pause=lambda _: None)
+
     def test_only_exact_terminal_phase_clears_cleanup_block(self):
         from run_fresh_matched_default_import_ldplayer import NativePhases
 
