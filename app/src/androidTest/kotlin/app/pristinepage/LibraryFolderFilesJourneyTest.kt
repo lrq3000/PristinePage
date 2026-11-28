@@ -3364,7 +3364,18 @@ class LibraryFolderFilesJourneyTest {
                     handoff.persistWrite(picked).also {
                         LibraryProviderMutationWitness.start().use { reads ->
                             assertTrue(runBlocking { destination.availableBytes(it) } > 0)
-                            assertTrue("Writable-tree read-only lookups and opens must be observed", reads.readAttemptCount() >= 2)
+                            assertEquals(2, reads.readCounts().queries)
+                            assertEquals(2, reads.readCounts().fileOpens)
+                            assertEquals(0, reads.readCounts().assetOpens)
+                            assertEquals(listOf(0, 0, 0), reads.counts())
+                        }
+                        LibraryProviderMutationWitness.start().use { reads ->
+                            val bound = runBlocking { LibraryDescriptorAncestryWitness.verifyRecipeEditTarget(AndroidLibraryTreeRead(app, scratch), it) }
+                            assertEquals(first.generationId, bound.generationId)
+                            val observed = reads.readCounts()
+                            assertTrue("The read backend must count resolver queries", observed.queries > 0)
+                            assertTrue("The read backend must count root descriptor opens", observed.fileOpens > 0)
+                            assertTrue("The read backend must count asset descriptor opens", observed.assetOpens > 0)
                             assertEquals(listOf(0, 0, 0), reads.counts())
                         }
                         val alias = if (it == home) expected else home
