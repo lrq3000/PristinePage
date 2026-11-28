@@ -137,6 +137,26 @@ def verify_default_populated_move(*, before_pointer, after_pointer, destination,
     return operation
 
 
+def verify_returned_default_empty_move(*, origin, returned, adopted, destination, tree, operation, boot,
+                                       marker, grant, source_key, intent, complete, ack, catalog):
+    """Verify the recorded Default identity after explicit Return and the subsequent Empty Move."""
+    error = "The returned Default Empty Move does not match the observed pointer, initial catalog and terminal evidence"
+    library = checks.require_returned_settings_pointer(returned, origin, 3)
+    checks.require_bound_recipe_grant_destination(tree, destination)
+    fields = sealed_fields(intent, 20, 10 * 1024)
+    generation = checks.parse_move_fixture_marker(marker)
+    checks.need(type(boot) is int and 0 < boot < 2**31 and
+                fields[:6] == ["pristinepage-empty-destination-move-intent-v1", "DEFAULT", library, "3", str(boot), source_key] and
+                all(re.fullmatch(r"[0-9a-f]{64}", v) for v in fields[5:7]) and fields[5] != fields[6] and
+                sealed_fields(grant, 5, 4352)[:4] == ["pristinepage-library-grant-v1", operation, "3", tree] and
+                lines(*fields[7:12]) == grant and lines(*fields[12:19]) == marker and
+                generation.groups()[:3] == (library, operation, "-") and (int(generation[4]), generation[5]) == catalog and
+                complete == lines("pristinepage-empty-destination-move-complete-v1", operation, digest(intent)) and
+                ack == lines("pristinepage-empty-destination-move-adopted-v1", operation, digest(complete), "4") and
+                adopted == checks.move_pointer(marker, 4, grant), error)
+    return library
+
+
 def read_synthetic_move_history(path, recipe_counts, error):
     path = Path(path).resolve(strict=True)
     checks.need(0 < path.stat().st_size <= 2 * 1024 * 1024 and
