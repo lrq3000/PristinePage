@@ -1,16 +1,19 @@
 package app.pristinepage
 
 import android.app.Application
+import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.design.AtelierPreferences
 import app.pristinepage.image.BundledOcrRuntime
 import app.pristinepage.ocr.SavedOcrAppSignals
 import app.pristinepage.ocr.SavedOcrApplication
 import app.pristinepage.ocr.SavedOcrScheduling
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -42,7 +45,18 @@ class PristinePageApplication : Application() {
             graphForActivation = { SavedOcrApplication.bind(services, it) },
         )
     }
+    private val backgroundScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
     internal val savedOcrSignals by lazy {
-        SavedOcrAppSignals(CoroutineScope(SupervisorJob() + Dispatchers.IO), SavedOcrScheduling.withWorkManager(this, savedOcr::reconciliation))
+        SavedOcrAppSignals(backgroundScope, SavedOcrScheduling.withWorkManager(this, savedOcr::reconciliation))
+    }
+
+    internal fun onDefaultMoveSettled(activation: LibraryActivation) {
+        backgroundScope.launch {
+            try { services.resumeDeferredDefaultRecovery(activation) }
+            catch (canceled: CancellationException) { throw canceled }
+            catch (_: Exception) { /* A later open can retry the still-deferred recovery. The private Move decision remains committed. */ }
+        }
+        savedOcrSignals.requireStartupReconciliation(activation)
+        savedOcrSignals.onStartup(activation)
     }
 }

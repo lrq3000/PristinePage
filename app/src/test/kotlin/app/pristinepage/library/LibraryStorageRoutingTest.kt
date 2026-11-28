@@ -99,6 +99,20 @@ class LibraryStorageRoutingTest {
         assertEquals(pending, state.value.moveStatus)
     }
 
+    @Test fun aDismissedDefaultMoveConfirmationCannotBeReusedByANewReviewOfTheSameMove() = runTest {
+        val operation = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        val original = LibraryStorageViewModel.KeepDefaultReview(active, operation)
+        val replacement = LibraryStorageViewModel.KeepDefaultReview(active, operation)
+        val location = AndroidLibraryStartup.Location(active, null, false)
+        val state = MutableStateFlow(LibraryStorageViewModel.State(location = location,
+            moveStatus = SelectedMoveStatus.DefaultRetained(operation), keepDefaultReview = replacement))
+        assertFalse(state.value.canConfirmKeepDefault(original))
+        assertTrue(state.value.canConfirmKeepDefault(replacement))
+        refreshStorageLocation(state, readMove = { SelectedMoveStatus.Clear }) { location }
+        assertFalse(state.value.canConfirmKeepDefault(replacement))
+        assertEquals(null, state.value.keepDefaultReview)
+    }
+
     @Test fun lateDefaultImportStatusCannotHideAnUnconfirmedCopyOrReplaceASwitchedLibrary() = runTest {
         val default = AndroidLibraryStartup.Location(active, null, false)
         val next = AndroidLibraryStartup.Location(active.copy(number = active.number + 1), "Another library", false)

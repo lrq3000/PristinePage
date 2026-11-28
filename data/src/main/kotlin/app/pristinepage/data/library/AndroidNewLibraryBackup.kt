@@ -136,6 +136,7 @@ internal class AndroidNewLibraryBackup private constructor(
             requireOwner: () -> Unit = {},
             expectedParent: AndroidLibraryDescriptorAncestry.Observation? = null,
             beforeFirstMutation: () -> Unit = {},
+            verifyFirstCreate: () -> Unit = {},
             retainBeforeFirstCreate: () -> Unit = {},
             block: (AndroidNewLibraryBackup, Long) -> T,
         ): T {
@@ -172,6 +173,18 @@ internal class AndroidNewLibraryBackup private constructor(
                             AndroidLibraryDescriptorAncestry.requireVacantName(parent.descriptor, leaf)
                         }
                         requireOwner()
+                        // Compare the newly opened mount as well as its inode. The old descriptor cannot prove what the name resolves to now.
+                        if (expectedParent != null) {
+                            provider.openDirectory(parent.id).use { current ->
+                                if (AndroidLibraryDescriptorAncestry.observe(current) != expectedParent ||
+                                    AndroidLibraryDescriptorAncestry.observe(parent.descriptor) != expectedParent
+                                ) throw IOException("The verified backup parent changed before creation")
+                                if (name == null) AndroidLibraryDescriptorAncestry.requirePhysicallyEmpty(current)
+                                AndroidLibraryDescriptorAncestry.requireVacantName(current, leaf)
+                            }
+                        }
+                        // Provider calls can yield while the private catalog changes in place. There is no more provider read before create.
+                        verifyFirstCreate()
                         retainBeforeFirstCreate()
                         firstMutation = false
                     }

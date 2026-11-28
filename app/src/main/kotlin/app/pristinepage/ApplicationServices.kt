@@ -159,6 +159,13 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     internal suspend fun selectedMoveStatus(activation: LibraryActivation): AndroidLibraryStartup.SelectedMoveStatus =
         withSelectedLibraryLane { libraryStartup.selectedMoveStatus(activation) }
 
+    internal suspend fun keepDefaultAfterMove(activation: LibraryActivation, operation: String) =
+        withSelectedLibraryLane { libraryStartup.keepDefaultAfterMove(activation, operation) }
+
+    internal suspend fun resumeDeferredDefaultRecovery(activation: LibraryActivation) {
+        withDefaultLibrary(activation) { graph -> graph.reconcileStartupIfDeferred { canRunDefaultAutomaticWork(activation) } }
+    }
+
     /** Settings can inspect the exact initialized graph, but cannot initialize or reconcile one. */
     internal suspend fun defaultImportStatus(activation: LibraryActivation, operation: String?): DefaultImportStatus = withSelectedLibraryLane {
         val operations = initialization.withLock {
@@ -188,16 +195,18 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
             }
             graph.store.moveDefaultToEmptyFolder(scratch, preview, retainDestination)
         } else libraryStartup.confirmEmptySelectedMove(scratch, preview, retainDestination)
-        deliverVerifiedSelectedLocation(next, deliver)
+        deliverVerifiedSelectedLocation(next, deliver, verifyEmptyMoveIn = scratch)
     }
 
     internal suspend fun recoverSelectedMove(activation: LibraryActivation, operation: String): LibraryActivation? = withSelectedLibraryLane {
         val current = storageLocation()
         if (current.activation != activation) activationChanged()
         val scratch = selectedLibraryScratch()
-        if (current.folderLabel == null) departDefault(activation) { graph ->
-            graph.store.recoverDefaultMoveToEmptyFolder(scratch, activation, operation)
-                ?: throw IOException("The retained Move could not be verified")
+        if (current.folderLabel == null) {
+            departDefault(activation) { graph ->
+                graph.store.recoverDefaultMoveToEmptyFolder(scratch, activation, operation)
+                    ?: throw IOException("The retained Move could not be verified")
+            }.also { libraryStartup.confirmWritableFolderLocation(it, verifyEmptyMoveIn = scratch) }
         } else libraryStartup.recoverSelectedMove(scratch, activation, operation)
     }
 
@@ -223,8 +232,10 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
         deliverVerifiedSelectedLocation(next, deliver)
     }
 
-    private suspend fun deliverVerifiedSelectedLocation(next: LibraryActivation, deliver: (AndroidLibraryStartup.Location) -> Unit) {
-        val observed = libraryStartup.confirmWritableFolderLocation(next)
+    private suspend fun deliverVerifiedSelectedLocation(next: LibraryActivation, deliver: (AndroidLibraryStartup.Location) -> Unit,
+        verifyEmptyMoveIn: File? = null,
+    ) {
+        val observed = libraryStartup.confirmWritableFolderLocation(next, verifyEmptyMoveIn)
         currentCoroutineContext().ensureActive()
         deliver(observed)
     }
@@ -516,7 +527,9 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     suspend fun imports(): ApplicationImports = initialization.withLock {
         val expected = libraryStartup.requireDefaultActivation()
         requireDefaultGraphReady()
-        initialized?.takeIf { it.activation == expected } ?: openDefault(expected)
+        initialized?.takeIf { it.activation == expected }?.also { graph ->
+            graph.reconcileStartupIfDeferred { canRunDefaultAutomaticWork(expected) }
+        } ?: openDefault(expected)
     }
 
     private fun requireDefaultGraphReady() {
@@ -534,7 +547,10 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     internal suspend fun reconcileDefaultOcrBatch(
         issuedAt: LibraryActivation, configuration: OcrConfiguration?, after: SavedOcrWork.Continuation?, limit: Int,
     ): SavedOcrWork.Reconciliation? = withDefaultLibrary(issuedAt) { graph ->
-        OperationDelivery(if (canRunDefaultAutomaticWork(issuedAt)) graph.store.savedOcr.reconcile(configuration, after, limit) else null)
+        OperationDelivery(if (canRunDefaultAutomaticWork(issuedAt)) {
+            graph.reconcileStartupIfDeferred { true }
+            graph.store.savedOcr.reconcile(configuration, after, limit)
+        } else null)
     }?.value
 
     /** A refused lease is not an admitted Room lookup with no pending target. The scheduler must leave a refused pass incomplete. */
@@ -553,8 +569,8 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     ): SavedOcrWork.Outcome = withDefaultLibrary(issuedAt) { graph ->
         if (canRunDefaultAutomaticWork(issuedAt)) {
             graph.store.savedOcr.execute(target, SavedOcrPreparer(graph.renderer, graph.budget, sessions))
-        } else SavedOcrWork.Outcome.OBSOLETE
-    } ?: SavedOcrWork.Outcome.OBSOLETE
+        } else SavedOcrWork.Outcome.BUSY
+    } ?: if (libraryStartup.recordedDefaultActivation() == issuedAt) SavedOcrWork.Outcome.BUSY else SavedOcrWork.Outcome.OBSOLETE
 
     internal suspend fun reserveDefaultPhotoBatch(issuedAt: LibraryActivation, album: DocumentId, revision: Long): ImportSessionId =
         withDefaultLibrary(issuedAt) { it.store.imports.beginImport(album, revision, null).parentId } ?: activationChanged()
@@ -1027,6 +1043,8 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     }
 
     private suspend fun openDefault(activation: LibraryActivation): ApplicationImports {
+        // A busy observation must not publish a graph with a permanently skipped startup pass.
+        val canReconcile = canRunDefaultAutomaticWork(activation)
         val normalizer = AndroidSourceInspector(budget)
         val decodeQueue = Mutex()
         // Scope the queue to normalization, not a provider read or the surrounding ingest transaction.
@@ -1040,11 +1058,12 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
         val store = PrivateImportStore.open(context, provider, ingress, ClassicalRecipeAdmission())
         try {
             // A verified completed Move may still need its exact source projection. Do not run background startup repairs ahead of the explicit recovery action.
-            val report = if (!canRunDefaultAutomaticWork(activation)) {
+            val report = if (!canReconcile) {
                 RecoveryReport(0, 0, 0, 0, 0, emptyList())
             } else store.documents.reconcile()
             currentCoroutineContext().ensureActive()
-            return ApplicationImports(store, PhotoImportController(store.selections, store.sources), SourceDecoder(store.committedSources, normalizer), budget, report, activation, decodeQueue)
+            return ApplicationImports(store, PhotoImportController(store.selections, store.sources), SourceDecoder(store.committedSources, normalizer),
+                budget, report, activation, decodeQueue, startupDeferred = !canReconcile)
                 .also {
                     defaultOperations = DefaultLibraryOperations(activation, it)
                     initialized = it
@@ -1058,6 +1077,10 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     private suspend fun canRunDefaultAutomaticWork(activation: LibraryActivation): Boolean =
         when (try { libraryStartup.selectedMoveStatus(activation) }
             catch (canceled: kotlinx.coroutines.CancellationException) { throw canceled }
+            catch (failure: RepositoryFailure) {
+                if (failure.error.retryable) throw failure
+                AndroidLibraryStartup.SelectedMoveStatus.Unavailable
+            }
             catch (_: Exception) { AndroidLibraryStartup.SelectedMoveStatus.Unavailable }) {
             AndroidLibraryStartup.SelectedMoveStatus.Clear, AndroidLibraryStartup.SelectedMoveStatus.Incomplete -> true
             else -> false
@@ -1065,7 +1088,25 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
 }
 
 /** One identity/lifetime for foreground import and later source consumption. Reports describe implemented recovery domains only; a blocked report is not successful provider resumption or all-domain integrity proof. */
-class ApplicationImports internal constructor(val store: PrivateImportStore, val photoImports: PhotoImportController, val decoder: SourceDecoder, val budget: ImageAllocationBudget, val startupRecovery: RecoveryReport, val activation: LibraryActivation, private val decodeQueue: Mutex = Mutex()) : AutoCloseable {
+class ApplicationImports internal constructor(val store: PrivateImportStore, val photoImports: PhotoImportController, val decoder: SourceDecoder,
+    val budget: ImageAllocationBudget, initialRecovery: RecoveryReport, val activation: LibraryActivation,
+    private val decodeQueue: Mutex = Mutex(), startupDeferred: Boolean = false,
+) : AutoCloseable {
+    @Volatile var startupRecovery = initialRecovery
+        private set
+    @Volatile private var startupDeferred = startupDeferred
+    private val startupRecoveryLane = Mutex()
+
+    internal suspend fun reconcileStartupIfDeferred(admit: suspend () -> Boolean) {
+        if (!startupDeferred) return
+        startupRecoveryLane.withLock {
+            if (startupDeferred && admit()) {
+                startupRecovery = store.documents.reconcile()
+                startupDeferred = false
+            }
+        }
+    }
+
     private val originals = OriginalPreviewBitmapLoader(OriginalPreviewLoader(store.committedSources, decoder, budget), budget)
     /** One queue per initialized Application graph, sharing the SAME decoded/intermediate/retained-output allowance. A val, not a factory/getter: Activity/editor consumers must not create independent processing slots or budgets. Construction opens no files and starts no work. */
     val renderer: RenderCoordinator = DefaultRenderCoordinator(decoder, GeometryEngine(budget), AppearanceEngine(budget), queue = decodeQueue)

@@ -47,7 +47,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** One foreground selection and one confirmation. A picker result alone never changes the active pointer. */
-internal class LibraryStorageViewModel(context: Context, private val services: ApplicationServices) : ViewModel() {
+internal class LibraryStorageViewModel(context: Context, private val services: ApplicationServices,
+    private val onDefaultMoveSettled: (LibraryActivation) -> Unit,
+) : ViewModel() {
     private val app = context.applicationContext
     enum class Action { CHANGE, RECONNECT, IMPORT }
     data class Picker(val gate: LibraryBackupConfirmation, val ticket: LibraryBackupConfirmation.Ticket, val action: Action)
@@ -71,13 +73,21 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
     /** A null successor still fences the old presentation; reload must resolve the durable outcome. */
     data class Change(val old: LibraryActivation, val current: LibraryActivation?)
     data class PendingDefaultImport(val issuedAt: LibraryActivation, val operation: String)
+    class KeepDefaultReview(val issuedAt: LibraryActivation, val operation: String)
     data class State(val location: AndroidLibraryStartup.Location? = null, val picker: Picker? = null,
         val review: Review? = null, val returnReview: Boolean = false, val busy: Boolean = false, val error: Boolean = false,
         val change: Change? = null, val moveStatus: SelectedMoveStatus = SelectedMoveStatus.Unavailable,
         val pendingDefaultImport: PendingDefaultImport? = null, val defaultImportStatus: DefaultImportStatus = DefaultImportStatus.Unavailable,
-        val locationRefreshFailed: Boolean = false,
+        val locationRefreshFailed: Boolean = false, val keepDefaultReview: KeepDefaultReview? = null,
     ) {
         val defaultImportUnconfirmed: Boolean get() = pendingDefaultImport != null
+
+        fun eligibleToKeepDefault(issuedAt: LibraryActivation, operation: String): Boolean =
+            location?.activation == issuedAt && location.folderLabel == null && !locationRefreshFailed &&
+                moveStatus.defaultMoveToKeep() == operation && !busy && review == null && picker == null && !returnReview
+
+        fun canConfirmKeepDefault(reopened: KeepDefaultReview): Boolean =
+            keepDefaultReview === reopened && eligibleToKeepDefault(reopened.issuedAt, reopened.operation)
     }
     private val current = MutableStateFlow(State())
     val state = current.asStateFlow()
@@ -331,6 +341,36 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
         }
     }
 
+    fun reviewKeepDefault(issuedAt: LibraryActivation, operation: String) {
+        val state = current.value
+        if (state.keepDefaultReview == null && state.eligibleToKeepDefault(issuedAt, operation)) {
+            current.value = state.copy(keepDefaultReview = KeepDefaultReview(issuedAt, operation))
+        }
+    }
+
+    fun dismissKeepDefault(review: KeepDefaultReview) {
+        val state = current.value
+        if (state.keepDefaultReview === review) current.value = state.copy(keepDefaultReview = null)
+    }
+
+    fun keepDefaultAfterMove(review: KeepDefaultReview) {
+        val state = current.value
+        if (!state.canConfirmKeepDefault(review)) return
+        current.value = state.copy(busy = true, error = false, keepDefaultReview = null)
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                services.keepDefaultAfterMove(review.issuedAt, review.operation)
+                onDefaultMoveSettled(review.issuedAt)
+            } catch (canceled: CancellationException) {
+                throw canceled
+            } catch (_: Exception) {
+                current.value = current.value.copy(error = true)
+            } finally {
+                current.value = current.value.copy(busy = false, moveStatus = SelectedMoveStatus.Unavailable)
+            }
+        }
+    }
+
     fun acknowledge(change: Change) {
         if (current.value.change == change) current.value = current.value.copy(change = null)
     }
@@ -431,12 +471,15 @@ internal suspend fun refreshStorageLocation(current: MutableStateFlow<LibrarySto
         catch (_: Exception) { SelectedMoveStatus.Unavailable }
         val importStatus = readDefaultImportStatus(before, observed, readDefaultImport)
         currentCoroutineContext().ensureActive()
-        if (current.value === before) current.value = before.withDefaultImportStatus(observed, importStatus)
-            .copy(location = observed, moveStatus = status, locationRefreshFailed = false)
+        if (current.value === before) {
+            val next = before.withDefaultImportStatus(observed, importStatus)
+                .copy(location = observed, moveStatus = status, locationRefreshFailed = false)
+            current.value = if (next.keepDefaultReview?.let(next::canConfirmKeepDefault) == false) next.copy(keepDefaultReview = null) else next
+        }
     } catch (canceled: CancellationException) { throw canceled }
     catch (_: Exception) {
         if (current.value === before) current.value = before.copy(locationRefreshFailed = true, moveStatus = SelectedMoveStatus.Unavailable,
-            defaultImportStatus = DefaultImportStatus.Unavailable)
+            defaultImportStatus = DefaultImportStatus.Unavailable, keepDefaultReview = null)
     }
 }
 
@@ -468,6 +511,12 @@ private object AndroidLibraryTreeReadLabel {
 internal fun AndroidLibraryStartup.Location.requiresLibraryReconnect(refusedActivation: LibraryActivation?): Boolean =
     folderLabel != null && (needsReconnect || activation == refusedActivation)
 
+private fun SelectedMoveStatus.defaultMoveToKeep(): String? = when (this) {
+    is SelectedMoveStatus.DefaultRetained -> operation
+    is SelectedMoveStatus.Recoverable -> operation.takeIf { canKeepDefault }
+    else -> null
+}
+
 @Composable internal fun LibraryStorageSettings(owner: LibraryStorageViewModel, backup: LibraryBackupSession,
     active: LibraryActivation?,
     refusedActivation: LibraryActivation? = null,
@@ -483,7 +532,15 @@ internal fun AndroidLibraryStartup.Location.requiresLibraryReconnect(refusedActi
     val selectable = location != null && location.activation == active && !state.busy && state.picker == null && state.review == null && !state.returnReview &&
         !backupState.busy && !backupState.reviewing && backupState.picker == null
     val clearForNewAction = state.moveStatus == SelectedMoveStatus.Clear
+    val keepDefaultOperation = state.moveStatus.defaultMoveToKeep()?.takeIf { location?.folderLabel == null }
     LaunchedEffect(owner, active, state.busy) { if (!state.busy) owner.refresh() }
+    val keepDefaultReview = state.keepDefaultReview
+    LaunchedEffect(owner, keepDefaultReview, selectable) {
+        if (!selectable && keepDefaultReview != null) owner.dismissKeepDefault(keepDefaultReview)
+    }
+    DisposableEffect(owner, keepDefaultReview) {
+        onDispose { if (keepDefaultReview != null) owner.dismissKeepDefault(keepDefaultReview) }
+    }
     Column {
         if (location?.folderLabel != null) Text(label, style = MaterialTheme.typography.titleMedium)
         Button(onClick = { owner.pick(if (reconnect) LibraryStorageViewModel.Action.RECONNECT
@@ -513,9 +570,16 @@ internal fun AndroidLibraryStartup.Location.requiresLibraryReconnect(refusedActi
                     }
                 }
                 SelectedMoveStatus.Incomplete -> Text(stringResource(R.string.library_move_incomplete))
+                is SelectedMoveStatus.DefaultRetained -> Text(stringResource(R.string.library_move_incomplete))
                 SelectedMoveStatus.ImportInterrupted -> Text(stringResource(R.string.library_selected_import_unconfirmed))
                 SelectedMoveStatus.Unavailable -> TextButton(onClick = owner::refresh, enabled = selectable,
                     modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.library_check_move_status)) }
+            }
+            if (keepDefaultOperation != null) {
+                TextButton(onClick = { owner.reviewKeepDefault(location.activation, keepDefaultOperation) }, enabled = selectable,
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("library-storage-move-keep-default")) {
+                    Text(stringResource(R.string.library_move_keep_default))
+                }
             }
         }
         if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -537,6 +601,19 @@ internal fun AndroidLibraryStartup.Location.requiresLibraryReconnect(refusedActi
             clearForNewAction && !state.busy && state.picker == null && state.review == null && !state.returnReview,
             selectedSource = location?.folderLabel?.let { label })
     }
+    if (keepDefaultReview != null && selectable && state.canConfirmKeepDefault(keepDefaultReview)) AlertDialog(
+        onDismissRequest = { owner.dismissKeepDefault(keepDefaultReview) },
+        title = { Text(stringResource(R.string.library_move_keep_default)) },
+        text = { Text(stringResource(R.string.library_move_keep_default_confirm)) },
+        confirmButton = {
+            TextButton(onClick = {
+                owner.keepDefaultAfterMove(keepDefaultReview)
+            }) { Text(stringResource(R.string.library_move_keep_default)) }
+        },
+        dismissButton = {
+            TextButton(onClick = { owner.dismissKeepDefault(keepDefaultReview) }) { Text(stringResource(android.R.string.cancel)) }
+        },
+    )
     if (state.returnReview) AlertDialog(
         onDismissRequest = owner::cancelDefaultReview,
         title = { Text(stringResource(R.string.library_use_default)) },

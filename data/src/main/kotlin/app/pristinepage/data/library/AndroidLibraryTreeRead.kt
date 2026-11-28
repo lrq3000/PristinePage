@@ -381,16 +381,35 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     internal suspend fun <T> withSelectedMoveAcknowledgmentRoots(move: SelectedLibraryMoveIntent, requireAuthority: () -> Unit,
         acknowledge: (() -> Unit) -> T,
     ): T = withMoveAcknowledgmentRoots(Uri.parse(move.sourceGrant.exactUri), Uri.parse(move.destinationGrant.exactUri),
-        move.sourceRootKey, move.destinationRootKey, requireAuthority, acknowledge)
+        move.sourceRootKey, move.destinationRootKey, requireAuthority) { _, requireRoots -> acknowledge(requireRoots) }
+
+    internal suspend fun requireCurrentWritableTip(
+        tree: Uri, generation: LibraryGeneration, expectedRootKey: String, requireAuthority: () -> Unit,
+    ) =
+        withReadBackend(tree, scratchDirectory, requireOwner = requireAuthority, bindAcrossChecks = true) { backend, read, _ ->
+            backend.requireWritableAccess()
+            backend.openRootDirectory().use { held ->
+                val root = AndroidLibraryDescriptorAncestry.observe(held)
+                if (selectedMergeRootKey(tree, root) != expectedRootKey) {
+                    throw LibraryTreeUnavailable("The confirmed Move destination changed before delivery")
+                }
+                read.requireCurrentAfterRebind(generation) {
+                    backend.requireWritableAccess()
+                    backend.rebindRoot(root)
+                    requireAuthority()
+                }
+            }
+            requireAuthority()
+        }
 
     internal suspend fun <T : Any> withEmptyMoveAcknowledgmentRoots(move: LibraryMoveToEmptyIntent, requireAuthority: () -> Unit,
-        acknowledge: (() -> Unit) -> T,
+        acknowledge: (LibraryBackupRead, () -> Unit) -> T,
     ): T {
         val target = Uri.parse(move.destination.exactUri)
         val source = move.issuer as? LocalSelectedLibraryAuthority.Selected.Folder
         if (source != null) return withMoveAcknowledgmentRoots(Uri.parse(source.grant.exactUri), target,
-            move.sourceRootKey, move.destinationRootKey, requireAuthority, acknowledge)
-        return withReadBackend(target, scratchDirectory, requireOwner = requireAuthority) { backend, _, checkpoint ->
+            move.sourceRootKey, move.destinationRootKey, requireAuthority, finalRootCheck = false, acknowledge = acknowledge)
+        return withReadBackend(target, scratchDirectory, requireOwner = requireAuthority, bindAcrossChecks = true) { backend, read, checkpoint ->
             backend.requireWritableAccess()
             backend.openRootDirectory().use { held ->
                 val root = AndroidLibraryDescriptorAncestry.observe(held)
@@ -402,15 +421,17 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                     requireAuthority()
                     backend.requireWritableAccess()
                     backend.rebindRoot(root)
+                    requireAuthority()
                 }
                 requireRoots()
-                acknowledge(::requireRoots).also { requireRoots() }
+                // The last catalog check already rebinds these roots. Do not run a later provider query without catalog proof.
+                acknowledge(read, ::requireRoots).also { requireAuthority() }
             }
         }
     }
 
     private suspend fun <T> withMoveAcknowledgmentRoots(source: Uri, target: Uri, sourceKey: String, targetKey: String,
-        requireAuthority: () -> Unit, acknowledge: (() -> Unit) -> T,
+        requireAuthority: () -> Unit, finalRootCheck: Boolean = true, acknowledge: (LibraryBackupRead, () -> Unit) -> T,
     ): T = withContext(Dispatchers.IO) {
         LibraryProviderAttempt.runOwned { owner ->
             val checkpoint = owner::requireCurrent
@@ -437,10 +458,12 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                                 first.rebindRoot(sourceRoot)
                                 second.rebindRoot(targetRoot)
                                 requireAncestry()
+                                requireAuthority()
                                 checkpoint()
                             }
                             requireRoots()
-                            acknowledge(::requireRoots).also { requireRoots() }
+                            val read = backupRead(LibraryTreeReadSource(right, second, bindAcrossChecks = true), scratch, checkpoint)
+                            acknowledge(read, ::requireRoots).also { if (finalRootCheck) requireRoots() }
                         }
                     }
                 }

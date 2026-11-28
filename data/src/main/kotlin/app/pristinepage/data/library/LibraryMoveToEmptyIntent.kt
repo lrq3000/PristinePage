@@ -77,6 +77,13 @@ internal data class LibraryMoveToEmptyIntent private constructor(
 
     fun requireAcknowledgment(input: InputStream) = requireExact(input, acknowledgment())
 
+    fun keepDefault(): ByteArray {
+        if (issuer !is Selected.Default) invalid()
+        return "$KEPT_DEFAULT\n${generation.id}\n${backupSha256(completion())}\n".toByteArray(Charsets.US_ASCII)
+    }
+
+    fun requireKeepDefault(input: InputStream) = requireExact(input, keepDefault())
+
     private fun requireExact(input: InputStream, expected: ByteArray) {
         for (byte in expected) if (input.read() != (byte.toInt() and 255)) invalid()
         if (input.read() != -1) invalid()
@@ -86,6 +93,7 @@ internal data class LibraryMoveToEmptyIntent private constructor(
         private const val INTENT = "pristinepage-empty-destination-move-intent-v1"
         private const val COMPLETE = "pristinepage-empty-destination-move-complete-v1"
         private const val ACKNOWLEDGED = "pristinepage-empty-destination-move-adopted-v1"
+        private const val KEPT_DEFAULT = "pristinepage-empty-destination-move-kept-default-v1"
         private const val MAX_BYTES = 10 * 1024
 
         fun capture(issuer: Selected, sourceRootKey: String, destination: LibraryFolderGrantRecord, destinationRootKey: String,

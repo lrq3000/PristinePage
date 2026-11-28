@@ -53,6 +53,14 @@ internal class LibraryBackupRead(
         checkpoint()
     }
 
+    /** The caller's final physical rebind may yield to the provider. The catalog must still open and match afterward. */
+    fun requireCurrentAfterRebind(generation: LibraryGeneration, rebind: () -> Unit) {
+        requireCurrent(generation)
+        rebind()
+        openCatalog(generation).use { generation.verifyCatalog(it, checkpoint) }
+        checkpoint()
+    }
+
     /** The caller derives [objectId] from an already admitted snapshot and owns disposable output. Failure can leave output bytes but never authorizes their use. */
     fun copyExactOriginal(generation: LibraryGeneration, objectId: ObjectId, output: OutputStream) {
         verifyScratch()
