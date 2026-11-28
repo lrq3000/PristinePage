@@ -197,7 +197,7 @@ def load_allocator(root, guest, raw, owner):
 
 
 def run_type(ns, *, purpose="pristinepage-ocr-qualification", operation="PristinePage local OCR guest",
-             fresh_disk_floor_gib=12, add_statuses=(0, 1, 2), admit_released=None, reassign_released=False):
+             fresh_disk_floor_gib=12, add_statuses=(0, 1, 2), admit_released=None, reassign_released=False, before_claim=None):
     base, console, adb, now = (ns[key] for key in ("PickerAdapterRun", "CONSOLE", "ADB", "now"))
     need(not reassign_released or admit_released is not None, "Reassignment requires a release-specific admission check")
 
@@ -270,6 +270,9 @@ def run_type(ns, *, purpose="pristinepage-ocr-qualification", operation="Pristin
                     if reassign_released:
                         record.update(worktree=str(ns["ROOT"]), purpose=purpose)
 
+                # A definite caller refusal here must leave both shared ownership records and the guest untouched.
+                if before_claim is not None:
+                    before_claim(self.generation)
                 record.update(owner=ns["OWNER"], generation=self.generation, claim_generation=self.generation,
                               state="provisioning" if create else "launching", claimed=now(), shutdown_ready=False,
                               evidence_saved=False, shutdown_verified=False, availableKiB=available, reservedKiB=RAM_KIB,

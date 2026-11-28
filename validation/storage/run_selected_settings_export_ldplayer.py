@@ -143,9 +143,16 @@ def main(args):
     write_inputs(raw, label, dict(review=review, reviewSha256=review_hash, pool=pool, inventoryPrefix=inventory_prefix, proof=proof,
                                  source=source_folder, destination=destination, fixture=inventory))
 
+    def before_claim(generation):
+        require_capacity(volumes, spends, floor)
+        c.spend_settings_retry(storage, ADMISSION, dict(guest=guest, generation=generation,
+                                                        receiptSha256=expected_hash, reviewSha256=review_hash, mode=mode))
+
     class Run(c.run_type(ns, purpose=GUEST_PURPOSE, operation="PristinePage Selected Settings Export",
-                         fresh_disk_floor_gib=16, add_statuses=(0, 1, 2, 3, 4), admit_released=require_local_transport)):
+                          fresh_disk_floor_gib=16, add_statuses=(0, 1, 2, 3, 4), admit_released=require_local_transport,
+                          before_claim=before_claim)):
         check_initial_inventory = True
+        writer_may_be_active = False
 
         def inventory(self):
             rows = super().inventory()
@@ -155,15 +162,6 @@ def main(args):
                 require_reviewed_target(review["target"], guest, snapshot_pool(ns, rows))
                 self.check_initial_inventory = False
             return rows
-
-        def command(self, command, **options):
-            prefix = tuple(map(str, command[:2]))
-            first_mutation = "add" if mode == "fresh" else "launch"
-            if prefix == (str(ns["CONSOLE"]), first_mutation):
-                require_capacity(volumes, spends, floor)
-                c.spend_settings_retry(storage, ADMISSION, dict(guest=guest, generation=self.generation,
-                                                                receiptSha256=expected_hash, reviewSha256=review_hash, mode=mode))
-            return super().command(command, **options)
 
         def process(self, pid):
             return c.inspect_prior_pid(super().process, pid)
@@ -198,7 +196,8 @@ def main(args):
         run.save(run.path("selected-export-admission-result.json"),
                  dict(generation=run.generation, operation=operation, installedSha256=pair, outcomeSha256=c.sha(outcome)), durable=True)
     finally:
-        if run.claimed:
+        # An unproved writer is still an active consumer. Keep the exclusive claim and its exact process identities.
+        if run.claimed and not run.writer_may_be_active:
             c.close_owned(run)
     print("Verified Selected Settings Export and allocator release; do not replay the writer.")
 

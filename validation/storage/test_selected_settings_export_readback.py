@@ -3,9 +3,11 @@ from hashlib import sha256
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from contextlib import closing
+from unittest.mock import Mock, patch
 
 from make_library_folder_picker_fixture import GENERATION, make_fixture, synthetic_scan
 from selected_settings_export_readback import (
@@ -49,6 +51,60 @@ class SelectedSettingsExportReadbackTest(unittest.TestCase):
     def test_exact_selected_envelope_yields_only_the_new_generation(self):
         observed = verify_selected_receipt(**self.input)
         self.assertEqual((self.backup_id, self.generation, 8192, "b" * 64), observed)
+
+    def test_selected_source_verification_must_exist_and_match_the_granted_marker(self):
+        from selected_settings_export_readback import observe_selected_source_verification
+
+        path = f"files/library-settings/folder-verifications/{self.source_grant}-{self.source_generation}"
+        marker = self.input["source_marker"]
+        proof = {"sha256": digest(marker), "node": ("8", "44", str(len(marker)), "1", "1")}
+        private = Mock()
+        with patch("selected_settings_export_readback.checks.read_stable_move_leaf", return_value=(marker, proof)) as read:
+            self.assertEqual((path, proof), observe_selected_source_verification(private, self.input["pointer"], marker))
+            read.assert_called_once_with(private, path, 256)
+            read.return_value = (marker.replace("4096", "8192"), proof)
+            with self.assertRaisesRegex(RuntimeError, "source generation verification"):
+                observe_selected_source_verification(private, self.input["pointer"], marker)
+            read.side_effect = RuntimeError("No exact verification node")
+            with self.assertRaisesRegex(RuntimeError, "No exact verification node"):
+                observe_selected_source_verification(private, self.input["pointer"], marker)
+
+    def test_uncertain_writer_is_not_cleaned_up_or_read_back_until_same_boot_exit_is_proved(self):
+        from selected_settings_export_readback import run_selected_export_witness
+
+        for prove_exit, same_boot in ((False, True), (True, True), (True, False)):
+            events = []
+            run = Mock()
+            run.writer_may_be_active = False
+            require_current = lambda: events.append("identity")
+            preserve = lambda: events.append("readback")
+
+            def adb(*args, **options):
+                if args == ("shell", "settings", "get", "global", "boot_count"):
+                    return "24\n" if same_boot or "writer" not in events else "25\n"
+                self.assertEqual(selected_settings_export_command(self.source, self.destination), args)
+                self.assertTrue(run.writer_may_be_active)
+                self.assertGreaterEqual(options["timeout"], 240)
+                events.append("writer")
+                raise subprocess.TimeoutExpired(args, options["timeout"])
+
+            def await_exit(_run, _adb, pid, boot, _evidence):
+                self.assertIsNone(pid)
+                self.assertTrue(run.writer_may_be_active)
+                boot()
+                events.append("exit-probe")
+                if not prove_exit:
+                    raise RuntimeError("Still running")
+
+            with self.subTest(prove_exit=prove_exit, same_boot=same_boot), \
+                    patch("selected_settings_export_readback.await_writer_exit_with_evidence", side_effect=await_exit), \
+                    self.assertRaises(subprocess.TimeoutExpired):
+                run_selected_export_witness(run, adb, require_current,
+                                            selected_settings_export_command(self.source, self.destination), preserve)
+            self.assertEqual(not (prove_exit and same_boot), run.writer_may_be_active)
+            self.assertEqual(["writer"] + (["exit-probe"] if same_boot else []) + (["readback"] if prove_exit and same_boot else []),
+                             [event for event in events if event != "identity"])
+            self.assertTrue(any(call.args[1].get("replayPermitted") is False for call in run.save.call_args_list))
 
     def test_independently_resealed_wrong_source_or_destination_does_not_admit(self):
         for field, invalid in ((4, "-1"), (9, "content://com.android.externalstorage.documents/tree/home%3A" + self.source),

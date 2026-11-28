@@ -9,6 +9,7 @@ import subprocess
 from urllib.parse import unquote
 
 import run_library_folder_picker_ldplayer as checks
+from run_selected_recipe_death_ldplayer import await_writer_exit_with_evidence
 
 FOLDER = r"PristinePage-tree-[a-f0-9]{12}"
 HEX = r"[a-f0-9]{64}"
@@ -64,7 +65,18 @@ def selected_settings_export_command(source, destination):
     checks.need(source != destination and all(re.fullmatch(FOLDER, folder) for folder in (source, destination)),
                 "A Selected export requires two separate synthetic folders")
     return ("shell", "am", "instrument", "--user", "0", "-w", "-r", "-e", "class", CASE,
-            "-e", "libraryFixtureFolder", destination, "-e", "librarySelectedBackupSourceFolder", source, checks.RUNNER)
+             "-e", "libraryFixtureFolder", destination, "-e", "librarySelectedBackupSourceFolder", source, checks.RUNNER)
+
+
+def observe_selected_source_verification(private, pointer, source_marker):
+    fields = sealed_fields(pointer, 7, 320)
+    marker = checks.parse_move_fixture_marker(source_marker)
+    checks.need(re.fullmatch(checks.UUID_TEXT, fields[3]) and fields[4] == marker[2],
+                "The exact Selected source generation verification is not bound to the pointer")
+    path = f"files/library-settings/folder-verifications/{fields[3]}-{fields[4]}"
+    verification, proof = checks.read_stable_move_leaf(private, path, 256)
+    checks.need(verification == source_marker, "The exact Selected source generation verification differs from the granted marker")
+    return path, proof
 
 
 def require_source_grant_delta(prior, current, wanted_uri):
@@ -237,6 +249,41 @@ def verify_saved_projection(source, exported, originals):
                 "The Selected backup lost or changed saved catalog rows")
 
 
+def run_selected_export_witness(run, adb, refresh_target, command, preserve):
+    def read_boot():
+        result = adb("shell", "settings", "get", "global", "boot_count").strip()
+        checks.need(re.fullmatch(r"[1-9][0-9]{0,9}", result) and int(result) < 2**31, "The exact writer boot is unavailable")
+        return result
+
+    refresh_target()
+    boot = read_boot()
+
+    def require_boot():
+        refresh_target()
+        checks.need(read_boot() == boot, "The Selected Export writer boot changed")
+
+    run.writer_may_be_active = True
+    try:
+        transcript = adb(*command, timeout=300, allowed=(0, 1))
+        run.path("selected-export-instrumentation.txt").write_text(transcript, encoding="utf-8")
+        result = checks.read_results(transcript, (CASE,))
+    except BaseException as failure:
+        try:
+            run.save(run.path("selected-export-writer-uncertain.json"),
+                     dict(boot=boot, generation=run.generation, failureType=type(failure).__name__, replayPermitted=False), durable=True)
+            require_boot()
+            await_writer_exit_with_evidence(run, adb, None, require_boot, "selected-export-writer-process-refusal.json")
+            require_boot()
+            run.writer_may_be_active = False
+            preserve()
+        except Exception as observation:
+            failure.add_note(f"Selected Export continuation withheld: {observation}")
+        raise
+    run.writer_may_be_active = False
+    preserve()
+    checks.need(result == ([CASE], []), "The one-shot Settings export witness did not pass")
+
+
 def exercise_selected_settings_export(run, adb, refresh_target, storage, fixture, inventory, source, destination):
     """One real writer on the caller's exact admitted app/test pair. The caller owns install, boot and verified release."""
     command = selected_settings_export_command(source, destination)
@@ -279,16 +326,13 @@ def exercise_selected_settings_export(run, adb, refresh_target, storage, fixture
     run.save(run.path("selected-export-before.json"), dict(source=baseline, destinationNode=destination_node, grants=prior_grants), durable=True)
     checks.spend_settings_retry(storage, "selected-settings-export-v1",
                                 dict(generation=run.generation, source=source, destination=destination))
-    try:
-        transcript = adb(*command, timeout=165, allowed=(0, 1))
-        run.path("selected-export-instrumentation.txt").write_text(transcript, encoding="utf-8")
-    finally:
+    def preserve():
         refresh_target()
         after = source_nodes()
         run.save(run.path("selected-export-source-after.json"), after, durable=True)
         checks.need(after == baseline and shell("stat", "-c", "%F:%d:%i", destination_path).strip() == destination_node,
                     "The source or exact destination parent changed; do not repeat the test")
-    checks.need(checks.read_results(transcript, (CASE,)) == ([CASE], []), "The one-shot Settings export witness did not pass")
+    run_selected_export_witness(run, adb, refresh_target, command, preserve)
     witness_path = f"files/library-settings-selected-backup-evidence-{destination}"
     witness_text, witness_proof = read_private(witness_path, 1024)
     witness = witness_text.splitlines()
@@ -312,6 +356,7 @@ def exercise_selected_settings_export(run, adb, refresh_target, storage, fixture
                                       source_grant=grant, source_marker=source_marker,
                                       intent=intent,
                                       completion=completion)
+    verification_path, verification_proof = observe_selected_source_verification(private, pointer, source_marker)
     checks.need(list(receipt[:2]) == witness[3:5] and intent.splitlines()[21] == witness[10],
                 "The live Selected witness and the receipt's generation or source root differ")
     child = observe_backup_child(adb, destination, receipt)
@@ -350,10 +395,12 @@ def exercise_selected_settings_export(run, adb, refresh_target, storage, fixture
     checks.need(source_nodes() == baseline and observe_backup_child(adb, destination, receipt) == child,
                  "The independently verified source or backup changed during final readback")
     for path, budget, proof in ((witness_path, 1024, witness_proof), (f"{private_settings}/active-library", 320, pointer_proof),
-                                (f"{private_settings}/folder-grants/{source_id}", 4352, grant_proof)):
+                                (f"{private_settings}/folder-grants/{source_id}", 4352, grant_proof),
+                                (verification_path, 256, verification_proof)):
         checks.need(read_private(path, budget)[1] == proof, "A private Selected export binding changed during final readback")
     checks.need(observe_private_backup_attempt(private, attempt) == private_attempt, "The committed private Selected attempt changed")
     run.save(run.path("selected-export-outcome.json"),
              dict(operation=operation, receipt=receipt, child=child, grants=grants, replayPermitted=False,
-                  privateAttempt=private_attempt, privateBindings=dict(pointer=pointer_proof, grant=grant_proof, witness=witness_proof)), durable=True)
+                   privateAttempt=private_attempt, privateBindings=dict(pointer=pointer_proof, grant=grant_proof,
+                                                                         verification=verification_proof, witness=witness_proof)), durable=True)
     return operation
