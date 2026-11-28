@@ -24,7 +24,30 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class LibraryBackupReadTest {
-    @get:Rule val temporary = TemporaryFolder()
+    @get:Rule val temporary = TemporaryFolder.builder().assureDeletion().build()
+
+    @Test fun moveReadbackRefusesAPredecessorOrTipChangedDuringTheLastPhysicalRebind() {
+        for (replacePredecessor in listOf(true, false)) {
+            val f = fixture()
+            val prior = f.generation
+            val child = prior.copy(id = "1bbb6a89-836f-4858-811d-e73237b95422", predecessorId = prior.id)
+            f.store.createCatalog(child) { it.write(f.catalog) }
+            f.store.createMarker(child, child.encode())
+            var rebound = false
+            assertThrows(IOException::class.java) {
+                f.reader.requireCurrentAfterRebind(child, prior) {
+                    rebound = true
+                    if (replacePredecessor) File(f.backup, prior.catalogPath).writeBytes(byteArrayOf(9, 8, 7))
+                    else {
+                        val later = child.copy(id = "2bbb6a89-836f-4858-811d-e73237b95422", predecessorId = child.id)
+                        f.store.createMarker(later, later.encode())
+                    }
+                }
+            }
+            org.junit.Assert.assertTrue(rebound)
+            assertArrayEquals(f.catalog, File(f.backup, child.catalogPath).readBytes())
+        }
+    }
 
     @Test fun originalBudgetCountsUniqueObjectsAndRefusesBeforeOpeningAnyOriginal() {
         val fixture = fixture()

@@ -208,6 +208,7 @@ class LibraryFolderFilesJourneyTest {
                    "selectedRecipeAdvancesOnlyTheVerifiedDirectSuccessor", "selectedRecipeSettlesTwoEditsWithoutRetainingCatalogStages",
                    "selectedRecipeDoesNotReclaimOrWriteAgainAfterLosingWriteAuthority",
                    "opensSelectedAlbumGridAndVerifiedOriginalWhileBrowsing",
+                   "defaultMoveToPopulatedFilesFolderRecoversWithoutReplayingTheWriter",
                  "startEmptyRefusesANestedStageOfTheCurrentFilesLibrary", "unconfirmedDefaultGraphCloseFencesBothSuccessorAndReturn",
                  "selectedEditorDisplaysActualOriginalAndFrameWithoutWrite"))
             interruptionCompose else compose
@@ -684,6 +685,68 @@ class LibraryFolderFilesJourneyTest {
         assertEquals(baseline + (sourceGrant to (true to true)) + (destinationGrant to (true to true)), grants.inventory(app))
         grants.refuseParentAccess(app, folder)
         // Independent host readback still has to verify the untouched source, exact closed child, both grants and spends.
+    }
+
+    @Test fun settingsMovesTheSyntheticDefaultIntoAPopulatedFilesLibrary() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        val args = InstrumentationRegistry.getArguments()
+        check(args.getString("libraryDefaultPopulatedMoveFixture") == "fresh-synthetic")
+        val predecessor = UUID.fromString(requireNotNull(args.getString("libraryDestinationPredecessor"))).toString()
+        val folder = settingsFixtureFolder()
+        val (destination, _) = LibraryIndependentRootGrants.paths(folder)
+        val witness = LibraryIndependentRootGrants
+        val grants = witness.inventory(app)
+        witness.refuseEffectiveWrite(app, witness.spellings(destination))
+        witness.refuseParentAccess(app, folder)
+        val graph = runBlocking { app.services.imports() }
+        val issuing = graph.activation
+        check(issuing.number == 1L && runBlocking { graph.store.catalog.list(null, 2).isEmpty() })
+        seedDefaultImportFixture(app, graph)
+        val local = runBlocking { graph.store.catalog.list(null, 2).single() }
+        val page = runBlocking { graph.store.catalog.load(local.documentId).pages.single() }
+        val original = runBlocking { graph.store.committedSources.load(page.sourceId).file }
+        val originalHash = sha256(original.readBytes())
+        val pointer = File(app.filesDir.canonicalFile, "library-settings/active-library")
+        val priorPointer = pointer.readBytes()
+        val spent = File(app.filesDir.canonicalFile, "library-default-populated-move-witness-$folder")
+        check(!spent.exists())
+        val owner = compose.runOnUiThread { ViewModelProvider(compose.activity)[LibraryStorageViewModel::class.java] }
+        LibraryProviderMutationWitness.start().use { mutation ->
+            compose.onNodeWithTag("atelier-settings").performClick()
+            compose.onNodeWithTag("settings-open-library_storage").performClick()
+            selectHintedSettingsFiles(instrumentation, app, owner, issuing, destination, select = true)
+            compose.waitUntil(30_000) { owner.state.value.let { !it.busy && (it.review != null || it.error) } }
+            val grant = (witness.inventory(app).keys - grants.keys).single()
+            val tree = Uri.parse(grant)
+            assertTrue(tree in witness.spellings(destination))
+            val parent = reconnectPublication(app.contentResolver, tree, predecessor)
+            compose.onNodeWithTag("library-storage-move-review").assertIsEnabled().performClick()
+            compose.waitUntil(30_000) {
+                owner.state.value.let { !it.busy && (it.review?.prepared is LibraryStorageViewModel.Prepared.DefaultMoveToPopulated || it.error) }
+            }
+            val confirmation = checkNotNull(owner.state.value.review)
+            assertTrue(confirmation.prepared is LibraryStorageViewModel.Prepared.DefaultMoveToPopulated)
+            compose.onNodeWithText(app.getString(R.string.library_move_from_default_confirm,
+                app.getString(R.string.library_default_location), confirmation.picked)).assertIsDisplayed()
+            assertEquals(listOf(0, 0, 0), mutation.counts())
+            assertArrayEquals(priorPointer, pointer.readBytes())
+            Files.write(spent.toPath(), priorPointer, CREATE_NEW)
+            compose.onNodeWithTag("library-storage-move-confirm").performClick()
+            compose.waitUntil(65_000) {
+                owner.state.value.let { !it.busy && (it.error || it.location?.activation?.number == issuing.number + 1) }
+            }
+            assertFalse(owner.state.value.error)
+            val adopted = checkNotNull(owner.state.value.location).activation
+            assertEquals(issuing.number + 1, adopted.number)
+            assertTrue(adopted.libraryId != issuing.libraryId)
+            assertTrue(runCatching { runBlocking { app.services.loadLibraryAlbum(issuing, local.documentId) } }.isFailure)
+            assertEquals(page.pageId, runBlocking { app.services.loadLibraryAlbum(adopted, local.documentId).pages.single().pageId })
+            assertEquals(parent, reconnectPublication(app.contentResolver, tree, predecessor))
+            assertEquals(originalHash, sha256(original.readBytes()))
+            assertEquals(grants + (grant to (true to true)), witness.inventory(app))
+            assertTrue(mutation.counts().all { it > 0 })
+        }
     }
 
     @Test fun mainSettingsReconnectsAnInterruptedEditWithoutRepublishingIt() =
@@ -2559,6 +2622,75 @@ class LibraryFolderFilesJourneyTest {
                 assertEquals(grants + (untouched.toString() to (true to true)) + (destination.toString() to (true to true)),
                     LibraryIndependentRootGrants.inventory(app))
             } }
+        }
+    }
+
+    @Test fun defaultMoveToPopulatedFilesFolderRecoversWithoutReplayingTheWriter() {
+        val predecessor = UUID.fromString(requireNotNull(
+            InstrumentationRegistry.getArguments().getString("libraryDestinationPredecessor"))).toString()
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, singleDestination = true,
+            verifiedTouchResult = true) { app, folder, trees, grants ->
+            val destination = trees.single()
+            val owned = Files.createTempDirectory(app.filesDir.canonicalFile.toPath(), "default-populated-move-").toFile()
+            val files = File(owned, "files").apply { check(mkdir()) }
+            val databases = File(owned, "databases").apply { check(mkdir()) }
+            val isolated = object : ContextWrapper(app) {
+                override fun getApplicationContext(): Context = this
+                override fun getFilesDir(): File = files
+                override fun getDatabasePath(name: String) = File(databases, name)
+            }
+            val scratch = File(files, "move-scratch").apply { check(mkdir()) }
+            val image = LibraryDefaultFolderExportProbe.originalPng()
+            val services = ApplicationServices(isolated, ApplicationImageBudget.create(64), SourceInput { image.inputStream() })
+            val startup = AndroidLibraryStartup(isolated)
+            try {
+                runBlocking { services.imports().use { graph ->
+                    val issuing = graph.activation
+                    val album = graph.store.documents.createDocument("Saved in Default before Move")
+                    val batch = graph.store.imports.beginImport(album, 1, null)
+                    val page = graph.photoImports.importProviderReferences(listOf("content://fixture.documents/default-populated-move"),
+                        batch.parentId).single() as IngestResult.Committed
+                    val original = graph.store.committedSources.load(page.sourceId).file
+                    val existing = services.inspectLibraryFolder(issuing, destination) as AndroidLibraryStartup.FolderPreview.Existing
+                    val review = startup.prepareDefaultPopulatedMove(existing.token)
+                    val parent = reconnectPublication(app.contentResolver, destination, predecessor)
+                    val pointer = File(files, "library-settings/active-library")
+                    val before = pointer.readBytes()
+                    val interrupted = IOException("Stop before the Default populated Move pointer replacement")
+                    val expectedGrants = grants + (destination.toString() to (true to true))
+                    LibraryProviderMutationWitness.start().use { provider ->
+                        assertSame(interrupted, runCatching {
+                            graph.store.moveDefaultToPopulatedFolder(scratch, review, {}, beforePointerReplace = { throw interrupted })
+                        }.exceptionOrNull())
+                        assertArrayEquals(before, pointer.readBytes())
+                        assertArrayEquals(image, original.readBytes())
+                        val status = startup.selectedMoveStatus(issuing) as AndroidLibraryStartup.SelectedMoveStatus.Recoverable
+                        assertTrue(status.canKeepDefault)
+                        val publication = reconnectPublication(app.contentResolver, destination, status.operation)
+                        val writes = provider.counts()
+                        assertTrue(writes.all { it > 0 })
+                        val adopted = checkNotNull(services.recoverSelectedMove(issuing, status.operation))
+                        assertEquals(issuing.number + 1, adopted.number)
+                        assertTrue(issuing.libraryId != adopted.libraryId)
+                        assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Clear, startup.selectedMoveStatus(adopted))
+                        assertEquals(page.pageId, services.loadLibraryAlbum(adopted, album).pages.single().pageId)
+                        assertEquals(publication, reconnectPublication(app.contentResolver, destination, status.operation))
+                        assertEquals(parent, reconnectPublication(app.contentResolver, destination, predecessor))
+                        assertEquals(writes, provider.counts())
+                        assertEquals(expectedGrants, LibraryIndependentRootGrants.inventory(app))
+                    }
+                    LibraryIndependentRootGrants.refuseParentAccess(app, folder)
+                    val adopted = services.storageLocation().activation
+                    val returned = services.returnToDefaultLibrary(adopted)
+                    assertEquals(issuing.copy(number = issuing.number + 2), returned)
+                    services.imports().use {
+                        assertEquals(page.pageId, services.loadLibraryAlbum(returned, album).pages.single().pageId)
+                    }
+                    assertArrayEquals(image, original.readBytes())
+                } }
+            } finally {
+                check(owned.deleteRecursively() && !owned.exists()) { "The isolated Default populated Move fixture remained open" }
+            }
         }
     }
 

@@ -177,6 +177,9 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     internal suspend fun inspectSelectedMove(target: AndroidLibraryStartup.ExistingFolderPreview): AndroidLibraryStartup.SelectedMovePreview =
         withSelectedLibraryLane { libraryStartup.prepareSelectedMove(selectedLibraryScratch(), target) }
 
+    internal suspend fun inspectDefaultPopulatedMove(target: AndroidLibraryStartup.ExistingFolderPreview): AndroidLibraryStartup.DefaultPopulatedMovePreview =
+        withSelectedLibraryLane { libraryStartup.prepareDefaultPopulatedMove(target) }
+
     internal suspend fun confirmSelectedMove(preview: AndroidLibraryStartup.SelectedMovePreview,
         retainDestination: () -> Unit,
     ): LibraryActivation = withSelectedLibraryLane {
@@ -198,15 +201,35 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
         deliverVerifiedSelectedLocation(next, deliver, verifyEmptyMoveIn = scratch)
     }
 
+    internal suspend fun confirmDefaultPopulatedMove(preview: AndroidLibraryStartup.DefaultPopulatedMovePreview,
+        retainDestination: () -> Unit, deliver: (AndroidLibraryStartup.Location) -> Unit,
+    ) = withSelectedLibraryLane {
+        val scratch = selectedLibraryScratch()
+        val next = departDefault(preview.issuedAt) { graph ->
+            if (!graph.store.defaultFolderImportStatus(preview.issuedAt, null).permitsAnotherImport) {
+                throw IOException("An earlier Import needs attention")
+            }
+            graph.store.moveDefaultToPopulatedFolder(scratch, preview, retainDestination)
+        }
+        val observed = libraryStartup.confirmPopulatedMoveLocation(next, scratch)
+        currentCoroutineContext().ensureActive()
+        deliver(observed)
+    }
+
     internal suspend fun recoverSelectedMove(activation: LibraryActivation, operation: String): LibraryActivation? = withSelectedLibraryLane {
         val current = storageLocation()
         if (current.activation != activation) activationChanged()
         val scratch = selectedLibraryScratch()
         if (current.folderLabel == null) {
-            departDefault(activation) { graph ->
-                graph.store.recoverDefaultMoveToEmptyFolder(scratch, activation, operation)
-                    ?: throw IOException("The retained Move could not be verified")
-            }.also { libraryStartup.confirmWritableFolderLocation(it, verifyEmptyMoveIn = scratch) }
+            val (next, populated) = departDefault(activation) { graph ->
+                val merged = graph.store.recoverDefaultMoveToPopulatedFolder(scratch, activation, operation)
+                if (merged != null) merged to true
+                else (graph.store.recoverDefaultMoveToEmptyFolder(scratch, activation, operation)
+                    ?: throw IOException("The retained Move could not be verified")) to false
+            }
+            if (populated) libraryStartup.confirmPopulatedMoveLocation(next, scratch)
+            else libraryStartup.confirmWritableFolderLocation(next, verifyEmptyMoveIn = scratch)
+            next
         } else libraryStartup.recoverSelectedMove(scratch, activation, operation)
     }
 
@@ -214,9 +237,12 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
         beforePointerReplace: () -> Unit,
         deliver: (AndroidLibraryStartup.Location) -> Unit,
     ) = withSelectedLibraryLane {
-        val next = libraryStartup.reconnectSelectedFolder(selectedLibraryScratch(), activation, tree,
+        val scratch = selectedLibraryScratch()
+        val next = libraryStartup.reconnectSelectedFolder(scratch, activation, tree,
             allowImportRecovery = alreadyHadWritableGrant, allowSuccessor = allowSuccessor, beforePointerReplace = beforePointerReplace)
-        deliverVerifiedSelectedLocation(next, deliver)
+        val observed = libraryStartup.confirmReconnectedFolderLocation(next, scratch)
+        currentCoroutineContext().ensureActive()
+        deliver(observed)
     }
 
     internal suspend fun returnToDefaultLibrary(activation: LibraryActivation): LibraryActivation =

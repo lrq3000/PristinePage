@@ -102,6 +102,18 @@ class PrivateImportStore private constructor(
         app.pristinepage.data.library.AndroidLibraryStartup(context).recoverEmptyMove(scratch, activation, operation,
             app.pristinepage.data.library.DefaultEmptyMoveSource(context, database, root))
 
+    /** The application must keep the exact Default graph exclusively borrowed throughout this live cutover. */
+    suspend fun moveDefaultToPopulatedFolder(scratch: File, preview: AndroidLibraryStartup.DefaultPopulatedMovePreview,
+        retainDestination: () -> Unit, beforePointerReplace: () -> Unit = {},
+    ): app.pristinepage.data.library.LibraryActivation =
+        AndroidLibraryStartup(context).confirmDefaultPopulatedMove(scratch, preview,
+            app.pristinepage.data.library.DefaultPopulatedMoveSource(context, database, root), retainDestination, beforePointerReplace)
+
+    suspend fun recoverDefaultMoveToPopulatedFolder(scratch: File, activation: app.pristinepage.data.library.LibraryActivation, operation: String):
+        app.pristinepage.data.library.LibraryActivation? =
+        AndroidLibraryStartup(context).recoverDefaultPopulatedMove(scratch, activation, operation,
+            app.pristinepage.data.library.DefaultPopulatedMoveSource(context, database, root))
+
     /** A detached review of the current Default graph and the exact read-only Files source. */
     suspend fun inspectDefaultFolderImport(activation: app.pristinepage.data.library.LibraryActivation, source: android.net.Uri, scratch: File):
         app.pristinepage.data.library.DefaultFolderImportPreview =

@@ -24,7 +24,14 @@ internal class LocalDefaultPopulatedMoveJournal(
 
     data class Node(val identity: Any, val extent: Long)
     data class Receipt(val intent: DefaultPopulatedMoveIntent, val completed: Boolean, val acknowledged: Boolean,
-        val keptDefault: Boolean, internal val evidence: Map<String, Node>)
+        val keptDefault: Boolean, internal val evidence: Map<String, Node>,
+    ) {
+        fun requirePendingReconnect(current: Selected): DefaultPopulatedMoveIntent? {
+            if (acknowledged || keptDefault) return null
+            if (!completed || current != intent.adopted) throw IOException("The pending Move does not match this Reconnect")
+            return intent
+        }
+    }
 
     sealed interface LiveWriter {
         val intent: DefaultPopulatedMoveIntent
@@ -50,6 +57,14 @@ internal class LocalDefaultPopulatedMoveJournal(
         requireCurrent()
         if (evidence(path) != owner || owner.keys != PARENTS) unavailable()
         return FreshStage(path, owner, requireCurrent)
+    }
+
+    /** Expected feasibility refusals must not take up one of the retained operation slots. */
+    suspend fun allocateAfterPreflight(operation: String, requireCurrent: () -> Unit, preflight: suspend () -> Unit): FreshStage {
+        requireOpaqueId(operation)
+        requireCurrent()
+        preflight()
+        return allocate(operation, requireCurrent)
     }
 
     inner class FreshStage internal constructor(private val path: Path, private val owner: Map<String, Node>,
