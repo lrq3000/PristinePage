@@ -50,6 +50,35 @@ class FreshMatchedDefaultImportTest(unittest.TestCase):
             require_no_candidate_install(probe, pause=lambda _: None)
         self.assertEqual(9, probe.call_count)
 
+    def test_only_two_identified_play_updates_may_be_observed_until_commit_ends(self):
+        from run_fresh_matched_default_import_ldplayer import require_no_candidate_install
+
+        header, body = PLAY_UPDATE.split("  Session ", 1)
+        services, tail = body.split("Historical install sessions:", 1)
+        store = (services.replace("123456789", "987654321").replace("0x4012", "0xc012")
+                 .replace("com.google.android.gms", "com.android.vending").replace("0.01953287", "1.0")
+                 .replace("mSealed=false", "mSealed=true").replace("mRelinquished=false", "mRelinquished=true")
+                 .replace("mBridges=3", "mBridges=4"))
+        both = header + "  Session " + store + "  Session " + services + "Historical install sessions:" + tail
+        probe = Mock(side_effect=[both, PLAY_UPDATE])
+        require_no_candidate_install(probe, pause=lambda _: None)
+        self.assertEqual(2, probe.call_count)
+        for invalid in (both.replace("appPackageName=com.android.vending", "appPackageName=app.pristinepage.debug"),
+                        both.replace("mode=1 installFlags=0xc012", "mode=1 installFlags=0x4012")):
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                require_no_candidate_install(lambda *_: invalid, pause=lambda _: None)
+
+    def test_exact_stopped_seed_does_not_repeat_installs_directory_creation_or_seed(self):
+        from run_fresh_matched_default_import_ldplayer import require_seed_continuation
+
+        spent = {"provision", "install", "stage-baseline", "seed-and-export"}
+        seed = dict(pid=5315, boot="1", instrumentSucceeded=True, processAbsent=True)
+        self.assertEqual("2", require_seed_continuation(spent, seed, "2"))
+        for phases, terminal, boot in ((spent - {"seed-and-export"}, seed, "2"), (spent | {"stage-source"}, seed, "2"),
+                                      (spent, dict(seed, processAbsent=False), "2"), (spent, seed, "1")):
+            with self.subTest(phases=phases, terminal=terminal, boot=boot), self.assertRaises(RuntimeError):
+                require_seed_continuation(phases, terminal, boot)
+
     def test_only_exact_terminal_phase_clears_cleanup_block(self):
         from run_fresh_matched_default_import_ldplayer import NativePhases
 
