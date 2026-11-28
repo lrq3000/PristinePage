@@ -2,6 +2,7 @@
 from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
+import os
 import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
@@ -9,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from default_populated_move_readback import (
-    CASE, checks, default_populated_move_command, require_owned_move_catalog, verify_default_move_scan_history,
+    CASE, checks, default_populated_move_command, observe_default_move_attempt, require_owned_move_catalog, verify_default_move_scan_history,
     verify_default_populated_move,
 )
 
@@ -74,6 +75,62 @@ class DefaultPopulatedMoveReadbackTest(unittest.TestCase):
 
     def test_binds_independent_catalogs_and_exact_adopted_pointer(self):
         self.assertEqual(self.operation, verify_default_populated_move(**self.evidence()))
+
+    def test_live_attempt_readback_requires_closed_owned_catalogs_and_exact_spends(self):
+        with TemporaryDirectory(prefix="pristinepage-ordinary-move-attempt-") as temp:
+            root = Path(temp)
+            attempt = root / "files/library-default-populated-move-v1" / self.operation
+            attempt.mkdir(parents=True)
+            records = self.evidence()
+            for key in ("intent", "completion", "acknowledgment"):
+                leaf = {"intent": "intent", "completion": "complete", "acknowledgment": "ack"}[key]
+                (attempt / f"move-default-populated.{leaf}").write_bytes(records[key].encode("ascii"))
+            source, candidate = b"closed source fixture", b"closed candidate fixture"
+            for name, role, payload in (("source.sqlite", "source", source), ("catalog.sqlite", "candidate", candidate)):
+                (attempt / name).write_bytes(payload)
+                os.link(attempt / name, attempt / f"move-default-populated.{role}-owner")
+            fingerprint = (len(candidate), sha256(candidate).hexdigest())
+            catalog_leaf = f"catalogs/{self.operation}.sqlite"
+            key = self.digest(catalog_leaf)
+            spend = attempt / f"{key}.spent"
+            spend.write_bytes(f"pristinepage-library-move-spent-v1\n{key}\n{'a' * 64}\n3:4\n{fingerprint[1]}\n{fingerprint[0]}\n".encode("ascii"))
+
+            def private(*args):
+                # The boundary translates Android stat/head/hash output; actual local nodes and bytes back this fixture.
+                path = root / args[-1]
+                if args[0] == "ls":
+                    return "".join(child.name + "\n" for child in sorted(path.iterdir()))
+                if args[0] == "head":
+                    return path.read_bytes()[:int(args[2])].decode("ascii")
+                if args[0] == "sha256sum":
+                    return f"{sha256(path.read_bytes()).hexdigest()}  {args[-1]}\n"
+                node = path.stat()
+                identity = f"{node.st_dev}:{node.st_ino}"
+                kind = "directory" if path.is_dir() else "regular file"
+                fields = {"%F:%d:%i": f"{kind}:{identity}", "%d:%i:%h": f"{identity}:{node.st_nlink}",
+                          "%F:%d:%i:%s:%Y:%Z": f"{kind}:{identity}:{node.st_size}:{int(node.st_mtime)}:{int(node.st_ctime)}"}
+                return fields[args[2]] + "\n"
+
+            payloads = {catalog_leaf: fingerprint}
+            observed = observe_default_move_attempt(private, self.operation, payloads, fingerprint)
+            self.assertEqual((len(source), sha256(source).hexdigest()), observed["source_catalog"])
+            self.assertEqual(records["completion"], observed["completion"])
+            self.assertEqual(records["acknowledgment"], observed["acknowledgment"])
+            spent_bytes = spend.read_bytes()
+            spend.write_bytes(spent_bytes.replace(fingerprint[1].encode("ascii"), b"0" * 64))
+            with self.assertRaisesRegex(RuntimeError, "exact payload"):
+                observe_default_move_attempt(private, self.operation, payloads, fingerprint)
+            spend.write_bytes(spent_bytes)
+            (attempt / "catalog.sqlite-wal").touch()
+            with self.assertRaisesRegex(RuntimeError, "inventory"):
+                observe_default_move_attempt(private, self.operation, payloads, fingerprint)
+            (attempt / "catalog.sqlite-wal").unlink()
+            alias = attempt / "move-default-populated.source-owner"
+            alias.unlink()
+            alias.write_bytes(source)
+            with self.assertRaisesRegex(RuntimeError, "hard-link owner"):
+                observe_default_move_attempt(private, self.operation, payloads, fingerprint)
+        self.assertFalse(root.exists())
 
     def test_invokes_only_the_exact_synthetic_settings_journey(self):
         folder = "PristinePage-tree-123456abcdef"
