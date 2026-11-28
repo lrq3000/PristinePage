@@ -92,28 +92,44 @@ def read_play_installer(result):
            for name in ("Active", "Historical", "Legacy")), error)
     active = match[1].strip()
     blocks = re.split(r"\n  (?=Session )", active) if active else []
-    c.need(len(blocks) <= 2, error)
+    c.need(len(blocks) <= 3, error)
     sessions = {}
     for block in blocks:
-        state = re.fullmatch(
-            r"Session ([1-9][0-9]{0,9}): userId=0 mOriginalInstallerUid=(10[0-9]{3}) mInstallerPackageName=com\.android\.vending mInstallerUid=\2"
+        line = " ".join(block.split())
+        system_stage = re.fullmatch(
+            r"Session ([1-9][0-9]{0,9}): userId=0 mOriginalInstallerUid=1000 mInstallerPackageName=com\.android\.coreservice mInstallerUid=1000"
             r" createdMillis=([1-9][0-9]{12}) stageDir=/data/app/vmdl\1\.tmp stageCid=null"
-            r" mode=1 installFlags=(0x4012|0xc012) installLocation=1 sizeBytes=-1 appPackageName=(com\.google\.android\.gms|com\.android\.vending) appIcon=false"
-            r" appLabel=[^=]{1,100} originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null"
-            r" volumeUuid=null grantedRuntimePermissions=null installerPackageName=null"
-            r" mClientProgress=(0(?:\.[0-9]{1,10})?|1\.0) mProgress=(?:0(?:\.[0-9]{1,10})?|1\.0)"
-            r" (mSealed=false mPermissionsManuallyAccepted=false mRelinquished=false mDestroyed=false mFds=[0-9]{1,3} mBridges=[0-9]{1,3}"
-            r"|mSealed=true mPermissionsManuallyAccepted=false mRelinquished=true mDestroyed=false mFds=0 mBridges=[14])"
-            r" mFinalStatus=0 mFinalMessage=null", " ".join(block.split()))
-        c.need(state, error)
-        session, uid, created, flags, package, progress, status = state.groups()
-        committing = status.startswith("mSealed=true")
-        c.need(package not in sessions and all(key[0] != session for key, _ in sessions.values()) and
-               (flags, package) in {("0x4012", "com.google.android.gms"), ("0xc012", "com.android.vending")} and
-               (package != "com.android.vending" or committing) and
-               (not committing or (uid, progress) == ("10031", "1.0")), error)
+            r" mode=1 installFlags=0x12 installLocation=1 sizeBytes=(?:7667712|12698527) appPackageName=null appIcon=false appLabel=null"
+            r" originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null volumeUuid=null grantedRuntimePermissions=null"
+            r" installerPackageName=null mClientProgress=0\.0 mProgress=0\.0 mSealed=false mPermissionsManuallyAccepted=false"
+            r" mRelinquished=false mDestroyed=false mFds=0 mBridges=[01] mFinalStatus=0 mFinalMessage=null", line)
+        if system_stage:
+            session, created = system_stage.groups()
+            package, uid, committing = "com.android.coreservice", "1000", False
+        else:
+            session, uid, created, package, committing = read_play_store_session(line, error)
+        c.need(package not in sessions and all(key[0] != session for key, _ in sessions.values()), error)
         sessions[package] = ((session, uid, created), committing)
     return sessions
+
+
+def read_play_store_session(line, error):
+    state = re.fullmatch(
+        r"Session ([1-9][0-9]{0,9}): userId=0 mOriginalInstallerUid=10031 mInstallerPackageName=com\.android\.vending mInstallerUid=10031"
+        r" createdMillis=([1-9][0-9]{12}) stageDir=/data/app/vmdl\1\.tmp stageCid=null"
+        r" mode=1 installFlags=(0x4012|0xc012) installLocation=1 sizeBytes=-1 appPackageName=(com\.google\.android\.gms|com\.android\.vending) appIcon=false"
+        r" appLabel=[^=]{1,100} originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null"
+        r" volumeUuid=null grantedRuntimePermissions=null installerPackageName=null"
+        r" mClientProgress=(0(?:\.[0-9]{1,10})?|1\.0) mProgress=(?:0(?:\.[0-9]{1,10})?|1\.0)"
+        r" (mSealed=false mPermissionsManuallyAccepted=false mRelinquished=false mDestroyed=false mFds=[0-9]{1,3} mBridges=[0-9]{1,3}"
+        r"|mSealed=true mPermissionsManuallyAccepted=false mRelinquished=true mDestroyed=false mFds=0 mBridges=[14])"
+        r" mFinalStatus=0 mFinalMessage=null", line)
+    c.need(state, error)
+    session, created, flags, package, progress, status = state.groups()
+    committing = status.startswith("mSealed=true")
+    c.need((flags, package) in {("0x4012", "com.google.android.gms"), ("0xc012", "com.android.vending")} and
+           (package != "com.android.vending" or committing) and (not committing or progress == "1.0"), error)
+    return session, "10031", created, package, committing
 
 
 def require_no_candidate_install(adb, current=lambda: None, *, pause=time.sleep):
