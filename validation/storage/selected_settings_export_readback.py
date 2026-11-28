@@ -275,10 +275,12 @@ def run_selected_export_witness(run, adb, refresh_target, command, preserve, *,
             require_boot()
             await_writer_exit_with_evidence(run, adb, None, require_boot, f"{prefix}-writer-process-refusal.json")
             require_boot()
-            run.writer_may_be_active = False
-            preserve()
+            # A same-boot snapshot still cannot exclude an instrumentation dispatch queued in Android.
+            run.save(run.path(f"{prefix}-writer-process-observation.json"),
+                     dict(boot=boot, packagesAbsentAtObservation=True, dispatchEnded=False, replayPermitted=False), durable=True)
         except Exception as observation:
-            failure.add_note(f"Selected Export continuation withheld: {observation}")
+            failure.add_note(f"{prefix} process observation unavailable: {observation}")
+        failure.add_note("Exact instrumentation termination is unproved; no normal readback or shutdown is admitted.")
         raise
     run.writer_may_be_active = False
     preserve()

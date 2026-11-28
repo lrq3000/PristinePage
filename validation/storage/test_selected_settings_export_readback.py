@@ -69,7 +69,7 @@ class SelectedSettingsExportReadbackTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "No exact verification node"):
                 observe_selected_source_verification(private, self.input["pointer"], marker)
 
-    def test_uncertain_writer_is_not_cleaned_up_or_read_back_until_same_boot_exit_is_proved(self):
+    def test_uncertain_writer_is_not_cleaned_up_or_read_back_even_if_package_processes_are_absent(self):
         from selected_settings_export_readback import run_selected_export_witness
 
         for prove_exit, same_boot in ((False, True), (True, True), (True, False)):
@@ -101,8 +101,8 @@ class SelectedSettingsExportReadbackTest(unittest.TestCase):
                     self.assertRaises(subprocess.TimeoutExpired):
                 run_selected_export_witness(run, adb, require_current,
                                             selected_settings_export_command(self.source, self.destination), preserve)
-            self.assertEqual(not (prove_exit and same_boot), run.writer_may_be_active)
-            self.assertEqual(["writer"] + (["exit-probe"] if same_boot else []) + (["readback"] if prove_exit and same_boot else []),
+            self.assertTrue(run.writer_may_be_active)
+            self.assertEqual(["writer"] + (["exit-probe"] if same_boot else []),
                              [event for event in events if event != "identity"])
             self.assertTrue(any(call.args[1].get("replayPermitted") is False for call in run.save.call_args_list))
 
