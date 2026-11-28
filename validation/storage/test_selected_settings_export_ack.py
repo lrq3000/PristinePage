@@ -81,6 +81,22 @@ class SelectedSettingsExportAcknowledgmentTest(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "two exact private names"):
                         require_private_catalog_anchor(probe, attempt, leaves)
 
+    def test_acknowledgment_cannot_publish_success_when_the_final_pair_changed(self):
+        from run_selected_settings_export_ack_ldplayer import seal_acknowledgment_outcome
+
+        run = Mock()
+        pair = {"app": "a" * 64, "test": "b" * 64}
+        outcome = {"operation": "12345678-1234-4abc-8abc-123456789abc", "replayPermitted": False}
+        run.installed_hash.side_effect = (pair["app"], "c" * 64)
+        with self.assertRaisesRegex(RuntimeError, "exact pair changed"):
+            seal_acknowledgment_outcome(run, pair, outcome)
+        run.save.assert_not_called()
+
+        run.installed_hash.side_effect = pair.__getitem__
+        seal_acknowledgment_outcome(run, pair, outcome)
+        run.path.assert_called_once_with("selected-ack-outcome.json")
+        run.save.assert_called_once_with(run.path.return_value, outcome | {"installedSha256": pair}, durable=True)
+
 
 if __name__ == "__main__":
     unittest.main()
