@@ -449,7 +449,8 @@ def close(run, ns, phases):
         run.save(run.path("cleanup-pending.json"), dict(generation=run.generation, phase=phases.pending,
                  reason="native-dispatch-not-terminal", replayPermitted=False), durable=True)
         raise RuntimeError("Native dispatch not reconciled; retained the exclusive guest claim")
-    if not phases.last:
+    # A resumed installation may already be ready before any new phase has been spent.
+    if phases.last is None and run.owned()["state"] in {"provisioning", "launching"}:
         c.close_owned(run)
         return
     adb = lambda *argv, **kw: run.command([ns["ADB"], "-s", run.serial, *argv], **kw)
