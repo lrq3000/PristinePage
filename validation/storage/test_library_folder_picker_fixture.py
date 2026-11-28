@@ -4,13 +4,23 @@ from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 import sqlite3
-from tempfile import TemporaryDirectory, mkdtemp
+from tempfile import TemporaryDirectory
 import unittest
 
 from make_library_folder_picker_fixture import GENERATION, LIBRARY, make_fixture
 
 
 class LibraryFolderPickerFixtureTest(unittest.TestCase):
+    def setUp(self):
+        owned = TemporaryDirectory(prefix="pristinepage-library-files-test-")
+        self.scratch = Path(owned.name)
+
+        def close_scratch():
+            owned.cleanup()
+            self.assertFalse(self.scratch.exists())
+
+        self.addCleanup(close_scratch)
+
     def test_second_default_copy_can_use_a_disjoint_album_and_original(self):
         with TemporaryDirectory(prefix="pristinepage-default-repeat-fixture-") as directory:
             parent = Path(directory)
@@ -34,8 +44,7 @@ class LibraryFolderPickerFixtureTest(unittest.TestCase):
         self.assertFalse(parent.exists())
 
     def test_exact_closed_catalog_and_independent_fixture_album(self):
-        parent = Path(mkdtemp(prefix="pristinepage-library-files-test-"))
-        root = parent / "fixture"
+        root = self.scratch / "fixture"
         hashes = make_fixture(root)
         catalog = root / f"catalogs/{GENERATION}.sqlite"
         marker = root / f"generations/{GENERATION}.complete"
@@ -52,8 +61,7 @@ class LibraryFolderPickerFixtureTest(unittest.TestCase):
         self.assertFalse(Path(str(catalog) + "-wal").exists())
 
     def test_populated_catalog_names_and_authenticates_an_exact_png_and_its_history(self):
-        parent = Path(mkdtemp(prefix="pristinepage-library-files-scan-test-"))
-        root = parent / "fixture"
+        root = self.scratch / "fixture"
         hashes = make_fixture(root, with_scan=True)
         catalog = root / f"catalogs/{GENERATION}.sqlite"
         with closing(sqlite3.connect(catalog.as_uri() + "?mode=ro", uri=True)) as db:
@@ -76,7 +84,7 @@ class LibraryFolderPickerFixtureTest(unittest.TestCase):
         self.assertEqual(hashes[unowned[0]], sha256((root / unowned[0]).read_bytes()).hexdigest())
 
     def test_existing_folder_is_left_untouched(self):
-        root = Path(mkdtemp(prefix="pristinepage-library-files-refusal-"))
+        root = self.scratch
         other = root / "keep.txt"
         other.write_bytes(b"unrelated data")
         with self.assertRaises(FileExistsError):
@@ -85,8 +93,7 @@ class LibraryFolderPickerFixtureTest(unittest.TestCase):
         self.assertEqual(b"unrelated data", other.read_bytes())
 
     def test_merge_input_can_exercise_one_real_missing_original_without_a_name_or_id_conflict(self):
-        parent = Path(mkdtemp(prefix="pristinepage-library-files-merge-test-"))
-        destination, incoming = parent / "destination", parent / "incoming"
+        destination, incoming = self.scratch / "destination", self.scratch / "incoming"
         target_files = make_fixture(destination, with_scan=True)
         incoming_files = make_fixture(incoming, with_scan=True, alternate_scan=True)
 
