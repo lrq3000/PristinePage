@@ -74,6 +74,8 @@ class ShutdownFixture:
         self.raw = SimpleNamespace(glob=lambda pattern: ())
         self.files = {}
         self.quit_seen = False
+        self.stopped_elsewhere = False
+        self.refuse_process_exit = False
         self.fail_final = fail_final
         self.fail_release = fail_release
         self.replace_record = replace_record
@@ -112,15 +114,17 @@ class ShutdownFixture:
         return {"path": path.name, "bytes": 0, "sha256": "a" * 64}
 
     def inventory(self):
-        row = ["2", runner.NAME, "0", "0", "0", "-1", "-1"] if self.quit_seen else ["2", runner.NAME, "0", "0", "1", "11", "22"]
+        stopped = self.quit_seen or self.stopped_elsewhere
+        row = ["2", runner.NAME, "0", "0", "0", "-1", "-1"] if stopped else ["2", runner.NAME, "0", "0", "1", "11", "22"]
         self.events.append(("inventory", row))
         self.transcript.entries.append(("list2",))
         return [row]
 
     def process(self, pid):
         # Both process objects remain openable with the original creation times after quit, but are now signaled.
-        state = {"pid": pid, "start": {11: 101, 22: 202}[pid], "running": not self.quit_seen,
-                 "wait": 0 if self.quit_seen else 258, "exit": 0 if self.quit_seen else 259}
+        ended = self.quit_seen or (self.stopped_elsewhere and not self.refuse_process_exit)
+        state = {"pid": pid, "start": {11: 101, 22: 202}[pid], "running": not ended,
+                 "wait": 0 if ended else 258, "exit": 0 if ended else 259}
         self.events.append(("process", state))
         return state
 
@@ -131,11 +135,11 @@ class ShutdownFixture:
         if argv == QUIT and not self.quit_seen:
             self.quit_seen = True
             return ""
-        if argv == IS_RUNNING and self.quit_seen:
+        if argv == IS_RUNNING and (self.quit_seen or self.stopped_elsewhere):
             return "stop"
         raise AssertionError(f"Unexpected synthetic command: {argv!r}")
 
-    def shutdown(self):
+    def shutdown(self, **kwargs):
         def unexpected_sleep(_seconds):
             raise AssertionError("Matching synthetic exit observations should not poll again")
 
@@ -148,10 +152,30 @@ class ShutdownFixture:
             now=lambda: "2026-11-19T00:00:00Z", time=SimpleNamespace(monotonic=lambda: 0, sleep=unexpected_sleep),
             print=lambda *_args, **_kwargs: None,
         ):
-            runner.PickerAdapterRun.shutdown(self)
+            runner.PickerAdapterRun.shutdown(self, **kwargs)
 
 
 class PickerShutdownFenceTest(unittest.TestCase):
+    def test_verification_only_releases_exact_already_ended_processes_without_quit(self):
+        run = ShutdownFixture(slot={"owner": runner.OWNER, "generation": "assigned-generation", "state": "released"})
+        run.stopped_elsewhere = True
+        run.record.value["reservedKiB"] = 0
+        run.shutdown(already_stopped=True)
+        self.assertFalse(run.quit_seen)
+        self.assertTrue(run.files["shutdown.json"].value["verificationOnly"])
+        self.assertEqual("stopped-released", run.record.value["state"])
+        self.assertFalse(run.lock.held)
+
+    def test_verification_only_refuses_an_unended_process_without_shared_writes(self):
+        run = ShutdownFixture(slot={"owner": runner.OWNER, "generation": "assigned-generation", "state": "released"})
+        run.stopped_elsewhere = run.refuse_process_exit = True
+        run.record.value["reservedKiB"] = 0
+        with self.assertRaisesRegex(AssertionError, "original.*exits"):
+            run.shutdown(already_stopped=True)
+        self.assertFalse(run.quit_seen)
+        self.assertFalse(any(event[0] == "write" for event in run.events))
+        self.assertFalse(run.lock.held)
+
     def test_durable_evidence_flushes_bytes_before_write_through_replace(self):
         events = []
 

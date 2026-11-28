@@ -274,7 +274,7 @@ class PickerAdapterRun:
         self.save(self.path("outcomes.json"), {"expectedMissingAssertions": self.missing, "outcomes": {code: [{"class": cls, "test": test, "count": count} for (cls, test), count in items.items()] for code, items in outcomes.items()}})
         print(json.dumps({"started": sum(expected.values()), "passed": sum(outcomes["0"].values()), "intendedMissing": self.missing}), flush=True)
 
-    def shutdown(self):
+    def shutdown(self, *, already_stopped=False):
         self.lock.mkdir()
         unlock = True
         record_versions, slot_versions = [], []
@@ -286,15 +286,28 @@ class PickerAdapterRun:
                 slot["state"] == "held" and slot.get("owner") == OWNER and slot.get("generation") == self.generation
             ), "Shared allocation slot is not released or held by this exact generation"
             record = self.owned()
-            record_versions.append(record)
-            slot_versions.append(slot)
+            if not already_stopped:
+                record_versions.append(record)
+                slot_versions.append(slot)
             identities = record["runtime_processes"]
             assert len(identities) == 2, "Persist partial-launch obligation; do not invent original process identities"
             row = self.exact(self.inventory())
-            assert [int(row[5]), int(row[6])] == [identity[0] for identity in identities]
             states = [self.process(pid) for pid, _ in identities]
-            # Matching numeric PIDs do not prove the current row is the original runtime: Windows can reuse them. Refuse before publishing shutdown authorization or issuing quit; retain the original ownership/reservation for reconciliation.
-            assert all(state and state["start"] == start and state["running"] for state, (_, start) in zip(states, identities)), {"expected": identities, "observed": states}
+            if already_stopped:
+                # An ended guest cannot prove package absence through ADB. Verify both original host process exits, with zero ability to dispatch quit in this mode.
+                assert slot["state"] == "released" and slot["owner"] == OWNER and slot["generation"] == self.generation
+                assert record["state"] == "running" and record["claim_generation"] == self.generation and not record["reservedKiB"]
+                assert not record.get("consumers") and not record["cleanup_attempt"] and not record["shutdown_processes"]
+                assert int(row[4]) == 0 and int(row[5]) <= 0 and int(row[6]) <= 0
+                assert all(state is None or state["start"] == start and not state["running"] and state["wait"] == 0
+                           for state, (_, start) in zip(states, identities)), "Cannot verify both original host process exits"
+                assert self.command([CONSOLE, "isrunning", "--index", "2"]).strip() == "stop", "The exact owned guest is not stopped"
+                record_versions.append(record)
+                slot_versions.append(slot)
+            else:
+                assert [int(row[5]), int(row[6])] == [identity[0] for identity in identities]
+                # Matching numeric PIDs do not prove the current row is the original runtime: Windows can reuse them. Preserve the original ownership if exact identity cannot be proven.
+                assert all(state and state["start"] == start and state["running"] for state, (_, start) in zip(states, identities)), {"expected": identities, "observed": states}
             attempt_token = str(uuid.uuid4())
             held_slot = {"owner": OWNER, "generation": self.generation, "state": "held", "operation": "P04 picker adapter shutdown", "acquired": now()}
             slot_versions.append(held_slot)
@@ -304,22 +317,28 @@ class PickerAdapterRun:
             record = dict(record, shutdown_ready=True, evidence_saved=True, state="shutdown_ready", shutdown_processes=identities, cleanup_attempt={"owner": OWNER, "generation": self.generation, "token": attempt_token, "state": "running", "started": now()})
             record_versions.append(record)
             self.save(self.record, record)
-            self.command([CONSOLE, "quit", "--index", "2"])
+            if not already_stopped:
+                self.command([CONSOLE, "quit", "--index", "2"])
             deadline = time.monotonic() + 60
             while True:
                 rows = self.inventory()
                 row = self.exact(rows)
                 states = [self.process(pid) for pid, _ in identities]
-                exited = all(state is None or state["start"] != start or not state["running"] for state, (_, start) in zip(states, identities))
+                if already_stopped:
+                    exited = all(state is None or state["start"] == start and not state["running"] and state["wait"] == 0
+                                 for state, (_, start) in zip(states, identities))
+                else:
+                    exited = all(state is None or state["start"] != start or not state["running"] for state, (_, start) in zip(states, identities))
                 running_state = self.command([CONSOLE, "isrunning", "--index", "2"]).strip()
                 if running_state == "stop" and int(row[4]) == 0 and int(row[5]) <= 0 and int(row[6]) <= 0 and exited:
                     break
-                if time.monotonic() >= deadline:
+                if already_stopped or time.monotonic() >= deadline:
                     raise RuntimeError("Owned shutdown unverified")
                 time.sleep(1)
             # The immutable receipt describes the evidence checkpoint, not a later ownership transition. Actual release is witnessed by both same-generation shared records.
             shutdown_proof = self.path("shutdown.json")
-            self.save(shutdown_proof, {"generation": self.generation, "stage": "verified-before-release", "originalProcesses": identities, "after": states, "ownedShutdownVerified": True, "usageReleased": False, "list2": rows, "isrunning": running_state, "remainingRunning": [row[:2] for row in rows if int(row[4]) != 0 or int(row[5]) > 0 or int(row[6]) > 0], "storageDeleted": False}, durable=True)
+            self.save(shutdown_proof, {"generation": self.generation, "stage": "verified-before-release", "originalProcesses": identities, "after": states, "ownedShutdownVerified": True, "usageReleased": False, "list2": rows, "isrunning": running_state, "remainingRunning": [row[:2] for row in rows if int(row[4]) != 0 or int(row[5]) > 0 or int(row[6]) > 0], "storageDeleted": False,
+                                       **({"verificationOnly": True} if already_stopped else {})}, durable=True)
             # All command appends have closed, including isrunning. Flush the existing required transcript before hashing it; a failure must block manifest publication and release.
             with self.transcript.open("r+b") as transcript:
                 os.fsync(transcript.fileno())
