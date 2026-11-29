@@ -11,7 +11,7 @@ from make_library_folder_picker_fixture import GENERATION, make_fixture, synthet
 from run_library_folder_picker_ldplayer import APP, TEST, move_pointer
 from run_isolated_selected_import_recovery_ldplayer import (
     CASE, new_package_starts, require_cutover, require_instrumentation_start, run_observed_import, verify_descriptor_proof,
-    exercise_cold_import, observe_recovered_import, selected_pending_pointer_leaf, verify_cold_import_transition,
+    exercise_cold_import, observe_recovered_import, package_starts, selected_pending_pointer_leaf, verify_cold_import_transition,
     verify_exact_histories,
 )
 
@@ -130,6 +130,16 @@ class IsolatedSelectedImportRecoveryTest(unittest.TestCase):
         for output in (start, f"{anchor}\n{start}\n{anchor}"):
             with self.assertRaisesRegex(RuntimeError, "anchor"):
                 new_package_starts(anchor, output)
+
+    def test_package_start_probe_keeps_older_anchor_when_recent_events_fill_the_window(self):
+        anchor = "1.2 281 281 I am_proc_start: [0,700,10001,com.earlier,service,com.earlier/.Service]"
+        start = f"1.3 281 281 I am_proc_start: [0,701,10001,{APP},added application,{APP}]"
+
+        def adb(_shell, command, **_options):
+            # Android's count cutoff applies before the tag/package filters. A valid older anchor can remain in the ring.
+            return f"{start}\n" if " -t " in command else f"{anchor}\n{start}\n"
+
+        self.assertEqual([start], package_starts(adb, anchor))
 
     def test_dispatch_start_requires_the_attributed_package_pid_without_companions(self):
         main = "1.3 281 281 I am_proc_start: [0,701,10001,app.pristinepage.debug,added application,app.pristinepage.debug]"
