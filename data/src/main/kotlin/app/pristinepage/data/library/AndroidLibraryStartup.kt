@@ -20,6 +20,8 @@ import app.pristinepage.data.repository.SearchableAlbumCatalog
 import java.io.File
 import java.io.IOException
 import java.nio.file.DirectoryIteratorException
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -71,8 +73,18 @@ class AndroidLibraryStartup(context: Context) {
         LocalLibrarySettingsBootstrap(files.toFile()).observeDefaultOrigin(ActiveLibraryFence.Identity(issuedAt.libraryId, issuedAt.number))
             ?.let { LibraryActivation(it.libraryId, it.activation) }
 
+    enum class DefaultCopyStatus { Retained, Reviewable, Unconfirmed, Removed }
+
     data class Location(val activation: LibraryActivation, val folderLabel: String?, val needsReconnect: Boolean,
-        val selectedRecipeWritable: Boolean = false)
+        val selectedRecipeWritable: Boolean = false, val defaultCopy: DefaultCopyStatus = DefaultCopyStatus.Retained)
+
+    class DefaultRetirementReview internal constructor(
+        val issuedAt: LibraryActivation,
+        internal val proof: AndroidDefaultOriginalRetirement.Proof,
+    ) {
+        private val unused = AtomicBoolean(true)
+        internal fun claim() = unused.compareAndSet(true, false)
+    }
 
     sealed interface SelectedMoveStatus {
         data object Clear : SelectedMoveStatus
@@ -172,13 +184,62 @@ class AndroidLibraryStartup(context: Context) {
         val state = readSelection(allowBootstrap)?.selected ?: selectionUnavailable()
         return when (state) {
             is LocalSelectedLibraryAuthority.Selected.Default -> Location(state.activation(), null, false)
-            is LocalSelectedLibraryAuthority.Selected.Reconnect -> Location(state.activation(), "", true)
+            is LocalSelectedLibraryAuthority.Selected.Reconnect -> Location(state.activation(), "", true,
+                defaultCopy = withContext(Dispatchers.IO) { observedDefaultCopy(null) })
             is LocalSelectedLibraryAuthority.Selected.Folder -> {
                 val tree = Uri.parse(state.grant.exactUri)
                 val leaf = AndroidLibraryTreeRead.localTreeDocumentId(tree)?.substringAfter(':') ?: ""
-                val granted = withContext(Dispatchers.IO) { canUseRecordedGrant(state.grant) }
-                Location(state.activation(), leaf, !granted, selectedRecipeWritable = granted && state.grant.returnedModes == 3)
+                withContext(Dispatchers.IO) {
+                    val granted = canUseRecordedGrant(state.grant)
+                    val writable = granted && state.grant.returnedModes == 3
+                    Location(state.activation(), leaf, !granted, selectedRecipeWritable = writable,
+                        defaultCopy = observedDefaultCopy(state.takeIf { writable }))
+                }
             }
+        }
+    }
+
+    private fun observedDefaultCopy(selected: LocalSelectedLibraryAuthority.Selected.Folder?): DefaultCopyStatus {
+        val files = app.filesDir.canonicalFile.toPath()
+        if (!Files.notExists(files.resolve(DEFAULT_LIBRARY_RETIREMENT), NOFOLLOW_LINKS)) {
+            val removed = try { LocalDefaultOriginalRetirement.recordedRemoved(files) }
+            catch (_: IOException) { false }
+            catch (_: IllegalArgumentException) { false }
+            return if (removed) DefaultCopyStatus.Removed else DefaultCopyStatus.Unconfirmed
+        }
+        val eligible = selected != null && try {
+            LocalMoveToEmptyAttempts(files, identity = ::androidPrivateLibraryNode)
+                .acknowledgedDefaultMove(selected, verifyCatalog = false) {} != null
+        } catch (_: IOException) { false }
+        catch (_: DirectoryIteratorException) { false }
+        return if (eligible) DefaultCopyStatus.Reviewable else DefaultCopyStatus.Retained
+    }
+
+    /** The application holds the closed-Default admission gate throughout review and the separate affirmative action. */
+    suspend fun prepareDefaultRetirement(scratch: File, issuedAt: LibraryActivation): DefaultRetirementReview =
+        DefaultRetirementReview(issuedAt, verifyDefaultRetirement(scratch, issuedAt, null))
+
+    suspend fun retireDefaultOriginal(scratch: File, review: DefaultRetirementReview) {
+        if (!review.claim()) throw IOException("This retirement confirmation was already used")
+        verifyDefaultRetirement(scratch, review.issuedAt, review.proof)
+    }
+
+    private suspend fun verifyDefaultRetirement(
+        scratch: File, issuedAt: LibraryActivation, confirmed: AndroidDefaultOriginalRetirement.Proof?,
+    ): AndroidDefaultOriginalRetirement.Proof = withContext(Dispatchers.IO) {
+        val files = app.filesDir.toPath().toRealPath()
+        withSelectedLibraryWriteLane(files) { lease ->
+            val (authority, before) = readSelectionOnIo(allowBootstrap = false) ?: activationChanged()
+            val selected = before as? LocalSelectedLibraryAuthority.Selected.Folder ?: folderNotSelected()
+            if (selected.activation() != issuedAt || selected.grant.returnedModes != 3) activationChanged()
+            fun requireCurrent() {
+                coroutineContext.ensureActive()
+                lease.requireCurrent(files)
+                if (authority.read() != selected) activationChanged()
+                if (!canUseRecordedGrant(selected.grant)) reconnect()
+            }
+            RoomSelectedLibraryMerge.requireNoUnsettledMove(files, selected, ::requireCurrent)
+            AndroidDefaultOriginalRetirement(app, files, scratch).verify(selected, lease, ::requireCurrent, confirmed)
         }
     }
 
@@ -433,7 +494,7 @@ class AndroidLibraryStartup(context: Context) {
             }, expected = selected) {
                 requireCurrent()
                 val leaf = AndroidLibraryTreeRead.localTreeDocumentId(Uri.parse(selected.grant.exactUri))?.substringAfter(':') ?: reconnect()
-                Location(expected, leaf, needsReconnect = false, selectedRecipeWritable = true)
+                Location(expected, leaf, needsReconnect = false, selectedRecipeWritable = true, defaultCopy = observedDefaultCopy(selected))
             }
         }
     }

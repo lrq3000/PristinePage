@@ -34,6 +34,8 @@ class LocalDefaultOriginalRetirementTest {
         assertFalse(Files.exists(fixture.original))
         assertFalse(Files.exists(fixture.custody))
         assertTrue(Files.isRegularFile(fixture.fence.resolve("retirement.complete")))
+        assertTrue(LocalDefaultOriginalRetirement.recordedRemoved(fixture.files, DirectorySync { true }))
+        assertFalse(LocalDefaultOriginalRetirement.recordedRemoved(fixture.files, DirectorySync { false }))
         assertEquals("retained evidence", Files.readString(fixture.other))
         assertEquals("owned original", Files.readString(fixture.destination))
     }
@@ -87,6 +89,21 @@ class LocalDefaultOriginalRetirementTest {
         assertFalse(Files.exists(fixture.fence.resolve("retirement.complete")))
     }
 
+    @Test fun losingTheDestinationAfterItsFinalRootCheckRetainsCustody() {
+        val fixture = Fixture(scratch.newFolder().canonicalFile.toPath())
+        val requireCurrent = {
+            if (Files.notExists(fixture.original)) Files.deleteIfExists(fixture.destination)
+            Unit
+        }
+        val requireDestination = {
+            if (!Files.isRegularFile(fixture.destination)) throw IOException("The verified destination copy disappeared")
+        }
+        assertFailsWith<IOException> { fixture.retire(requireCurrent = requireCurrent, requireDestination = requireDestination) }
+        assertFalse(Files.exists(fixture.original))
+        assertEquals("owned original", Files.readString(fixture.custody))
+        assertFalse(Files.exists(fixture.fence.resolve("retirement.complete")))
+    }
+
     @Test fun terminalBarrierMustRecheckThatTheOriginalHasNotReappeared() {
         val fixture = Fixture(scratch.newFolder().canonicalFile.toPath())
         val sync = DirectorySync { directory ->
@@ -97,6 +114,7 @@ class LocalDefaultOriginalRetirementTest {
         }
         assertFailsWith<IOException> { fixture.retire(sync) }
         assertEquals("replacement must survive", Files.readString(fixture.original))
+        assertFalse(LocalDefaultOriginalRetirement.recordedRemoved(fixture.files, DirectorySync { true }))
     }
 
     @Test fun originalHavingAnIndependentHardLinkIsNotReclaimable() {
@@ -145,10 +163,12 @@ class LocalDefaultOriginalRetirementTest {
             ObjectId("aef76ac394b42204752b62b8fabaa4b4933a9923d3769c3910cb7b6208ae20c8", 14),
         )
 
-        fun retire(sync: DirectorySync = DirectorySync { true }, open: () -> InputStream = { Files.newInputStream(destination) }) {
+        fun retire(sync: DirectorySync = DirectorySync { true }, requireCurrent: () -> Unit = {},
+            requireDestination: () -> Unit = {}, open: () -> InputStream = { Files.newInputStream(destination) },
+        ) {
             withSelectedLibraryWriteLane(files) { lease ->
                 val retirement = LocalDefaultOriginalRetirement(files, sync, ::identity, ::describe, ::hold)
-                retirement.reclaim(binding, lease, requireCurrent = {}, openDestination = open)
+                retirement.reclaim(binding, lease, requireCurrent, requireDestination, open)
             }
         }
 

@@ -163,6 +163,17 @@ internal class LocalMoveToEmptyAttempts(
         return receipt.intent.destinationRootKey
     }
 
+    fun acknowledgedDefaultMove(at: Selected.Folder, verifyCatalog: Boolean = true, requireCurrent: () -> Unit): Receipt? {
+        requireCurrent()
+        val generation = at.expectedGeneration.id
+        val candidates = inventory()
+        if (generation !in candidates) return null
+        val receipt = inspect(root.resolve(generation), requireCurrent, verifyCatalog = verifyCatalog)
+        requireCurrent()
+        if (inventory() != candidates) unavailable()
+        return receipt.takeIf { it.completed && it.acknowledged && it.intent.issuer is Selected.Default && it.intent.adopted == at }
+    }
+
     suspend fun withCatalog(receipt: Receipt, requireCurrent: () -> Unit, read: suspend (java.io.File) -> Unit) {
         requireExact(receipt, requireCurrent)
         read(root.resolve(receipt.intent.generation.id).resolve("catalog.sqlite").toFile())

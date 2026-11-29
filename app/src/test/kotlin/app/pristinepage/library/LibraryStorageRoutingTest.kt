@@ -1,6 +1,7 @@
 package app.pristinepage.library
 
 import app.pristinepage.data.library.AndroidLibraryStartup
+import app.pristinepage.data.library.AndroidLibraryStartup.DefaultCopyStatus
 import app.pristinepage.data.library.AndroidLibraryStartup.SelectedMoveStatus
 import app.pristinepage.data.library.DefaultImportStatus
 import app.pristinepage.data.library.LibraryActivation
@@ -111,6 +112,27 @@ class LibraryStorageRoutingTest {
         refreshStorageLocation(state, readMove = { SelectedMoveStatus.Clear }) { location }
         assertFalse(state.value.canConfirmKeepDefault(replacement))
         assertEquals(null, state.value.keepDefaultReview)
+    }
+
+    @Test fun onlyTheCurrentVerifiedSelectedLocationCanOfferRetirementReview() {
+        val location = AndroidLibraryStartup.Location(active, "Selected scans", false,
+            selectedRecipeWritable = true, defaultCopy = DefaultCopyStatus.Reviewable)
+        val state = LibraryStorageViewModel.State(location = location, moveStatus = SelectedMoveStatus.Clear)
+        assertTrue(state.canReviewDefaultRetirement(active))
+        assertTrue(state.canReturnToDefault())
+        assertFalse(state.canReviewDefaultRetirement(active.copy(number = active.number - 1)))
+        assertFalse(state.copy(location = location.copy(needsReconnect = true)).canReviewDefaultRetirement(active))
+        assertFalse(state.copy(moveStatus = SelectedMoveStatus.ImportInterrupted).canReviewDefaultRetirement(active))
+    }
+
+    @Test fun uncertainOrCompletedRetirementBlocksReturnAndNewCleanupConsent() {
+        for (copy in listOf(DefaultCopyStatus.Unconfirmed, DefaultCopyStatus.Removed)) {
+            val location = AndroidLibraryStartup.Location(active, "Selected scans", false,
+                selectedRecipeWritable = true, defaultCopy = copy)
+            val state = LibraryStorageViewModel.State(location = location, moveStatus = SelectedMoveStatus.Clear)
+            assertFalse(state.canReturnToDefault())
+            assertFalse(state.canReviewDefaultRetirement(active))
+        }
     }
 
     @Test fun lateDefaultImportStatusCannotHideAnUnconfirmedCopyOrReplaceASwitchedLibrary() = runTest {
