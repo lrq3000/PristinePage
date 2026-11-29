@@ -96,6 +96,26 @@ class DefaultPopulatedMoveReadbackTest(unittest.TestCase):
     def test_binds_independent_catalogs_and_exact_adopted_pointer(self):
         self.assertEqual(self.operation, verify_default_populated_move(**self.evidence()))
 
+    def test_cold_populated_move_requires_exact_staged_pointer_and_same_boot_adoption(self):
+        from default_populated_move_readback import verify_cold_default_populated_move
+
+        source = self.evidence()
+        pending = source.pop("after_pointer")
+        ack = source.pop("acknowledgment")
+        initial = source["before_pointer"]
+        exact = dict(source, pending_pointer=pending, current_pointer=initial,
+                     acknowledgment=None, reader_boot=None)
+        self.assertEqual(self.operation, verify_cold_default_populated_move(**exact))
+        with self.assertRaises(RuntimeError):
+            verify_cold_default_populated_move(**(exact | dict(pending_pointer=initial)))
+        with self.assertRaises(RuntimeError):
+            verify_cold_default_populated_move(**(exact | dict(acknowledgment=ack)))
+        finished = exact | dict(current_pointer=pending, acknowledgment=ack, reader_boot=source["boot"])
+        self.assertEqual(self.operation, verify_cold_default_populated_move(**finished))
+        for drift in (dict(reader_boot=source["boot"] + 1), dict(current_pointer=initial), dict(acknowledgment=None)):
+            with self.subTest(drift=drift), self.assertRaises(RuntimeError):
+                verify_cold_default_populated_move(**(finished | drift))
+
     def test_return_refuses_a_substitute_origin_or_database_on_the_retained_guest(self):
         from run_returned_default_empty_move import retained_default_binding
 
@@ -211,6 +231,27 @@ class DefaultPopulatedMoveReadbackTest(unittest.TestCase):
                            start + details.replace("coldEmptyMoveRoot=7:10:11", "coldEmptyMoveRoot=0:10:11") + boundary):
             with self.subTest(output=transcript), self.assertRaises(RuntimeError):
                 read_writer_checkpoint(transcript, 24, self.operation)
+
+    def test_cold_populated_writer_checkpoint_binds_full_durable_record(self):
+        from cold_default_populated_move_witness import WRITER, read_writer_checkpoint
+
+        test_class, method = WRITER.split("#")
+        fields = dict(Challenge=self.operation, Pid="2441", Boot="24", Operation=self.incoming,
+                      Issuing="a" * 64, Library=self.default, Tree=self.uri, Root="7:10:11",
+                      Predecessor=self.predecessor, DestinationLibrary=self.library,
+                      CatalogIdentity="/".join((self.default, self.operation, self.predecessor)),
+                      Original=self.operation, OriginalNode="10:51",
+                      Descriptors="c" * 64, Completion="d" * 64, PendingPointer="e" * 64,
+                      PredecessorPublication="f" * 64, ChildPublication="1" * 64, Grants="2" * 64)
+        proof = self.digest("".join(f"{key}={value}\n" for key, value in fields.items()))
+        start = f"INSTRUMENTATION_STATUS: class={test_class}\nINSTRUMENTATION_STATUS: test={method}\nINSTRUMENTATION_STATUS_CODE: 1\n"
+        details = "".join(f"INSTRUMENTATION_STATUS: coldPopulatedMove{key}={value}\n" for key, value in (fields | dict(Proof=proof)).items())
+        boundary = "INSTRUMENTATION_STATUS_CODE: 78\nINSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0\n"
+        self.assertEqual(fields | dict(Proof=proof), read_writer_checkpoint(start + details + boundary, 24, self.operation, self.predecessor))
+        for transcript in (start + details + boundary.replace("Process crashed.", "Process ended."),
+                           start + details.replace("coldPopulatedMovePid=2441", "coldPopulatedMovePid=2442") + boundary):
+            with self.subTest(output=transcript), self.assertRaises(RuntimeError):
+                read_writer_checkpoint(transcript, 24, self.operation, self.predecessor)
 
     def test_cold_empty_move_refuses_spends_for_identical_bytes_at_a_different_identity(self):
         from cold_default_empty_move_witness import verify_publication_spends

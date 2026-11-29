@@ -37,11 +37,12 @@ def read_writer_checkpoint(output, boot, challenge):
     return proof
 
 
-def verify_publication_spends(descriptors, tree, root, payloads, spends):
-    error = "The Empty Move descriptor proof does not bind the exact publication"
+def verify_publication_spends(descriptors, tree, root, payloads, spends, *, staging="staging"):
+    error = "The Move descriptor proof does not bind the exact publication"
     rows = descriptors.splitlines()
     c.need(descriptors == "\n".join(rows) + "\n" and len(rows) == 5 and rows[0] == root and
-           payloads.keys() == spends.keys() and len(payloads) == 3, error)
+           payloads.keys() == spends.keys() and len(payloads) == 3 and
+           (staging == "staging" or re.fullmatch("merge-staging-" + c.UUID_TEXT, staging)), error)
 
     def directory(node):
         c.need(re.fullmatch(DIRECTORY, node), error)
@@ -65,7 +66,7 @@ def verify_publication_spends(descriptors, tree, root, payloads, spends):
         seen_names.add(name)
         seen_nodes.update((parent_inode, final[1]))
         namespace = name.split("/")[0]
-        record = root_record * 2 + f"{root_id}/staging\t({device}, {stage_inode})\n{root_id}/{namespace}\t({device}, {parent_inode})"
+        record = root_record * 2 + f"{root_id}/{staging}\t({device}, {stage_inode})\n{root_id}/{namespace}\t({device}, {parent_inode})"
         c.verify_library_move_spend(spends[name], sha256(name.encode("ascii")).hexdigest(), *payloads[name],
                                     final_node=final, parent_hash=sha256(record.encode("ascii")).hexdigest())
 
