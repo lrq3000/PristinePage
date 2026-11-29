@@ -58,6 +58,7 @@ internal class LibraryBackupRead(
         requireCurrent(generation)
         rebind()
         openCatalog(generation).use { generation.verifyCatalog(it, checkpoint) }
+        checkTip(generation)
         checkpoint()
     }
 

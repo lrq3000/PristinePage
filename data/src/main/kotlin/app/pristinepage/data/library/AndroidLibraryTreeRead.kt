@@ -676,6 +676,11 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
             }
             val tree = Uri.parse(binding.grant.exactUri)
             val verified = requireVerifiedTree(verifyRecipeEditTarget(tree, binding.expectedGeneration, ::requireSelection))
+            val originalRoot = checkNotNull(verified.editRoot)
+            val attempts = androidRecipeAttempts(files, checkpoint)
+            requireSelection()
+            attempts.requireRecordedAcquisitionRoot(binding, recipeRootKey(verified.tree, originalRoot), authority::readArchivedRecipePredecessor)
+            requireSelection()
             try {
                 confirmRecipeBeforePublication(files, binding, authority, lease, checkpoint, ::requireSelection, rememberedTip = verified)
             } catch (_: IOException) {
@@ -684,7 +689,6 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
             } catch (_: DirectoryIteratorException) {
                 requireSelection()
             }
-            val originalRoot = checkNotNull(verified.editRoot)
             withReadBackend(tree, scratchDirectory, requireOwner = ::requireSelection, bindAcrossChecks = true) { backend, read, _ ->
                 val rebind = {
                     requireSelection()
@@ -708,9 +712,8 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         val checkpoint = context::ensureActive
         requireSelection()
         // The issuing draft is at the previous activation. Ordinary returns with no pending draft do not require Files access.
-        val slot = files.resolve("library-selected-atelier-v1").resolve("activation-${binding.selection.identity.activation - 1}")
-        if (Files.notExists(slot, NOFOLLOW_LINKS)) return
         val attempts = androidRecipeAttempts(files, checkpoint)
+        if (!attempts.hasPreviousActiveDraft(binding)) return
         val generation = binding.expectedGeneration.id
         val path = attempts.find(generation)
         if (path == null) {

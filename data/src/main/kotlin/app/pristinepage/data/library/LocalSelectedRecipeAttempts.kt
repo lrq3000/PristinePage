@@ -32,6 +32,30 @@ internal class LocalSelectedRecipeAttempts(
         return live ?: archived
     }
 
+    /** Prove the recorded root before optional private cleanup; a torn stage may no longer admit strict journal inspection. */
+    fun requireRecordedAcquisitionRoot(
+        selected: LocalSelectedLibraryAuthority.Selected.Folder,
+        observedRoot: String,
+        readPredecessor: (Long, String, LibraryGeneration) -> LocalSelectedLibraryAuthority.Selected.Folder?,
+    ) {
+        val generation = selected.expectedGeneration
+        val path = find(generation.id)
+        if (path == null) {
+            LocalLibraryDirectory(files.toFile(), sync).requireUnspentCatalogRevision(generation.id)
+            return
+        }
+        if (path.parent == history && !hasPreviousActiveDraft(selected)) return
+        val intent = open(path).readArchivedIntent(readPredecessor)
+        if (intent.successor != generation) unavailable()
+        if (intent.acquisition != null && intent.adoptedSelection() == selected && intent.rootSha256 != observedRoot) unavailable()
+    }
+
+    fun hasPreviousActiveDraft(selected: LocalSelectedLibraryAuthority.Selected.Folder): Boolean {
+        val previousActivation = selected.selection.identity.activation - 1
+        val slot = files.resolve("library-selected-atelier-v1").resolve("activation-$previousActivation")
+        return !Files.notExists(slot, NOFOLLOW_LINKS)
+    }
+
     fun requireNew(id: String): Path {
         requireUnused(id)
         val parents = parentKeys()
