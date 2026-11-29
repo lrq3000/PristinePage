@@ -3524,10 +3524,12 @@ class LibraryFolderFilesJourneyTest {
         val operation = requireNotNull(args.getString("libraryEmptyMoveOperation"))
         val library = requireNotNull(args.getString("libraryExpectedDefaultId"))
         val priorPointer = requireNotNull(args.getString("libraryEmptyMoveIssuingPointer"))
-        check(writer > 0 && writer != Process.myPid() && writtenBoot in 1..boot)
+        check(writer > 0 && writtenBoot in 1..boot && (writtenBoot < boot || writer != Process.myPid()))
         check(listOf(operation, library).all { UUID.fromString(it).toString() == it } && priorPointer.matches(Regex("[a-f0-9]{64}")))
         val folder = settingsFixtureFolder()
         val proofRoot = File(app.filesDir.canonicalFile, "library-default-cold-empty-$folder")
+        val readback = File(proofRoot, "cold-move-readback.txt").toPath()
+        check(Files.notExists(readback, java.nio.file.LinkOption.NOFOLLOW_LINKS))
         val context = isolatedDefaultMoveContext(app, proofRoot, create = false)
         val startup = AndroidLibraryStartup(context)
         val services = ApplicationServices(context, ApplicationImageBudget.create(64), SourceInput { error("Recovery must never reopen the ingest input") })
@@ -3559,7 +3561,7 @@ class LibraryFolderFilesJourneyTest {
             assertEquals(listOf(0, 0, 0), provider.counts())
         } }
         assertEquals(grants, LibraryIndependentRootGrants.inventory(app))
-        Files.write(File(proofRoot, "cold-move-readback.txt").toPath(), "$boot\n${Process.myPid()}\n$operation\n${sha256(pointer.readBytes())}\n"
+        Files.write(readback, "$boot\n${Process.myPid()}\n$operation\n${sha256(pointer.readBytes())}\n"
             .toByteArray(Charsets.US_ASCII), CREATE_NEW)
     }
 

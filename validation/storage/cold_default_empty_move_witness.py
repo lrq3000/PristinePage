@@ -70,7 +70,7 @@ def verify_publication_spends(descriptors, tree, root, payloads, spends):
                                     final_node=final, parent_hash=sha256(record.encode("ascii")).hexdigest())
 
 
-def observe_move(run, adb, private, folder, empty, proof, *, phase, catalog):
+def observe_move(run, adb, private, folder, empty, proof, *, phase, catalog, collect_catalog=False):
     error = "The exact private and external Empty Move evidence changed"
     operation = proof["Operation"]
     scope = f"files/library-default-cold-empty-{folder}/"
@@ -145,8 +145,10 @@ def observe_move(run, adb, private, folder, empty, proof, *, phase, catalog):
                     intent=intent, complete=complete, catalog=(extent, digest), destination_descriptor=proof["Root"])
     expected, _ = empty_default_move_evidence(proof["Library"], 1, boot=int(proof["Boot"]), **evidence)
     c.need(stage == expected and (phase != "pending" or active == origin), error)
-    if not catalog.exists():
+    if collect_catalog:
+        c.need(not catalog.exists(), "The new closed catalog evidence path is already occupied")
         adb("pull", f"{root}/catalogs/{operation}.sqlite", catalog, timeout=25)
+    c.need(catalog.is_file(), "The exact retained closed catalog is unavailable")
     rows, originals = read_synthetic_move_history(catalog, (1,), error)
     row, = rows
     database = str(catalog.resolve(strict=True))
@@ -186,25 +188,29 @@ def recover(run, adb, private, current, boot, folder, empty, proof, before, gran
     c.need(json.dumps(expected, sort_keys=True) == json.dumps(before, sort_keys=True),
            "The issuing Empty Move changed before the reader was admitted")
     c.need(c.read_app_persisted_grants(adb, with_created=True) == grants, "The cold Move's exact grant changed")
+    scope = f"files/library-default-cold-empty-{folder}"
+    c.need("cold-move-readback.txt" not in private("ls", "-A", "-1", scope).splitlines(),
+           "The exact cold reader witness path is already occupied")
     writer = proof["Pid"]
-    await_writer_exit_with_evidence(run, adb, writer, current, "cold-empty-move-writer-process-refusal.json")
+    same = boot == int(proof["Boot"])
+    if same:
+        await_writer_exit_with_evidence(run, adb, writer, current, "cold-empty-move-writer-process-refusal.json")
     pid = instrument("cold-empty-move-read", READER, "-e", "libraryFixtureFolder", folder, "-e", "libraryColdEmptyMoveBoot", str(boot),
                      "-e", "libraryEmptyMoveIssuingBoot", proof["Boot"], "-e", "libraryEmptyMoveWriterPid", writer,
                      "-e", "libraryEmptyMoveOperation", proof["Operation"], "-e", "libraryExpectedDefaultId", proof["Library"],
                      "-e", "libraryEmptyMoveIssuingPointer", proof["Issuing"])
     current()
-    same = boot == int(proof["Boot"])
     phase = "adopted" if same else "pending"
     after = observe_move(run, adb, private, folder, empty, proof, phase=phase, catalog=catalog)
     status = verify_initial_default_cold_empty_move(origin=after["origin"], issuing=before["active"], pending=after["pending"],
         active=after["active"], ack=after["ack"], issuing_boot=int(proof["Boot"]), observed_boot=boot, **after["evidence"])
-    witness = f"files/library-default-cold-empty-{folder}/cold-move-readback.txt"
+    witness = f"{scope}/cold-move-readback.txt"
     read, _ = c.read_stable_move_leaf(private, witness, 150)
     def same_evidence(key):
         return json.dumps(before[key], sort_keys=True) == json.dumps(after[key], sort_keys=True)
 
     c.need(read == f"{boot}\n{pid}\n{proof['Operation']}\n{sha256(after['active'].encode('ascii')).hexdigest()}\n" and
-           str(pid) != writer and all(same_evidence(key) for key in ("stable", "publication", "physical")) and
+           (not same or str(pid) != writer) and all(same_evidence(key) for key in ("stable", "publication", "physical")) and
            same_evidence("activeNode") != same and c.read_app_persisted_grants(adb, with_created=True) == grants,
            "The cold Move changed a retained original, receipt, grant or unexpected pointer")
     return dict(status=status, boot=boot, readerPid=pid, writerPid=int(writer), operation=proof["Operation"], after=after)
@@ -247,7 +253,7 @@ def prepare_move(run, adb, private, current, boot, phases, write, *, prefix):
                   "libraryColdEmptyMoveBoot", str(boot), "-e", "libraryEmptyMoveChallenge", challenge)
     current()
     catalog = run.path(f"{prefix}-closed.sqlite")
-    before = observe_move(run, adb, private, folder, empty, proof, phase="pending", catalog=catalog)
+    before = observe_move(run, adb, private, folder, empty, proof, phase="pending", catalog=catalog, collect_catalog=True)
     held = c.read_app_persisted_grants(adb, with_created=True)
     added = set(held) - set(grants)
     c.need(set(grants) <= set(held) and len(added) == 1 and next(iter(added))[:4] ==
