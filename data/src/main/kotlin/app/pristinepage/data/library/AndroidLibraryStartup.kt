@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.Settings
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.data.model.DocumentId
+import app.pristinepage.data.model.DocumentOverview
 import app.pristinepage.data.model.EditablePage
 import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
@@ -955,6 +956,27 @@ class AndroidLibraryStartup(context: Context) {
         block(catalog, catalog as SearchableAlbumCatalog)
     }
 
+    /** Only detached values leave the working catalog, after Room closes and the Selected activation and tip are rechecked. */
+    suspend fun findSelectedOcr(
+        scratchDirectory: File, issuedAt: LibraryActivation, query: String, after: PageId?, limit: Int,
+    ): SelectedLibraryOcr.Page = withSelectedOcr(scratchDirectory, issuedAt) { it.find(query, after, limit) }
+
+    suspend fun openSelectedOcrHit(
+        scratchDirectory: File, issuedAt: LibraryActivation, hit: SelectedLibraryOcr.Hit,
+    ): DocumentOverview? = withSelectedOcr(scratchDirectory, issuedAt) { OcrRead(it.open(hit)) }.value
+
+    suspend fun readSelectedOcrText(
+        scratchDirectory: File, issuedAt: LibraryActivation, document: DocumentId, page: PageId, expectedRevision: Long,
+    ): SelectedLibraryOcr.Text? = withSelectedOcr(scratchDirectory, issuedAt) {
+        OcrRead(it.readText(document, page, expectedRevision))
+    }.value
+
+    private class OcrRead<T>(val value: T?)
+
+    private suspend fun <T : Any> withSelectedOcr(
+        scratchDirectory: File, issuedAt: LibraryActivation, read: suspend (SelectedLibraryOcr.Catalog) -> T,
+    ): T = useRecordedWorkingLibrary(scratchDirectory, issuedAt) { _, catalog, _, _ -> read(catalog as SelectedLibraryOcr.Catalog) }
+
     /** Original loans and accepted editor metadata are scoped to the same activation. */
     suspend fun <T : Any> useIssuedSelectedPageSources(
         scratchDirectory: File, issuedAt: LibraryActivation,
@@ -1059,6 +1081,7 @@ class AndroidLibraryStartup(context: Context) {
             val current = try { authority.read() }
             catch (_: IOException) { reconnect() }
             catch (_: DirectoryIteratorException) { reconnect() }
+            if (issuedAt != null && current != null && current.activation() != issuedAt) activationChanged()
             if (current != selected || !canUseRecordedGrant(selected.grant)) reconnect()
         }
         return try {

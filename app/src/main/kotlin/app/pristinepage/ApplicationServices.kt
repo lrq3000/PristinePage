@@ -19,6 +19,7 @@ import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryFolderExportReceipt
 import app.pristinepage.data.library.LibraryFolderExportRequest
 import app.pristinepage.data.library.LibraryFolderExportState
+import app.pristinepage.data.library.SelectedLibraryOcr
 import app.pristinepage.data.model.AlbumOrder
 import app.pristinepage.data.model.AlbumPage
 import app.pristinepage.data.model.AlbumPosition
@@ -54,6 +55,7 @@ import app.pristinepage.data.repository.EditablePages
 import app.pristinepage.data.repository.SourceInput
 import app.pristinepage.data.repository.SavedOcrWork
 import app.pristinepage.data.repository.SavedOcrWork.TextSaveOutcome
+import app.pristinepage.data.repository.SourceMetadataQuery
 import app.pristinepage.data.repository.ImportInitializationCleanup
 import app.pristinepage.data.repository.NamedAlbumExports
 import app.pristinepage.export.ExportPagePlan
@@ -815,11 +817,29 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
         else graph.store.albumSearch.searchAlbums(query, order, locale, after, limit)
     }
 
-    internal suspend fun readDefaultHomePage(issuedAt: LibraryActivation?, query: String): HomePageSearchPage =
-        readDefaultHomePage(issuedAt ?: activationChanged(), query, null)
+    internal suspend fun readLibraryHomePage(issuedAt: LibraryActivation?, query: String): HomePageSearchPage {
+        val expected = issuedAt ?: activationChanged()
+        val active = existingStorageLocation()
+        if (active.activation != expected) activationChanged()
+        return if (active.folderLabel == null) readDefaultHomePage(expected, query, null)
+        else readSelectedHomePage(expected, query, null)
+    }
 
     private suspend fun readDefaultHomePage(issuedAt: LibraryActivation, query: String, cursor: HomePageCursor?): HomePageSearchPage =
         readDefaultHome(issuedAt) { graph -> queryHomePages(graph, query, cursor) { readDefaultHomePage(issuedAt, query, it) } }
+
+    private suspend fun readSelectedHomePage(issuedAt: LibraryActivation, query: String, after: PageId?): HomePageSearchPage {
+        // Existing explicit metadata selectors retain their meaning; Selected only has the saved OCR page stream.
+        if (SourceMetadataQuery.parse(query) != null) return HomePageSearchPage(emptyList(), null)
+        val window = readSelectedOcr(issuedAt) { scratch -> libraryStartup.findSelectedOcr(scratch, issuedAt, query, after, 20) }
+        return HomePageSearchPage(window.matches.map { HomePageSearchHit(it.hit, it.albumTitle, it.pageNumber, issuedAt) },
+            window.nextAfter?.let { position -> { readSelectedHomePage(issuedAt, query, position) } })
+    }
+
+    private suspend fun <T> readSelectedOcr(issuedAt: LibraryActivation, read: suspend (File) -> T): T = withSelectedLibraryLane {
+        if (libraryStartup.recordedActivation() != issuedAt) activationChanged()
+        read(selectedLibraryScratch())
+    }
 
     private suspend fun <T : Any> readDefaultHome(issuedAt: LibraryActivation?, read: suspend (ApplicationImports) -> T): T {
         val expected = issuedAt ?: activationChanged()
@@ -850,8 +870,12 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     internal fun observeDefaultAlbumOcrTarget(issuedAt: LibraryActivation, album: DocumentId, tile: DocumentPage): Flow<SavedOcrWork.Target?> =
         observeDefaultOcr(issuedAt) { it.observePendingTarget(album, tile.pageId, tile.recipeRevision) }
 
-    internal suspend fun openDefaultPageHit(issuedAt: LibraryActivation, hit: HomePageSearchHit): DocumentOverview? {
+    internal suspend fun openLibraryPageHit(issuedAt: LibraryActivation, hit: HomePageSearchHit): DocumentOverview? {
         if (hit.issuedAt != issuedAt) return null
+        val selected = hit.selectedOcrHit
+        if (selected != null) return readSelectedOcr(issuedAt) { scratch ->
+            libraryStartup.openSelectedOcrHit(scratch, issuedAt, selected)
+        }
         return (withDefaultLibrary(issuedAt) { graph ->
             val album = graph.store.catalog.load(hit.document)
             currentCoroutineContext().ensureActive()
@@ -938,6 +962,11 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
 
     internal suspend fun readDefaultEditorOcrText(identity: EditorIdentity, revision: Long): SavedOcrWork.ReadText? =
         defaultEditorOperation(identity) { it.store.savedOcr.readText(identity.documentId, identity.pageId, revision) }
+
+    internal suspend fun readSelectedEditorOcrText(identity: EditorIdentity, revision: Long): SelectedLibraryOcr.Text? =
+        readSelectedOcr(identity.issuedAt) { scratch ->
+            libraryStartup.readSelectedOcrText(scratch, identity.issuedAt, identity.documentId, identity.pageId, revision)
+        }
 
     internal suspend fun prepareDefaultTextExport(
         issuedAt: LibraryActivation, observed: SavedOcrWork.TextExportObservation,

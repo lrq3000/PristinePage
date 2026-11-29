@@ -3,6 +3,7 @@ package app.pristinepage.library
 import app.pristinepage.capture.PhotoImportRequest
 import app.pristinepage.capture.PhotoImportKind
 import app.pristinepage.data.library.LibraryActivation
+import app.pristinepage.data.library.SelectedLibraryOcr
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.AlbumSearchQuery
 import kotlinx.coroutines.flow.StateFlow
@@ -56,16 +57,27 @@ internal interface SearchableLibraryActions {
 }
 
 internal interface SearchablePageActions {
+    val supportsSelectedPageSearch: Boolean get() = false
     suspend fun searchPages(query: String, issuedAt: LibraryActivation? = null): HomePageSearchPage
     fun pageSearchChanges(query: String, issuedAt: LibraryActivation? = null): Flow<Unit> = emptyFlow()
 }
 
-/** No recognized text or persistent search token. Revalidation belongs to the store that issued the hit. */
-class HomePageSearchHit internal constructor(
+/** No recognized text or persistent search token. A Selected hit keeps only a detached producer binding for a fresh read. */
+class HomePageSearchHit private constructor(
     val document: DocumentId, val page: PageId, val albumTitle: String, val pageNumber: Int,
-    internal val issuedAt: LibraryActivation? = null,
-    internal val stillMatches: suspend () -> Boolean,
+    internal val issuedAt: LibraryActivation?,
+    private val revalidate: (suspend () -> Boolean)?,
+    internal val selectedOcrHit: SelectedLibraryOcr.Hit?,
 ) {
+    internal constructor(document: DocumentId, page: PageId, albumTitle: String, pageNumber: Int,
+        issuedAt: LibraryActivation? = null, stillMatches: suspend () -> Boolean,
+    ) : this(document, page, albumTitle, pageNumber, issuedAt, stillMatches, null)
+
+    internal constructor(hit: SelectedLibraryOcr.Hit, albumTitle: String, pageNumber: Int, issuedAt: LibraryActivation) :
+        this(hit.document, hit.page, albumTitle, pageNumber, issuedAt, null, hit)
+
+    internal suspend fun stillMatches() = revalidate?.invoke() ?: false
+
     internal fun belongsTo(overview: DocumentOverview): Boolean =
         overview.document.documentId == document && overview.pages.any { it.pageId == page }
 }

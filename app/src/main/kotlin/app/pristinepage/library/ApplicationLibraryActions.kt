@@ -40,6 +40,7 @@ class ApplicationLibraryActions private constructor(
 
     override suspend fun startup() = open().startupRecovery
     override suspend fun openLibrary() = scoped?.openLibraryPresentation() ?: open().let { LibraryStartup(it.startupRecovery, it.activation) }
+    override val supportsSelectedPageSearch: Boolean get() = scoped != null
     override suspend fun list(after: DocumentId?, limit: Int) = open().store.catalog.list(after, limit)
     override suspend fun listAlbums(order: AlbumOrder, locale: Locale, after: AlbumPosition?, limit: Int, issuedAt: LibraryActivation?): AlbumPage {
         val services = scoped ?: return open().store.albums.listAlbums(order, locale, after, limit)
@@ -54,7 +55,7 @@ class ApplicationLibraryActions private constructor(
 
     override suspend fun searchPages(query: String, issuedAt: LibraryActivation?): HomePageSearchPage {
         val services = scoped ?: return fixtureSearch(open(), query, null)
-        return services.readDefaultHomePage(issuedAt, query)
+        return services.readLibraryHomePage(issuedAt, query)
     }
 
     override fun pageSearchChanges(query: String, issuedAt: LibraryActivation?) = flow {
@@ -77,7 +78,7 @@ class ApplicationLibraryActions private constructor(
     override suspend fun openPageHit(hit: HomePageSearchHit, issuedAt: LibraryActivation?): DocumentOverview? {
         val services = scoped ?: return super.openPageHit(hit, issuedAt)
         if (issuedAt == null || hit.issuedAt != issuedAt) return null
-        return services.openDefaultPageHit(issuedAt, hit)
+        return services.openLibraryPageHit(issuedAt, hit)
     }
     override suspend fun activeImport(id: DocumentId) = open().store.catalog.activeImport(id)
     override suspend fun create(title: String) = createIssued(title, scoped?.recordedDefaultActivation())

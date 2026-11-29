@@ -15,6 +15,7 @@ import app.pristinepage.data.files.PlatformDirectorySync
 import app.pristinepage.data.library.LibraryCatalogMerge
 import app.pristinepage.data.library.LibraryPortableCatalogProjection
 import app.pristinepage.data.library.LibrarySavedOcr
+import app.pristinepage.data.library.LibraryWorkingCatalogAccess
 import app.pristinepage.data.library.LocalLibraryDirectory
 import app.pristinepage.data.library.RoomLibraryCatalogReader
 import app.pristinepage.data.library.RoomLibraryCatalogStage
@@ -23,6 +24,7 @@ import app.pristinepage.data.library.RoomLibraryLocalMerge
 import app.pristinepage.data.library.RoomLibraryLocalMergePreflight
 import app.pristinepage.data.library.RoomLibrarySavedCatalog
 import app.pristinepage.data.library.RoomLibrarySavedOcr
+import app.pristinepage.data.library.SelectedLibraryOcr
 import app.pristinepage.data.library.verifyStagedProjection
 import app.pristinepage.data.model.DocumentMutationResult
 import app.pristinepage.data.model.IngestResult
@@ -43,6 +45,83 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class RoomLibraryCatalogMergeTest {
+    @Test fun workingCatalogReopensSavedOcrHitsAndCursorButRejectsADifferentProducer() = runBlocking<Unit> {
+        val context = InstrumentationRegistry.getInstrumentation().context
+        val scratch = java.nio.file.Files.createTempDirectory(context.filesDir.toPath(), "selected-ocr-").toFile()
+        try {
+            RoomSourceIngestIntegrationTest.Fixture(ownedRoot = scratch).use { source ->
+                val metadata = RoomMetadataAccess(source.database)
+                val editable = RoomEditablePages(metadata, source.database.catalog())
+                val config = OcrConfiguration("fixture-ocr", 1, OcrLayout.SPARSE_TEXT,
+                    OcrLanguagePacks(listOf(OcrLanguagePack("eng", "e".repeat(64)))))
+                val verbatim = "  Receipt cafe\u0301\r\n"
+                val saved = source.reserve(3).map { source.store.ingest(source.reference, it) as IngestResult.Committed }
+                    .sortedBy { it.pageId.value }
+                for ((index, item) in saved.withIndex()) {
+                    val page = editable.load(source.document, item.pageId)
+                    val intent = OcrJobInput(source.document, OcrInput(item.pageId.value, page.recipeRevision, item.sourcePixelHash),
+                        item.sourceId, page.recipeHash, 1, config)
+                    val result = LibrarySavedOcr(JobId(UUID.randomUUID().toString()), intent,
+                        OcrText(if (index == 2) "" else verbatim), 1, 11, 12)
+                    metadata.transaction { RoomLibrarySavedOcr(source.database).restoreInTransaction(result) }
+                }
+
+                val snapshot = RoomLibrarySavedCatalog(source.database).capture()
+                val stage = RoomLibraryCatalogStage(context)
+                val firstFile = File(scratch, "first.sqlite")
+                stage.write(snapshot, firstFile)
+                val window = stage.useCatalog(firstFile, LibraryWorkingCatalogAccess(), {}) { catalog, _ ->
+                    (catalog as SelectedLibraryOcr.Catalog).find("receipt", null, 1)
+                }
+                val hit = window.matches.single().hit
+                assertEquals(saved.first().pageId, hit.page)
+                assertEquals(hit.page, window.nextAfter)
+
+                stage.useCatalog(firstFile, LibraryWorkingCatalogAccess(), {}) { catalog, _ ->
+                    val ocr = catalog as SelectedLibraryOcr.Catalog
+                    assertEquals(hit.document, ocr.open(hit)?.document?.documentId)
+                    assertEquals(saved[1].pageId, ocr.find("receipt", window.nextAfter, 2).matches.single().hit.page)
+                    val text = checkNotNull(ocr.readText(hit.document, hit.page, 1))
+                    assertEquals(verbatim, text.text.value)
+                    assertEquals(config, text.configuration)
+                    assertNull(ocr.readText(hit.document, hit.page, 2))
+                    assertEquals("", ocr.readText(hit.document, saved.last().pageId, 1)?.text?.value)
+                }
+
+                val album = snapshot.albums.single()
+                val changed = album.pages.map { page ->
+                    if (page.row.pageId != hit.page.value) page else {
+                        val old = checkNotNull(page.savedOcr)
+                        val replacement = LibrarySavedOcr(JobId(UUID.randomUUID().toString()), old.intent, old.text,
+                            old.attempt, old.createdAt, old.updatedAt)
+                        RoomLibrarySavedCatalog.Page(page.row, page.filename, page.revisions, replacement)
+                    }
+                }
+                val secondFile = File(scratch, "second.sqlite")
+                val second = RoomLibrarySavedCatalog.Snapshot(listOf(RoomLibrarySavedCatalog.Album(album.row, changed, album.undo)),
+                    snapshot.sources, snapshot.originals, snapshot.days)
+                stage.write(second, secondFile)
+                stage.useCatalog(secondFile, LibraryWorkingCatalogAccess(), {}) { catalog, _ ->
+                    val ocr = catalog as SelectedLibraryOcr.Catalog
+                    assertNull(ocr.open(hit))
+                    assertEquals(hit.document, ocr.open(ocr.find("receipt", null, 1).matches.single().hit)?.document?.documentId)
+                }
+
+                val lost = IOException("Selected generation changed during search")
+                var checks = 0
+                val access = LibraryWorkingCatalogAccess { if (++checks == 3) throw lost }
+                val refused = runCatching {
+                    stage.useCatalog(firstFile, access, {}) { catalog, _ ->
+                        (catalog as SelectedLibraryOcr.Catalog).find("receipt", null, 1)
+                    }
+                }
+                assertSame(lost, refused.exceptionOrNull())
+            }
+        } finally {
+            check(scratch.deleteRecursively() && !scratch.exists()) { "Owned Selected OCR scratch was not retired" }
+        }
+    }
+
     @Test fun stagingOneSelectedEditReopensWithItsParentAndUndoWithoutCopyingTheOriginal() = runBlocking<Unit> {
         RoomSourceIngestIntegrationTest.Fixture().use { source ->
             val committed = source.store.ingest(source.reference, source.reserve().single()) as IngestResult.Committed
