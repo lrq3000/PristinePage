@@ -98,7 +98,7 @@ def require_fresh_default(adb):
 
 def default_move_source_identity(private, scope=""):
     # Android's readlink -f can refuse the relative run-as path. Resolve from inside the actual directory and bind both names to the same nonlinked nodes.
-    c.need(not scope or re.fullmatch(r"files/library-default-cold-empty-PristinePage-tree-[a-f0-9]{12}/", scope),
+    c.need(not scope or re.fullmatch(r"files/library-default-(?:cold-empty|retirement)-PristinePage-tree-[a-f0-9]{12}/", scope),
            "Unknown private Default Move scope")
     store, db_path = f"{scope}files/store", f"{scope}databases/pristinepage.db"
     canonical = private("sh", "-c", f"'cd {store} && pwd -P'").strip()
