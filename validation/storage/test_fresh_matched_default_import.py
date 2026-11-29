@@ -95,6 +95,19 @@ class FreshMatchedDefaultImportTest(unittest.TestCase):
             require_no_candidate_install(probe, pause=lambda _: None)
         self.assertEqual(9, probe.call_count)
 
+    def test_queued_play_store_self_update_has_no_writer_or_progress(self):
+        from run_fresh_matched_default_import_ldplayer import require_no_candidate_install
+
+        queued = (PLAY_UPDATE.replace("0x4012", "0xc012").replace("com.google.android.gms", "com.android.vending")
+                  .replace("Services Google Play", "Google Play Store").replace("0.01953287", "0.0")
+                  .replace("0.015626296", "0.0").replace("mBridges=3", "mBridges=0"))
+        require_no_candidate_install(lambda *_: queued, pause=lambda _: self.fail("The self-update is only queued"))
+        for changed in (queued.replace("mProgress=0.0", "mProgress=0.01"),
+                        queued.replace("mFds=0", "mFds=1"), queued.replace("mBridges=0", "mBridges=1"),
+                        queued.replace("appPackageName=com.android.vending", "appPackageName=app.pristinepage.debug")):
+            with self.subTest(changed=changed), self.assertRaises(RuntimeError):
+                require_no_candidate_install(lambda *_: changed)
+
     def test_only_two_identified_play_updates_may_be_observed_until_commit_ends(self):
         from run_fresh_matched_default_import_ldplayer import require_no_candidate_install
 
@@ -139,6 +152,15 @@ class FreshMatchedDefaultImportTest(unittest.TestCase):
         )
         output = PLAY_UPDATE.replace("Historical install sessions:", core + "Historical install sessions:")
         require_no_candidate_install(lambda *_: output, pause=lambda _: self.fail("Neither updater is committing"))
+        committing = (core.replace("mClientProgress=0.0 mProgress=0.0", "mClientProgress=1.0 mProgress=0.90000004")
+                      .replace("mSealed=false", "mSealed=true").replace("mRelinquished=false", "mRelinquished=true"))
+        waiting = output.replace(core, committing)
+        probe = Mock(side_effect=[waiting, PLAY_UPDATE])
+        require_no_candidate_install(probe, pause=lambda _: None)
+        self.assertEqual(2, probe.call_count)
+        probe = Mock(side_effect=[waiting, output])
+        with self.assertRaisesRegex(RuntimeError, "committing Play update set changed"):
+            require_no_candidate_install(probe, pause=lambda _: None)
         for change in (core.replace("7667712", "224618537"), core.replace("mInstallerUid=1000", "mInstallerUid=2000"),
                        core.replace("appPackageName=null", "appPackageName=app.pristinepage.debug.test")):
             with self.subTest(change=change), self.assertRaises(RuntimeError):

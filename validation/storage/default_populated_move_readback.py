@@ -62,14 +62,16 @@ def require_owned_move_catalog(stage, owner, link_stats):
     return int(stage["node"][2]), stage["sha256"]
 
 
-def observe_default_move_attempt(private, operation, payloads, candidate):
+def observe_default_move_attempt(private, operation, payloads, candidate, *,
+                                 files="files", acknowledged=True):
     """Read the ordinary Move's terminal private evidence without opening Room or mutating the guest."""
     checks.need(re.fullmatch(checks.UUID_TEXT, operation), "Invalid Default Move attempt ID")
-    namespace = "files/library-default-populated-move-v1"
+    namespace = f"{files}/library-default-populated-move-v1"
     attempt = f"{namespace}/{operation}"
     stages = {"source.sqlite": "move-default-populated.source-owner", "catalog.sqlite": "move-default-populated.candidate-owner"}
-    records = {"intent": "move-default-populated.intent", "completion": "move-default-populated.complete",
-               "acknowledgment": "move-default-populated.ack"}
+    records = {"intent": "move-default-populated.intent", "completion": "move-default-populated.complete"}
+    if acknowledged:
+        records["acknowledgment"] = "move-default-populated.ack"
     spends = {checks.sha256(path.encode("ascii")).hexdigest() + ".spent": proof for path, proof in payloads.items()}
     expected = set(stages) | set(stages.values()) | set(records.values()) | set(spends)
 
@@ -116,6 +118,28 @@ def observe_default_move_attempt(private, operation, payloads, candidate):
 def verify_default_populated_move(*, before_pointer, after_pointer, destination, tree, boot, operation,
                                   predecessor_marker, child_marker, source_catalog, intent, completion, acknowledgment):
     """Join the record bytes to the observed markers and URI; independent filesystem root proof belongs to the caller."""
+    pointer, ack = default_populated_move_delivery(before_pointer=before_pointer, destination=destination, tree=tree,
+        boot=boot, operation=operation, predecessor_marker=predecessor_marker, child_marker=child_marker,
+        source_catalog=source_catalog, intent=intent, completion=completion)
+    checks.need(after_pointer == pointer and acknowledgment == ack, "The exact Default Move was not acknowledged")
+    return operation
+
+
+def verify_cold_default_populated_move(*, pending_pointer, current_pointer, acknowledgment, reader_boot, **issuing):
+    """Check the preserved staged replacement before dispatch and the exact result after the same-boot reader."""
+    pointer, ack = default_populated_move_delivery(**issuing)
+    checks.need(pending_pointer == pointer, "The writer did not leave the exact intended pointer staged")
+    if reader_boot is None:
+        checks.need(current_pointer == issuing["before_pointer"] and acknowledgment is None,
+                    "The writer adopted or acknowledged before ending")
+    else:
+        checks.need(reader_boot == issuing["boot"] and current_pointer == pointer and acknowledgment == ack,
+                    "Cold populated Default Move did not adopt and acknowledge on its issuing boot")
+    return issuing["operation"]
+
+
+def default_populated_move_delivery(*, before_pointer, destination, tree, boot, operation, predecessor_marker,
+                                    child_marker, source_catalog, intent, completion):
     error = "The Default Move receipt does not match the observed source, predecessor, child, grant and adoption"
     source_library = checks.default_settings_pointer_id(before_pointer, 1)
     checks.need(source_library is not None and type(boot) is int and 0 < boot < 2**31, error)
@@ -131,10 +155,9 @@ def verify_default_populated_move(*, before_pointer, after_pointer, destination,
                 (int(source[4]), source[5]) == source_catalog and
                 child[1] == predecessor[1] and child[2] == operation and child[3] == predecessor[2], error)
     checks.verify_selected_append_records(lines(*fields[9:33]), None, predecessor_marker, source_marker, child_marker)
-    checks.need(completion == lines("pristinepage-default-populated-move-complete-v1", operation, digest(intent)) and
-                acknowledgment == lines("pristinepage-default-populated-move-adopted-v1", digest(completion), "2") and
-                after_pointer == checks.move_pointer(child_marker, 2, grant), error)
-    return operation
+    checks.need(completion == lines("pristinepage-default-populated-move-complete-v1", operation, digest(intent)), error)
+    return (checks.move_pointer(child_marker, 2, grant),
+            lines("pristinepage-default-populated-move-adopted-v1", digest(completion), "2"))
 
 
 def verify_returned_default_empty_move(*, origin, returned, adopted, destination, tree, operation, boot,

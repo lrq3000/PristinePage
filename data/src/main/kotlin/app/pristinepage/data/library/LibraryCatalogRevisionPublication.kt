@@ -13,7 +13,7 @@ import java.nio.file.Path
 /** The private spend was attempted but could not be acknowledged. No destination file has been opened for writing. */
 class CatalogRevisionSpendUnconfirmed internal constructor() : IOException("The private catalog revision spend was not confirmed")
 
-/** A metadata-only successor of one held library. The caller owns the durable attempt and the exact writable scope. */
+/** An immutable successor of one held library. The caller owns the durable attempt and the exact writable scope. */
 internal class LibraryCatalogRevisionPublication(
     private val destination: LibraryMergePublication.Destination,
     private val scratch: Path,
@@ -39,6 +39,34 @@ internal class LibraryCatalogRevisionPublication(
         availableBytes: Long, catalogAndJournalBytes: Long,
         openStage: () -> InputStream, verifyReopened: (File) -> Unit,
     ): LibraryGeneration {
+        val originals = LibraryBackupRead.admitOriginals(originalObjects, Long.MAX_VALUE, checkpoint).toSet()
+        if (LibraryBackupRead.admitOriginals(editedObjects, Long.MAX_VALUE, checkpoint).toSet() != originals) {
+            throw IOException("A catalog-only edit cannot change original objects")
+        }
+        return publishUnderLease(lease, predecessor, successor, originals, emptyMap(), { availableBytes }, catalogAndJournalBytes,
+            openStage, verifyReopened)
+    }
+
+    /** Only the exact missing leaves in the durable acquisition intent may be copied. */
+    fun publishAcquisitionUnderLease(
+        lease: SelectedLibraryWriteLease, predecessor: LibraryGeneration, successor: LibraryGeneration,
+        priorObjects: Collection<ObjectId>, editedObjects: Collection<ObjectId>,
+        missing: Map<ObjectId, () -> InputStream>, availableBytes: () -> Long, catalogAndJournalBytes: Long,
+        openStage: () -> InputStream, verifyReopened: (File) -> Unit,
+    ): LibraryGeneration {
+        val originals = LibraryBackupRead.admitOriginals(editedObjects, AndroidLibraryTreeRead.MAX_TREE_ORIGINAL_BYTES, checkpoint).toSet()
+        if (!originals.containsAll(priorObjects) || missing.size > 8 ||
+            missing.keys.any { it !in originals || it in priorObjects || it.byteCount > 100L * 1024 * 1024 }
+        ) throw IOException("The acquisition cannot change retained originals")
+        return publishUnderLease(lease, predecessor, successor, originals, missing, availableBytes, catalogAndJournalBytes,
+            openStage, verifyReopened)
+    }
+
+    private fun publishUnderLease(
+        lease: SelectedLibraryWriteLease, predecessor: LibraryGeneration, successor: LibraryGeneration,
+        originals: Set<ObjectId>, missing: Map<ObjectId, () -> InputStream>, availableBytes: () -> Long, catalogAndJournalBytes: Long,
+        openStage: () -> InputStream, verifyReopened: (File) -> Unit,
+    ): LibraryGeneration {
         lease.requireCurrent(journal.rootPath)
         if (successor.libraryId != predecessor.libraryId || successor.predecessorId != predecessor.id ||
             successor.catalogSchema != predecessor.catalogSchema || predecessor.catalog.byteCount > MAX_PORTABLE_BYTES ||
@@ -47,7 +75,8 @@ internal class LibraryCatalogRevisionPublication(
         val bytes = successor.catalog.byteCount
         val records = journal.catalogRevisionSpendByteCount(predecessor, successor) + successor.encode().size
         // Charge both catalogs in case they share a volume. The adapter's overhead estimate must also cover the exact records.
-        if (catalogAndJournalBytes < bytes + records || availableBytes < bytes || catalogAndJournalBytes > availableBytes - bytes) {
+        val available = availableBytes()
+        if (catalogAndJournalBytes < bytes + records || available < bytes || catalogAndJournalBytes > available - bytes) {
             throw IOException("Not enough space for the edited catalog")
         }
         if (!scratch.isAbsolute || !Files.isDirectory(scratch, NOFOLLOW_LINKS) || scratch.toRealPath() != scratch) {
@@ -57,15 +86,11 @@ internal class LibraryCatalogRevisionPublication(
         if (scratch.toFile().usableSpace < catalogAndJournalBytes || journal.rootPath.toFile().usableSpace < catalogAndJournalBytes) {
             throw IOException("Not enough private space to verify the edited catalog")
         }
-        val originals = LibraryBackupRead.admitOriginals(originalObjects, Long.MAX_VALUE, checkpoint).toSet()
-        if (LibraryBackupRead.admitOriginals(editedObjects, Long.MAX_VALUE, checkpoint).toSet() != originals) {
-            throw IOException("A catalog-only edit cannot change original objects")
-        }
-
         requireOwner()
         destination.requireIndependentScratch(scratch)
         destination.requireIndependentRevisionJournal(journal.rootPath)
-        return publishOwned(predecessor, successor, originals, openStage, verifyReopened) {
+        return publishOwned(predecessor, successor, originals, missing, available - bytes, catalogAndJournalBytes,
+            openStage, verifyReopened, { availableBytes() - bytes }) {
             lease.requireCurrent(journal.rootPath)
             requireOwner()
         }
@@ -73,7 +98,9 @@ internal class LibraryCatalogRevisionPublication(
 
     private fun publishOwned(
         predecessor: LibraryGeneration, successor: LibraryGeneration, originals: Set<ObjectId>,
-        openStage: () -> InputStream, verifyReopened: (File) -> Unit, requireLiveOwner: () -> Unit,
+        missing: Map<ObjectId, () -> InputStream>, availableBytes: Long, catalogAndJournalBytes: Long,
+        openStage: () -> InputStream, verifyReopened: (File) -> Unit,
+        recheckAvailable: () -> Long, requireLiveOwner: () -> Unit,
     ): LibraryGeneration {
         fun requireTip(expected: LibraryGeneration) {
             checkpoint()
@@ -110,11 +137,42 @@ internal class LibraryCatalogRevisionPublication(
             throw IOException("The edited catalog is already present; do not replay the write")
         }
         verifyCatalog(predecessor)
-        verifyOriginals()
+        val acquisitionCopy = if (missing.isEmpty()) {
+            verifyOriginals()
+            null
+        } else {
+            val created = HashSet<ObjectId>()
+            val writeOnlyMissing = object : LibraryObjectTransfer.Store {
+                override fun open(id: ObjectId): InputStream? {
+                    val input = readOnly.open(id)
+                    if (input != null && id in missing && id !in created) {
+                        input.use { throw IOException("A missing acquisition original appeared before its admitted write") }
+                    }
+                    return input
+                }
+
+                override fun create(id: ObjectId, write: (OutputStream) -> Unit) {
+                    if (id !in missing) throw IOException("This original is outside the acquisition intent")
+                    requireTip(predecessor)
+                    destination.create(id, { requireTip(predecessor) }, write)
+                    created += id
+                }
+            }
+            val requiredExisting = originals - missing.keys
+            val inputs = originals.map { LibraryObjectTransfer.Requirement(it, missing[it]) }
+            LibraryObjectTransfer(writeOnlyMissing, checkpoint).prepare(inputs, catalogAndJournalBytes, availableBytes, requiredExisting)
+                .also {
+                    if (it.missingBytes != missing.keys.sumOf(ObjectId::byteCount)) throw IOException("The exact missing original set changed")
+                }
+        }
         requireTip(predecessor)
+        if (acquisitionCopy != null && recheckAvailable() < acquisitionCopy.requiredBytes) {
+            throw IOException("Available space changed before the acquisition write")
+        }
         journal.spendCatalogRevision(predecessor, successor) { requireTip(predecessor) }
         // This attempt has spent its write authority. The observer receives an obligation, not proof that any destination bytes are visible.
         onPublicationStarted(successor)
+        acquisitionCopy?.copyAndVerify()
         val guarded = object : LibraryCatalogPublication.Store by destination {
             override fun createCatalog(generation: LibraryGeneration, write: (OutputStream) -> Unit) {
                 requireTip(predecessor)

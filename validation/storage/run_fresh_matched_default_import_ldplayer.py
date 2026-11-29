@@ -102,11 +102,13 @@ def read_play_installer(result):
             r" createdMillis=([1-9][0-9]{12}) stageDir=/data/app/vmdl\1\.tmp stageCid=null"
             r" mode=1 installFlags=0x12 installLocation=1 sizeBytes=(?:7667712|12698527) appPackageName=null appIcon=false appLabel=null"
             r" originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null volumeUuid=null grantedRuntimePermissions=null"
-            r" installerPackageName=null mClientProgress=0\.0 mProgress=0\.0 mSealed=false mPermissionsManuallyAccepted=false"
-            r" mRelinquished=false mDestroyed=false mFds=0 mBridges=[01] mFinalStatus=0 mFinalMessage=null", line)
+            r" installerPackageName=null (mClientProgress=0\.0 mProgress=0\.0 mSealed=false mPermissionsManuallyAccepted=false"
+            r" mRelinquished=false mDestroyed=false mFds=0 mBridges=[01]"
+            r"|mClientProgress=1\.0 mProgress=0\.90000004 mSealed=true mPermissionsManuallyAccepted=false"
+            r" mRelinquished=true mDestroyed=false mFds=0 mBridges=1) mFinalStatus=0 mFinalMessage=null", line)
         if system_stage:
-            session, created = system_stage.groups()
-            package, uid, committing = "com.android.coreservice", "1000", False
+            session, created, state = system_stage.groups()
+            package, uid, committing = "com.android.coreservice", "1000", "mSealed=true" in state
         else:
             session, uid, created, package, committing = read_play_store_session(line, error)
         c.need(package not in sessions and all(key[0] != session for key, _ in sessions.values()), error)
@@ -121,15 +123,18 @@ def read_play_store_session(line, error):
         r" mode=1 installFlags=(0x4012|0xc012) installLocation=1 sizeBytes=-1 appPackageName=(com\.google\.android\.gms|com\.android\.vending) appIcon=false"
         r" appLabel=[^=]{1,100} originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null"
         r" volumeUuid=null grantedRuntimePermissions=null installerPackageName=null"
-        r" mClientProgress=(0(?:\.[0-9]{1,10})?|1\.0) mProgress=(?:0(?:\.[0-9]{1,10})?|1\.0)"
+        r" mClientProgress=(0(?:\.[0-9]{1,10})?|1\.0) mProgress=(0(?:\.[0-9]{1,10})?|1\.0)"
         r" (mSealed=false mPermissionsManuallyAccepted=false mRelinquished=false mDestroyed=false mFds=[0-9]{1,3} mBridges=[0-9]{1,3}"
         r"|mSealed=true mPermissionsManuallyAccepted=false mRelinquished=true mDestroyed=false mFds=0 mBridges=[14])"
         r" mFinalStatus=0 mFinalMessage=null", line)
     c.need(state, error)
-    session, created, flags, package, progress, status = state.groups()
+    session, created, flags, package, client_progress, progress, status = state.groups()
     committing = status.startswith("mSealed=true")
+    # The retained image may queue its own Play Store update without opening any installer writer.
+    queued_store = (client_progress == progress == "0.0" and status.endswith("mFds=0 mBridges=0"))
     c.need((flags, package) in {("0x4012", "com.google.android.gms"), ("0xc012", "com.android.vending")} and
-           (package != "com.android.vending" or committing) and (not committing or progress == "1.0"), error)
+           (package != "com.android.vending" or committing or queued_store) and
+           (not committing or client_progress == "1.0"), error)
     return session, "10031", created, package, committing
 
 

@@ -5,16 +5,61 @@ import sqlite3
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from make_library_folder_picker_fixture import GENERATION, make_fixture, synthetic_scan
 from run_library_folder_picker_ldplayer import APP, TEST, move_pointer
 from run_isolated_selected_import_recovery_ldplayer import (
     CASE, new_package_starts, require_cutover, require_instrumentation_start, run_observed_import, verify_descriptor_proof,
-    selected_pending_pointer_leaf, verify_cold_import_transition, verify_exact_histories,
+    exercise_cold_import, observe_recovered_import, package_starts, selected_pending_pointer_leaf, verify_cold_import_transition,
+    verify_exact_histories,
 )
 
 
 class IsolatedSelectedImportRecoveryTest(unittest.TestCase):
+    def test_cold_import_reserves_inventory_space_before_staging(self):
+        folder = "PristinePage-tree-123456abcdef"
+        grants = [(f"content://fixture.documents/tree/{index}", True, "fixture.documents", 3, index + 1)
+                  for index in range(8)]
+        with TemporaryDirectory() as scratch:
+            raw = Path(scratch)
+            with patch("run_isolated_selected_import_recovery_ldplayer.c.read_app_persisted_grants", return_value=tuple(grants)):
+                with self.assertRaisesRegex(RuntimeError, "spare slot"):
+                    exercise_cold_import(SimpleNamespace(raw=raw), None, lambda *_: self.fail("The saturated writer reached the guest"),
+                                         None, "11", folder, None, None, None, None)
+            self.assertEqual([], list(raw.iterdir()))
+
+    def test_cold_import_observer_requires_valid_default_origin_before_checking_attempts(self):
+        folder = "PristinePage-tree-123456abcdef"
+        uri = "content://com.android.externalstorage.documents/tree/primary%3ADocuments%2F" + folder + "%2FLibrary-Left-123456abcdef"
+        library = "10000000-0000-4000-8000-000000000001"
+        child_id = "30000000-0000-4000-8000-000000000001"
+        grant_id = "40000000-0000-4000-8000-000000000001"
+        base = f"pristinepage-library-v1\n{library}\n{GENERATION}\n-\n8\n512\n{'a' * 64}\n"
+        child = f"pristinepage-library-v1\n{library}\n{child_id}\n{GENERATION}\n8\n512\n{'b' * 64}\n"
+        body = f"pristinepage-library-grant-v1\n{grant_id}\n3\n{uri}\n"
+        grant = body + sha256(body.encode()).hexdigest() + "\n"
+        stage = ".active-library-12.pending"
+
+        def leaf(_command, path, _maximum, **_kwargs):
+            name = path.rsplit("/", 1)[1]
+            item = {"active-library": move_pointer(base, 2, grant), grant_id: grant,
+                    f"{grant_id}-{GENERATION}": base, f"{grant_id}-{child_id}": child,
+                    stage: move_pointer(child, 3, grant), "default-origin": "malformed\n"}[name]
+            return item, {"node": ("1", "2" if name == stage else "3")}
+
+        def private(*args):
+            self.assertTrue(args[-1].endswith("/library-settings"), "A malformed Default origin reached the attempt observer")
+            return f"active-library\ndefault-origin\nfolder-grants\nfolder-verifications\n{stage}\n"
+
+        module = "run_isolated_selected_import_recovery_ldplayer"
+        with patch(f"{module}.c.read_stable_move_leaf", side_effect=leaf), patch(
+            f"{module}.c.observe_move_folders", return_value={"destination_marker": base, "child_marker": child},
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Default origin"):
+                observe_recovered_import(None, None, private, folder, None, None, None, None,
+                                         pending_operation=child_id, cold=True)
+
     def test_cold_settings_inventory_requires_one_exact_interrupted_pointer_stage(self):
         issuing = {"active-library", "default-origin", "folder-grants", "folder-verifications"}
         stage = ".active-library-15101122222222222222.pending"
@@ -85,6 +130,16 @@ class IsolatedSelectedImportRecoveryTest(unittest.TestCase):
         for output in (start, f"{anchor}\n{start}\n{anchor}"):
             with self.assertRaisesRegex(RuntimeError, "anchor"):
                 new_package_starts(anchor, output)
+
+    def test_package_start_probe_keeps_older_anchor_when_recent_events_fill_the_window(self):
+        anchor = "1.2 281 281 I am_proc_start: [0,700,10001,com.earlier,service,com.earlier/.Service]"
+        start = f"1.3 281 281 I am_proc_start: [0,701,10001,{APP},added application,{APP}]"
+
+        def adb(_shell, command, **_options):
+            # Android's count cutoff applies before the tag/package filters. A valid older anchor can remain in the ring.
+            return f"{start}\n" if " -t " in command else f"{anchor}\n{start}\n"
+
+        self.assertEqual([start], package_starts(adb, anchor))
 
     def test_dispatch_start_requires_the_attributed_package_pid_without_companions(self):
         main = "1.3 281 281 I am_proc_start: [0,701,10001,app.pristinepage.debug,added application,app.pristinepage.debug]"

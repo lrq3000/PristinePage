@@ -39,6 +39,7 @@ import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.recipe.AppearanceRecipe
 import app.pristinepage.core.recipe.BinaryRecipe
 import app.pristinepage.data.model.EditablePage
+import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.repository.SavedOcrWork
 import app.pristinepage.data.repository.SavedOcrWork.PagePhase
 import app.pristinepage.design.OcrLanguage
@@ -52,18 +53,25 @@ import kotlinx.coroutines.launch
 
 /** Read only the chosen private panel. The view never combines a status and a separate result as if they were one snapshot. */
 class SavedPageOcrReader internal constructor(
-    private val readStatus: suspend (EditablePage) -> SavedOcrWork.PageStatus?,
-    private val readText: suspend (EditablePage) -> SavedOcrWork.ReadText?,
-    internal val rerunInFlight: StateFlow<Boolean>,
-    internal val requestRerun: suspend (SavedOcrWork.PageStatus, Boolean) -> RerunOutcome,
+    private val readText: suspend (EditablePage) -> Text?,
+    private val readStatus: (suspend (EditablePage) -> SavedOcrWork.PageStatus?)? = null,
+    internal val rerunInFlight: StateFlow<Boolean>? = null,
+    internal val requestRerun: (suspend (SavedOcrWork.PageStatus, Boolean) -> RerunOutcome)? = null,
     internal val requestSave: ((SavedOcrWork.TextExportObservation) -> Boolean)? = null,
 ) {
+    internal class Text(val text: OcrText, val configuration: OcrConfiguration, val previousGeneration: Boolean,
+        val exportObservation: SavedOcrWork.TextExportObservation? = null,
+    ) {
+        constructor(item: SavedOcrWork.ReadText) : this(item.text, item.configuration, item.previousGeneration, item.exportObservation)
+    }
+
     internal constructor(open: suspend () -> SavedOcrWork, rerunInFlight: StateFlow<Boolean>,
         requestRerun: suspend (SavedOcrWork.PageStatus, Boolean) -> RerunOutcome,
-    ) : this({ page -> open().readStatus(page.documentId, page.pageId, page.recipeRevision) },
-        { page -> open().readText(page.documentId, page.pageId, page.recipeRevision) }, rerunInFlight, requestRerun)
+    ) : this({ page -> open().readText(page.documentId, page.pageId, page.recipeRevision)?.let { Text(it) } },
+        { page -> open().readStatus(page.documentId, page.pageId, page.recipeRevision) }, rerunInFlight, requestRerun)
 
-    internal suspend fun status(page: EditablePage) = readStatus(page)
+    internal val hasProcessingDetails get() = readStatus != null
+    internal suspend fun status(page: EditablePage) = readStatus?.invoke(page)
     internal suspend fun text(page: EditablePage) = readText(page)
 }
 
@@ -84,7 +92,7 @@ internal fun SavedPageOcrDetails(
     var refresh by remember { mutableIntStateOf(0) }
     var submitting by remember(panel, page, reader) { mutableStateOf(false) }
     var notice by remember(panel, page, reader) { mutableStateOf<Int?>(null) }
-    val processBusy by reader.rerunInFlight.collectAsStateWithLifecycle()
+    val processBusy = reader.rerunInFlight?.collectAsStateWithLifecycle()?.value == true
     val planned = remember(panel, page, showDiagnostics) {
         ocrPlannedDiagnostics(showDiagnostics && panel == SavedPageOcrPanel.PROCESSING, page?.recipe)
     }
@@ -103,6 +111,13 @@ internal fun SavedPageOcrDetails(
                     }
                 } catch (canceled: CancellationException) {
                     throw canceled
+                } catch (failure: RepositoryFailure) {
+                    if (reader.hasProcessingDetails) Reading.Unavailable
+                    else when (failure.error.safeMessageKey) {
+                        "library_reconnect_required" -> Reading.Refused(R.string.editor_library_reconnect_required)
+                        "library_activation_changed" -> Reading.Refused(R.string.editor_library_changed)
+                        else -> Reading.Unavailable
+                    }
                 } catch (_: Exception) {
                     Reading.Unavailable
                 }
@@ -116,12 +131,13 @@ internal fun SavedPageOcrDetails(
         }
     }
     fun submit(status: SavedOcrWork.PageStatus, defaults: Boolean) {
-        if (submitting || reader.rerunInFlight.value || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        val rerun = reader.requestRerun ?: return
+        if (submitting || reader.rerunInFlight?.value == true || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
         submitting = true
         notice = R.string.ocr_rerun_submitting
         ui.launch {
             try {
-                val outcome = reader.requestRerun(status, defaults)
+                val outcome = rerun(status, defaults)
                 ensureActive()
                 notice = ocrRerunLabel(outcome)
                 if (outcome == RerunOutcome.ENROLLED || outcome == RerunOutcome.WAKE_DEFERRED) {
@@ -155,6 +171,7 @@ internal fun SavedPageOcrDetails(
                 when (val shown = displayed) {
                     Reading.Loading -> Text(stringResource(R.string.ocr_details_loading))
                     Reading.Unavailable -> Text(stringResource(R.string.ocr_details_unavailable))
+                    is Reading.Refused -> Text(stringResource(shown.message))
                     is Reading.Status -> {
                         val status = shown.value
                         Text(stringResource(ocrPhaseLabel(status?.phase, status?.lastError)))
@@ -167,11 +184,13 @@ internal fun SavedPageOcrDetails(
                                 Text(stringResource(R.string.ocr_details_planned_appearance, stringResource(plan.appearance)))
                                 for (stage in plan.finishing) Text(stringResource(R.string.ocr_details_planned_finishing, stringResource(stage)))
                             }
-                            TextButton(onClick = { submit(status, defaults = true) }, enabled = !submitting && !processBusy, modifier = Modifier.heightIn(min = 48.dp)) {
-                                Text(stringResource(R.string.ocr_rerun_defaults))
-                            }
-                            TextButton(onClick = { submit(status, defaults = false) }, enabled = !submitting && !processBusy, modifier = Modifier.heightIn(min = 48.dp)) {
-                                Text(stringResource(R.string.ocr_rerun_saved))
+                            if (reader.requestRerun != null) {
+                                TextButton(onClick = { submit(status, defaults = true) }, enabled = !submitting && !processBusy, modifier = Modifier.heightIn(min = 48.dp)) {
+                                    Text(stringResource(R.string.ocr_rerun_defaults))
+                                }
+                                TextButton(onClick = { submit(status, defaults = false) }, enabled = !submitting && !processBusy, modifier = Modifier.heightIn(min = 48.dp)) {
+                                    Text(stringResource(R.string.ocr_rerun_saved))
+                                }
                             }
                         }
                     }
@@ -182,9 +201,10 @@ internal fun SavedPageOcrDetails(
                         item?.configuration?.let { OcrSettingsSummary(it) }
                         text.verbatim?.let { original -> SelectableOcrText(original, writeClipboard) }
                         val save = reader.requestSave
-                        if (item != null && save != null) TextButton(
+                        val observation = item?.exportObservation
+                        if (observation != null && save != null) TextButton(
                             onClick = {
-                                if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && save(item.exportObservation)) dismiss()
+                                if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && save(observation)) dismiss()
                             },
                             modifier = Modifier.heightIn(min = 48.dp).testTag("ocr-text-save-as"),
                         ) { Text(stringResource(R.string.ocr_save_text)) }
@@ -251,8 +271,9 @@ internal fun ocrPlannedDiagnostics(enabled: Boolean, accepted: Recipe?): OcrPlan
 private sealed interface Reading {
     data object Loading : Reading
     data object Unavailable : Reading
+    class Refused(val message: Int) : Reading
     class Status(val value: SavedOcrWork.PageStatus?) : Reading
-    class TextValue(val value: SavedOcrWork.ReadText?) : Reading
+    class TextValue(val value: SavedPageOcrReader.Text?) : Reading
 }
 
 @Composable

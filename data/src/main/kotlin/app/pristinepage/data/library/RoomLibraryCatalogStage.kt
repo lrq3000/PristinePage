@@ -8,7 +8,11 @@ import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.data.db.PristineDatabase
 import app.pristinepage.data.db.RecipeRevisionRow
 import app.pristinepage.data.model.DocumentId
+import app.pristinepage.data.model.DocumentOverview
+import app.pristinepage.data.model.DocumentPage
+import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.PageId
+import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.model.SaveRecipeResult
 import app.pristinepage.data.repository.DocumentCatalog
 import app.pristinepage.data.repository.EditablePages
@@ -17,12 +21,14 @@ import app.pristinepage.data.repository.RoomDocumentCatalog
 import app.pristinepage.data.repository.RoomDocumentRepository
 import app.pristinepage.data.repository.RoomEditablePages
 import app.pristinepage.data.repository.RoomMetadataAccess
+import app.pristinepage.data.repository.RoomOcrSearch
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardOpenOption.READ
 import java.security.MessageDigest
+import java.util.Collections
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
@@ -120,7 +126,9 @@ internal class RoomLibraryCatalogStage(private val application: Context) {
             val metadata = RoomMetadataAccess(stage)
             val catalog = RoomDocumentCatalog(metadata, stage.catalog())
             val editable = RoomEditablePages(metadata, stage.catalog())
-            val scoped = object : DocumentCatalog, app.pristinepage.data.repository.SearchableAlbumCatalog {
+            val scoped = object : DocumentCatalog, app.pristinepage.data.repository.SearchableAlbumCatalog, SelectedLibraryOcr.Catalog {
+                private val ocr by lazy { RoomOcrSearch(stage) }
+
                 override suspend fun list(after: DocumentId?, limit: Int) =
                     access.read { catalog.list(after, limit) }
                 override suspend fun load(documentId: DocumentId) =
@@ -133,6 +141,39 @@ internal class RoomLibraryCatalogStage(private val application: Context) {
                 override suspend fun searchAlbums(query: app.pristinepage.data.repository.AlbumSearchQuery, order: app.pristinepage.data.model.AlbumOrder,
                     locale: java.util.Locale, after: app.pristinepage.data.model.AlbumPosition?, limit: Int) =
                     access.read { catalog.searchAlbums(query, order, locale, after, limit) }
+
+                override suspend fun find(query: String, after: PageId?, limit: Int): SelectedLibraryOcr.Page = access.read {
+                    val window = ocr.find(query, after, limit)
+                    // Resolve every label against this same immutable working catalog, with one guarded read for the whole window.
+                    val albums = mutableMapOf<DocumentId, DocumentOverview?>()
+                    val matches = window.hits.mapNotNull { hit ->
+                        if (hit.document !in albums) {
+                            albums[hit.document] = try { catalog.load(hit.document) }
+                            catch (failure: RepositoryFailure) {
+                                if (failure.error.code != OperationErrorCode.SOURCE_UNAVAILABLE) throw failure
+                                null
+                            }
+                        }
+                        val album = albums[hit.document] ?: return@mapNotNull null
+                        val member = matchingPage(album, hit) ?: return@mapNotNull null
+                        SelectedLibraryOcr.Match(SelectedLibraryOcr.Hit(hit.document, hit.page, hit.source, hit.recipeRevision,
+                            hit.producingJob), album.document.title, member.ordinal + 1)
+                    }
+                    SelectedLibraryOcr.Page(Collections.unmodifiableList(matches), window.nextAfter)
+                }
+
+                override suspend fun open(hit: SelectedLibraryOcr.Hit): DocumentOverview? = access.read {
+                    val binding = RoomOcrSearch.Hit(hit.document, hit.page, hit.source, hit.recipeRevision, hit.producingJob)
+                    if (!ocr.canOpen(binding)) return@read null
+                    catalog.load(hit.document).takeIf { matchingPage(it, binding) != null }
+                }
+
+                override suspend fun readText(document: DocumentId, page: PageId, expectedRevision: Long): SelectedLibraryOcr.Text? =
+                    access.read {
+                        ocr.readText(document, page, expectedRevision)?.let {
+                            SelectedLibraryOcr.Text(it.text, it.configuration, it.previousGeneration)
+                        }
+                    }
             }
             val scopedEditable = object : EditablePages {
                 override suspend fun load(documentId: DocumentId, pageId: PageId) =
@@ -149,6 +190,9 @@ internal class RoomLibraryCatalogStage(private val application: Context) {
             access.retire { close(stage, primary, acknowledgeClose) }
         }
     }
+
+    private fun matchingPage(album: DocumentOverview, hit: RoomOcrSearch.Hit): DocumentPage? =
+        album.pages.firstOrNull { it.pageId == hit.page && it.sourceId == hit.source && it.recipeRevision == hit.recipeRevision }
 
     private fun close(stage: PristineDatabase, primary: Throwable?, acknowledgeClose: () -> Unit) {
         try { stage.close() }

@@ -156,7 +156,11 @@ import kotlinx.coroutines.launch
                 value = state.albumSearch,
                 onValueChange = { session.accept(LibraryEvent.SetAlbumSearch(it, ZoneId.systemDefault())) },
                 label = { Text(stringResource(R.string.home_search_scans)) },
-                supportingText = { Text(stringResource(if (state.canSearchPages) R.string.home_search_with_text else R.string.home_search_available_fields)) },
+                 supportingText = { Text(stringResource(when {
+                     !state.canSearchPages -> R.string.home_search_available_fields
+                     state.selectedFolder -> R.string.home_search_selected_text
+                     else -> R.string.home_search_with_text
+                 })) },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 trailingIcon = if (state.albumSearch.isEmpty()) null else {{
@@ -202,7 +206,7 @@ import kotlinx.coroutines.launch
                 if (searching && state.pageMatches.isNotEmpty()) {
                     item { Text(stringResource(R.string.home_matching_pages), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium) }
                     items(state.pageMatches, key = { "matching-page-${it.page.value}" }) { hit ->
-                        TextButton(onClick = { session.accept(LibraryEvent.OpenPageMatch(hit, onEdit)) }, enabled = canAcquire,
+                         TextButton(onClick = { session.accept(LibraryEvent.OpenPageMatch(hit, onEdit)) }, enabled = canOpenPage,
                             modifier = Modifier.fillMaxWidth().heightIn(min = AtelierStyle.touchTarget)) {
                             Text(stringResource(R.string.home_matching_page, hit.albumTitle, hit.pageNumber))
                         }
