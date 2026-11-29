@@ -1306,6 +1306,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                 confirmSelection()
                 val selected = requireVerifiedTree(verify(attempt.toFile()))
                 val tree = Uri.parse(selected.tree)
+                confirmSelection()
                 val snapshot = readTree(tree, attempt.toFile()) { read, _ ->
                     try { read.read(reader.schemaVersion, selected.generation, selected.generation) { _, catalog ->
                         reader.read(catalog) { sql ->
@@ -1320,6 +1321,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                 stage.write(snapshot, file, acknowledgeClose = { mayRetire = true })
                 reader.verifyStagedProjection(file, snapshot, checkpoint)
                 val access = LibraryWorkingCatalogAccess {
+                    confirmSelection()
                     readTree(tree, attempt.toFile()) { read, _ ->
                         try { read.requireCurrent(selected.generation) }
                         catch (_: IOException) { throw LibraryTreeUnavailable("The selected library catalog changed or is unavailable") }

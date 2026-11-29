@@ -74,7 +74,7 @@ class PageEditorScreen(
         var applyRevision by rememberSaveable { mutableStateOf<Long?>(null) }
         val panel = when (guidedStep) { 0 -> "shape"; 1 -> "rotate"; 2 -> "looks"; else -> chosenPanel }
         var information by rememberSaveable { mutableStateOf(false) }
-        var ocrPanel by remember(session, state.page?.recipeRevision) { mutableStateOf<SavedPageOcrPanel?>(null) }
+        var ocrPanel by remember(session, state.page?.recipeRevision, savedOcr) { mutableStateOf<SavedPageOcrPanel?>(null) }
         val lifecycle = LocalLifecycleOwner.current.lifecycle
         val exit by rememberUpdatedState(onExit)
         DisposableEffect(session, lifecycle) {
@@ -373,7 +373,8 @@ class PageEditorScreen(
                 RibbonTool("info", "ⓘ", R.string.atelier_info, information, editable) { information = true }
                 if (savedOcr != null) {
                     // A saved editor can still explain unavailability when the recipe cannot be opened.
-                    RibbonTool("processing-details", "ⓘ", R.string.ocr_processing_details, ocrPanel == SavedPageOcrPanel.PROCESSING, !state.saving && !state.exitReady) {
+                    if (savedOcr.hasProcessingDetails) RibbonTool("processing-details", "ⓘ", R.string.ocr_processing_details,
+                        ocrPanel == SavedPageOcrPanel.PROCESSING, !state.saving && !state.exitReady) {
                         ocrPanel = SavedPageOcrPanel.PROCESSING
                     }
                     RibbonTool("ocr-text", "≡", R.string.ocr_text, ocrPanel == SavedPageOcrPanel.TEXT, editable) {

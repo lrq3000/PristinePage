@@ -153,6 +153,7 @@
     <string name="ocr_language_vietnamese">Vietnamese</string>
     <string name="home_search_scans">Search scans</string>
     <string name="home_search_available_fields">Album titles and dates</string>
+    <string name="home_search_selected_text">Search album titles, dates, and saved recognized text.</string>
     <string name="home_search_with_text">Search album titles and dates, or recognized text when available. Try captured:2024-02-29, format:jpeg, or orientation:6.</string>
     <string name="home_page_search_unavailable">Page search is unavailable. Album results are still shown.</string>
     <string name="home_album_search_unavailable">Album search is unavailable. Page results are still shown.</string>
@@ -220,6 +221,7 @@
     <string name="editor_save_attempt_unconfirmed">The save stopped before writing to the library folder. Reopen the page before trying again.</string>
     <string name="editor_selected_preview_only">You can preview changes, but saving is unavailable for this library right now.</string>
     <string name="editor_library_reconnect_required">Access to this library changed. Reconnect it before saving edits.</string>
+    <string name="editor_library_changed">The active library changed. Return to My scans and reopen the page.</string>
     <string name="atelier_save_delivery_unconfirmed">This album may already be saved in the previous library. Reopen that library to check before retrying.</string>
     <string name="atelier_save_not_found">No matching save was found. Review the draft before saving again.</string>
     <string name="atelier_wizard_check_save">Check save status</string>

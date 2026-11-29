@@ -16,17 +16,33 @@ import android.widget.TextView
 import androidx.activity.compose.setContent
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.platform.view.inspector.WindowInspectorCompat
 import app.pristinepage.DocumentCatalogIntegrationTest
 import app.pristinepage.MainActivity
+import app.pristinepage.R
 import app.pristinepage.core.ocr.OcrConfiguration
 import app.pristinepage.core.ocr.OcrLanguagePack
 import app.pristinepage.core.ocr.OcrLanguagePacks
 import app.pristinepage.core.ocr.OcrLayout
 import app.pristinepage.core.ocr.OcrText
+import app.pristinepage.core.pipeline.PixelSize
+import app.pristinepage.core.pipeline.Recipe
+import app.pristinepage.core.recipe.GeometryRecipe
+import app.pristinepage.core.recipe.RecipeCodec
+import app.pristinepage.core.recipe.SourceBinding
+import app.pristinepage.data.model.DocumentId
+import app.pristinepage.data.model.EditablePage
 import app.pristinepage.data.model.IngestResult
+import app.pristinepage.data.model.OperationError
+import app.pristinepage.data.model.OperationErrorCode
+import app.pristinepage.data.model.PageId
+import app.pristinepage.data.model.RepositoryFailure
+import app.pristinepage.data.model.SourceId
 import app.pristinepage.data.repository.SavedOcrWork
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.delay
@@ -40,6 +56,46 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class OcrSelectionClipboardTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
+
+    @Test fun readOnlySavedTextPanelWithdrawsStaleTextAndExplainsReconnect() {
+        val original = "  Selected cafe\u0301\n"
+        val recipe = Recipe(geometry = GeometryRecipe.None(SourceBinding("a".repeat(64), PixelSize(3, 2), "fixture")))
+        val page = EditablePage(DocumentId("00000000-0000-0000-0000-000000000001"), 1,
+            PageId("00000000-0000-0000-0000-000000000002"), SourceId("00000000-0000-0000-0000-000000000003"),
+            2, RecipeCodec.hash(recipe), recipe)
+        val config = OcrConfiguration("selection-fixture", 1, OcrLayout.SINGLE_BLOCK)
+        var accessLost = false
+        val reader = SavedPageOcrReader(readText = { accepted ->
+            assertEquals(page, accepted)
+            if (accessLost) throw RepositoryFailure(OperationError(OperationErrorCode.PERMISSION_LOST, true, "library_reconnect_required", null))
+            SavedPageOcrReader.Text(OcrText(original), config, previousGeneration = false)
+        })
+        compose.runOnUiThread {
+            compose.activity.setContent {
+                MaterialTheme { SavedPageOcrDetails(SavedPageOcrPanel.TEXT, page, reader, false) {} }
+            }
+        }
+        try {
+            compose.waitUntil(10_000) {
+                compose.runOnUiThread {
+                    WindowInspectorCompat.getGlobalWindowViews().asSequence().flatMap { it.allViews() }
+                        .filterIsInstance<ReadOnlyOcrTextView>()
+                        .any { it.isShown && it.text.toString() == original }
+                }
+            }
+            compose.onNodeWithTag("ocr-text-save-as").assertDoesNotExist()
+            compose.runOnUiThread { accessLost = true }
+            compose.onNodeWithText(compose.activity.getString(R.string.ocr_details_refresh)).performClick()
+            compose.onNodeWithText(compose.activity.getString(R.string.editor_library_reconnect_required)).assertExists()
+            assertFalse(compose.runOnUiThread {
+                WindowInspectorCompat.getGlobalWindowViews().asSequence().flatMap { it.allViews() }
+                    .filterIsInstance<ReadOnlyOcrTextView>()
+                    .any { it.isShown && it.text.toString() == original }
+            })
+        } finally {
+            compose.runOnUiThread { compose.activity.setContent {} }
+        }
+    }
 
     @Test fun onlyExplicitCopyTransfersTheSelectedRangeAndClassificationIsOff() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()

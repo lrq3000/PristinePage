@@ -44,6 +44,7 @@ import app.pristinepage.data.model.DocumentPage
 import app.pristinepage.data.model.DocumentSummary
 import app.pristinepage.data.model.ImportSessionId
 import app.pristinepage.data.model.PageId
+import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.design.CarnetTheme
 import app.pristinepage.design.AtelierSettingsScreen
 import app.pristinepage.design.SettingsPage
@@ -77,6 +78,8 @@ import app.pristinepage.image.preview.OriginalPreviewBitmap
 import app.pristinepage.image.preview.RenderedPreviewBitmap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -349,21 +352,37 @@ class MainActivity : ComponentActivity() {
                       val issuing = checkNotNull(identity)
                        val editorActivationCurrent = library.activation == issuing.issuedAt && !library.reconnect
                        val defaultEditor = editorActivationCurrent && !library.selectedFolder
-                      val savedOcr = remember(app, issuing, defaultEditor) {
-                          if (!defaultEditor) null else SavedPageOcrReader(
-                             readStatus = { page -> services.readDefaultEditorOcrStatus(issuing, page.recipeRevision) },
-                             readText = { page -> services.readDefaultEditorOcrText(issuing, page.recipeRevision) },
-                            rerunInFlight = app.savedOcrSignals.rerunInFlight,
-                            requestRerun = { observed, defaults ->
-                                 app.savedOcrSignals.onRerun(
-                                     qualify = { app.savedOcr.resolveRerunConfiguration(observed.configuration, defaults) },
-                                     activation = issuing.issuedAt,
-                                     commit = { services.rerunDefaultEditorOcr(issuing, observed, it) },
-                                )
-                            },
-                             requestSave = { textSave.save(issuing.issuedAt, it) },
-                        )
-                    }
+                       val savedOcr = remember(app, issuing, editorActivationCurrent, defaultEditor) {
+                           when {
+                                !editorActivationCurrent -> null
+                                !defaultEditor -> SavedPageOcrReader(readText = { page ->
+                                    try {
+                                        services.readSelectedEditorOcrText(issuing, page.recipeRevision)?.let {
+                                            SavedPageOcrReader.Text(it.text, it.configuration, it.previousGeneration)
+                                        }
+                                    } catch (failure: RepositoryFailure) {
+                                        currentCoroutineContext().ensureActive()
+                                        if (failure.error.safeMessageKey in setOf("library_reconnect_required", "library_activation_changed")) {
+                                            retained.invalidateSelectedRecipeWritability(issuing.issuedAt)
+                                        }
+                                        throw failure
+                                    }
+                                })
+                               else -> SavedPageOcrReader(
+                                   readStatus = { page -> services.readDefaultEditorOcrStatus(issuing, page.recipeRevision) },
+                                   readText = { page -> services.readDefaultEditorOcrText(issuing, page.recipeRevision)?.let { SavedPageOcrReader.Text(it) } },
+                                   rerunInFlight = app.savedOcrSignals.rerunInFlight,
+                                   requestRerun = { observed, defaults ->
+                                       app.savedOcrSignals.onRerun(
+                                           qualify = { app.savedOcr.resolveRerunConfiguration(observed.configuration, defaults) },
+                                           activation = issuing.issuedAt,
+                                           commit = { services.rerunDefaultEditorOcr(issuing, observed, it) },
+                                       )
+                                   },
+                                   requestSave = { textSave.save(issuing.issuedAt, it) },
+                               )
+                           }
+                       }
                        PageEditorScreen(loadOriginal = loadEditorOriginal, savedOcr = savedOcr, showOcrDiagnostics = settings.ocrDiagnostics,
                            allowSave = library.canApplyRecipe(issuing.issuedAt),
                         pageNumber = fallback?.ordinal?.plus(1), albumPageCount = orderedPages.size,

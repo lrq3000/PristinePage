@@ -423,6 +423,104 @@ class LibraryPageSelectionTest {
         assertEquals(0, defaultQueries)
     }
 
+    @Test fun selectedFolderWithExplicitPageSearchCanOpenAnExactHit() = runTest {
+        val f = Fixture().apply {
+            selectedFolder = true
+            supportsSelectedPageSearch = true
+            initialSearchSignal = true
+        }
+        val hit = HomePageSearchHit(f.doc, f.second, "Synthetic selection", 2, f.activation) { true }
+        var searches = 0
+        f.textMatches = { query ->
+            assertEquals("receipt", query)
+            searches++
+            HomePageSearchPage(listOf(hit), null)
+        }
+        val session = ImportLibrarySession(f, LibraryIdentity(), this)
+        session.accept(LibraryEvent.SetAlbumSearch("receipt", ZoneOffset.UTC))
+        advanceUntilIdle()
+
+        assertEquals(listOf(f.other), session.state.value.documents.map { it.documentId })
+        assertEquals(listOf(hit), session.state.value.pageMatches)
+        backgroundScope.launch { session.observePageSearch("receipt", f.activation) }
+        runCurrent()
+        assertEquals(1, searches)
+        var opened: Pair<DocumentId, PageId>? = null
+        session.accept(LibraryEvent.OpenPageMatch(hit) { document, page -> opened = document to page })
+        advanceUntilIdle()
+
+        assertEquals(f.doc to f.second, opened)
+        assertEquals(f.second, session.state.value.selectedPage)
+    }
+
+    @Test fun selectedFolderDoesNotPresentAnUnscopedPageHit() = runTest {
+        val f = Fixture().apply {
+            selectedFolder = true
+            supportsSelectedPageSearch = true
+            textMatches = { HomePageSearchPage(listOf(HomePageSearchHit(doc, second, "Default hit", 2) { true }), null) }
+        }
+        val session = ImportLibrarySession(f, LibraryIdentity(), this)
+        session.accept(LibraryEvent.SetAlbumSearch("receipt", ZoneOffset.UTC))
+        advanceUntilIdle()
+
+        assertTrue(session.state.value.pageMatches.isEmpty())
+        assertTrue(session.state.value.pageSearchUnavailable)
+    }
+
+    @Test fun selectedFolderLossOnPageHitTapClearsBothSearchStreams() = runTest {
+        val f = Fixture().apply {
+            selectedFolder = true
+            supportsSelectedPageSearch = true
+        }
+        val hit = HomePageSearchHit(f.doc, f.second, "Synthetic selection", 2, f.activation) {
+            throw RepositoryFailure(OperationError(OperationErrorCode.PERMISSION_LOST, true, "library_reconnect_required", null))
+        }
+        f.textMatches = { HomePageSearchPage(listOf(hit), null) }
+        val session = ImportLibrarySession(f, LibraryIdentity(), this)
+        session.accept(LibraryEvent.SetAlbumSearch("receipt", ZoneOffset.UTC))
+        advanceUntilIdle()
+        assertEquals(listOf(hit), session.state.value.pageMatches)
+
+        session.accept(LibraryEvent.OpenPageMatch(hit) { _, _ -> fail("Lost storage opened a page") })
+        advanceUntilIdle()
+
+        val state = session.state.value
+        assertTrue(state.reconnect)
+        assertEquals(f.activation, state.activation)
+        assertTrue(state.documents.isEmpty())
+        assertTrue(state.pageMatches.isEmpty())
+    }
+
+    @Test fun aSelectedSearchRefusedAfterCutoverDropsBothWindowsBeforeOpeningTheSuccessor() = runTest {
+        for (openHit in listOf(false, true)) {
+            val fixture = Fixture().apply {
+                selectedFolder = true
+                supportsSelectedPageSearch = true
+            }
+            val first = fixture.activation
+            val obsolete = RepositoryFailure(OperationError(OperationErrorCode.SOURCE_UNAVAILABLE, false,
+                "library_activation_changed", null))
+            val hit = HomePageSearchHit(fixture.doc, fixture.second, "Issuing album", 2, first) { throw obsolete }
+            fixture.textMatches = { HomePageSearchPage(listOf(hit)) { throw obsolete } }
+            val session = ImportLibrarySession(fixture, LibraryIdentity(), this)
+            session.accept(LibraryEvent.SetAlbumSearch("receipt", ZoneOffset.UTC))
+            advanceUntilIdle()
+            assertEquals(listOf(hit), session.state.value.pageMatches)
+            assertTrue(session.state.value.hasMore)
+            val successor = first.copy(number = first.number + 1)
+            fixture.nextPresentation = successor
+            if (openHit) session.accept(LibraryEvent.OpenPageMatch(hit) { _, _ -> fail("An obsolete hit opened") })
+            else session.accept(LibraryEvent.More)
+            advanceUntilIdle()
+
+            assertEquals(successor, session.state.value.activation)
+            assertTrue(session.state.value.pageMatches.isEmpty())
+            assertFalse(session.state.value.hasMore)
+            assertNull(session.state.value.selectedId)
+            assertFalse(session.state.value.reconnect)
+        }
+    }
+
     @Test fun selectedFolderLossDuringSearchClearsResultsAndRequestsReconnect() = runTest {
         val f = Fixture().apply { selectedFolder = true }
         val session = ImportLibrarySession(f, LibraryIdentity(), this)
@@ -544,7 +642,9 @@ class LibraryPageSelectionTest {
             return RecoveryReport(0, 0, 0, 0, 0, emptyList())
         }
         var selectedFolder = false
-        override suspend fun openLibrary() = LibraryStartup(startup(), activation, selectedFolder = selectedFolder)
+        override var supportsSelectedPageSearch = false
+        var nextPresentation: LibraryActivation? = null
+        override suspend fun openLibrary() = LibraryStartup(startup(), nextPresentation ?: activation, selectedFolder = selectedFolder)
         var catalogUnavailable = false
         var refuseIssuedLoads = false
         var revision = 1L

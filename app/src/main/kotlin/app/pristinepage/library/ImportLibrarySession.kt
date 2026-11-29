@@ -109,7 +109,10 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
     override suspend fun observePageSearch(query: String, issuedAt: LibraryActivation?) {
         val search = actions as? SearchablePageActions ?: return
         if (query.isBlank()) return
-        fun stillOnQuery() = current.value.let { it.canSearchPages && it.activation == issuedAt && it.selectedId == null && it.albumSearch == query }
+        // Default observes its live Room store. Selected reads immutable published generations, with no retained DB subscription.
+        fun stillOnQuery() = current.value.let {
+            it.canSearchPages && !it.selectedFolder && it.activation == issuedAt && it.selectedId == null && it.albumSearch == query
+        }
         if (!stillOnQuery()) return
         search.pageSearchChanges(query, issuedAt).catch {
             if (it is CancellationException) throw it
@@ -222,14 +225,20 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
         val issuedAt = current.value.activation
         fun eligible(): Boolean {
             val value = current.value
-            return token == metadataGeneration && nav == navigation && value.activation == issuedAt && value.selectedId == null &&
+            return value.canSearchPages && !value.reconnect && token == metadataGeneration && nav == navigation &&
+                value.activation == issuedAt && value.selectedId == null &&
                 !value.loading && !value.preparingImport && value.request == null
         }
         if (!eligible() || hit !in current.value.pageMatches) return
         cancelOpeningHit()
         val opening = hitNavigation
         fun currentHit() = opening == hitNavigation && eligible()
-        openingHit = run(onFailure = { if (currentHit()) current.value = current.value.copy(pageSearchUnavailable = true) }) {
+        openingHit = run(onFailure = { error ->
+            if (currentHit()) {
+                if (requiresNewSelectedPresentation(current.value, error)) failed(error)
+                else current.value = current.value.copy(pageSearchUnavailable = true)
+            }
+        }) {
             val overview = actions.openPageHit(hit, issuedAt) ?: return@run
             currentCoroutineContext().ensureActive()
             if (!currentHit()) return@run
@@ -446,7 +455,7 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
         } catch (canceled: CancellationException) { throw canceled }
         catch (failure: Exception) {
             if (!stillCurrent()) return
-            if (value.selectedFolder && failure is RepositoryFailure && failure.error.safeMessageKey == "library_reconnect_required") throw failure
+            if (failure is RepositoryFailure && requiresNewSelectedPresentation(value, failure.error)) throw failure
             retryFirstAlbumPage = firstAlbum
             current.value = current.value.copy(documents = if (reset) emptyList() else current.value.documents, albumSearchUnavailable = true)
         }
@@ -491,13 +500,14 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
             val found = next()
             currentCoroutineContext().ensureActive()
             if (!currentRead()) return
-            requireIssuedHits(found, value.activation)
+            requireIssuedHits(found, value.activation, value.selectedFolder)
             val hits = (if (reset) emptyList() else current.value.pageMatches) + found.hits
             publishPageWindow(hits, found.next, if (reset) 1 else pageWindows + 1)
         } catch (canceled: CancellationException) { throw canceled }
-        catch (_: Exception) {
+        catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
             if (!currentRead()) return
+            if (failure is RepositoryFailure && requiresNewSelectedPresentation(value, failure.error)) throw failure
             pageCursor = next
             if (reset) pageWindows = 0
             current.value = current.value.copy(pageMatches = if (reset) emptyList() else current.value.pageMatches, pageSearchUnavailable = true)
@@ -505,9 +515,9 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
         if (currentRead()) current.value = current.value.copy(hasMore = retryFirstAlbumPage || albumCursor != null || pageCursor != null)
     }
 
-    private fun requireIssuedHits(page: HomePageSearchPage, issuedAt: LibraryActivation?) {
-        // The compatibility test port can supply unscoped hits, but an explicitly foreign hit cannot populate this window or advance it.
-        check(page.hits.none { it.issuedAt != null && it.issuedAt != issuedAt }) { "Search results belong to another activation" }
+    private fun requireIssuedHits(page: HomePageSearchPage, issuedAt: LibraryActivation?, selected: Boolean = false) {
+        // Legacy Default fixtures can supply unscoped hits; Selected capabilities must name their exact activation.
+        check(page.hits.none { (selected || it.issuedAt != null) && it.issuedAt != issuedAt }) { "Search results belong to another activation" }
     }
 
     private suspend fun loadSelected(id: DocumentId?, nav: Long, token: Long) {
@@ -537,10 +547,12 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
                 if (!started) {
                     val opened = actions.openLibrary()
                     currentCoroutineContext().ensureActive()
+                    val search = actions as? SearchablePageActions
                     var value = current.value.copy(recovery = opened.report, activation = opened.activation, restoringSelection = false,
                          selectedFolder = opened.selectedFolder, reconnect = opened.reconnect, loading = !opened.reconnect,
                          selectedRecipeWritable = opened.selectedRecipeWritable,
-                        canSearchPages = !opened.selectedFolder && actions is SearchablePageActions)
+                         canSearchPages = !opened.reconnect && search != null &&
+                             (!opened.selectedFolder || opened.activation != null && search.supportsSelectedPageSearch))
                     pendingSelection?.takeIf { !opened.reconnect && navigation == 0L && it.selectedAt == opened.activation }?.let {
                         value = value.copy(selectedId = it.selected, selectedPage = it.selectedPage)
                     }
@@ -559,14 +571,28 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
         catch (_: Exception) { onFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "library_operation_failed", current.value.request?.batchId ?: current.value.selectedId?.value)) }
     }
 
+    private fun requiresSelectedReconnect(value: LibraryState, error: OperationError) =
+        value.selectedFolder && error.safeMessageKey == "library_reconnect_required"
+
+    private fun selectedActivationChanged(value: LibraryState, error: OperationError) =
+        value.selectedFolder && !error.retryable && error.safeMessageKey == "library_activation_changed"
+
+    private fun requiresNewSelectedPresentation(value: LibraryState, error: OperationError) =
+        requiresSelectedReconnect(value, error) || selectedActivationChanged(value, error)
+
     private fun failed(error: OperationError) {
         val value = current.value
-        if (value.selectedFolder && error.safeMessageKey == "library_reconnect_required") {
+        if (selectedActivationChanged(value, error) && value.activation != null) {
+            reloadAfterLibraryChange(value.activation)
+            return
+        }
+        if (requiresSelectedReconnect(value, error)) {
             ++navigation
             ++metadataGeneration
             cancelOpeningHit()
             albumCursor = null
             pageCursor = null
+            pageWindows = 0
             current.value = LibraryState(loading = false, activation = value.activation, recovery = value.recovery,
                 selectedFolder = true, reconnect = true, albumOrder = value.albumOrder)
         } else current.value = value.copy(loading = false, error = error)
