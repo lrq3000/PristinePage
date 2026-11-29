@@ -15,8 +15,9 @@ def require_picker_result_proof(text, challenge, pid):
     return pid
 
 
-def require_picker_preservation(before, after, proof_leaf):
-    c.need(proof_leaf not in before["private"] and after == dict(before, private=before["private"] | {proof_leaf}),
+def require_picker_preservation(before, after, proof_leaf, *, succeeded=True):
+    expected = dict(before, private=before["private"] | ({proof_leaf} if succeeded else set()))
+    c.need(proof_leaf not in before["private"] and after == expected,
            "The picker-only witness changed a library, private scope or persisted grant")
 
 
@@ -59,11 +60,14 @@ def run_picker_result_diagnostic(run, adb, private, current, boot, anchor, folde
     result = c.read_results(output, (CASE,))
     c.need(result in (([CASE], []), ([], [CASE])), "The picker diagnostic has no exact terminal result")
     ended()
-    c.need(result == ([CASE], []), "The actual two-picker diagnostic did not pass")
-    require_picker_result_proof(c.read_stable_move_leaf(private, f"files/{proof}", 64)[0], challenge, pid)
-    require_picker_preservation(before, observe(), proof)
+    succeeded = result == ([CASE], [])
+    after = observe()
+    run.save(run.path("picker-results-after.json"), dict(after, private=sorted(after["private"])), durable=True)
+    require_picker_preservation(before, after, proof, succeeded=succeeded)
     preserve()
     current()
+    c.need(succeeded, "The actual two-picker diagnostic did not pass; the exact starting grants and fixtures were preserved")
+    require_picker_result_proof(c.read_stable_move_leaf(private, f"files/{proof}", 64)[0], challenge, pid)
     run.save(run.path("picker-results-outcome.json"), dict(boot=boot, pid=pid, challenge=challenge, folder=folder,
              twoFilesResults=True, persistedGrantInventoryRestored=True, providerWriterInvoked=False,
              isolatedLibraryScopeCreated=False, priorAndFixturePreserved=True), durable=True)

@@ -34,3 +34,14 @@ class SelectedImportPickerDiagnosticTest(unittest.TestCase):
         before = dict(grants=(), private={"library-settings", proof}, catalogs={}, pointer="original", documents="29:1")
         with self.assertRaisesRegex(RuntimeError, "private scope"):
             require_picker_preservation(before, before, proof)
+
+    def test_failed_diagnostic_requires_exact_preservation_without_a_success_proof(self):
+        from selected_import_picker_diagnostic import require_picker_preservation
+
+        proof = "library-independent-results-PristinePage-tree-aaaaaaaaaaaa"
+        baseline = dict(grants=(("retained", True, "owner", 3, 41),), private={"library-settings"},
+                        catalogs={"synthetic": "node-and-bytes"}, pointer="original", documents="29:1")
+        require_picker_preservation(baseline, baseline, proof, succeeded=False)
+        for changed in (dict(baseline, grants=()), dict(baseline, private=baseline["private"] | {proof})):
+            with self.subTest(state=changed), self.assertRaisesRegex(RuntimeError, "private scope"):
+                require_picker_preservation(baseline, changed, proof, succeeded=False)
