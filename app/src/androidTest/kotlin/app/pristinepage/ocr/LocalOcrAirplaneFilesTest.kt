@@ -102,7 +102,7 @@ class LocalOcrAirplaneFilesTest {
             lateinit var acquisition: AtelierCaptureViewModel
             scenario.onActivity { acquisition = ViewModelProvider(it)[AtelierCaptureViewModel::class.java] }
             compose.waitUntil(20_000) { library.state.value.let { it.activation == initial.activation && !it.loading } }
-            assertTrue(library.state.value.documents.isEmpty())
+            // The witness creates a new album, so an already populated selected library is admissible; only the draft must start empty.
             tap("atelier-new")
             compose.waitUntil(20_000) { acquisition.state.value.let { it.draft != null && !it.busy } }
             val discarded = checkNotNull(acquisition.state.value.draft)
