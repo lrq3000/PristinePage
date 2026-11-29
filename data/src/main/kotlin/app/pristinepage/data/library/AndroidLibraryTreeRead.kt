@@ -675,10 +675,25 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                 if (authority.read() != binding) throw UnsettledSelectedRecipeEdit()
             }
             val tree = Uri.parse(binding.grant.exactUri)
-            val verified = verifyRecipeEditTarget(tree, binding.expectedGeneration, ::requireSelection)
-            confirmRecipeBeforePublication(files, binding, authority, lease, checkpoint, ::requireSelection,
-                rememberedTip = verified, allowPendingDraftCleanup = true)
-            revisionWriter(requireVerifiedTree(verified), CancellationSignal(), checkpoint).requireExactAccess()
+            val verified = requireVerifiedTree(verifyRecipeEditTarget(tree, binding.expectedGeneration, ::requireSelection))
+            try {
+                confirmRecipeBeforePublication(files, binding, authority, lease, checkpoint, ::requireSelection, rememberedTip = verified)
+            } catch (_: IOException) {
+                // An unresolved private stage must not prevent reopening a positively verified same tip. Writes still require settlement.
+                requireSelection()
+            } catch (_: DirectoryIteratorException) {
+                requireSelection()
+            }
+            val originalRoot = checkNotNull(verified.editRoot)
+            withReadBackend(tree, scratchDirectory, requireOwner = ::requireSelection, bindAcrossChecks = true) { backend, read, _ ->
+                val rebind = {
+                    requireSelection()
+                    backend.requireWritableAccess()
+                    backend.rebindRoot(originalRoot)
+                    backend.requireWritableAccess()
+                }
+                read.requireCurrentAfterRebind(binding.expectedGeneration, rebind)
+            }
             requireSelection()
         }
     }
@@ -696,7 +711,14 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         val slot = files.resolve("library-selected-atelier-v1").resolve("activation-${binding.selection.identity.activation - 1}")
         if (Files.notExists(slot, NOFOLLOW_LINKS)) return
         val attempts = androidRecipeAttempts(files, checkpoint)
-        val path = attempts.find(binding.expectedGeneration.id) ?: return
+        val generation = binding.expectedGeneration.id
+        val path = attempts.find(generation)
+        if (path == null) {
+            // A predicted draft slot plus an already-spent current generation is not proof that departure is safe.
+            LocalLibraryDirectory(files.toFile()).requireUnspentCatalogRevision(generation)
+            requireSelection()
+            return
+        }
         val intent = androidRecipeEditJournal(path.toFile(), checkpoint).readArchivedIntent(authority::readArchivedRecipePredecessor)
         if (intent.acquisition == null || intent.adoptedSelection() != binding) return
         val verified = verifyRecipeEditTarget(Uri.parse(binding.grant.exactUri), binding.expectedGeneration, requireSelection)
@@ -707,7 +729,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     private suspend fun confirmRecipeBeforePublication(
         files: Path, binding: LocalSelectedLibraryAuthority.Selected.Folder, authority: LocalSelectedLibraryAuthority,
         lease: SelectedLibraryWriteLease, checkpoint: () -> Unit, requireSelection: () -> Unit,
-        recipeOperation: String? = null, rememberedTip: Verified? = null, allowPendingDraftCleanup: Boolean = false,
+        recipeOperation: String? = null, rememberedTip: Verified? = null,
     ): Verified? {
         // Apply, Import and Move all hold the writer lane here. None may take an unresolved Move off its recoverable selection.
         requireSelection()
@@ -728,8 +750,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
             verifiedChild = verified
         }
         val settleDraft: suspend (LocalLibraryRecipeEditJournal.Intent) -> Unit = { intent ->
-            val settled = settleAcquisitionDraft(attempts, intent, binding, authority, lease, requireSelection)
-            if (!settled && !allowPendingDraftCleanup) throw UnsettledSelectedRecipeEdit()
+            if (!settleAcquisitionDraft(attempts, intent, binding, authority, lease, requireSelection)) throw UnsettledSelectedRecipeEdit()
         }
         if (recipeOperation == null) {
             attempts.settleCurrentForPublication(binding, readPredecessor, verifySpend, authority::read, verifyChild,

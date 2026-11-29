@@ -95,14 +95,17 @@ internal class LibraryCatalogRevisionPublication(
             throw IOException("Catalog revision scratch must be an absolute canonical directory")
         }
         // Private scratch and journal can also share a volume; do not let both spend the same free bytes.
-        if (scratch.toFile().usableSpace < catalogAndJournalBytes || journal.rootPath.toFile().usableSpace < catalogAndJournalBytes) {
-            throw CatalogRevisionCapacityRefused()
+        fun requirePrivateCapacity() {
+            if (scratch.toFile().usableSpace < catalogAndJournalBytes || journal.rootPath.toFile().usableSpace < catalogAndJournalBytes) {
+                throw CatalogRevisionCapacityRefused()
+            }
         }
+        requirePrivateCapacity()
         requireOwner()
         destination.requireIndependentScratch(scratch)
         destination.requireIndependentRevisionJournal(journal.rootPath)
         return publishOwned(predecessor, successor, originals, missing, available - bytes, catalogAndJournalBytes,
-            openStage, verifyReopened, { availableBytes() - bytes }) {
+            openStage, verifyReopened, { requirePrivateCapacity(); availableBytes() - bytes }) {
             lease.requireCurrent(journal.rootPath)
             requireOwner()
         }
