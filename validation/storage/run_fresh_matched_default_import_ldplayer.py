@@ -240,7 +240,12 @@ def qualify(storage, review, head, *, extra_cases=()):
     return apks, proof
 
 
-def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks, *, preinstalled=False, seeded=None, retained=None):
+def continued_delivery_witnesses(leaf, extent):
+    c.need(type(extent) is int and extent in (3, 4), "Unsupported retained Import extent")
+    return (leaf, leaf + "-successor") if extent == 3 else (leaf + "-successor", leaf + "-fifth")
+
+
+def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks, *, preinstalled=False, seeded=None, retained=None, selected_folder=None):
     target = (ns["ADB"], "-s", run.serial)
     adb = lambda *args, **kw: run.command([*target, *args], **kw)
     private = lambda *args: adb("shell", "run-as", c.APP, *args)
@@ -289,6 +294,7 @@ def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks, *, pre
         c.need(result in (([case], []), ([], [case])), f"{phase} has no exact terminal result")
         phases.end(phase)
         c.need(result == ([case], []), f"{phase} did not pass; do not replay it")
+        return int(pid)
 
     current()
     anchor = last_event(adb)
@@ -372,12 +378,12 @@ def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks, *, pre
         nodes = observe_source(adb, folder, files)
         c.need(json.loads(json.dumps(nodes)) == retained["sourceNodes"], "A retained incoming source node changed")
 
-    def stable(*, allow_absent_scratch=False):
+    def stable(*, allow_absent_scratch=False, check_grants=True):
         quiet()
         c.need(c.read_stable_move_leaf(private, pointer_path, 320) == pointer and
                private("ls", "-A", "-1", "files/library-settings").splitlines() == ["active-library"] and
                default_move_source_identity(private) == physical and require_guest_documents(adb) == documents and
-               c.read_app_persisted_grants(adb, with_created=True) == () and
+               (not check_grants or c.read_app_persisted_grants(adb, with_created=True) == ()) and
                private("ls", "-A", "-1", "files/store/sources").splitlines() == sources and
                c.read_stable_move_leaf(private, original_path, len(ORIGINAL), text=False)[1] == original and
                owned_scratch_is_empty(private, allow_absent=allow_absent_scratch) and
@@ -408,21 +414,24 @@ def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks, *, pre
         instrument("withhold-delivery", WITHHOLD_CASE, *args)
     else:
         operations = list(retained["attempts"])
+        prior_count = len(operations)
+        prior_leaf, next_leaf = continued_delivery_witnesses(witness_path, prior_count)
         earlier = observe(operations)
-        c.need(json.loads(json.dumps(earlier)) == retained["attempts"] and len(operations) == 3 and
-               c.read_stable_move_leaf(private, witness_path, 38)[0] == operations[-1] + "\n",
-               "The three retained writers or last withheld delivery changed")
+        c.need(json.loads(json.dumps(earlier)) == retained["attempts"] and
+               c.read_stable_move_leaf(private, prior_leaf, 38)[0] == operations[-1] + "\n",
+               "A retained writer or last withheld delivery changed")
         # Qualify the corrected read-only Activity path before admitting another native writer.
         instrument("picker-guard-control", PICKER_GUARD_CASE)
         instrument("read-original-settings", READ_CASE, "-e", "libraryExpectedDefaultId", library,
                    "-e", "libraryExpectedImportOperation", operations[-1], "-e", "libraryExpectedImportProducer",
                    earlier[operations[-1]]["producer"], "-e", "libraryExpectedImportDocument", identity[0],
-                   "-e", "libraryExpectedImportPage", identity[1], "-e", "libraryExpectedImportSource", identity[2])
+                   "-e", "libraryExpectedImportPage", identity[1], "-e", "libraryExpectedImportSource", identity[2],
+                   "-e", "libraryExpectedCompletedImportCount", str(prior_count))
         stable()
         c.need(observe(operations) == earlier, "The read-only qualification changed a retained Import")
-        count_args = ("-e", "libraryExpectedCompletedImportCount", "4")
-        instrument("withhold-delivery-successor", WITHHOLD_CASE, *args, "-e", "libraryExpectedPriorImportCount", "3")
-        witness_path += "-successor"
+        count_args = ("-e", "libraryExpectedCompletedImportCount", str(prior_count + 1))
+        instrument("withhold-delivery-successor", WITHHOLD_CASE, *args, "-e", "libraryExpectedPriorImportCount", str(prior_count))
+        witness_path = next_leaf
     lost = c.read_stable_move_leaf(private, witness_path, 38)[0]
     c.need(re.fullmatch(c.UUID_TEXT + r"\n", lost) and lost[:-1] not in operations, "The new withheld operation is not distinct")
     operations.append(lost[:-1])
@@ -464,6 +473,17 @@ def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks, *, pre
                                  tuple(files for _, files in fixtures), str(uuid4()),
                                  lambda: phases.start("two-picker-no-writer", boot), picker_ended, stable)
     c.need(observe(operations) == triple, "The no-writer picker changed a previously verified private Import record")
+    if selected_folder is not None:
+        from run_isolated_selected_import_recovery_ldplayer import exercise_cold_import
+
+        c.need(selected_folder not in {folder, backup_folder, picker_folder}, "Selected Import needs independent fresh trees")
+
+        def preserved():
+            # The Selected witness independently checks its one new grant; the Default pointer, catalog history and originals must still match.
+            stable(check_grants=False)
+            return observe(operations)
+
+        exercise_cold_import(run, adb, private, current, boot, selected_folder, instrument, phases.start, phases.end, preserved)
 
 
 def main(args):
