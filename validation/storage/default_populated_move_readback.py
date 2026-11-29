@@ -140,8 +140,32 @@ def verify_default_populated_move(*, before_pointer, after_pointer, destination,
 def verify_returned_default_empty_move(*, origin, returned, adopted, destination, tree, operation, boot,
                                        marker, grant, source_key, intent, complete, ack, catalog, destination_descriptor):
     """Verify the recorded Default identity after explicit Return and the subsequent Empty Move."""
-    error = "The returned Default Empty Move does not match the observed pointer, initial catalog and terminal evidence"
     library = checks.require_returned_settings_pointer(returned, origin, 3)
+    child, acknowledgment = empty_default_move_evidence(library, 3, destination=destination, tree=tree, operation=operation,
+        boot=boot, marker=marker, grant=grant, source_key=source_key, intent=intent, complete=complete,
+        catalog=catalog, destination_descriptor=destination_descriptor)
+    checks.need(adopted == child and ack == acknowledgment, "The returned Default Empty Move was not exactly acknowledged")
+    return library
+
+
+def verify_initial_default_cold_empty_move(*, origin, issuing, pending, active, ack, issuing_boot, observed_boot, **evidence):
+    """Authenticate the complete initial Default Move, then distinguish same-boot adoption from later/unknown-boot refusal."""
+    library = checks.default_settings_pointer_id(issuing, 1)
+    checks.need(origin == issuing, "Cold Empty Move lost the initial Default origin")
+    child, acknowledgment = empty_default_move_evidence(library, 1, boot=issuing_boot, **evidence)
+    checks.need(pending == child, "The interrupted Empty Move did not retain the exact intended pointer")
+    checks.need(observed_boot is None or type(observed_boot) is int and issuing_boot <= observed_boot < 2**31,
+                "The observed Android boot is inconsistent")
+    if observed_boot == issuing_boot:
+        checks.need(active == child and ack == acknowledgment, "Cold Empty Move did not adopt and acknowledge on its issuing boot")
+        return "adopted"
+    checks.need(active == issuing and ack is None, "Cold Empty Move must retain both copies outside its issuing boot")
+    return "retained"
+
+
+def empty_default_move_evidence(library, activation, *, destination, tree, operation, boot, marker, grant,
+                                source_key, intent, complete, catalog, destination_descriptor):
+    error = "The Default Empty Move does not match the observed source, initial catalog and completion"
     checks.require_bound_recipe_grant_destination(tree, destination)
     fields = sealed_fields(intent, 20, 10 * 1024)
     generation = checks.parse_move_fixture_marker(marker)
@@ -150,15 +174,14 @@ def verify_returned_default_empty_move(*, origin, returned, adopted, destination
     mount, dev, inode = node.groups()
     destination_key = digest(f"pristinepage-selected-root-v1\n{tree}\nObservation(mount={mount}, identity=Identity(device={dev}, inode={inode}))")
     checks.need(type(boot) is int and 0 < boot < 2**31 and
-                fields[:7] == ["pristinepage-empty-destination-move-intent-v1", "DEFAULT", library, "3", str(boot), source_key, destination_key] and
+                 fields[:7] == ["pristinepage-empty-destination-move-intent-v1", "DEFAULT", library, str(activation), str(boot), source_key, destination_key] and
                 all(re.fullmatch(r"[0-9a-f]{64}", v) for v in fields[5:7]) and fields[5] != fields[6] and
                 sealed_fields(grant, 5, 4352)[:4] == ["pristinepage-library-grant-v1", operation, "3", tree] and
                 lines(*fields[7:12]) == grant and lines(*fields[12:19]) == marker and
                 generation.groups()[:3] == (library, operation, "-") and (int(generation[4]), generation[5]) == catalog and
-                complete == lines("pristinepage-empty-destination-move-complete-v1", operation, digest(intent)) and
-                ack == lines("pristinepage-empty-destination-move-adopted-v1", operation, digest(complete), "4") and
-                adopted == checks.move_pointer(marker, 4, grant), error)
-    return library
+                 complete == lines("pristinepage-empty-destination-move-complete-v1", operation, digest(intent)), error)
+    return (checks.move_pointer(marker, activation + 1, grant),
+            lines("pristinepage-empty-destination-move-adopted-v1", operation, digest(complete), str(activation + 1)))
 
 
 def read_synthetic_move_history(path, recipe_counts, error):

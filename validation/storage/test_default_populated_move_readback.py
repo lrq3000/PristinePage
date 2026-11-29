@@ -171,6 +171,30 @@ class DefaultPopulatedMoveReadbackTest(unittest.TestCase):
             with self.subTest(command=command, output=output), self.assertRaises(RuntimeError):
                 observe({command: output})
 
+    def test_cold_empty_move_keeps_copies_when_boot_does_not_match(self):
+        from default_populated_move_readback import verify_initial_default_cold_empty_move
+
+        marker = f"pristinepage-library-v1\n{self.default}\n{self.operation}\n-\n8\n4096\n{'1' * 64}\n"
+        grant = self.sealed(f"pristinepage-library-grant-v1\n{self.operation}\n3\n{self.uri}\n")
+        origin = self.sealed(f"pristinepage-active-library-v1\n{self.default}\n1\n-\n-\n")
+        key = self.digest(f"pristinepage-selected-root-v1\n{self.uri}\nObservation(mount=7, identity=Identity(device=10, inode=11))")
+        intent = self.sealed(f"pristinepage-empty-destination-move-intent-v1\nDEFAULT\n{self.default}\n1\n24\n{'5' * 64}\n{key}\n" + grant + marker)
+        complete = f"pristinepage-empty-destination-move-complete-v1\n{self.operation}\n{self.digest(intent)}\n"
+        acknowledgment = f"pristinepage-empty-destination-move-adopted-v1\n{self.operation}\n{self.digest(complete)}\n2\n"
+        child = checks.move_pointer(marker, 2, grant)
+        facts = dict(origin=origin, issuing=origin, pending=child, destination=self.folder, tree=self.uri,
+                     operation=self.operation, issuing_boot=24, marker=marker, grant=grant, source_key="5" * 64,
+                     intent=intent, complete=complete, catalog=(4096, "1" * 64), destination_descriptor="7:10:11")
+        self.assertEqual("adopted", verify_initial_default_cold_empty_move(**facts, observed_boot=24, active=child, ack=acknowledgment))
+        for boot in (25, None):
+            self.assertEqual("retained", verify_initial_default_cold_empty_move(**facts, observed_boot=boot, active=origin, ack=None))
+            with self.subTest(boot=boot), self.assertRaises(RuntimeError):
+                verify_initial_default_cold_empty_move(**facts, observed_boot=boot, active=child, ack=acknowledgment)
+        with self.assertRaises(RuntimeError):
+            verify_initial_default_cold_empty_move(**facts, observed_boot=24, active=origin, ack=None)
+        with self.assertRaises(RuntimeError):
+            verify_initial_default_cold_empty_move(**dict(facts, pending=origin), observed_boot=25, active=origin, ack=None)
+
     def test_live_attempt_readback_requires_closed_owned_catalogs_and_exact_spends(self):
         with TemporaryDirectory(prefix="pristinepage-ordinary-move-attempt-") as temp:
             root = Path(temp)
