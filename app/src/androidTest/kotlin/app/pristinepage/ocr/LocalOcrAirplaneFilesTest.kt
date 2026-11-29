@@ -344,7 +344,7 @@ class LocalOcrAirplaneFilesTest {
         select(PickerAction("root drawer", drawer, null))
         select(PickerAction("Downloads root", setOf("Downloads", "Téléchargements"), "roots_list"))
         select(PickerAction("synthetic folder", setOf(folder), "dir_list"))
-        awaitFilesRow(PickerAction("synthetic breadcrumb", setOf(folder), "dropdown_breadcrumb"))
+        // Entering the folder is proven by the exact fixture row, not by a breadcrumb container that varies by provider.
         select(PickerAction("synthetic image", setOf(filename), "dir_list"))
     }
 
