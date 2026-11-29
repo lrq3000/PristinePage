@@ -140,6 +140,27 @@ class LocalEmptyLibraryAttemptsTest {
         assertArrayEquals(bytes, Files.readAllBytes(held))
     }
 
+    @Test fun aDamagedDiscardFenceCannotSettleAgainstAnUnusedAttemptName() {
+        val root = temporary.newFolder().canonicalFile.toPath()
+        val active = root.resolve("files-empty-attempts-v2")
+        val fence = active.resolve("settlement-unconfirmed")
+        val barrier = DirectorySync { directory -> directory.toPath() != active || !Files.exists(fence) }
+        val attempt = LocalEmptyLibraryAttempts(root, barrier, ::node).allocate()
+        stage(attempt, 42)
+        assertThrows(IOException::class.java) { attempt.discardBeforeIntent() }
+        val stage = attempt.directory.resolve("catalog.sqlite")
+        assertArrayEquals(byteArrayOf(42), Files.readAllBytes(stage))
+
+        val name = attempt.directory.fileName.toString()
+        val unused = name.dropLast(1) + if (name.last() == '0') '1' else '0'
+        assertFalse(Files.exists(active.resolve(unused)))
+        val damaged = Files.readString(fence).replace("\n$name\n", "\n$unused\n")
+        Files.writeString(fence, damaged)
+        assertThrows(IOException::class.java) { LocalEmptyLibraryAttempts(root, sync, ::node).allocate() }
+        assertEquals(damaged, Files.readString(fence))
+        assertArrayEquals(byteArrayOf(42), Files.readAllBytes(stage))
+    }
+
     private fun interruptArchive(root: Path): Path {
         val barrier = DirectorySync { directory ->
             directory.name != "files-empty-history-v2" || directory.list()?.isEmpty() == true

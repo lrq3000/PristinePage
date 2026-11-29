@@ -210,12 +210,16 @@ internal class LocalEmptyLibraryAttempts(
 
     private fun settlementRecord(name: String, archived: Path?): ByteArray {
         if (!ATTEMPT.matches(name)) throw IOException("Invalid empty library attempt name")
+        val mode = if (archived != null) ARCHIVE else DISCARD
         val parents = listOf(scratch, active, history)
         val roots = parents.map {
             requireDirectory(it)
             identity(it)
         }
         val seal = buildList {
+            add(SETTLEMENT)
+            add(mode)
+            add(name)
             addAll(roots)
             if (archived != null) {
                 val node = identity(archived)
@@ -244,7 +248,6 @@ internal class LocalEmptyLibraryAttempts(
             }
         }
         if (parents.map(identity) != roots) throw IOException("The empty library settlement roots changed")
-        val mode = if (archived != null) ARCHIVE else DISCARD
         val digest = backupSha256(seal.joinToString("\u0000").toByteArray(Charsets.UTF_8))
         return "$SETTLEMENT\n$mode\n$name\n$digest\n".toByteArray(Charsets.US_ASCII)
     }
