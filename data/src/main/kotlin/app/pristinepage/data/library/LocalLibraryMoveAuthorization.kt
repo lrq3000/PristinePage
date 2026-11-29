@@ -17,7 +17,10 @@ import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
 
 /** One-shot spend records beneath the same exclusively owned private operation root on every open. The caller bounds the operation, makes its ancestry durable, and supplies a stable key per exact destination leaf that cannot change with the parent proof or process. */
-internal class LocalLibraryMoveAuthorization(directory: File, private val sync: DirectorySync = PlatformDirectorySync) {
+internal class LocalLibraryMoveAuthorization(
+    directory: File, private val sync: DirectorySync = PlatformDirectorySync,
+    private val onSpent: ((String, ByteArray) -> Unit)? = null,
+) {
     private val root = directory.absoluteFile.toPath()
 
     /** A spend neither proves that the move ran nor authorizes replay. On write/force failure preserve any visible record. */
@@ -38,6 +41,7 @@ internal class LocalLibraryMoveAuthorization(directory: File, private val sync: 
         forceRoot()
         requireOwner()
         requireExact(path, expected)
+        onSpent?.invoke(leaf, expected.copyOf())
     }
 
     /** Verification only. Positive absence is distinct from a corrupt, uncertain or inaccessible spend. It is not permission to move. */

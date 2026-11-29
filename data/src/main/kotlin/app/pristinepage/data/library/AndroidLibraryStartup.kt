@@ -893,9 +893,10 @@ class AndroidLibraryStartup(context: Context) {
                 is LocalSelectedLibraryAuthority.Selected.Reconnect -> reconnect()
             }
             if (!preview.claim()) throw IOException("The empty-folder confirmation was already used")
-            val generation = AndroidEmptyLibraryFolder(app, scratchDirectory).start(preview.tree, preview.root, previous, requireCurrent)
             val reader = AndroidLibraryTreeRead(app, scratchDirectory)
-            reader.verifyRecipeEditTarget(preview.tree, generation, requireCurrent).also { reader.requireConfirmedRoot(it, preview.root) }
+            AndroidEmptyLibraryFolder(app, scratchDirectory).start(preview.tree, preview.root, previous, requireCurrent) { generation ->
+                reader.verifyRecipeEditTarget(preview.tree, generation, requireCurrent).also { reader.requireConfirmedRoot(it, preview.root) }
+            }
         }
 
     private suspend fun selectVerifiedFolder(scratchDirectory: File, issuing: LibraryActivation, tree: Uri,

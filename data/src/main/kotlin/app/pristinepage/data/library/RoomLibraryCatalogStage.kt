@@ -42,6 +42,10 @@ internal class RoomLibraryCatalogStage(private val application: Context) {
     suspend fun write(snapshot: RoomLibrarySavedCatalog.Snapshot, file: File, acknowledgeClose: () -> Unit = {}): Int =
         withFreshStage(snapshot, file, acknowledgeClose) { _, schema -> schema }
 
+    /** Let the writer pin the actual file while Room still owns it, before close can invalidate its identity. */
+    suspend fun writeOwned(snapshot: RoomLibrarySavedCatalog.Snapshot, file: File, opened: () -> Unit): Int =
+        withFreshStage(snapshot, file, {}, opened) { _, schema -> schema }
+
     /** Apply the standard revision transaction only to a new app-owned catalog. The closed candidate conveys no publication authority. */
     suspend fun stageRecipeEdit(
         baseline: RoomLibrarySavedCatalog.Snapshot, file: File, document: DocumentId, page: PageId,
@@ -83,6 +87,7 @@ internal class RoomLibraryCatalogStage(private val application: Context) {
 
     private suspend fun <T : Any> withFreshStage(
         snapshot: RoomLibrarySavedCatalog.Snapshot, file: File, acknowledgeClose: () -> Unit,
+        opened: () -> Unit = {},
         block: suspend (PristineDatabase, Int) -> T,
     ): T {
         if (!Files.notExists(file.toPath(), NOFOLLOW_LINKS)) throw IOException("Library staging catalog already exists")
@@ -90,10 +95,11 @@ internal class RoomLibraryCatalogStage(private val application: Context) {
         var primary: Throwable? = null
         try {
             val sql = stage.openHelper.writableDatabase
+            if (sql.path != file.path) throw IOException("Library stage path mismatch")
+            opened()
             sql.query("PRAGMA journal_mode=DELETE").use {
                 if (!it.moveToFirst() || it.getString(0) != "delete") throw IOException("Library stage cannot be closed without a journal")
             }
-            if (sql.path != file.path) throw IOException("Library stage path mismatch")
             val pageSize = sql.pageSize
             if (pageSize !in 512..65_536 || java.lang.Long.bitCount(pageSize) != 1) throw IOException("Invalid SQLite page size")
             val pageCap = RoomLibraryCatalogReader.MAX_PORTABLE_BYTES / pageSize
