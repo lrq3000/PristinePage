@@ -131,12 +131,14 @@ def verify_exact_histories(left, right, child):
     c.need(len(p) == len(q) == 3 and pins == sorted(p + q), "Selected Import did not preserve exact logical source pins")
 
 
-def require_cutover(pointer, predecessor, child, grant, destination):
+def require_cutover(pointer, predecessor, child, grant, destination, *, before_adoption=False):
     fields = sealed_fields(grant, 5, 4352)
     c.need(fields[0] == "pristinepage-library-grant-v1" and fields[2] == "3", "Invalid isolated writer grant")
     c.require_bound_recipe_grant_destination(fields[3], destination)
-    c.need(pointer == c.move_pointer(child, 3, grant), "Invalid isolated Selected Import pointer cutover")
-    return c.move_pointer(predecessor, 2, grant)
+    issuing = c.move_pointer(predecessor, 2, grant)
+    expected = issuing if before_adoption else c.move_pointer(child, 3, grant)
+    c.need(pointer == expected, "Invalid isolated Selected Import pointer cutover")
+    return issuing
 
 
 def verify_descriptor_proof(text, source, destination, destination_uri, roots, payloads):
@@ -187,7 +189,7 @@ def verify_descriptor_proof(text, source, destination, destination_uri, roots, p
     return parents
 
 
-def observe_recovered_import(run, adb, private, folder, prior, incoming, before, catalogs):
+def observe_recovered_import(run, adb, private, folder, prior, incoming, before, catalogs, *, pending_operation=None):
     left, right = c.independent_fixture_children(folder)
     destination, source = (f"/sdcard/Documents/{folder}/{name}" for name in (left, right))
     scope = f"files/library-import-cutover-{folder}"
@@ -200,11 +202,12 @@ def observe_recovered_import(run, adb, private, folder, prior, incoming, before,
 
     pointer, _ = read(f"{scope}/library-settings/active-library", 320)
     fields = sealed_fields(pointer, 7, 320)
-    grant_id, operation = fields[3:5]
+    grant_id, operation = fields[3], fields[4] if pending_operation is None else pending_operation
     c.need(all(re.fullmatch(c.UUID_TEXT, item) for item in (grant_id, operation)), "Invalid isolated Selected pointer identities")
     after = c.observe_move_folders(adb, folder, incoming, prior, operation=operation, baseline=before, destination_first=True)
     grant, _ = read(f"{scope}/library-settings/folder-grants/{grant_id}", 4352)
-    predecessor = require_cutover(pointer, after["destination_marker"], after["child_marker"], grant, destination)
+    predecessor = require_cutover(pointer, after["destination_marker"], after["child_marker"], grant, destination,
+                                 before_adoption=pending_operation is not None)
     for marker in (after["destination_marker"], after["child_marker"]):
         generation = c.parse_move_fixture_marker(marker)[2]
         expected = f"{scope}/library-settings/folder-verifications/{grant_id}-{generation}"
@@ -232,13 +235,19 @@ def observe_recovered_import(run, adb, private, folder, prior, incoming, before,
         spends[key] = spend_identity
     expected_leaves = {"catalog.sqlite", "merge.intent", "selected-merge.complete"} | {f"{key}.spent" for key in spends}
     local = run.path("selected-import-child.sqlite")
-    adb("pull", f"{destination}/{catalog_name}", local, timeout=25)
+    if not local.exists():
+        adb("pull", f"{destination}/{catalog_name}", local, timeout=25)
     c.need(local.stat().st_size == extent and c.sha(local) == digest, "The exact copied catalog changed")
     verify_exact_histories(*catalogs, local)
     c.verify_selected_append_catalog(local, c.synthetic_scan()[0], c.synthetic_scan(alternate=True)[0])
     cli = shutil.which("sqlite3")
     c.need(cli is not None, "Require the existing SQLite integrity reader")
-    check = subprocess.run([cli, "-batch", "-bail", "-readonly", local, "PRAGMA integrity_check; PRAGMA foreign_key_check;"],
+    # Both phases reopen the same authenticated closed bytes; deep retained run paths need the Windows long-path VFS.
+    database, vfs = str(local.resolve(strict=True)), []
+    if os.name == "nt":
+        vfs = ["-vfs", "win32-longpath"]
+        database = "\\\\?\\UNC\\" + database[2:] if database.startswith("\\\\") else "\\\\?\\" + database
+    check = subprocess.run([cli, "-batch", "-bail", "-readonly", *vfs, database, "PRAGMA integrity_check; PRAGMA foreign_key_check;"],
                            capture_output=True, text=True, timeout=15, check=True)
     c.need(check.stdout.splitlines() == ["ok"] and not check.stderr and local.stat().st_size == extent and c.sha(local) == digest and
            c.observe_move_folders(adb, folder, incoming, prior, operation=operation, baseline=before, destination_first=True) == after and

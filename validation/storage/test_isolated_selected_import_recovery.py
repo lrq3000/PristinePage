@@ -136,3 +136,11 @@ class IsolatedSelectedImportRecoveryTest(unittest.TestCase):
             with self.subTest(destination=destination, activation=pointer.splitlines()[2]):
                 with self.assertRaises(RuntimeError):
                     require_cutover(pointer, baseline, child, grant, destination)
+
+        # A closed child must be independently observed while the exact predecessor is still selected.
+        issuing = move_pointer(baseline, 2, grant)
+        self.assertEqual(issuing, require_cutover(issuing, baseline, child, grant, left, before_adoption=True))
+        for pointer in (after, move_pointer(baseline, 1, grant), move_pointer(child, 2, grant)):
+            with self.subTest(pointer=pointer):
+                with self.assertRaises(RuntimeError):
+                    require_cutover(pointer, baseline, child, grant, left, before_adoption=True)
