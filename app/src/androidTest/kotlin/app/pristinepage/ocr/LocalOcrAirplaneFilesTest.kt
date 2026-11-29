@@ -66,6 +66,17 @@ class LocalOcrAirplaneFilesTest {
         return checkNotNull(token).also { require(it.matches(Regex("[a-f0-9]{12}"))) }
     }
 
+    /**
+     * The airplane precondition is an offline-journey assertion, not part of the acquisition result.
+     * A caller that cannot hold radio isolation on its guest may ask for `not-verified`; the run then
+     * reports that state separately instead of silently claiming the isolated witness.
+     */
+    private fun isolationRequired(): Boolean {
+        val mode = InstrumentationRegistry.getArguments().getString("selectedFilesIsolation")
+        require(mode == null || mode in setOf("required", "not-verified")) { "Invalid selectedFilesIsolation argument" }
+        return mode != "not-verified"
+    }
+
     @Test fun coldFilesImportCorrectsRecognizesAndReopensTheExactPageInAirplaneMode(): Unit = runBlocking {
         val fixture = fixtureToken()
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -78,12 +89,13 @@ class LocalOcrAirplaneFilesTest {
 
     @Test fun selectedLibrarySavesAFifthFilesAcquisitionWithoutLosingEarlierPages(): Unit = runBlocking {
         val fixture = fixtureToken()
+        val isolated = isolationRequired()
         val expected = InstrumentationRegistry.getArguments().getString("selectedFilesActivation")
         assumeTrue("Requires the exact independently prepared empty Selected library", expected != null)
         val app = instrumentation.targetContext.applicationContext as PristinePageApplication
         val initial = app.services.storageLocation()
         check(initial.folderLabel != null && "${initial.activation.libraryId}:${initial.activation.number}" == expected)
-        verifyIsolation("before Selected acquisition")
+        if (isolated) verifyIsolation("before Selected acquisition")
         var savedPages = emptyList<PageId>()
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             val library = scenario.library()
@@ -138,9 +150,12 @@ class LocalOcrAirplaneFilesTest {
             scenario.recreate()
             val reopened = scenario.library()
             compose.waitUntil(30_000) { reopened.state.value.document?.pages?.map { it.pageId } == savedPages }
-            verifyIsolation("after the fifth Selected acquisition")
+            if (isolated) verifyIsolation("after the fifth Selected acquisition")
         }
         report("EXACT_SELECTED_FILES_ACQUISITION_AND_APPEND")
+        instrumentation.addResults(Bundle().apply {
+            putString("selectedFilesIsolation", if (isolated) "VERIFIED" else "NOT_VERIFIED")
+        })
     }
 
     @Test fun filesStillSavesAndThenAutomaticallyRecoversAfterPackRefusal(): Unit = runBlocking {
