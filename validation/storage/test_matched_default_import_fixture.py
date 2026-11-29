@@ -260,23 +260,28 @@ COMMIT;
             with self.assertRaises(RuntimeError):
                 verify()
             self.assertEqual(PRODUCER, verify(expiry))
-            successor = encoded.replace(b"\x004\x00", b"\x0010\x00", 1)
-            successor_hash = sha256(successor).hexdigest()
-            for revision in range(5, 11):
-                parent = "NULL" if revision % 2 else str(revision - 1)
+            def append_until(start, target):
+                successor = encoded.replace(b"\x004\x00", f"\0{target}\0".encode(), 1)
+                successor_hash = sha256(successor).hexdigest()
+                for revision in range(start, target + 1):
+                    parent = "NULL" if revision % 2 else str(revision - 1)
+                    execute(f"""
+                        INSERT INTO RecipeRevision SELECT pageId,{revision},sourceId,recipeSchemaVersion,
+                            canonicalRecipe,recipeSha256,{parent},createdAt FROM RecipeRevision WHERE recipeRevision={2 - revision % 2};
+                        INSERT INTO SourceReference VALUES ('RECIPE_HISTORY','recipe-v1/{page}/{revision}','{sid}',0);
+                    """)
                 execute(f"""
-                    INSERT INTO RecipeRevision SELECT pageId,{revision},sourceId,recipeSchemaVersion,
-                        canonicalRecipe,recipeSha256,{parent},createdAt FROM RecipeRevision WHERE recipeRevision={2 - revision % 2};
-                    INSERT INTO SourceReference VALUES ('RECIPE_HISTORY','recipe-v1/{page}/{revision}','{sid}',0);
+                    UPDATE Page SET currentRecipeRevision={target};
+                    UPDATE Source SET refCount={target + 2};
+                    UPDATE OcrResult SET recipeRevision={target};
+                    UPDATE OcrPageWork SET inputBytes={len(successor)},inputSha256='{successor_hash}';
+                    UPDATE Job SET input=X'{successor.hex()}',canonicalInputSha256='{successor_hash}';
                 """)
-            execute(f"""
-                UPDATE Page SET currentRecipeRevision=10;
-                UPDATE Source SET refCount=12;
-                UPDATE OcrResult SET recipeRevision=10;
-                UPDATE OcrPageWork SET inputBytes={len(successor)},inputSha256='{successor_hash}';
-                UPDATE Job SET input=X'{successor.hex()}',canonicalInputSha256='{successor_hash}';
-            """)
+
+            append_until(5, 10)
             self.assertEqual(PRODUCER, verify_matched_history(candidate, rows, objects, 4, retained_undo, expiry))
+            append_until(11, 12)
+            self.assertEqual(PRODUCER, verify_matched_history(candidate, rows, objects, 5, retained_undo, expiry))
             execute("UPDATE RecipeRevision SET parentRevision=2 WHERE recipeRevision=4;")
             with self.assertRaises(RuntimeError):
-                verify_matched_history(candidate, rows, objects, 4, retained_undo, expiry)
+                verify_matched_history(candidate, rows, objects, 5, retained_undo, expiry)

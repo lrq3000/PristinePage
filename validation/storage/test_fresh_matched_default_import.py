@@ -19,6 +19,16 @@ PLAY_UPDATE = (
 
 
 class FreshMatchedDefaultImportTest(unittest.TestCase):
+    def test_one_more_delivery_keeps_the_fourth_writer_spent(self):
+        from run_fresh_matched_default_import_ldplayer import continued_delivery_witnesses
+
+        leaf = "files/library-matched-import-delivery-PristinePage-tree-aaaaaaaaaaaa"
+        self.assertEqual((leaf, leaf + "-successor"), continued_delivery_witnesses(leaf, 3))
+        self.assertEqual((leaf + "-successor", leaf + "-fifth"), continued_delivery_witnesses(leaf, 4))
+        for unsupported in (2, 5, "4"):
+            with self.subTest(prior=unsupported), self.assertRaisesRegex(RuntimeError, "extent"):
+                continued_delivery_witnesses(leaf, unsupported)
+
     def test_background_play_services_update_is_not_a_candidate_installer(self):
         from run_fresh_matched_default_import_ldplayer import require_no_candidate_install
 

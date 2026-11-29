@@ -10,11 +10,19 @@ from make_library_folder_picker_fixture import GENERATION, make_fixture, synthet
 from run_library_folder_picker_ldplayer import APP, TEST, move_pointer
 from run_isolated_selected_import_recovery_ldplayer import (
     CASE, new_package_starts, require_cutover, require_instrumentation_start, run_observed_import, verify_descriptor_proof,
-    verify_exact_histories,
+    selected_pending_pointer_leaf, verify_cold_import_transition, verify_exact_histories,
 )
 
 
 class IsolatedSelectedImportRecoveryTest(unittest.TestCase):
+    def test_cold_settings_inventory_requires_one_exact_interrupted_pointer_stage(self):
+        issuing = {"active-library", "default-origin", "folder-grants", "folder-verifications"}
+        stage = ".active-library-15101122222222222222.pending"
+        self.assertEqual(stage, selected_pending_pointer_leaf(issuing | {stage}))
+        for leaves in (issuing, issuing | {stage, ".active-library-2.pending"}, issuing | {stage, "unexpected"}):
+            with self.subTest(inventory=leaves), self.assertRaisesRegex(RuntimeError, "selection records"):
+                selected_pending_pointer_leaf(leaves)
+
     def test_terminal_import_checks_the_exact_pid_through_the_shared_process_probe(self):
         with TemporaryDirectory() as scratch:
             evidence = Path(scratch)
@@ -144,3 +152,14 @@ class IsolatedSelectedImportRecoveryTest(unittest.TestCase):
             with self.subTest(pointer=pointer):
                 with self.assertRaises(RuntimeError):
                     require_cutover(pointer, baseline, child, grant, left, before_adoption=True)
+
+        shared = dict(operation=child_id, publication={"destination_marker": baseline, "child_marker": child},
+                      spends={"data": "spent"}, stable={"closed-catalog": "retained"}, grant=grant, replayPermitted=False)
+        old_node, new_node = {"node": ["1", "10"]}, {"node": ["1", "20"]}
+        pending = dict(shared, pointer=issuing, pointerNode=old_node)
+        adopted = dict(shared, pointer=after, pointerNode=new_node)
+        self.assertEqual(after, verify_cold_import_transition(pending, adopted))
+        for change in (dict(stable={}), dict(spends={}), dict(pointerNode=old_node), dict(pointer=issuing),
+                       dict(publication={}), dict(replayPermitted=True)):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                verify_cold_import_transition(pending, dict(adopted, **change))
