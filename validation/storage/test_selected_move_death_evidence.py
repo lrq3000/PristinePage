@@ -47,6 +47,20 @@ def private_transport(root, read=lambda path, content: content):
 
 
 class SelectedMoveDeathEvidenceTest(unittest.TestCase):
+    def test_retained_recipe_first_on_boot_has_distinct_writer_and_reader_spends(self):
+        from run_selected_recipe_death_ldplayer import retained_recipe_spends
+
+        with TemporaryDirectory() as temporary:
+            storage = Path(temporary)
+            (storage / "settings-retry-spent-isolated-recipe-writer-retained-app-v1.json").touch()
+            with self.assertRaisesRegex(RuntimeError, "admission is spent"):
+                retained_recipe_spends(storage, first_on_boot=False)
+            self.assertEqual(("isolated-recipe-writer-first-on-boot-v1", "isolated-recipe-reader-first-on-boot-v1"),
+                             retained_recipe_spends(storage, first_on_boot=True))
+            (storage / "settings-retry-spent-isolated-recipe-reader-first-on-boot-v1.json").touch()
+            with self.assertRaisesRegex(RuntimeError, "admission is spent"):
+                retained_recipe_spends(storage, first_on_boot=True)
+
     def test_recipe_death_refuses_ordinary_app_state_before_staging_a_fixture(self):
         from run_selected_recipe_death_ldplayer import exercise
 
