@@ -1,5 +1,6 @@
 package app.pristinepage.ocr
 
+import android.accessibilityservice.AccessibilityService
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
@@ -29,6 +30,7 @@ import app.pristinepage.R
 import app.pristinepage.capture.AtelierCaptureViewModel
 import app.pristinepage.core.recipe.AppearanceRecipe
 import app.pristinepage.data.model.EditablePage
+import app.pristinepage.data.model.PageId
 import app.pristinepage.data.repository.SavedOcrWork
 import app.pristinepage.editor.EditorViewModel
 import app.pristinepage.library.ImportLibrarySession
@@ -72,6 +74,73 @@ class LocalOcrAirplaneFilesTest {
             awaitAutomaticOcrAndOpen(scenario, library, scan)
         }
         report("EXACT_COLD_FILES_PAGE_IN_AIRPLANE_MODE")
+    }
+
+    @Test fun selectedLibrarySavesAFifthFilesAcquisitionWithoutLosingEarlierPages(): Unit = runBlocking {
+        val fixture = fixtureToken()
+        val expected = InstrumentationRegistry.getArguments().getString("selectedFilesActivation")
+        assumeTrue("Requires the exact independently prepared empty Selected library", expected != null)
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        val initial = app.services.storageLocation()
+        check(initial.folderLabel != null && "${initial.activation.libraryId}:${initial.activation.number}" == expected)
+        verifyIsolation("before Selected acquisition")
+        var savedPages = emptyList<PageId>()
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            val library = scenario.library()
+            lateinit var acquisition: AtelierCaptureViewModel
+            scenario.onActivity { acquisition = ViewModelProvider(it)[AtelierCaptureViewModel::class.java] }
+            compose.waitUntil(20_000) { library.state.value.let { it.activation == initial.activation && !it.loading } }
+            assertTrue(library.state.value.documents.isEmpty())
+            tap("atelier-new")
+            compose.waitUntil(20_000) { acquisition.state.value.let { it.draft != null && !it.busy } }
+            val discarded = checkNotNull(acquisition.state.value.draft)
+            assertTrue(discarded.pages.isEmpty())
+            assertTrue(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+            compose.waitUntil(20_000) { !acquisition.state.value.open }
+            var album = library.state.value.selectedId
+            for (step in 0 until 5) {
+                val issuing = initial.activation.copy(number = initial.activation.number + step)
+                tap(if (step == 0) "atelier-new" else "atelier-add-pages")
+                compose.waitUntil(20_000) { acquisition.state.value.let { it.draft != null && !it.busy } }
+                assertTrue(acquisition.state.value.selectedFolder)
+                assertEquals(issuing, acquisition.state.value.activation)
+                assertFalse(acquisition.state.value.resumeChoice)
+
+                tap("atelier-camera-import")
+                tap("atelier-import-files")
+                awaitFiles()
+                selectLocalFixture(fixture)
+                compose.waitUntil(30_000) { acquisition.state.value.let { it.draft?.pages?.size == 1 && !it.busy } }
+                tap("atelier-review-import")
+                tap("atelier-finish-import")
+                awaitWizard(acquisition, 0)
+                tap("atelier-wizard-skip-frame")
+                tap("atelier-wizard-confirm-skip")
+                awaitWizard(acquisition, 1)
+                tap("atelier-wizard-next")
+                awaitWizard(acquisition, 2)
+                tap("atelier-wizard-next")
+
+                val adopted = issuing.copy(number = issuing.number + 1)
+                compose.waitUntil(60_000) { library.state.value.let {
+                    it.activation == adopted && it.document?.pages?.size == step + 1 && !it.loading && !acquisition.state.value.open
+                } }
+                val result = checkNotNull(library.state.value.document)
+                if (step == 0) album = result.document.documentId else assertEquals(album, result.document.documentId)
+                val pages = result.pages.map { it.pageId }
+                assertEquals(savedPages, pages.dropLast(1))
+                assertEquals(step + 1, pages.toSet().size)
+                val slot = "activation-${issuing.number}"
+                assertFalse(app.filesDir.resolve("library-selected-atelier-v1/$slot").exists())
+                assertTrue(app.filesDir.resolve("library-selected-atelier-acknowledged-v1/$slot/draft-settlement.seal").isFile)
+                savedPages = pages
+            }
+            scenario.recreate()
+            val reopened = scenario.library()
+            compose.waitUntil(30_000) { reopened.state.value.document?.pages?.map { it.pageId } == savedPages }
+            verifyIsolation("after the fifth Selected acquisition")
+        }
+        report("EXACT_SELECTED_FILES_ACQUISITION_AND_APPEND")
     }
 
     @Test fun filesStillSavesAndThenAutomaticallyRecoversAfterPackRefusal(): Unit = runBlocking {

@@ -46,6 +46,35 @@ interface LibraryActions {
         rename(document, revision, title)
 }
 
+internal interface SelectedAlbumRenameActions {
+    suspend fun renameSelected(document: DocumentId, revision: Long, title: String, issuedAt: LibraryActivation,
+        progress: SelectedAlbumRenameProgress): DocumentMutationResult
+}
+
+/** Records the last verified writer boundary before the call returns through dispatchers. */
+class SelectedAlbumRenameProgress internal constructor(private val issuedAt: LibraryActivation) {
+    private sealed interface Phase {
+        data object Unstarted : Phase
+        data object Spent : Phase
+        data class Verified(val activation: LibraryActivation) : Phase
+    }
+
+    @Volatile private var phase: Phase = Phase.Unstarted
+    internal val hasSpent: Boolean get() = phase != Phase.Unstarted
+    internal val successor: LibraryActivation? get() = (phase as? Phase.Verified)?.activation
+
+    internal fun spent() {
+        check(phase == Phase.Unstarted)
+        phase = Phase.Spent
+    }
+
+    internal fun verified(next: LibraryActivation) {
+        check(phase == Phase.Spent && next.libraryId == issuedAt.libraryId &&
+            next.number == Math.addExact(issuedAt.number, 1))
+        phase = Phase.Verified(next)
+    }
+}
+
 /** Opt-in so older/synthetic consumers of the plain ID-ordered catalog keep their own cursor contract. */
 internal interface OrderedLibraryActions {
     suspend fun listAlbums(order: AlbumOrder, locale: Locale, after: AlbumPosition?, limit: Int, issuedAt: LibraryActivation? = null): AlbumPage
@@ -138,6 +167,12 @@ data class LibraryState(
     internal fun canApplyRecipe(issuedAt: LibraryActivation): Boolean =
         activation == issuedAt && !reconnect && (!selectedFolder || selectedRecipeWritable && !recipeWriteNeedsReconnect)
 
+    internal val canRenameAlbum: Boolean
+        get() = !reconnect && (!selectedFolder || activation != null && selectedRecipeWritable && !recipeWriteNeedsReconnect)
+
+    internal val canAcquireInSelectedFolder: Boolean
+        get() = selectedFolder && activation != null && selectedRecipeWritable && !reconnect && !recipeWriteNeedsReconnect
+
     internal val settingsReconnectAt: LibraryActivation?
         get() = activation.takeIf { reconnect || selectedFolder && recipeWriteNeedsReconnect }
 
@@ -153,7 +188,8 @@ sealed interface LibraryEvent {
     class SetAlbumSearch(val text: String, val zone: ZoneId) : LibraryEvent
     class OpenPageMatch(val hit: HomePageSearchHit, val open: (DocumentId, PageId) -> Unit) : LibraryEvent
     data object LeaveHomeSearch : LibraryEvent
-    data class RenameAlbum(val documentId: DocumentId, val expectedDocumentRevision: Long, val title: String) : LibraryEvent
+    data class RenameAlbum(val documentId: DocumentId, val expectedDocumentRevision: Long, val title: String,
+        val issuedAt: LibraryActivation?) : LibraryEvent
     data object ClearRenameResult : LibraryEvent
     data class NewDocument @JvmOverloads constructor(val title: String, val importAfterCreate: Boolean = false, val kind: PhotoImportKind = PhotoImportKind.GALLERY) : LibraryEvent
     data object More : LibraryEvent

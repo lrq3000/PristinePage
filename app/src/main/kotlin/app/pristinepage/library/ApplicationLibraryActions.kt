@@ -31,7 +31,7 @@ class ApplicationLibraryActions private constructor(
     private val onPagesSaved: ((LibraryActivation, DocumentId, List<PageId>) -> Unit)?,
     private val open: suspend () -> ApplicationImports,
     private val scoped: ApplicationServices?,
-) : LibraryActions, OrderedLibraryActions, SearchableLibraryActions, SearchablePageActions {
+) : LibraryActions, OrderedLibraryActions, SearchableLibraryActions, SearchablePageActions, SelectedAlbumRenameActions {
     constructor(context: Context? = null, open: suspend () -> ApplicationImports) : this(context, null, open, null)
     constructor(context: Context?, onPagesSaved: ((LibraryActivation, DocumentId, List<PageId>) -> Unit)?,
         open: suspend () -> ApplicationImports) : this(context, onPagesSaved, open, null)
@@ -72,6 +72,11 @@ class ApplicationLibraryActions private constructor(
         renameIssued(document, revision, title, scoped?.recordedDefaultActivation())
     override suspend fun renameIssued(document: DocumentId, revision: Long, title: String, issuedAt: LibraryActivation?) =
         scoped?.renameDefaultAlbum(issuedAt, document, revision, title) ?: open().store.documents.renameDocument(document, revision, title)
+
+    override suspend fun renameSelected(document: DocumentId, revision: Long, title: String, issuedAt: LibraryActivation,
+        progress: SelectedAlbumRenameProgress): DocumentMutationResult =
+        checkNotNull(scoped).renameSelectedAlbum(issuedAt, document, revision, title, progress)
+
     override suspend fun load(id: DocumentId) = open().store.catalog.load(id)
     override suspend fun loadIssued(id: DocumentId, issuedAt: LibraryActivation) =
         scoped?.loadLibraryAlbum(issuedAt, id) ?: load(id)

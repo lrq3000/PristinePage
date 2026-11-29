@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.pristinepage.ApplicationServices
+import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderCoordinator
 import app.pristinepage.core.pipeline.RenderRequest
 import app.pristinepage.data.model.*
@@ -37,6 +38,9 @@ internal data class AtelierCaptureState(
     val photoNeedsRefresh: Boolean = false,
     val saveNeedsCheck: Boolean = false,
     val importIssues: List<AtelierImportIssue> = emptyList(),
+    val selectedFolder: Boolean = false,
+    val publishedFrom: LibraryActivation? = null,
+    val frozenReview: Boolean = false,
 ) {
     fun withImportResults(batch: ImportSessionId, results: List<IngestResult>): AtelierCaptureState =
         copy(importIssues = results.mapIndexedNotNull { index, result ->
@@ -60,14 +64,20 @@ internal class AtelierCaptureViewModel(
     val state = current.asStateFlow()
     private var dispatched: PhotoImportRequest? = null
     private var unconfirmedSave: ApplicationServices.AtelierSave? = null
+    private var frozenSelectedSave: ApplicationServices.AtelierSave? = null
     fun acknowledgeSave() { if (!current.value.open) current.value = AtelierCaptureState() }
 
-    fun open(issuedAt: LibraryActivation, title: String, target: DocumentSummary?) {
+    fun open(issuedAt: LibraryActivation, title: String, target: DocumentSummary?, selectedFolder: Boolean = false) {
         if (current.value.open) return
-        current.value = AtelierCaptureState(open = true, activation = issuedAt)
+        current.value = AtelierCaptureState(open = true, activation = issuedAt, selectedFolder = selectedFolder)
         run {
-            val opened = services.openDefaultAtelier(issuedAt, title, target)
-            if (opened.needsResume) current.value = current.value.copy(draft = opened.draft, resumeChoice = true)
+            val opened = if (selectedFolder) services.openSelectedAtelier(issuedAt, title, target)
+                else services.openDefaultAtelier(issuedAt, title, target)
+            val frozen = opened.frozen
+            if (frozen != null) {
+                frozenSelectedSave = if (frozen.canOfferSave) ApplicationServices.AtelierSave(issuedAt, frozen.draft, frozen.reviewed) else null
+                current.value = current.value.copy(draft = opened.draft, frozenReview = true, saveNeedsCheck = !frozen.canOfferSave)
+            } else if (opened.needsResume) current.value = current.value.copy(draft = opened.draft, resumeChoice = true)
             else show(issuedAt, opened.draft)
         }
     }
@@ -75,7 +85,7 @@ internal class AtelierCaptureViewModel(
     fun resumeChoice() {
         val existing = current.value.draft ?: return
         run { issuedAt ->
-            show(issuedAt, services.refreshDefaultAtelier(issuedAt, existing))
+            show(issuedAt, refreshDraft(issuedAt, existing))
             current.value = current.value.copy(resumeChoice = false)
         }
     }
@@ -86,8 +96,8 @@ internal class AtelierCaptureViewModel(
         run { issuedAt ->
             current.value = current.value.copy(importIssues = emptyList())
             withSkipRecovery(recover = { reconcilePhoto(issuedAt, draft) }) {
-                val request = services.reserveDefaultAtelier(issuedAt, draft, kind)
-                val observed = services.refreshDefaultAtelier(issuedAt, draft)
+                val request = useDraft({ reserve(issuedAt, draft, kind) }) { services.reserveDefaultAtelier(issuedAt, draft, kind) }
+                val observed = refreshDraft(issuedAt, draft)
                 if (observed.generation != draft.generation || observed.pending != request.session) photoChanged()
                 dispatched = null
                 current.value = current.value.copy(draft = observed, request = request)
@@ -108,8 +118,10 @@ internal class AtelierCaptureViewModel(
         current.value = state.copy(request = null)
         run { issuedAt ->
             withSkipRecovery(recover = { reconcilePhoto(issuedAt, draft) }) {
-                val delivered = imports.deliverAtelier(issuedAt, draft, request, result)
-                current.value = current.value.withImportResults(request.session, delivered.results).copy(draft = delivered.draft)
+                val (observed, results) = useDraft({ deliver(issuedAt, draft, request, result).let { it.draft to it.results } }) {
+                    imports.deliverAtelier(issuedAt, draft, request, result).let { it.draft to it.results }
+                }
+                current.value = current.value.withImportResults(request.session, results).copy(draft = observed)
             }
         }
         return true
@@ -123,7 +135,9 @@ internal class AtelierCaptureViewModel(
             val request = dispatched?.takeIf { it.issuedAt == issuedAt && it.session == batch }
                 ?: PhotoImportRequest.abandonmentOnly(batch, issuedAt)
             withSkipRecovery(recover = { reconcilePhoto(issuedAt, draft) }) {
-                current.value = current.value.copy(draft = imports.cancelAtelier(issuedAt, draft, request))
+                current.value = current.value.copy(draft = useDraft({ cancel(issuedAt, draft, request) }) {
+                    imports.cancelAtelier(issuedAt, draft, request)
+                })
                 dispatched = null
             }
         }
@@ -136,7 +150,7 @@ internal class AtelierCaptureViewModel(
 
     private suspend fun reconcilePhoto(issuedAt: LibraryActivation, draft: AtelierDraftView) {
         current.value = current.value.copy(photoNeedsRefresh = true)
-        val latest = services.refreshDefaultAtelier(issuedAt, draft)
+        val latest = refreshDraft(issuedAt, draft)
         if (latest.generation != draft.generation) photoChanged()
         if (latest.pending != dispatched?.session) dispatched = null
         current.value = current.value.copy(draft = latest, photoNeedsRefresh = false)
@@ -148,7 +162,7 @@ internal class AtelierCaptureViewModel(
     fun finish() {
         val draft = current.value.draft ?: return
         if (current.value.photoNeedsRefresh) return
-        run { issuedAt -> show(issuedAt, services.finishDefaultAtelier(issuedAt, draft)) }
+        run { issuedAt -> show(issuedAt, useDraft({ finish(issuedAt, draft) }) { services.finishDefaultAtelier(issuedAt, draft) }) }
     }
 
     fun skipPerspective() {
@@ -159,7 +173,7 @@ internal class AtelierCaptureViewModel(
             withSkipRecovery(recover = {
                 var restored = false
                 try {
-                    val latest = services.refreshDefaultAtelier(issuedAt, draft)
+                    val latest = refreshDraft(issuedAt, draft)
                     val editorPage = current.value.editor?.state?.value?.page
                     val livePage = latest.pages.singleOrNull { it.pageId == latest.selected }
                     if (latest.generation != draft.generation || latest.step != draft.step ||
@@ -176,19 +190,19 @@ internal class AtelierCaptureViewModel(
                 }
             }) {
                 for (item in draft.pages) {
-                    val page = services.loadDefaultAtelierPage(issuedAt, draft, item.pageId)
+                    val page = loadDraftPage(issuedAt, draft, item.pageId)
                     val shape = page.recipe.geometry
                     val whole = GeometryRecipe.None(shape.source, outputQuarterTurns = shape.outputQuarterTurns)
                     if (whole == shape) continue
                     val recipe = page.recipe.copy(geometry = whole)
-                    when (val result = services.checkpointDefaultAtelier(issuedAt, draft, page.pageId, page.recipeRevision, recipe)) {
+                    when (val result = checkpointDraft(issuedAt, draft, page.pageId, page.recipeRevision, recipe)) {
                         is SaveRecipeResult.Saved -> Unit
                         is SaveRecipeResult.Conflict -> throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT,
                             false, "draft_checkpoint_conflict", page.pageId.value))
                         is SaveRecipeResult.Rejected -> throw RepositoryFailure(result.error)
                     }
                 }
-                show(issuedAt, services.navigateDefaultAtelier(issuedAt, draft, selected, 1))
+                show(issuedAt, navigateDraft(issuedAt, draft, selected, 1))
             }
         }
     }
@@ -196,18 +210,24 @@ internal class AtelierCaptureViewModel(
     fun navigate(page: PageId, step: Int) {
         val draft = current.value.draft ?: return
         if (!draft.editing || page == draft.selected && step == draft.step) return
-        afterCheckpoint { issuedAt -> show(issuedAt, services.navigateDefaultAtelier(issuedAt, draft, page, step)) }
+        afterCheckpoint { issuedAt -> show(issuedAt, navigateDraft(issuedAt, draft, page, step)) }
     }
 
     fun addMore() {
         val draft = current.value.draft ?: return
-        afterCheckpoint { issuedAt -> show(issuedAt, services.addToDefaultAtelier(issuedAt, draft)) }
+        afterCheckpoint { issuedAt -> show(issuedAt, useDraft({ addMore(issuedAt, draft) }) { services.addToDefaultAtelier(issuedAt, draft) }) }
     }
 
     fun save() {
         val draft = current.value.draft ?: return
         val editor = current.value.editor ?: return
         afterCheckpoint { issuedAt ->
+            if (current.value.selectedFolder) {
+                val selectedPage = checkNotNull(editor.state.value.page)
+                val input = services.freezeSelectedAtelierSave(issuedAt, draft, selectedPage)
+                publishSelected(input)
+                return@afterCheckpoint
+            }
             val input = services.freezeDefaultAtelierSave(issuedAt, draft, checkNotNull(editor.state.value.page))
             unconfirmedSave = input
             current.value = current.value.copy(saveNeedsCheck = true)
@@ -238,6 +258,37 @@ internal class AtelierCaptureViewModel(
         current.value = current.value.copy(saveNeedsCheck = false)
     }
 
+    fun saveFrozenSelected() {
+        val review = frozenSelectedSave ?: return
+        if (current.value.saveNeedsCheck || !current.value.frozenReview) return
+        run { if (it == review.issuedAt) publishSelected(review) }
+    }
+
+    private suspend fun publishSelected(input: ApplicationServices.AtelierSave) {
+        val spent = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun fence() {
+            frozenSelectedSave = null
+            current.value.editor?.close()
+            current.value = current.value.copy(editor = null, frozenReview = true, saveNeedsCheck = true)
+        }
+        val saved = try {
+            services.saveSelectedAtelier(input) { spent.set(true) }
+        } catch (canceled: CancellationException) {
+            if (spent.get()) fence()
+            throw canceled
+        } catch (failure: Exception) {
+            if (spent.get()) {
+                fence()
+                throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, false, "selected_atelier_save_unconfirmed", null))
+            }
+            throw failure
+        }
+        frozenSelectedSave = null
+        current.value.editor?.close()
+        current.value = AtelierCaptureState(activation = saved.activation, saved = saved.saved.document,
+            selectedFolder = true, publishedFrom = input.issuedAt)
+    }
+
     private fun acceptSave(issuedAt: LibraryActivation, saved: AtelierSavedPages) {
         unconfirmedSave = null
         current.value.editor?.close()
@@ -256,9 +307,10 @@ internal class AtelierCaptureViewModel(
         if (abandon && (current.value.saveNeedsCheck || current.value.photoNeedsRefresh)) return
         run { issuedAt ->
             val draft = current.value.draft
-            if (abandon && draft != null) services.abandonDefaultAtelier(issuedAt, draft)
+            if (abandon && draft != null) useDraft({ abandon(issuedAt, draft) }) { services.abandonDefaultAtelier(issuedAt, draft) }
             current.value.editor?.close()
             unconfirmedSave = null
+            frozenSelectedSave = null
             dispatched = null
             current.value = AtelierCaptureState()
         }
@@ -267,14 +319,18 @@ internal class AtelierCaptureViewModel(
     private suspend fun show(issuedAt: LibraryActivation, view: AtelierDraftView) {
         val selected = view.selected
         val editor = if (view.editing && selected != null) {
-            val page = services.loadDefaultAtelierPage(issuedAt, view, selected)
+            val page = loadDraftPage(issuedAt, view, selected)
+            val selectedFolder = current.value.selectedFolder
             val renderer = object : RenderCoordinator {
-                override suspend fun render(request: RenderRequest) = services.renderDefaultAtelier(issuedAt, view, request)
+                override suspend fun render(request: RenderRequest) = if (selectedFolder) {
+                    services.useSelectedAtelier { render(issuedAt, view, request) }
+                } else services.renderDefaultAtelier(issuedAt, view, request)
             }
             EditorSession(page.documentId.value, selected.value, object : EditorActions {
-                override suspend fun load(documentId: DocumentId, pageId: PageId) = services.loadDefaultAtelierPage(issuedAt, view, pageId)
-                override suspend fun save(pageId: PageId, expectedRevision: Long, recipe: app.pristinepage.core.pipeline.Recipe) =
-                    services.checkpointDefaultAtelier(issuedAt, view, pageId, expectedRevision, recipe)
+                override suspend fun load(documentId: DocumentId, pageId: PageId) =
+                    loadDraftPage(issuedAt, view, pageId, selectedFolder)
+                override suspend fun save(pageId: PageId, expectedRevision: Long, recipe: Recipe) =
+                    checkpointDraft(issuedAt, view, pageId, expectedRevision, recipe, selectedFolder)
             }, renderer, viewModelScope, RenderedPreviewBitmapLoader(services.budget), services.budget).also { it.setActive(false) }
         } else null
         val old = current.value.editor
@@ -298,6 +354,26 @@ internal class AtelierCaptureViewModel(
                 current.value = current.value.copy(busy = false)
             }
         }
+    }
+
+    private suspend fun <T> useDraft(selected: suspend SelectedAtelierDraftActions.() -> T,
+        inSelectedFolder: Boolean = current.value.selectedFolder, default: suspend () -> T,
+    ): T = if (inSelectedFolder) services.useSelectedAtelier(selected) else default()
+
+    private suspend fun refreshDraft(issuedAt: LibraryActivation, draft: AtelierDraftView): AtelierDraftView =
+        useDraft({ refresh(issuedAt, draft) }) { services.refreshDefaultAtelier(issuedAt, draft) }
+
+    private suspend fun navigateDraft(issuedAt: LibraryActivation, draft: AtelierDraftView, page: PageId, step: Int): AtelierDraftView =
+        useDraft({ navigate(issuedAt, draft, page, step) }) { services.navigateDefaultAtelier(issuedAt, draft, page, step) }
+
+    private suspend fun loadDraftPage(issuedAt: LibraryActivation, draft: AtelierDraftView, page: PageId,
+        selectedFolder: Boolean = current.value.selectedFolder,
+    ): EditablePage = useDraft({ load(issuedAt, draft, page) }, selectedFolder) { services.loadDefaultAtelierPage(issuedAt, draft, page) }
+
+    private suspend fun checkpointDraft(issuedAt: LibraryActivation, draft: AtelierDraftView, page: PageId, revision: Long, recipe: Recipe,
+        selectedFolder: Boolean = current.value.selectedFolder,
+    ): SaveRecipeResult = useDraft({ checkpoint(issuedAt, draft, page, revision, recipe) }, selectedFolder) {
+        services.checkpointDefaultAtelier(issuedAt, draft, page, revision, recipe)
     }
 
     override fun onCleared() { current.value.editor?.close() }

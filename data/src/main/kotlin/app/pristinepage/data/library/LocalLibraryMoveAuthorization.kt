@@ -17,7 +17,11 @@ import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
 
 /** One-shot spend records beneath the same exclusively owned private operation root on every open. The caller bounds the operation, makes its ancestry durable, and supplies a stable key per exact destination leaf that cannot change with the parent proof or process. */
-internal class LocalLibraryMoveAuthorization(directory: File, private val sync: DirectorySync = PlatformDirectorySync) {
+internal class LocalLibraryMoveAuthorization(
+    directory: File, private val sync: DirectorySync = PlatformDirectorySync,
+    private val onSpent: ((String, ByteArray) -> Unit)? = null,
+    private val beforeConsume: (leaf: String, proof: FileProof) -> Unit = { _, _ -> },
+) {
     private val root = directory.absoluteFile.toPath()
 
     /** A spend neither proves that the move ran nor authorizes replay. On write/force failure preserve any visible record. */
@@ -28,6 +32,7 @@ internal class LocalLibraryMoveAuthorization(directory: File, private val sync: 
         val expected = encode(leaf, parents, proof)
         forceRoot()
         requireOwner()
+        beforeConsume(leaf, proof)
         FileChannel.open(path, CREATE_NEW, WRITE, NOFOLLOW_LINKS).use { channel ->
             val bytes = ByteBuffer.wrap(expected)
             while (bytes.hasRemaining()) {
@@ -38,6 +43,7 @@ internal class LocalLibraryMoveAuthorization(directory: File, private val sync: 
         forceRoot()
         requireOwner()
         requireExact(path, expected)
+        onSpent?.invoke(leaf, expected.copyOf())
     }
 
     /** Verification only. Positive absence is distinct from a corrupt, uncertain or inaccessible spend. It is not permission to move. */
@@ -88,7 +94,11 @@ internal class LocalLibraryMoveAuthorization(directory: File, private val sync: 
 
     companion object {
         /** Verify only the closed record envelope. A syntactically valid spend still proves no provider move. */
-        fun isCanonicalAndroidRecord(path: Path, leaf: String): Boolean {
+        fun isCanonicalAndroidRecord(path: Path, leaf: String): Boolean = readAndroidRecord(path, leaf) != null
+
+        data class AndroidSpend(val digest: String, val byteCount: Long, val recordSha256: String)
+
+        fun readAndroidRecord(path: Path, leaf: String): AndroidSpend? {
             val bytes = ByteArray(513)
             val size = FileChannel.open(path, READ, NOFOLLOW_LINKS).use { channel ->
                 val buffer = ByteBuffer.wrap(bytes)
@@ -99,14 +109,15 @@ internal class LocalLibraryMoveAuthorization(directory: File, private val sync: 
                 }
                 buffer.position()
             }
-            if (size !in 1..512) return false
+            if (size !in 1..512) return null
             val value = String(bytes, 0, size, Charsets.US_ASCII)
             val fields = value.split('\n', limit = 8)
-            return fields.size == 7 && fields.last().isEmpty() && fields[0] == "pristinepage-library-move-spent-v1" &&
+            val valid = fields.size == 7 && fields.last().isEmpty() && fields[0] == "pristinepage-library-move-spent-v1" &&
                 fields[1] == leaf && HEX.matches(fields[2]) && fields[3].split(':', limit = 3).let { id ->
                     id.size == 2 && id[0].toLongOrNull()?.let { it >= 0 && it.toString() == id[0] } == true &&
                         id[1].toLongOrNull()?.let { it > 0 && it.toString() == id[1] } == true
                 } && HEX.matches(fields[4]) && fields[5].toLongOrNull()?.let { it > 0 && it.toString() == fields[5] } == true
+            return if (valid) AndroidSpend(fields[4], fields[5].toLong(), backupSha256(bytes.copyOf(size))) else null
         }
 
         private val HEX = Regex("[0-9a-f]{64}")

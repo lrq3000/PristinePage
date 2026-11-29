@@ -120,4 +120,29 @@ class PreviewGenerationTest {
         scheduler.schedule(request(2)); runCurrent(); renderer.gates[2]!!.completeExceptionally(IllegalStateException("private/path/never-publish")); runCurrent()
         assertSame(first.result,scheduler.preview); assertEquals(RenderStatus.PROCESSING_FAILED,scheduler.field<RenderStatus>("Failure")); assertFalse(scheduler.state.toString().contains("private/path")); scheduler.close(); first.assertClosed()
     }
+
+    @Test fun incompatibleStoredSourceConversionReportsAnExplicitUnavailableRender() = runTest {
+        val renderer = ControlledRenderer()
+        val scheduler = Harness(renderer, this)
+        val selected = request(1)
+        scheduler.schedule(selected)
+        runCurrent()
+        renderer.finish(1, RenderResult(selected, RenderStatus.UNAVAILABLE, null, emptyList(), listOf("source_conversion_unavailable")))
+        runCurrent()
+        assertNull(scheduler.preview)
+        assertEquals(RenderStatus.UNAVAILABLE, scheduler.field<RenderStatus>("Failure"))
+        assertTrue(scheduler.field("StoredConversionUnavailable"))
+        scheduler.schedule(selected.copy(generation = 2))
+        assertTrue(scheduler.field("StoredConversionUnavailable"))
+        runCurrent()
+        assertFalse(2L in renderer.requests)
+        val next = selected.copy(generation = 3, sourceId = "00000000-0000-0000-0000-000000000003")
+        scheduler.schedule(next)
+        assertFalse(scheduler.field("StoredConversionUnavailable"))
+        runCurrent()
+        renderer.finish(3, RenderResult(next, RenderStatus.UNAVAILABLE, null, emptyList(), listOf("provider_unavailable")))
+        runCurrent()
+        assertFalse(scheduler.field("StoredConversionUnavailable"))
+        scheduler.close()
+    }
 }

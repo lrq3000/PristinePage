@@ -4,7 +4,9 @@ import android.content.Context
 import android.net.Uri
 import android.provider.Settings
 import app.pristinepage.core.pipeline.Recipe
+import app.pristinepage.core.pipeline.RenderCoordinator
 import app.pristinepage.data.model.DocumentId
+import app.pristinepage.data.model.DocumentMutationResult
 import app.pristinepage.data.model.DocumentOverview
 import app.pristinepage.data.model.EditablePage
 import app.pristinepage.data.model.OperationError
@@ -352,9 +354,7 @@ class AndroidLibraryStartup(context: Context) {
         }
         if (samePopulatedBinding != null) return samePopulatedBinding
         return reconnectRecordedRecipe(issuedAt, verifyRemembered = {
-            reader.verifyRecipeEditTarget(tree, selected.expectedGeneration) {
-                if (authority.read() != selected) activationChanged()
-            }
+            reader.verifyRememberedRevision(selected, authority)
         }, recoverVerified = {
             if (!allowSuccessor) throw LibraryTreeUnavailable("The remembered library selection cannot be advanced")
             reader.recoverInterruptedImport(selected, authority, beforePointerReplace, allowImportRecovery)
@@ -363,7 +363,7 @@ class AndroidLibraryStartup(context: Context) {
     }
 
     /** An explicit action, never a recovery fallback for interrupted selected-folder work. */
-    suspend fun returnToDefault(issuedAt: LibraryActivation): LibraryActivation = withContext(Dispatchers.IO) {
+    suspend fun returnToDefault(issuedAt: LibraryActivation, scratchDirectory: File = File(app.filesDir, "library-working-scratch")): LibraryActivation = withContext(Dispatchers.IO) {
         val (authority, before) = readSelection(allowBootstrap = false) ?: folderNotSelected()
         if (before.activation() != issuedAt || before is LocalSelectedLibraryAuthority.Selected.Default) activationChanged()
         val files = app.filesDir.toPath().toRealPath()
@@ -376,6 +376,7 @@ class AndroidLibraryStartup(context: Context) {
             requireCurrent()
             val source = before as? LocalSelectedLibraryAuthority.Selected.Folder ?: reconnect()
             RoomSelectedLibraryMerge.requireNoUnsettledMove(files, source, ::requireCurrent)
+            AndroidLibraryTreeRead(app, scratchDirectory).settleAcquisitionBeforeDeparture(source, authority, lease, ::requireCurrent)
             val database = app.getDatabasePath("pristinepage.db")
             if (!java.nio.file.Files.isRegularFile(database.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
                 throw IOException("The original default database is unavailable")
@@ -894,9 +895,10 @@ class AndroidLibraryStartup(context: Context) {
                 is LocalSelectedLibraryAuthority.Selected.Reconnect -> reconnect()
             }
             if (!preview.claim()) throw IOException("The empty-folder confirmation was already used")
-            val generation = AndroidEmptyLibraryFolder(app, scratchDirectory).start(preview.tree, preview.root, previous, requireCurrent)
             val reader = AndroidLibraryTreeRead(app, scratchDirectory)
-            reader.verifyRecipeEditTarget(preview.tree, generation, requireCurrent).also { reader.requireConfirmedRoot(it, preview.root) }
+            AndroidEmptyLibraryFolder(app, scratchDirectory).start(preview.tree, preview.root, previous, requireCurrent) { generation ->
+                reader.verifyRecipeEditTarget(preview.tree, generation, requireCurrent).also { reader.requireConfirmedRoot(it, preview.root) }
+            }
         }
 
     private suspend fun selectVerifiedFolder(scratchDirectory: File, issuing: LibraryActivation, tree: Uri,
@@ -917,7 +919,10 @@ class AndroidLibraryStartup(context: Context) {
             }
             requireCurrent()
             when (before) {
-                is LocalSelectedLibraryAuthority.Selected.Folder -> RoomSelectedLibraryMerge.requireNoUnsettledMove(files, before, ::requireCurrent)
+                is LocalSelectedLibraryAuthority.Selected.Folder -> {
+                    RoomSelectedLibraryMerge.requireNoUnsettledMove(files, before, ::requireCurrent)
+                    AndroidLibraryTreeRead(app, scratchDirectory).settleAcquisitionBeforeDeparture(before, authority, lease, ::requireCurrent)
+                }
                 is LocalSelectedLibraryAuthority.Selected.Reconnect -> reconnect()
                 is LocalSelectedLibraryAuthority.Selected.Default -> {
                     LocalMoveToEmptyAttempts(files, identity = ::androidPrivateLibraryNode).requireClear(before, ::requireCurrent)
@@ -1001,8 +1006,10 @@ class AndroidLibraryStartup(context: Context) {
     internal suspend fun publishSelectedRecipeEdit(
         scratchDirectory: File, issuedAt: LibraryActivation, operation: String, document: DocumentId, page: PageId,
         expectedRevision: Long, admission: RecipeAdmission, edit: (Recipe) -> Recipe,
-    ): AndroidLibraryTreeRead.SelectedRecipeEdit = withSelectedRecipePublication(scratchDirectory, issuedAt, operation, document, page,
-        expectedRevision, admission, edit, {}) { _, _, result, _, _ -> result }
+    ): AndroidLibraryTreeRead.SelectedCatalogEdit<SaveRecipeResult.Saved, SaveRecipeResult> =
+        withSelectedCatalogPublication(scratchDirectory, issuedAt, operation, {}, stage = { baseline, file ->
+            stageRecipeChange(baseline, file, document, page, expectedRevision, admission, edit)
+        }) { _, _, result, _, _ -> result }
 
     sealed interface SelectedRecipeSave {
         data class Activated(val activation: LibraryActivation, val saved: SaveRecipeResult.Saved, val cleanupPending: Boolean) : SelectedRecipeSave
@@ -1014,32 +1021,95 @@ class AndroidLibraryStartup(context: Context) {
         scratchDirectory: File, issuedAt: LibraryActivation, operation: String, document: DocumentId, page: PageId,
         expectedRevision: Long, admission: RecipeAdmission, onPublicationStarted: () -> Unit = {},
         onPointerVerified: (LibraryActivation) -> Unit = {}, edit: (Recipe) -> Recipe,
-    ): SelectedRecipeSave = withSelectedRecipePublication(scratchDirectory, issuedAt, operation, document, page,
-        expectedRevision, admission, edit, { onPublicationStarted() }) { reader, authority, result, lease, requirePredecessor ->
+    ): SelectedRecipeSave = withSelectedCatalogPublication(scratchDirectory, issuedAt, operation, onPublicationStarted, stage = { baseline, file ->
+        stageRecipeChange(baseline, file, document, page, expectedRevision, admission, edit)
+    }) { reader, authority, result, lease, requirePredecessor ->
         when (result) {
-            is AndroidLibraryTreeRead.SelectedRecipeEdit.Refused -> SelectedRecipeSave.Refused(result.result)
-            is AndroidLibraryTreeRead.SelectedRecipeEdit.Published -> throw IOException("The active edit has no live receipt")
-            is AndroidLibraryTreeRead.SelectedRecipeEdit.Completed -> {
-                val (binding, _, successor) = result.receipt.intent
-                val next = reader.withBoundRecipeAdoption(result, lease, requirePredecessor,
-                     advance = { beforeSwap -> authority.advanceOrReadVerifiedFolderGeneration(binding, successor, requireCurrent = beforeSwap) },
-                    requireAdvanced = {
-                        if (authority.read() != it) reconnect()
-                        // Notify the caller while the exact pointer proof is still held, before later provider checks or dispatcher delivery.
-                        onPointerVerified(it.activation())
-                    })
-                val settled = reader.settleLiveRecipeAdoption(result, lease, next, authority)
-                SelectedRecipeSave.Activated(next.activation(), result.projection, cleanupPending = !settled)
+            is AndroidLibraryTreeRead.SelectedCatalogEdit.Refused -> SelectedRecipeSave.Refused(result.result)
+            is AndroidLibraryTreeRead.SelectedCatalogEdit.Published -> throw IOException("The active edit has no live receipt")
+            is AndroidLibraryTreeRead.SelectedCatalogEdit.Completed -> {
+                val (activation, cleanupPending) = adoptSelectedCatalogEdit(reader, authority, result, lease, requirePredecessor, onPointerVerified)
+                SelectedRecipeSave.Activated(activation, result.projection, cleanupPending)
             }
         }
     }
 
-    private suspend fun <T : Any> withSelectedRecipePublication(
-        scratchDirectory: File, issuedAt: LibraryActivation, operation: String, document: DocumentId, page: PageId,
-        expectedRevision: Long, admission: RecipeAdmission, edit: (Recipe) -> Recipe,
-        onPublicationStarted: (LibraryGeneration) -> Unit,
-        consume: suspend (AndroidLibraryTreeRead, LocalSelectedLibraryAuthority, AndroidLibraryTreeRead.SelectedRecipeEdit,
+    sealed interface SelectedAlbumRename {
+        data class Activated(val activation: LibraryActivation, val result: DocumentMutationResult.Applied, val cleanupPending: Boolean) : SelectedAlbumRename
+        data class Refused(val result: DocumentMutationResult) : SelectedAlbumRename
+    }
+
+    /** The ordinary Room rename is delivered only after its catalog-only successor has been verified and adopted. */
+    suspend fun advanceSelectedAlbumRename(
+        scratchDirectory: File, issuedAt: LibraryActivation, operation: String, document: DocumentId,
+        expectedRevision: Long, title: String, onPublicationStarted: () -> Unit = {},
+        onPointerVerified: (LibraryActivation) -> Unit = {},
+    ): SelectedAlbumRename = withSelectedCatalogPublication(scratchDirectory, issuedAt, operation, onPublicationStarted, stage = { baseline, file ->
+        stageRename(baseline, file, document, expectedRevision, title)
+    }) { reader, authority, result, lease, requirePredecessor ->
+        when (result) {
+            is AndroidLibraryTreeRead.SelectedCatalogEdit.Refused -> SelectedAlbumRename.Refused(result.result)
+            is AndroidLibraryTreeRead.SelectedCatalogEdit.Published -> throw IOException("The active edit has no live receipt")
+            is AndroidLibraryTreeRead.SelectedCatalogEdit.Completed -> {
+                val (activation, cleanupPending) = adoptSelectedCatalogEdit(reader, authority, result, lease, requirePredecessor, onPointerVerified)
+                SelectedAlbumRename.Activated(activation, result.projection, cleanupPending)
+            }
+        }
+    }
+
+    private suspend fun adoptSelectedCatalogEdit(
+        reader: AndroidLibraryTreeRead, authority: LocalSelectedLibraryAuthority, result: AndroidLibraryTreeRead.SelectedCatalogEdit.Completed<*>,
+        lease: SelectedLibraryWriteLease, requirePredecessor: () -> Unit, onPointerVerified: (LibraryActivation) -> Unit,
+    ): Pair<LibraryActivation, Boolean> {
+        val (binding, _, successor) = result.receipt.intent
+        val next = reader.withBoundRecipeAdoption(result, lease, requirePredecessor,
+            advance = { beforeSwap -> authority.advanceOrReadVerifiedFolderGeneration(binding, successor, requireCurrent = beforeSwap) },
+            requireAdvanced = {
+                if (authority.read() != it) reconnect()
+                // Notify the caller while the exact pointer proof is still held, before later provider checks or dispatcher delivery.
+                onPointerVerified(it.activation())
+            })
+        val settled = reader.settleLiveRecipeAdoption(result, lease, next, authority)
+        return next.activation() to !settled
+    }
+
+    class SelectedAtelierSave internal constructor(
+        val activation: LibraryActivation, val saved: SelectedAtelierPublishedPages, val cleanupPending: Boolean,
+    )
+
+    /** The app owns the frozen review; this boundary closes both provider and private-draft scopes before exposing a successor. */
+    suspend fun advanceSelectedAtelierSave(
+        scratchDirectory: File, issuedAt: LibraryActivation, drafts: SelectedAtelierDraftStore,
+        view: app.pristinepage.data.repository.AtelierDraftView, reviewed: List<EditablePage>,
+        renderer: (ScopedCommittedOriginals) -> RenderCoordinator, onPublicationStarted: () -> Unit,
+        onPointerVerified: (LibraryActivation) -> Unit,
+    ): SelectedAtelierSave = withSelectedCatalogAuthority(scratchDirectory, issuedAt) { reader, authority, selected, requireSelected ->
+        reader.appendBoundAcquisition(selected, authority, requireSelected, { onPublicationStarted() },
+            drafts, view, reviewed, renderer) { result, lease ->
+            when (result) {
+                is AndroidLibraryTreeRead.SelectedCatalogEdit.Completed -> {
+                    val (activation, cleanupPending) = adoptSelectedCatalogEdit(reader, authority, result, lease, requireSelected, onPointerVerified)
+                    SelectedAtelierSave(activation, result.projection, cleanupPending)
+                }
+                else -> throw IOException("The Selected acquisition has no live completion")
+            }
+        }
+    }
+
+    private suspend fun <S : Any, R : Any, T : Any> withSelectedCatalogPublication(
+        scratchDirectory: File, issuedAt: LibraryActivation, operation: String, onPublicationStarted: () -> Unit,
+        stage: suspend RoomLibraryCatalogStage.(RoomLibrarySavedCatalog.Snapshot, File) -> RoomLibraryCatalogStage.CatalogEdit<S, R>,
+        consume: suspend (AndroidLibraryTreeRead, LocalSelectedLibraryAuthority, AndroidLibraryTreeRead.SelectedCatalogEdit<S, R>,
             SelectedLibraryWriteLease, () -> Unit) -> T,
+    ): T = withSelectedCatalogAuthority(scratchDirectory, issuedAt) { reader, authority, selected, requireSelected ->
+        reader.appendBoundCatalogEdit(selected, authority, operation, requireSelected, { onPublicationStarted() }, stage) { result, lease ->
+            consume(reader, authority, result, lease, requireSelected)
+        }
+    }
+
+    private suspend fun <T : Any> withSelectedCatalogAuthority(
+        scratchDirectory: File, issuedAt: LibraryActivation,
+        use: suspend (AndroidLibraryTreeRead, LocalSelectedLibraryAuthority, LocalSelectedLibraryAuthority.Selected.Folder, () -> Unit) -> T,
     ): T {
         val (authority, loaded) = readSelection(allowBootstrap = false) ?: folderNotSelected()
         if (loaded.activation() != issuedAt) {
@@ -1056,10 +1126,9 @@ class AndroidLibraryStartup(context: Context) {
         }
         val reader = AndroidLibraryTreeRead(app, scratchDirectory)
         return try {
-            reader.appendBoundRecipeEdit(selected, authority, operation, document, page, expectedRevision, admission, ::requireSelected, edit, onPublicationStarted) { result, lease ->
-                consume(reader, authority, result, lease, ::requireSelected)
-            }
+            use(reader, authority, selected, ::requireSelected)
         } catch (_: LibraryTreeUnavailable) { reconnect() }
+        catch (_: UnexpectedLibraryTip) { reconnect() }
         catch (_: ExactLibraryWriteAccessUnavailable) { reconnect() }
     }
 

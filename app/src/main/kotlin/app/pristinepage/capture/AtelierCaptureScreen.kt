@@ -76,12 +76,24 @@ import kotlinx.coroutines.withTimeoutOrNull
     }
     fun back() {
         if (!canLeave) return
+        if (state.frozenReview) { owner.leave(abandon = false); return }
         if (review && draft?.editing == false) { review = false; return }
         if (draft?.pages.isNullOrEmpty() && draft?.pending == null && !state.photoNeedsRefresh) owner.leave(abandon = true)
         else askBeforeLeaving()
     }
     BackHandler { back() }
-    if (state.resumeChoice) {
+    if (state.frozenReview) {
+        Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(stringResource(R.string.atelier_selected_frozen_review), style = MaterialTheme.typography.headlineSmall)
+            if (state.saveNeedsCheck) Text(stringResource(R.string.atelier_selected_save_unconfirmed))
+            else {
+                Text(stringResource(R.string.atelier_import_count, draft?.pages?.size ?: 0))
+                state.error?.let { Text(acquisitionError(it), color = MaterialTheme.colorScheme.error) }
+                Button(owner::saveFrozenSelected, enabled = !state.busy) { Text(stringResource(R.string.atelier_wizard_save)) }
+            }
+            TextButton({ owner.leave(false) }, enabled = !state.busy) { Text(stringResource(R.string.atelier_back)) }
+        }
+    } else if (state.resumeChoice) {
         Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(stringResource(R.string.atelier_import_resume_title), style = MaterialTheme.typography.headlineSmall)
             Text(stringResource(if (draft?.target == null) R.string.atelier_import_resume_new else R.string.atelier_import_resume_append))

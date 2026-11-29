@@ -90,6 +90,9 @@ internal class LibraryBackupRead(
     fun openAdmittedOriginal(objectId: ObjectId): InputStream =
         store.open(objectId) ?: throw IOException("The verified library original is missing")
 
+    /** The acquisition planner owns the exact predecessor/root scope; only positive absence may plan a new object. */
+    fun openAcquisitionOriginal(objectId: ObjectId): InputStream? = store.open(objectId)
+
     private fun checkTip(generation: LibraryGeneration, retainedPredecessor: LibraryGeneration? = null) {
         checkpoint()
         val inventory = store.generationInventory(checkpoint)

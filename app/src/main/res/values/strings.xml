@@ -219,6 +219,7 @@
     <string name="error_source_unavailable">The selected source or document is unavailable. Refresh or select another photo.</string>
     <string name="editor_save_delivery_unconfirmed">This edit may already be saved. Reopen the page to check before trying again.</string>
     <string name="editor_save_attempt_unconfirmed">The save stopped before writing to the library folder. Reopen the page before trying again.</string>
+    <string name="editor_stored_conversion_unavailable">This device cannot render the saved image conversion. The original, edits, and saved text are still in the library.</string>
     <string name="editor_selected_preview_only">You can preview changes, but saving is unavailable for this library right now.</string>
     <string name="editor_library_reconnect_required">Access to this library changed. Reconnect it before saving edits.</string>
     <string name="editor_library_changed">The active library changed. Return to My scans and reopen the page.</string>
@@ -351,6 +352,10 @@
     <string name="atelier_created">Show creation date</string>
     <string name="atelier_date_setting_note">When sorting by name, choose which date to show. Sorting by date always shows that date.</string>
     <string name="atelier_rename">Rename album</string>
+    <string name="atelier_album_rename_unconfirmed">The rename could not be confirmed. Reconnect the library in Settings before trying again.</string>
+    <string name="atelier_rename_no_space">There is not enough space to rename this album. Free up space and try again.</string>
+    <string name="atelier_selected_save_unconfirmed">The album save could not be confirmed. Return to Settings and reconnect this library before trying again.</string>
+    <string name="atelier_selected_frozen_review">Review the pending album save</string>
     <string name="atelier_title">Album name</string>
     <string name="atelier_save_title">Save name</string>
     <string name="atelier_use_current_revision">Use the latest album version</string>

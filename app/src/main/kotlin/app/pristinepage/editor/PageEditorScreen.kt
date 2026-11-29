@@ -188,13 +188,14 @@ class PageEditorScreen(
                             Text(stringResource(when (status) {
                                 RenderStatus.RESOURCE_LIMIT -> R.string.error_resource_limit
                                 RenderStatus.STORAGE_FAILED -> R.string.error_storage_failed
-                                RenderStatus.UNAVAILABLE -> R.string.error_provider_unavailable
+                                RenderStatus.UNAVAILABLE -> if (preview.storedConversionUnavailable) R.string.editor_stored_conversion_unavailable
+                                    else R.string.error_provider_unavailable
                                 RenderStatus.INVALID_INPUT -> if (preview.request == null) R.string.editor_shape_invalid_input else R.string.error_invalid_input
                                 RenderStatus.INVALID_MAP -> R.string.editor_shape_invalid_map
                                 RenderStatus.CANCELED -> R.string.error_canceled
                                 else -> R.string.error_processing
                             }), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.onErrorContainer)
-                            TextButton(onClick = session::retryPreview, enabled = editable, modifier = control("editor-retry-preview")) {
+                            if (!preview.storedConversionUnavailable) TextButton(onClick = session::retryPreview, enabled = editable, modifier = control("editor-retry-preview")) {
                                 Text(stringResource(R.string.editor_retry_preview))
                             }
                         }
@@ -470,6 +471,7 @@ private fun executedLabel(id: String): Int? = when (id) {
 
 @Composable private fun ShapeSaveNotice(state: EditorState, preview: PreviewState) {
     val message = when {
+        preview.storedConversionUnavailable -> R.string.editor_stored_conversion_unavailable
         state.view != EditorView.RESULT -> R.string.editor_shape_need_result
         preview.failure != null -> R.string.editor_shape_unverified
         else -> R.string.editor_shape_wait

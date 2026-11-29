@@ -49,6 +49,7 @@ internal val EditorState.saveNeedsReopen: Boolean get() = when (error?.safeMessa
 }
 
 internal fun EditorState.shapeBlocksApply(preview: PreviewState): Boolean {
+    if (preview.storedConversionUnavailable) return true
     val page = page ?: return false
     val draft = draft ?: return false
     val accepted = page.recipe.geometry
