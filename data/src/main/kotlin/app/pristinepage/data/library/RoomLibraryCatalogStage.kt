@@ -42,9 +42,9 @@ internal class RoomLibraryCatalogStage(private val application: Context) {
     suspend fun write(snapshot: RoomLibrarySavedCatalog.Snapshot, file: File, acknowledgeClose: () -> Unit = {}): Int =
         withFreshStage(snapshot, file, acknowledgeClose) { _, schema -> schema }
 
-    /** Let the writer pin the actual file while Room still owns it, before close can invalidate its identity. */
-    suspend fun writeOwned(snapshot: RoomLibrarySavedCatalog.Snapshot, file: File, opened: () -> Unit): Int =
-        withFreshStage(snapshot, file, {}, opened) { _, schema -> schema }
+    /** SQLite initializes an exclusively created empty file; the caller retains its original descriptor through closure. */
+    suspend fun writeOwned(snapshot: RoomLibrarySavedCatalog.Snapshot, file: File, requireOwned: () -> Unit): Int =
+        withFreshStage(snapshot, file, {}, requireOwned) { _, schema -> schema }
 
     /** Apply the standard revision transaction only to a new app-owned catalog. The closed candidate conveys no publication authority. */
     suspend fun stageRecipeEdit(
@@ -87,16 +87,17 @@ internal class RoomLibraryCatalogStage(private val application: Context) {
 
     private suspend fun <T : Any> withFreshStage(
         snapshot: RoomLibrarySavedCatalog.Snapshot, file: File, acknowledgeClose: () -> Unit,
-        opened: () -> Unit = {},
+        requireOwned: (() -> Unit)? = null,
         block: suspend (PristineDatabase, Int) -> T,
     ): T {
-        if (!Files.notExists(file.toPath(), NOFOLLOW_LINKS)) throw IOException("Library staging catalog already exists")
+        if (requireOwned != null) requireOwned()
+        else if (!Files.notExists(file.toPath(), NOFOLLOW_LINKS)) throw IOException("Library staging catalog already exists")
         val stage = database(file)
         var primary: Throwable? = null
         try {
             val sql = stage.openHelper.writableDatabase
             if (sql.path != file.path) throw IOException("Library stage path mismatch")
-            opened()
+            requireOwned?.invoke()
             sql.query("PRAGMA journal_mode=DELETE").use {
                 if (!it.moveToFirst() || it.getString(0) != "delete") throw IOException("Library stage cannot be closed without a journal")
             }

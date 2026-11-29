@@ -114,7 +114,46 @@ class LocalEmptyLibraryAttemptsTest {
         for (leaf in listOf("a", "b")) journal.consume(leaf.repeat(64), "c".repeat(64), FileProof("1:2", "d".repeat(64), 10))
         assertThrows(IOException::class.java) { attempt.archivePublished() }
         assertTrue(moved)
+        assertThrows(IOException::class.java) { LocalEmptyLibraryAttempts(root, barrier, ::node).allocate() }
+    }
+
+    @Test fun aFreshOwnerSettlesAnInterruptedMoveOfTheExactPrivateArchive() {
+        val root = temporary.newFolder().canonicalFile.toPath()
+        val archived = interruptArchive(root)
+        val namesAndBytes = archived.toFile().listFiles()!!.associate { it.name to it.readBytes().toList() }
+        val next = LocalEmptyLibraryAttempts(root, sync, ::node).allocate()
+        assertTrue(Files.isDirectory(next.directory))
+        assertEquals(namesAndBytes, archived.toFile().listFiles()!!.associate { it.name to it.readBytes().toList() })
+    }
+
+    @Test fun anInterruptedArchiveWithAByteIdenticalReplacementRemainsFenced() {
+        val root = temporary.newFolder().canonicalFile.toPath()
+        val archived = interruptArchive(root)
+        val catalog = archived.resolve("catalog.sqlite")
+        val held = root.resolve("displaced.sqlite")
+        Files.move(catalog, held)
+        val bytes = Files.readAllBytes(held)
+        Files.write(catalog, bytes)
+        Files.setAttribute(catalog, "basic:creationTime", FileTime.fromMillis(100_000))
         assertThrows(IOException::class.java) { LocalEmptyLibraryAttempts(root, sync, ::node).allocate() }
+        assertArrayEquals(bytes, Files.readAllBytes(catalog))
+        assertArrayEquals(bytes, Files.readAllBytes(held))
+    }
+
+    private fun interruptArchive(root: Path): Path {
+        val barrier = DirectorySync { directory ->
+            directory.name != "files-empty-history-v2" || directory.list()?.isEmpty() == true
+        }
+        val attempt = LocalEmptyLibraryAttempts(root, barrier, ::node).allocate()
+        stage(attempt, 42)
+        attempt.recordIntent(byteArrayOf(42))
+        val journal = LocalLibraryMoveAuthorization(attempt.directory.toFile(), sync, attempt::noteSpend)
+        for (leaf in listOf("a", "b")) journal.consume(leaf.repeat(64), "c".repeat(64), FileProof("1:2", "d".repeat(64), 10))
+        assertThrows(IOException::class.java) { attempt.archivePublished() }
+        val archive = root.resolve("files-empty-history-v2").resolve(attempt.directory.fileName)
+        assertTrue(Files.isDirectory(archive))
+        assertFalse(Files.exists(attempt.directory))
+        return archive
     }
 
     @Test fun aWellFormedSubstituteForASpentLeafCannotSettle() {
@@ -131,8 +170,8 @@ class LocalEmptyLibraryAttemptsTest {
 
     private fun attempts() = LocalEmptyLibraryAttempts(temporary.newFolder().canonicalFile.toPath(), sync, ::node)
 
-    private fun node(path: Path): Any =
-        Files.readAttributes(path, BasicFileAttributes::class.java).let { it.fileKey() ?: it.creationTime() }
+    private fun node(path: Path): String =
+        Files.readAttributes(path, BasicFileAttributes::class.java).let { (it.fileKey() ?: it.creationTime()).toString() }
 
     private fun stage(attempt: LocalEmptyLibraryAttempts.Attempt, value: Int) {
         val path = Files.write(attempt.directory.resolve("catalog.sqlite"), byteArrayOf(value.toByte()))

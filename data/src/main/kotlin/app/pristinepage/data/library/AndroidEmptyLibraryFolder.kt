@@ -3,6 +3,7 @@ package app.pristinepage.data.library
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import app.pristinepage.data.files.PlatformDirectorySync
@@ -12,6 +13,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
 import java.nio.file.StandardOpenOption.READ
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
@@ -44,38 +46,33 @@ internal class AndroidEmptyLibraryFolder(context: Context, private val scratchDi
         val scratch = canonicalLibraryDirectory(scratchDirectory, files)
         if (scratch.toFile().usableSpace < 3 * MAX_PORTABLE_BYTES) throw IOException("Not enough space for a closed empty library")
         checkpoint()
-        val attempt = LocalEmptyLibraryAttempts(scratch, PlatformDirectorySync, ::androidPrivateLibraryNode).allocate()
-        var heldCatalog: ParcelFileDescriptor? = null
-        try {
-            publishEmpty(tree, expectedRoot, previous, scratch, attempt, checkpoint, pinCatalog = { file ->
-                check(heldCatalog == null)
-                val owner = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                heldCatalog = owner
-                val node = Os.fstat(owner.fileDescriptor)
-                if (!OsConstants.S_ISREG(node.st_mode) || node.st_ino <= 0 || node.st_nlink != 1L) {
-                    throw IOException("The new empty library catalog is not an exclusively owned file")
-                }
-                node.st_dev to node.st_ino
+        val attempt = LocalEmptyLibraryAttempts(scratch, PlatformDirectorySync) { path ->
+            androidPrivateLibraryNode(path).let { (device, inode) -> "$device:$inode" }
+        }.allocate()
+        val catalog = attempt.directory.resolve("catalog.sqlite")
+        attempt.requireCurrent()
+        withNewEmptyLibraryCatalog(catalog) { createdNode, requireCatalog ->
+            publishEmpty(tree, expectedRoot, previous, scratch, attempt, checkpoint, createdNode, {
+                attempt.requireCurrent()
+                requireCatalog()
             }, verifyPublished)
-        } finally { heldCatalog?.close() }
+        }
     }
 
-    private suspend fun <T : Any> publishEmpty(tree: Uri, expectedRoot: Observation, previous: Uri?, scratch: java.nio.file.Path,
-        attempt: LocalEmptyLibraryAttempts.Attempt, checkpoint: () -> Unit, pinCatalog: (File) -> Pair<Long, Long>,
+    private suspend fun <T : Any> publishEmpty(tree: Uri, expectedRoot: Observation, previous: Uri?, scratch: Path,
+        attempt: LocalEmptyLibraryAttempts.Attempt, checkpoint: () -> Unit, createdNode: String, requireCatalog: () -> Unit,
         verifyPublished: suspend (LibraryGeneration) -> T,
     ): T {
         val stage = attempt.directory
         val catalog = stage.resolve("catalog.sqlite")
         val empty = RoomLibrarySavedCatalog.Snapshot(emptyList(), emptyList(), emptyList(), emptyList())
         val reader = RoomLibraryCatalogReader(app, MAX_PORTABLE_BYTES)
-        var original: Pair<Long, Long>? = null
-        val schema = RoomLibraryCatalogStage(app).writeOwned(empty, catalog.toFile()) {
-            original = pinCatalog(catalog.toFile())
-        }
+        val schema = RoomLibraryCatalogStage(app).writeOwned(empty, catalog.toFile(), requireCatalog)
+        requireCatalog()
         reader.verifyStagedProjection(catalog.toFile(), empty, checkpoint)
         val generation = LibraryGeneration(UUID.randomUUID().toString(), UUID.randomUUID().toString(), null, schema,
             fingerprintClosedLibraryCatalog(catalog.toFile(), checkpoint))
-        attempt.pinCatalog(generation, checkNotNull(original))
+        attempt.pinCatalog(generation, createdNode)
         val required = 2 * generation.catalog.byteCount + 64 * 1024
         if (scratch.toFile().usableSpace < required) {
             attempt.discardBeforeIntent()
@@ -130,4 +127,25 @@ internal class AndroidEmptyLibraryFolder(context: Context, private val scratchDi
     private fun requireRoot(root: ParcelFileDescriptor, expected: Observation) {
         if (AndroidLibraryDescriptorAncestry.observe(root) != expected) throw IOException("The confirmed empty folder changed")
     }
+}
+
+/** Reserve the actual file before Room opens its name. A pre-existing valid catalog cannot acquire disposal authority. */
+internal suspend fun <T> withNewEmptyLibraryCatalog(path: Path, use: suspend (String, () -> Unit) -> T): T {
+    val handle = try {
+        Os.open(path.toString(), OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_RDONLY or
+            OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC, OsConstants.S_IRUSR or OsConstants.S_IWUSR)
+    } catch (_: ErrnoException) { throw IOException("Cannot exclusively create the empty library catalog") }
+    try {
+        val created = Os.fstat(handle)
+        val identity = created.st_dev to created.st_ino
+        fun requireCatalog() {
+            val current = Os.lstat(path.toString())
+            if (!OsConstants.S_ISREG(current.st_mode) || current.st_ino <= 0 || current.st_nlink != 1L ||
+                (current.st_dev to current.st_ino) != identity || path.toRealPath() != path
+            ) throw IOException("The exclusively created empty library catalog changed")
+        }
+        requireCatalog()
+        return use("${identity.first}:${identity.second}", ::requireCatalog)
+    } catch (_: ErrnoException) { throw IOException("The empty library catalog identity is unavailable") }
+    finally { Os.close(handle) }
 }
