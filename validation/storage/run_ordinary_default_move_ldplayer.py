@@ -96,14 +96,17 @@ def require_fresh_default(adb):
            "The installed app already has private state; Default is not a fresh baseline")
 
 
-def default_move_source_identity(private):
+def default_move_source_identity(private, scope=""):
     # Android's readlink -f can refuse the relative run-as path. Resolve from inside the actual directory and bind both names to the same nonlinked nodes.
-    canonical = private("sh", "-c", "'cd files/store && pwd -P'").strip()
-    c.need(canonical in {f"/data/{parent}/{c.APP}/files/store" for parent in ("user/0", "data")},
+    c.need(not scope or re.fullmatch(r"files/library-default-cold-empty-PristinePage-tree-[a-f0-9]{12}/", scope),
+           "Unknown private Default Move scope")
+    store, db_path = f"{scope}files/store", f"{scope}databases/pristinepage.db"
+    canonical = private("sh", "-c", f"'cd {store} && pwd -P'").strip()
+    c.need(canonical in {f"/data/{parent}/{c.APP}/{store}" for parent in ("user/0", "data")},
            "The canonical Default storage path is not independently established")
     stat = lambda path: private("stat", "-c", "%F:%d:%i", path).strip()
-    directory = stat("files/store")
-    database = stat("databases/pristinepage.db")
+    directory = stat(store)
+    database = stat(db_path)
     store_node = re.fullmatch(r"directory:([0-9]+):([1-9][0-9]*)", directory)
     db_node = re.fullmatch(r"regular file:([0-9]+):([1-9][0-9]*)", database)
     c.need(store_node is not None and db_node is not None and stat(canonical) == directory and
