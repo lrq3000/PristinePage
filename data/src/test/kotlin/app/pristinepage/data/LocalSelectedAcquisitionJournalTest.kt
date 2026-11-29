@@ -160,6 +160,24 @@ class LocalSelectedAcquisitionJournalTest {
         assertFalse(Files.exists(attempt.resolve("recipe-edit.catalog-owner")))
     }
 
+    @Test fun rememberedAcquisitionRequiresItsRecordedRootEvenAfterTheDraftNameMoved() {
+        val (files, attempt) = fixture()
+        val live = journal(attempt).start(acquisition) {}
+        LocalLibraryDirectory(files, sync).spendCatalogRevision(predecessor, successor) {}
+        spend(live, providerLeaves())
+        live.recordAfterProviderClosure(successor)
+        val adopted = acquisition.adoptedSelection()
+        val attempts = attempts(files)
+        assertEquals(true, attempts.settleAdopted(acquisition, adopted) {})
+        assertFalse(attempts.hasPreviousActiveDraft(adopted))
+        val resolve = { _: Long, _: String, _: LibraryGeneration -> binding }
+
+        attempts.requireRecordedAcquisitionRoot(adopted, rootDigest, resolve)
+        assertThrows(IOException::class.java) {
+            attempts.requireRecordedAcquisitionRoot(adopted, "f".repeat(64), resolve)
+        }
+    }
+
     @Test fun missingOriginalInventoryIsBoundedCanonicalAndDetachedFromItsCaller() {
         val eight = ('0'..'7').map { ObjectId(it.toString().repeat(64), 100L) }.reversed().toMutableList()
         val bounded = AcquisitionProof(draftId, 5, proof.reviewSha256, eight)

@@ -44,7 +44,6 @@ internal class LocalSelectedRecipeAttempts(
             LocalLibraryDirectory(files.toFile(), sync).requireUnspentCatalogRevision(generation.id)
             return
         }
-        if (path.parent == history && !hasPreviousActiveDraft(selected)) return
         val intent = open(path).readArchivedIntent(readPredecessor)
         if (intent.successor != generation) unavailable()
         if (intent.acquisition != null && intent.adoptedSelection() == selected && intent.rootSha256 != observedRoot) unavailable()
