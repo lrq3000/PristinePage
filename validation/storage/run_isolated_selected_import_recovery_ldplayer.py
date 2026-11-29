@@ -231,7 +231,7 @@ def observe_recovered_import(run, adb, private, folder, prior, incoming, before,
                staged_node["node"][:2] != pointer_node["node"][:2],
                "The interrupted pointer stage does not bind the exact completed child")
         origin = read(f"{settings}/default-origin", 320)[0]
-        c.default_settings_pointer_id(origin, 1)
+        c.need(c.default_settings_pointer_id(origin, 1) is not None, "The isolated Default origin is invalid")
     journal = f"{scope}/library-selected-merge-v1/merge-stages"
     c.need(private("ls", "-A", "-1", journal).splitlines() == [operation], "Require exactly one isolated Selected Import attempt")
     attempt = f"{journal}/{operation}"
@@ -294,6 +294,8 @@ def verify_cold_import_transition(issuing, adopted):
 def exercise_cold_import(run, adb, private, current, boot, folder, instrument, start_stage, end_stage, preserved):
     """Run only after a separately authenticated real two-picker diagnostic; no earlier writer may enter."""
     c.independent_fixture_children(folder)
+    quiet = c.read_app_persisted_grants(adb, with_created=True)
+    c.need(len(quiet) < 8, "The cold Selected Import grant inventory needs one spare slot for readback")
     paths = [run.raw / name for name in ("synthetic-selected-destination", "synthetic-selected-incoming")]
     fixtures = [c.make_fixture(path, with_scan=True, alternate_scan=index == 1, library=str(uuid4()))
                 for index, path in enumerate(paths)]
@@ -302,8 +304,7 @@ def exercise_cold_import(run, adb, private, current, boot, folder, instrument, s
     scope = f"files/library-import-cutover-{folder}"
     root = f"/sdcard/Documents/{folder}"
     dest = f"{root}/{c.independent_fixture_children(folder)[0]}"
-    quiet = c.read_app_persisted_grants(adb, with_created=True)
-    c.need(len(quiet) <= 8 and f"library-import-cutover-{folder}" not in private("ls", "-A", "-1", "files").splitlines(),
+    c.need(f"library-import-cutover-{folder}" not in private("ls", "-A", "-1", "files").splitlines(),
            "The exact new isolated Selected Import scope is occupied")
     grants_digest = grant_fingerprint([row[:4] for row in quiet])
     docs = require_guest_documents(adb)
