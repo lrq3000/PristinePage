@@ -142,6 +142,9 @@ def observe_move(run, adb, private, folder, empty, proof, *, phase, catalog):
 def recover(run, adb, private, current, boot, folder, empty, proof, before, grants, catalog, instrument):
     current()
     grants = tuple(map(tuple, grants))
+    expected = observe_move(run, adb, private, folder, empty, proof, phase="pending", catalog=catalog)
+    c.need(json.dumps(expected, sort_keys=True) == json.dumps(before, sort_keys=True),
+           "The issuing Empty Move changed before the reader was admitted")
     c.need(c.read_app_persisted_grants(adb, with_created=True) == grants, "The cold Move's exact grant changed")
     writer = proof["Pid"]
     await_writer_exit_with_evidence(run, adb, writer, current, "cold-empty-move-writer-process-refusal.json")
