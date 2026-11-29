@@ -249,8 +249,16 @@ def grant_fingerprint(inventory):
     return sha256("".join(records).encode("ascii")).hexdigest()
 
 
+def retained_recipe_spends(storage, *, first_on_boot):
+    lane = "first-on-boot" if first_on_boot else "retained-app"
+    labels = tuple(f"isolated-recipe-{phase}-{lane}-v1" for phase in ("writer", "reader"))
+    c.need(not any((storage / f"settings-retry-spent-{label}.json").exists() for label in labels),
+           "The retained recipe admission is spent")
+    return labels
+
+
 def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_writer=None, baseline=(), require_boot=None,
-             retained_pointer=None):
+             retained_pointer=None, first_on_boot=False):
     guest_root = f"/sdcard/Documents/{folder}"
 
     def private(*args):
@@ -265,12 +273,11 @@ def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_wr
 
     c.recheck_target(run, ns)
     require_ordinary_selection()
+    c.need(not first_on_boot or retained_pointer is not None, "The first-on-boot recipe requires an exact retained selection")
     if retained_pointer is not None:
         c.need(retained_writer is None and require_boot is not None and len(baseline) < 8 and
                c.default_settings_pointer_id(retained_pointer[0], 1), "The retained recipe requires a qualified Default and a spare grant slot")
-        writer_spend, reader_spend = "isolated-recipe-writer-retained-app-v1", "isolated-recipe-reader-retained-app-v1"
-        c.need(not any((run.raw.parent / f"settings-retry-spent-{label}.json").exists() for label in (writer_spend, reader_spend)),
-               "The retained recipe admission is spent")
+        writer_spend, reader_spend = retained_recipe_spends(run.raw.parent, first_on_boot=first_on_boot)
     else:
         writer_spend = "recipe-writer-death-headless-v2" if require_boot else "recipe-writer-death-v1"
         reader_spend = "recipe-cold-headless-v2" if require_boot else "recipe-cold-reconnect-v1"
