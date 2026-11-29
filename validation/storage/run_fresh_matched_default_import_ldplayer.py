@@ -121,15 +121,18 @@ def read_play_store_session(line, error):
         r" mode=1 installFlags=(0x4012|0xc012) installLocation=1 sizeBytes=-1 appPackageName=(com\.google\.android\.gms|com\.android\.vending) appIcon=false"
         r" appLabel=[^=]{1,100} originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null"
         r" volumeUuid=null grantedRuntimePermissions=null installerPackageName=null"
-        r" mClientProgress=(0(?:\.[0-9]{1,10})?|1\.0) mProgress=(?:0(?:\.[0-9]{1,10})?|1\.0)"
+        r" mClientProgress=(0(?:\.[0-9]{1,10})?|1\.0) mProgress=(0(?:\.[0-9]{1,10})?|1\.0)"
         r" (mSealed=false mPermissionsManuallyAccepted=false mRelinquished=false mDestroyed=false mFds=[0-9]{1,3} mBridges=[0-9]{1,3}"
         r"|mSealed=true mPermissionsManuallyAccepted=false mRelinquished=true mDestroyed=false mFds=0 mBridges=[14])"
         r" mFinalStatus=0 mFinalMessage=null", line)
     c.need(state, error)
-    session, created, flags, package, progress, status = state.groups()
+    session, created, flags, package, client_progress, progress, status = state.groups()
     committing = status.startswith("mSealed=true")
+    # The retained image may queue its own Play Store update without opening any installer writer.
+    queued_store = (client_progress == progress == "0.0" and status.endswith("mFds=0 mBridges=0"))
     c.need((flags, package) in {("0x4012", "com.google.android.gms"), ("0xc012", "com.android.vending")} and
-           (package != "com.android.vending" or committing) and (not committing or progress == "1.0"), error)
+           (package != "com.android.vending" or committing or queued_store) and
+           (not committing or client_progress == "1.0"), error)
     return session, "10031", created, package, committing
 
 
