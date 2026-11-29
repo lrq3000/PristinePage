@@ -188,6 +188,8 @@ class LibraryFolderFilesJourneyTest {
     private val isolatedImportRecovery = "reconnectAdoptsACompletedSelectedImportWithoutReplayingTheWriter"
     private val coldImportWriter = "withholdsSelectedImportBeforePointerReplacement"
     private val coldImportRecovery = "coldProcessReconnectsTheCompletedSelectedImport"
+    private val coldDefaultMoveWriter = "endsProcessBeforeAdoptingTheCompletedEmptyDefaultMove"
+    private val coldDefaultMoveRecovery = "coldProcessReadsTheCompletedEmptyDefaultMove"
     private val defaultReadback = "settingsShowsTheRetainedDefaultImportWithoutReplayingIt"
     private val withholdDefaultDelivery = "cancelsMatchedDefaultImportCallerAfterItsExactCommit"
     private val undeliveredDefaultReadback = "settingsFindsTheUndeliveredMatchedDefaultImport"
@@ -235,7 +237,7 @@ class LibraryFolderFilesJourneyTest {
                 withholdDefaultDelivery, undeliveredDefaultReadback)) {
             return@TestRule retainedMain.apply(next, description)
         }
-        if (description.methodName in setOf("returnsTwoIndependentFilesResultsWithoutOpeningTheLibrary", coldImportWriter)) {
+        if (description.methodName in setOf("returnsTwoIndependentFilesResultsWithoutOpeningTheLibrary", coldImportWriter, coldDefaultMoveWriter)) {
             return@TestRule retainedPicker.apply(next, description)
         }
         if (description.methodName in setOf("runnerOwnedFilesCancelsWithoutSelection", pickerDeathControl, isolatedImportRecovery)) {
@@ -249,7 +251,8 @@ class LibraryFolderFilesJourneyTest {
         }
         if (description.methodName in setOf("coldProcessReconnectsTheCompletedRecipeWithoutRepublishing",
                 "coldProcessAdoptsTheCompletedMoveWithoutRepublishing", "endsInstrumentedProcessWithoutOpeningTheLibrary",
-                "coldPickerGuardBlocksOnlyTheExactFilesAction", coldImportRecovery, selectedBackupAcknowledgment)) return@TestRule next
+                "coldPickerGuardBlocksOnlyTheExactFilesAction", coldImportRecovery, coldDefaultMoveRecovery,
+                selectedBackupAcknowledgment)) return@TestRule next
         val rule = if (description.methodName in setOf("endsProcessAfterPayloadBeforeTheCompletionMarker", "persistsIndependentFilesRootsAndAnchor",
                  "separatesIndependentlySelectedRootsWithoutAParentGrant", "selectedFilesMergeAppendsOnlyTheMissingOriginalAndKeepsItsPredecessor",
                  "selectedFilesMergeCanAppendTwiceWithoutReusingAnOlderStage", "endsProcessAfterSelectedAppendCompletionBeforeDelivery",
@@ -3437,6 +3440,136 @@ class LibraryFolderFilesJourneyTest {
         }
     }
 
+    @Test fun endsProcessBeforeAdoptingTheCompletedEmptyDefaultMove() {
+        val instrument = InstrumentationRegistry.getInstrumentation()
+        val args = InstrumentationRegistry.getArguments()
+        val app = instrument.targetContext.applicationContext
+        val folder = settingsFixtureFolder()
+        val boot = observedColdDefaultMoveBoot(app, args)
+        val challenge = requireNotNull(args.getString("libraryEmptyMoveChallenge"))
+        require(UUID.fromString(challenge).toString() == challenge)
+        val proofRoot = File(app.filesDir.canonicalFile, "library-default-cold-empty-$folder")
+        retainedPicker.waitUntil(10_000) {
+            retainedPicker.runOnUiThread {
+                val host = retainedPicker.activity
+                host.lifecycle.currentState == Lifecycle.State.RESUMED && host.hasWindowFocus()
+            }
+        }
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, singleDestination = true,
+            verifiedTouchResult = true, pickerCompose = retainedPicker, emptyLeft = true) { _, _, trees, baseline ->
+            val destination = trees.single()
+            val context = isolatedDefaultMoveContext(app, proofRoot, create = true)
+            val scratch = File(context.filesDir, "scratch").apply { check(mkdir()) }
+            val image = LibraryDefaultFolderExportProbe.originalPng()
+            val storage = ApplicationServices(context, ApplicationImageBudget.create(64), SourceInput { image.inputStream() })
+            val pointer = File(context.filesDir, "library-settings/active-library")
+            LibraryProviderMutationWitness.start().use { provider -> runBlocking {
+                val graph = storage.imports()
+                val issuing = graph.activation
+                assertEquals(1L, issuing.number)
+                val before = pointer.readBytes()
+                val album = graph.store.documents.createDocument("Synthetic cold Default Move")
+                val batch = graph.store.imports.beginImport(album, 1, null)
+                val page = graph.photoImports.importProviderReferences(listOf("content://fixture.documents/cold-default-move"),
+                    batch.parentId).single() as IngestResult.Committed
+                val original = graph.store.committedSources.load(page.sourceId).file
+                val root = importProofRoot(app, destination)
+                val preview = storage.inspectLibraryFolder(issuing, destination) as AndroidLibraryStartup.FolderPreview.Empty
+                graph.store.moveDefaultToEmptyFolder(scratch, preview, retainDestination = {}) {
+                    assertArrayEquals(before, pointer.readBytes())
+                    assertArrayEquals(image, original.readBytes())
+                    val move = File(context.filesDir, "library-empty-move-v1").listFiles()!!.single()
+                    check(File(move, "move-empty.complete").isFile)
+                    check(provider.counts().all { it > 0 })
+                    assertEquals(baseline + (destination.toString() to (true to true)), LibraryIndependentRootGrants.inventory(app))
+                    instrument.sendStatus(77, Bundle().apply {
+                        putString("coldEmptyMoveChallenge", challenge)
+                        putInt("coldEmptyMovePid", Process.myPid())
+                        putInt("coldEmptyMoveBoot", boot)
+                        putString("coldEmptyMoveOperation", move.name)
+                        putString("coldEmptyMoveIssuing", sha256(before))
+                        putString("coldEmptyMoveLibrary", issuing.libraryId)
+                        putString("coldEmptyMoveRoot", root)
+                        putString("coldEmptyMoveCatalogIdentity", "${album.value}/${page.pageId.value}/${page.sourceId.value}")
+                        putString("coldEmptyMoveOriginal", original.parentFile!!.name)
+                    })
+                    // The checkpoint follows provider and receipt closure. Do not unwind into a second publication or the private swap.
+                    Process.killProcess(Process.myPid())
+                    java.util.concurrent.CountDownLatch(1).await()
+                    error("The stopped Empty Move writer unexpectedly survived")
+                }
+            } }
+        }
+        error("The completed Empty Move did not stop before adoption")
+    }
+
+    @Test fun coldProcessReadsTheCompletedEmptyDefaultMove() {
+        val args = InstrumentationRegistry.getArguments()
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext
+        val boot = observedColdDefaultMoveBoot(app, args)
+        val writtenBoot = requireNotNull(args.getString("libraryEmptyMoveIssuingBoot")?.toIntOrNull())
+        val writer = requireNotNull(args.getString("libraryEmptyMoveWriterPid")?.toIntOrNull())
+        val operation = requireNotNull(args.getString("libraryEmptyMoveOperation"))
+        val library = requireNotNull(args.getString("libraryExpectedDefaultId"))
+        val priorPointer = requireNotNull(args.getString("libraryEmptyMoveIssuingPointer"))
+        check(writer > 0 && writer != Process.myPid() && writtenBoot in 1..boot)
+        check(listOf(operation, library).all { UUID.fromString(it).toString() == it } && priorPointer.matches(Regex("[a-f0-9]{64}")))
+        val folder = settingsFixtureFolder()
+        val proofRoot = File(app.filesDir.canonicalFile, "library-default-cold-empty-$folder")
+        val context = isolatedDefaultMoveContext(app, proofRoot, create = false)
+        val startup = AndroidLibraryStartup(context)
+        val services = ApplicationServices(context, ApplicationImageBudget.create(64), SourceInput { error("Recovery must never reopen the ingest input") })
+        val pointer = File(context.filesDir, "library-settings/active-library")
+        val issuing = LibraryActivation(library, 1)
+        val grants = LibraryIndependentRootGrants.inventory(app)
+        LibraryIndependentRootGrants.spellings(LibraryIndependentRootGrants.paths(folder).first())
+            .single { grants[it.toString()] == (true to true) }
+        assertEquals(priorPointer, sha256(pointer.readBytes()))
+        LibraryProviderMutationWitness.start().use { provider -> runBlocking {
+            assertEquals(issuing, services.storageLocation().activation)
+            if (boot == writtenBoot) {
+                assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Recoverable(operation, canKeepDefault = true),
+                    startup.selectedMoveStatus(issuing))
+                val adopted = requireNotNull(services.recoverSelectedMove(issuing, operation))
+                assertEquals(issuing.copy(number = 2), adopted)
+                assertEquals(adopted, services.storageLocation().activation)
+                assertEquals(operation, pointer.readLines()[4])
+                assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Clear, startup.selectedMoveStatus(adopted))
+                assertTrue(provider.readAttemptCount() > 0)
+            } else {
+                assertEquals(AndroidLibraryStartup.SelectedMoveStatus.DefaultRetained(operation), startup.selectedMoveStatus(issuing))
+                val refusal = runCatching { services.recoverSelectedMove(issuing, operation) }.exceptionOrNull()
+                assertTrue(refusal is IOException && refusal.message == "The retained Move cannot be completed on this boot")
+                assertEquals(AndroidLibraryStartup.SelectedMoveStatus.DefaultRetained(operation), startup.selectedMoveStatus(issuing))
+                assertEquals(priorPointer, sha256(pointer.readBytes()))
+                assertEquals(0, provider.readAttemptCount())
+            }
+            assertEquals(listOf(0, 0, 0), provider.counts())
+        } }
+        assertEquals(grants, LibraryIndependentRootGrants.inventory(app))
+        Files.write(File(proofRoot, "cold-move-readback.txt").toPath(), "$boot\n${Process.myPid()}\n$operation\n${sha256(pointer.readBytes())}\n"
+            .toByteArray(Charsets.US_ASCII), CREATE_NEW)
+    }
+
+    private fun observedColdDefaultMoveBoot(app: Context, args: Bundle): Int {
+        val boot = requireNotNull(args.getString("libraryColdEmptyMoveBoot")?.toIntOrNull())
+        check(boot > 0 && Build.VERSION.SDK_INT == 28)
+        assertEquals(boot, android.provider.Settings.Global.getInt(app.contentResolver, android.provider.Settings.Global.BOOT_COUNT))
+        return boot
+    }
+
+    private fun isolatedDefaultMoveContext(app: Context, root: File, create: Boolean): Context {
+        val files = File(root, "files")
+        val databases = File(root, "databases")
+        if (create) check(root.mkdir() && files.mkdir() && databases.mkdir())
+        check(listOf(root, files, databases).all { it.isDirectory && it.canonicalFile == it })
+        return object : ContextWrapper(app) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = files
+            override fun getDatabasePath(name: String) = File(databases, name)
+        }
+    }
+
     @Test fun defaultMoveToPopulatedFilesFolderRecoversWithoutReplayingTheWriter() {
         val predecessor = UUID.fromString(requireNotNull(
             InstrumentationRegistry.getArguments().getString("libraryDestinationPredecessor"))).toString()
@@ -4059,7 +4192,7 @@ class LibraryFolderFilesJourneyTest {
 
     private fun withIndependentFilesSelections(chooseAnchor: Boolean, writableDestination: Boolean = false, singleDestination: Boolean = false,
         nestedEmptyLeaf: String? = null, bothWritable: Boolean = false, verifiedTouchResult: Boolean = false,
-        emptyRight: Boolean = false,
+        emptyRight: Boolean = false, emptyLeft: Boolean = false,
         pickerCompose: AndroidComposeTestRule<*, LibraryInterruptionPickerActivity> = interruptionCompose,
         retainWritableDestination: () -> Boolean = { false },
         use: (Context, String, List<Uri>, Map<String, Pair<Boolean, Boolean>>) -> Unit,
@@ -4068,6 +4201,7 @@ class LibraryFolderFilesJourneyTest {
         check(!singleDestination || writableDestination)
         check(!bothWritable || (writableDestination && !chooseAnchor && !singleDestination && nestedEmptyLeaf == null))
         check(!emptyRight || bothWritable)
+        check(!emptyLeft || singleDestination && !emptyRight)
         check(nestedEmptyLeaf == null || (!chooseAnchor && writableDestination && !singleDestination))
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext.applicationContext
@@ -4117,7 +4251,7 @@ class LibraryFolderFilesJourneyTest {
                             expectedChildren = paths.take(2).map { it.substringAfterLast('/') }.toSet(), allowExactWindowTitle = true)
                     } else {
                          selectSettingsDestination(instrumentation, picker, path.substringAfterLast('/'),
-                              navigateFromRoot = false, expectedChildren = if (path == nested || emptyRight && index == 1) emptySet()
+                               navigateFromRoot = false, expectedChildren = if (path == nested || emptyRight && index == 1 || emptyLeft && index == 0) emptySet()
                               else setOf("catalogs", "generations", "objects"),
                              allowExactWindowTitle = true, touchNavigation = verifiedTouchResult,
                              receivedResult = if (verifiedTouchResult) ({ result.get() != null }) else null)

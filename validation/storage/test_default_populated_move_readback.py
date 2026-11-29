@@ -195,6 +195,23 @@ class DefaultPopulatedMoveReadbackTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             verify_initial_default_cold_empty_move(**dict(facts, pending=origin), observed_boot=25, active=origin, ack=None)
 
+    def test_cold_empty_move_writer_requires_the_exact_checkpoint_and_process_death(self):
+        from cold_default_empty_move_witness import WRITER, read_writer_checkpoint
+
+        test_class, method = WRITER.split("#")
+        expected = dict(Challenge=self.operation, Pid="2441", Boot="24", Operation=self.predecessor,
+                        Issuing="b" * 64, Library=self.default, Root="7:10:11",
+                        CatalogIdentity="/".join((self.default, self.operation, self.predecessor)), Original=self.operation)
+        start = f"INSTRUMENTATION_STATUS: class={test_class}\nINSTRUMENTATION_STATUS: test={method}\nINSTRUMENTATION_STATUS_CODE: 1\n"
+        details = "".join(f"INSTRUMENTATION_STATUS: coldEmptyMove{key}={value}\n" for key, value in expected.items())
+        boundary = "INSTRUMENTATION_STATUS_CODE: 77\nINSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0\n"
+        self.assertEqual(expected, read_writer_checkpoint(start + details + boundary, 24, self.operation))
+        for transcript in (start + details + boundary.replace("Process crashed.", "Process ended."),
+                           start + details.replace("coldEmptyMoveBoot=24", "coldEmptyMoveBoot=25") + boundary,
+                           start + details.replace("coldEmptyMoveRoot=7:10:11", "coldEmptyMoveRoot=0:10:11") + boundary):
+            with self.subTest(output=transcript), self.assertRaises(RuntimeError):
+                read_writer_checkpoint(transcript, 24, self.operation)
+
     def test_live_attempt_readback_requires_closed_owned_catalogs_and_exact_spends(self):
         with TemporaryDirectory(prefix="pristinepage-ordinary-move-attempt-") as temp:
             root = Path(temp)
