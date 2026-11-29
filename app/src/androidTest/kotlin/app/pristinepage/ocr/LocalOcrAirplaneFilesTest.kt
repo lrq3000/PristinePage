@@ -152,10 +152,11 @@ class LocalOcrAirplaneFilesTest {
             compose.waitUntil(30_000) { reopened.state.value.document?.pages?.map { it.pageId } == savedPages }
             if (isolated) verifyIsolation("after the fifth Selected acquisition")
         }
-        report("EXACT_SELECTED_FILES_ACQUISITION_AND_APPEND")
+        // Isolation state is written first: a process death before the marker then leaves no witness at all.
         instrumentation.addResults(Bundle().apply {
             putString("selectedFilesIsolation", if (isolated) "VERIFIED" else "NOT_VERIFIED")
         })
+        report(if (isolated) "EXACT_SELECTED_FILES_ACQUISITION_AND_APPEND" else "EXACT_SELECTED_FILES_ACQUISITION_AND_APPEND_WITHOUT_ISOLATION")
     }
 
     @Test fun filesStillSavesAndThenAutomaticallyRecoversAfterPackRefusal(): Unit = runBlocking {
