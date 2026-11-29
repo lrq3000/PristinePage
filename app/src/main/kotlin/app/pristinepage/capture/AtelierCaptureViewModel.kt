@@ -347,7 +347,11 @@ internal class AtelierCaptureViewModel(
         viewModelScope.launch {
             try { action(issuedAt) }
             catch (canceled: CancellationException) { throw canceled }
-            catch (failure: RepositoryFailure) { current.value = current.value.copy(error = failure.error.copy(affectedId = null)) }
+            catch (failure: RepositoryFailure) {
+                // The reason is a stable identifier (no user content); it makes a refused save diagnosable from logcat.
+                android.util.Log.w("PristinePage", "atelier-save ${failure.error.code} ${failure.error.reason}")
+                current.value = current.value.copy(error = failure.error.copy(affectedId = null))
+            }
             catch (_: Exception) { current.value = current.value.copy(error = OperationError(OperationErrorCode.STORAGE_FAILED, true, "draft_storage_failed", null)) }
             finally {
                 departing?.setAnalysisTransition(false)
