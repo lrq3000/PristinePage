@@ -102,11 +102,13 @@ def read_play_installer(result):
             r" createdMillis=([1-9][0-9]{12}) stageDir=/data/app/vmdl\1\.tmp stageCid=null"
             r" mode=1 installFlags=0x12 installLocation=1 sizeBytes=(?:7667712|12698527) appPackageName=null appIcon=false appLabel=null"
             r" originatingUri=null originatingUid=-1 referrerUri=null abiOverride=null volumeUuid=null grantedRuntimePermissions=null"
-            r" installerPackageName=null mClientProgress=0\.0 mProgress=0\.0 mSealed=false mPermissionsManuallyAccepted=false"
-            r" mRelinquished=false mDestroyed=false mFds=0 mBridges=[01] mFinalStatus=0 mFinalMessage=null", line)
+            r" installerPackageName=null (mClientProgress=0\.0 mProgress=0\.0 mSealed=false mPermissionsManuallyAccepted=false"
+            r" mRelinquished=false mDestroyed=false mFds=0 mBridges=[01]"
+            r"|mClientProgress=1\.0 mProgress=0\.90000004 mSealed=true mPermissionsManuallyAccepted=false"
+            r" mRelinquished=true mDestroyed=false mFds=0 mBridges=1) mFinalStatus=0 mFinalMessage=null", line)
         if system_stage:
-            session, created = system_stage.groups()
-            package, uid, committing = "com.android.coreservice", "1000", False
+            session, created, state = system_stage.groups()
+            package, uid, committing = "com.android.coreservice", "1000", "mSealed=true" in state
         else:
             session, uid, created, package, committing = read_play_store_session(line, error)
         c.need(package not in sessions and all(key[0] != session for key, _ in sessions.values()), error)

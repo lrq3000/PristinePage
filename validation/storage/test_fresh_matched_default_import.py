@@ -152,6 +152,15 @@ class FreshMatchedDefaultImportTest(unittest.TestCase):
         )
         output = PLAY_UPDATE.replace("Historical install sessions:", core + "Historical install sessions:")
         require_no_candidate_install(lambda *_: output, pause=lambda _: self.fail("Neither updater is committing"))
+        committing = (core.replace("mClientProgress=0.0 mProgress=0.0", "mClientProgress=1.0 mProgress=0.90000004")
+                      .replace("mSealed=false", "mSealed=true").replace("mRelinquished=false", "mRelinquished=true"))
+        waiting = output.replace(core, committing)
+        probe = Mock(side_effect=[waiting, PLAY_UPDATE])
+        require_no_candidate_install(probe, pause=lambda _: None)
+        self.assertEqual(2, probe.call_count)
+        probe = Mock(side_effect=[waiting, output])
+        with self.assertRaisesRegex(RuntimeError, "committing Play update set changed"):
+            require_no_candidate_install(probe, pause=lambda _: None)
         for change in (core.replace("7667712", "224618537"), core.replace("mInstallerUid=1000", "mInstallerUid=2000"),
                        core.replace("appPackageName=null", "appPackageName=app.pristinepage.debug.test")):
             with self.subTest(change=change), self.assertRaises(RuntimeError):
