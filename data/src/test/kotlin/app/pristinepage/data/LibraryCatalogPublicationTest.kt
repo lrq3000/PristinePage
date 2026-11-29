@@ -9,6 +9,7 @@ import app.pristinepage.data.library.LibraryMergePublication
 import app.pristinepage.data.library.LocalLibraryDirectory
 import app.pristinepage.data.files.DirectorySync
 import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
+import app.pristinepage.data.library.withSelectedLibraryWriteLane
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
@@ -129,6 +130,55 @@ class LibraryCatalogPublicationTest {
         assertFalse(local.marker.exists())
         assertThrows(IOException::class.java) { local.publish(writer) }
         assertEquals(listOf(generation), delivered)
+    }
+
+    @Test fun selectedAcquisitionAddsOnlyApprovedMissingOriginalsBeforePublishingTheCatalog() {
+        val local = localRevisionFixture()
+        val incoming = temporary.newFile().apply { writeText("new acquisition original") }
+        val objectId = id(incoming)
+        val objectFile = local.store.rootPath.resolve("objects/${objectId.sha256}").toFile()
+        var spent = false
+        withSelectedLibraryWriteLane(local.journal.rootPath) { lease ->
+            val writer = LibraryCatalogRevisionPublication(local.store, temporary.newFolder().canonicalFile.toPath(),
+                local.journal, requireOwner = {}, onPublicationStarted = {
+                    assertFalse(objectFile.exists())
+                    assertFalse(local.catalog.exists())
+                    assertThrows(IOException::class.java) { local.journal.requireUnspentCatalogRevision(it.id) }
+                    spent = true
+                })
+            writer.publishAcquisitionUnderLease(lease, local.prior, generation, setOf(local.objectId),
+                setOf(local.objectId, objectId), mapOf(objectId to incoming::inputStream),
+                availableBytes = { 4096 }, catalogAndJournalBytes = 1024, openStage = {
+                    assertTrue(spent)
+                    assertArrayEquals(incoming.readBytes(), objectFile.readBytes())
+                    "abc".byteInputStream()
+                }) { reopened -> assertEquals("abc", reopened.readText()) }
+        }
+        assertEquals("prior original", local.original.readText())
+        assertEquals(generation, local.marker.inputStream().use(LibraryGeneration::read))
+    }
+
+    @Test fun selectedAcquisitionRefusesAnUnexpectedExistingObjectBeforeSpendingOrStaging() {
+        val local = localRevisionFixture()
+        val incoming = temporary.newFile().apply { writeText("another acquisition original") }
+        val objectId = id(incoming)
+        val existing = local.store.rootPath.resolve("objects/${objectId.sha256}").toFile()
+        incoming.copyTo(existing)
+        withSelectedLibraryWriteLane(local.journal.rootPath) { lease ->
+            val writer = LibraryCatalogRevisionPublication(local.store, temporary.newFolder().canonicalFile.toPath(),
+                local.journal, requireOwner = {}, onPublicationStarted = { error("The exact acquisition preflight disagreed") })
+            assertThrows(IOException::class.java) {
+                writer.publishAcquisitionUnderLease(lease, local.prior, generation, setOf(local.objectId),
+                    setOf(local.objectId, objectId), mapOf(objectId to incoming::inputStream),
+                    availableBytes = { 4096 }, catalogAndJournalBytes = 1024,
+                    openStage = { error("The catalog stage is still private") },
+                    verifyReopened = { error("No candidate catalog was published") })
+            }
+        }
+        local.journal.requireUnspentCatalogRevision(generation.id)
+        assertArrayEquals(incoming.readBytes(), existing.readBytes())
+        assertFalse(local.catalog.exists())
+        assertFalse(local.marker.exists())
     }
 
     @Test fun preflightCapacityRefusalDoesNotReportPublicationStarted() {
