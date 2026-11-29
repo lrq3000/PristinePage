@@ -24,6 +24,7 @@ import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryFolderExportRequest
 import app.pristinepage.data.library.LibraryFolderExportState
 import app.pristinepage.data.library.LibrarySnapshotAdmission
+import app.pristinepage.data.library.requireDefaultNotRetired
 import app.pristinepage.data.model.ExportSnapshot
 import app.pristinepage.data.model.JobId
 import app.pristinepage.data.model.OperationError
@@ -225,12 +226,13 @@ class PrivateImportStore private constructor(
             try {
                 return withContext(Dispatchers.IO) {
                     coroutineContext.ensureActive()
-                val database = Room.databaseBuilder(context.applicationContext, PristineDatabase::class.java, "pristinepage.db")
+                    val privateFiles = context.applicationContext.filesDir.canonicalFile.toPath()
+                    requireDefaultNotRetired(privateFiles)
+                 val database = Room.databaseBuilder(context.applicationContext, PristineDatabase::class.java, "pristinepage.db")
                      .addMigrations(AtelierDraftMigration, OcrIndexMigration, OcrWorkMigration, SourceCaptureDayMigration,
                           OcrTextPublicationMigration, OcrTextPublicationRetryMigration, LibraryScanNameMigration).build()
                     opened = database
                      val sql = database.openHelper.writableDatabase
-                     val privateFiles = context.applicationContext.filesDir.canonicalFile.toPath()
                      val root = privateFiles.resolve("store").toFile().canonicalFile
                     val files = SourceFiles(root)
                     val owners = FileOperationOwners(root)

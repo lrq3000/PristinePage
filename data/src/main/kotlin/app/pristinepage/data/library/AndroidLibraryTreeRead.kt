@@ -9,6 +9,7 @@ import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.system.ErrnoException
 import android.system.Os
+import android.system.OsConstants
 import app.pristinepage.core.io.transferExactBytes
 import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.Recipe
@@ -418,6 +419,56 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
 
     internal suspend fun <T : Any> withWritableMoveAcknowledgmentRoot(target: Uri, expectedRoot: String, requireAuthority: () -> Unit,
         acknowledge: (LibraryBackupRead, () -> Unit) -> T,
+    ): T = withBoundWritableMoveRoot(target, expectedRoot, requireAuthority) { _, read, _, rebind, _ ->
+        acknowledge(read, rebind)
+    }
+
+    /** Borrow read-only descriptors under the same provider attempt; never enter the provider writer from retirement. */
+    internal suspend fun <T : Any> withDefaultRetirementRoot(
+        target: Uri, expectedRoot: String, generation: LibraryGeneration, payload: ObjectId, requireAuthority: () -> Unit,
+        verify: (LibraryBackupRead, () -> Unit, (Pair<Long, Long>) -> Unit) -> T,
+    ): T = withBoundWritableMoveRoot(target, expectedRoot, requireAuthority) { backend, read, held, rebind, checkpoint ->
+        val rootId = checkNotNull(localTreeDocumentId(target))
+        val provider = backend.backupDestination(target, rootId, AndroidLibraryWritableFolder.Access.PERSISTED, checkpoint)
+        fun forceCopy(originalIdentity: Pair<Long, Long>) = provider.guarded {
+            rebind()
+            val root = AndroidLibraryDescriptorAncestry.observe(held)
+            val marker = generation.encode()
+            fun forceLeaf(namespace: String, name: String, objectId: ObjectId, expected: Pair<Long, Long>? = null) {
+                val directoryId = "$rootId/$namespace"
+                provider.openDirectory(directoryId).use { directory ->
+                    val parent = AndroidLibraryDescriptorAncestry.observe(directory)
+                    if (parent.mount != root.mount || parent.identity.device != root.identity.device) {
+                        throw IOException("The selected retirement copy changed storage")
+                    }
+                    AndroidLibraryDescriptorAncestry.requireNamedDirectory(held, namespace, directory)
+                    ParcelFileDescriptor.AutoCloseInputStream(provider.open("$directoryId/$name", "r")).use { input ->
+                        val identity = AndroidLibraryLeafWriter.fileIdentity(input.fd, root.identity.device, checkpoint = checkpoint)
+                        if (expected != null && identity != expected) throw IOException("The selected retirement original changed")
+                        transferExactBytes(input, null, objectId.byteCount, objectId.sha256, checkpoint)
+                        requireAuthority()
+                        Os.fsync(input.fd)
+                        Os.fsync(directory.fileDescriptor)
+                        AndroidLibraryDescriptorAncestry.requireNamedDirectory(held, namespace, directory)
+                        // The synced inode must still be named by this exact parent, not an unlinked descriptor or an alias.
+                        val named = Os.lstat("/proc/self/fd/${directory.fd}/$name")
+                        if (!OsConstants.S_ISREG(named.st_mode) || named.st_nlink != 1L ||
+                            (named.st_dev to named.st_ino) != identity || named.st_size != objectId.byteCount
+                        ) throw IOException("The selected retirement copy changed during sync")
+                    }
+                }
+            }
+            forceLeaf("objects", payload.sha256, payload, originalIdentity)
+            forceLeaf("catalogs", "${generation.id}.sqlite", generation.catalog)
+            forceLeaf("generations", "${generation.id}.complete", ObjectId(backupSha256(marker), marker.size.toLong()))
+            Os.fsync(held.fileDescriptor)
+            requireAuthority()
+        }
+        verify(read, rebind, ::forceCopy)
+    }
+
+    private suspend fun <T : Any> withBoundWritableMoveRoot(target: Uri, expectedRoot: String, requireAuthority: () -> Unit,
+        acknowledge: (Backend, LibraryBackupRead, ParcelFileDescriptor, () -> Unit, () -> Unit) -> T,
     ): T = withReadBackend(target, scratchDirectory, requireOwner = requireAuthority, bindAcrossChecks = true) { backend, read, checkpoint ->
         backend.requireWritableAccess()
         backend.openRootDirectory().use { held ->
@@ -434,7 +485,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
             }
             requireRoots()
             // The last catalog check already rebinds these roots. Do not run a later provider query without catalog proof.
-            acknowledge(read, ::requireRoots).also { requireAuthority() }
+            acknowledge(backend, read, held, ::requireRoots, checkpoint).also { requireAuthority() }
         }
     }
 

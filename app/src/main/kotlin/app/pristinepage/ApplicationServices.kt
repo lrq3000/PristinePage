@@ -248,6 +248,19 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     internal suspend fun returnToDefaultLibrary(activation: LibraryActivation): LibraryActivation =
         withSelectedLibraryLane { libraryStartup.returnToDefault(activation) }
 
+    internal suspend fun prepareDefaultRetirement(activation: LibraryActivation): AndroidLibraryStartup.DefaultRetirementReview =
+        withClosedDefaultForRetirement { libraryStartup.prepareDefaultRetirement(selectedLibraryScratch(), activation) }
+
+    internal suspend fun retireDefaultOriginal(review: AndroidLibraryStartup.DefaultRetirementReview) =
+        withClosedDefaultForRetirement { libraryStartup.retireDefaultOriginal(selectedLibraryScratch(), review) }
+
+    private suspend fun <T> withClosedDefaultForRetirement(operation: suspend () -> T): T = withSelectedLibraryLane {
+        initialization.withLock {
+            if (initialized != null || defaultOperations != null) throw IOException("The old Default graph is still owned")
+            operation()
+        }
+    }
+
     internal suspend fun inspectSelectedImport(activation: LibraryActivation, source: Uri): AndroidLibraryStartup.SelectedImportPreview =
         withSelectedLibraryLane { libraryStartup.prepareSelectedImport(selectedLibraryScratch(), activation, source) }
 
