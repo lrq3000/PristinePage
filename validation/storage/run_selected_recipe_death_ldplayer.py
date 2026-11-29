@@ -249,16 +249,42 @@ def grant_fingerprint(inventory):
     return sha256("".join(records).encode("ascii")).hexdigest()
 
 
-def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_writer=None, baseline=(), require_boot=None):
+def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_writer=None, baseline=(), require_boot=None,
+             retained_pointer=None):
     guest_root = f"/sdcard/Documents/{folder}"
-    docs = require_guest_documents(adb)
-    if retained_writer is None:
-        c.stage_independent_fixture_pair(adb, guest_root, folder, [(fixture, inventory)] * 2,
-            lambda: c.need(require_guest_documents(adb) == docs, "The guest Documents parent changed"))
-    left, right = [f"{guest_root}/{name}" for name in c.independent_fixture_children(folder)]
 
     def private(*args):
         return adb("shell", "run-as", c.APP, *args)
+
+    def require_ordinary_selection():
+        if retained_pointer is not None:
+            c.need(c.read_stable_move_leaf(private, "files/library-settings/active-library", 320) == retained_pointer,
+                   "The retained ordinary Default pointer changed")
+        elif "files" in private("ls", "-A", "-1", ".").splitlines():
+            c.need("library-settings" not in private("ls", "-A", "-1", "files").splitlines(), "Unexpected ordinary selection")
+
+    c.recheck_target(run, ns)
+    require_ordinary_selection()
+    if retained_pointer is not None:
+        c.need(retained_writer is None and require_boot is not None and len(baseline) < 8 and
+               c.default_settings_pointer_id(retained_pointer[0], 1), "The retained recipe requires a qualified Default and a spare grant slot")
+        writer_spend, reader_spend = "isolated-recipe-writer-retained-app-v1", "isolated-recipe-reader-retained-app-v1"
+        c.need(not any((run.raw.parent / f"settings-retry-spent-{label}.json").exists() for label in (writer_spend, reader_spend)),
+               "The retained recipe admission is spent")
+    else:
+        writer_spend = "recipe-writer-death-headless-v2" if require_boot else "recipe-writer-death-v1"
+        reader_spend = "recipe-cold-headless-v2" if require_boot else "recipe-cold-reconnect-v1"
+
+    docs = require_guest_documents(adb)
+    if retained_writer is None:
+        c.require_cold_backup_app(adb)
+        c.need(c.read_app_persisted_grants(adb) == baseline, "The exact starting grants changed")
+        if require_boot is not None:
+            require_boot()
+            c.require_selected_cold_process(adb, None)
+        c.stage_independent_fixture_pair(adb, guest_root, folder, [(fixture, inventory)] * 2,
+            lambda: c.need(require_guest_documents(adb) == docs, "The guest Documents parent changed"))
+    left, right = [f"{guest_root}/{name}" for name in c.independent_fixture_children(folder)]
 
     read = c.read_selected_history_record
     scope = f"files/library-recipe-death-{operation}"
@@ -292,17 +318,11 @@ def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_wr
         c.need(nodes[1].split(":")[2] == fields[5], "The actual recipe catalog extent does not match its marker")
         return child, fields[6], nodes
 
-    def require_no_ordinary_selection():
-        # Match a successful package-private directory listing, not an ambiguous read error.
-        entries = private("ls", "-A", "-1", ".").splitlines()
-        if "files" in entries:
-            c.need("library-settings" not in private("ls", "-A", "-1", "files").splitlines(), "Unexpected ordinary selection")
-
     c.recheck_target(run, ns)
     if retained_writer is not None:
         pid, _, _ = c.read_recipe_writer_death(retained_writer, operation)
         c.require_selected_cold_process(adb, pid)
-    require_no_ordinary_selection()
+    require_ordinary_selection()
     if retained_writer is None:
         c.require_cold_backup_app(adb)
         c.need(c.read_app_persisted_grants(adb) == baseline, "The exact starting grants changed")
@@ -310,7 +330,7 @@ def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_wr
             require_boot()
             c.require_selected_cold_process(adb, None)
         # The invocation is permanently spent even if the writer's device response is lost.
-        c.spend_settings_retry(run.raw.parent, "recipe-writer-death-headless-v2" if require_boot else "recipe-writer-death-v1",
+        c.spend_settings_retry(run.raw.parent, writer_spend,
                                dict(operation=operation, folder=folder, generation=run.generation))
         run.save(run.path("recipe-death-attempt.json"), {"operation": operation, "folder": folder}, durable=True)
         output = adb("shell", "am", "instrument", "-w", "-r", "-e", "class", c.RECIPE_DEATH_CASE,
@@ -368,7 +388,8 @@ def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_wr
     if require_boot is not None:
         require_boot()
     c.require_selected_cold_process(adb, pid)
-    c.spend_settings_retry(run.raw.parent, "recipe-cold-headless-v2" if require_boot else "recipe-cold-reconnect-v1",
+    require_ordinary_selection()
+    c.spend_settings_retry(run.raw.parent, reader_spend,
                            dict(operation=operation, folder=folder, generation=run.generation))
     try:
         output = adb("shell", "am", "instrument", "-w", "-r", "-e", "class", c.RECIPE_COLD_CASE,
@@ -399,16 +420,25 @@ def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_wr
     c.need(private_records(archived) == retained_records and read(private, revision_spend, 1024) == prior_spend,
            "Cold Reconnect replaced prior private write evidence")
     c.need(c.read_app_persisted_grants(adb) == baseline, "Cold recipe witness changed the starting grant inventory")
-    require_no_ordinary_selection()
+    require_ordinary_selection()
     return verify_selected_edits(run, adb, private, folder, [operation], fixture, inventory, cold_recipe_writer=True)
 
 
 MOVE_SPEND = "move-writer-death-v1"
+RETAINED_MOVE_SPEND = "isolated-move-writer-retained-app-v1"
+RETAINED_MOVE_RECOVERY = "isolated-move-reader-retained-app-v1"
 
 
-def exercise_move(run, adb, folder, fixtures, *, require_target, starting_grants=(), expected_boot=None):
+def exercise_move(run, adb, folder, fixtures, *, require_target, starting_grants=(), expected_boot=None, retained_pointer=None):
     """One spent writer, then at most one independently gated private recovery phase on that same guest."""
-    c.need(not (run.raw.parent / f"settings-retry-spent-{MOVE_SPEND}.json").exists(), "The Move writer admission is already spent")
+    c.need(len(starting_grants) <= 6, "The cold Move readback needs two spare grant slots")
+    retained = retained_pointer is not None
+    writer_admission = RETAINED_MOVE_SPEND if retained else MOVE_SPEND
+    c.need(not (run.raw.parent / f"settings-retry-spent-{writer_admission}.json").exists(), "The Move writer admission is already spent")
+    if retained:
+        c.need(expected_boot is not None and c.default_settings_pointer_id(retained_pointer[0], 1) and
+               not (run.raw.parent / f"settings-retry-spent-{RETAINED_MOVE_RECOVERY}.json").exists(),
+               "The isolated Move needs a verified retained Default pointer and unspent cold read")
     (source_fixture, source_files), (destination_fixture, destination_files) = fixtures
     parent = f"/sdcard/Documents/{folder}"
     source_name, destination_name = c.independent_fixture_children(folder)
@@ -422,6 +452,11 @@ def exercise_move(run, adb, folder, fixtures, *, require_target, starting_grants
         c.need(re.fullmatch(r"[1-9][0-9]{0,9}", observed) and int(observed) <= 2**31 - 1,
                "Cannot observe a positive Android boot count")
         return int(observed)
+
+    def ordinary_selection_preserved():
+        if retained:
+            return c.read_stable_move_leaf(private, "files/library-settings/active-library", 320) == retained_pointer
+        return "library-settings" not in private("ls", "-A", "-1", "files").splitlines()
 
     def require_grants():
         all_grants = set(c.read_app_persisted_grants(adb))
@@ -444,8 +479,8 @@ def exercise_move(run, adb, folder, fixtures, *, require_target, starting_grants
     c.need(expected_boot is None or expected_boot == boot, "The Android boot changed before the Move batch")
     docs = require_guest_documents(adb)
     starting_files = set(private("ls", "-A", "-1", "files").splitlines())
-    c.need(c.read_app_persisted_grants(adb) == starting_grants and not {"library-settings", scope} & starting_files,
-           "The Move witness needs an untouched ordinary selection and no persisted grants")
+    c.need(c.read_app_persisted_grants(adb) == starting_grants and scope not in starting_files and ordinary_selection_preserved(),
+           "The Move needs exact starting grants, the preserved ordinary selection, and an unused isolated scope")
     c.stage_independent_fixture_pair(adb, parent, folder, fixtures,
         lambda: c.need(require_guest_documents(adb) == docs, "The guest Documents parent changed"))
     baseline = c.observe_move_folders(adb, folder, source_files, destination_files)
@@ -455,7 +490,7 @@ def exercise_move(run, adb, folder, fixtures, *, require_target, starting_grants
     c.need(read_boot() == boot, "The Android boot changed before the Move writer")
     if expected_boot is not None:
         c.require_selected_cold_process(adb, None)
-    c.spend_settings_retry(run.raw.parent, MOVE_SPEND, dict(generation=run.generation, folder=folder, boot=boot))
+    c.spend_settings_retry(run.raw.parent, writer_admission, dict(generation=run.generation, folder=folder, boot=boot))
     phase = "writer-spent"
     operation, pid, publication, prior, pinned = None, None, None, None, None
     checks = dict.fromkeys(("processAbsence", "boot", "documents", "providerInventory", "privateEvidence", "grants", "ordinaryFiles"), "unknown")
@@ -501,6 +536,10 @@ def exercise_move(run, adb, folder, fixtures, *, require_target, starting_grants
         require_target()
         c.need(read_boot() == boot and require_grants() == uris, "The Move boot or grant identity changed at cold admission")
         c.require_selected_cold_process(adb, pid)
+        c.need(ordinary_selection_preserved(), "The isolated Move changed the ordinary selection before cold admission")
+        if retained:
+            c.spend_settings_retry(run.raw.parent, RETAINED_MOVE_RECOVERY,
+                                   dict(generation=run.generation, folder=folder, boot=boot, operation=operation, writer=pid))
         phase = "cold-landing-uncertain"
         cold = adb("shell", "am", "instrument", "-w", "-r", "-e", "class", c.MOVE_COLD_CASE, "-e", "libraryFixtureFolder", folder,
                    "-e", "libraryMoveDeathOperation", operation, "-e", "libraryMoveDeathPreviousPid", pid,
@@ -515,7 +554,8 @@ def exercise_move(run, adb, folder, fixtures, *, require_target, starting_grants
                "Cold Move changed its boot, parent or external file inventory")
         after = observe_private()
         c.verify_move_private_transition(prior, after, pinned)
-        c.need(c.read_app_persisted_grants(adb) == starting_grants and set(private("ls", "-A", "-1", "files").splitlines()) == starting_files | {scope},
+        c.need(c.read_app_persisted_grants(adb) == starting_grants and ordinary_selection_preserved() and
+               set(private("ls", "-A", "-1", "files").splitlines()) == starting_files | {scope},
                "Cold Move did not restore its starting grant and ordinary app-file inventory")
         return {"operation": operation, "boot": boot, "private": after, "catalogSha256": publication["payloads"][leaf][1],
                 "completionSha256": pinned[0], "providerInventoryUnchanged": True, "grantsRestored": True}
@@ -543,7 +583,8 @@ def exercise_move(run, adb, folder, fixtures, *, require_target, starting_grants
                     if pinned is not None:
                         check("privateEvidence", lambda: bool(c.verify_move_private_transition(prior, observe_private(), pinned)))
                 check("grants", lambda: c.read_app_persisted_grants(adb) == starting_grants)
-                check("ordinaryFiles", lambda: set(private("ls", "-A", "-1", "files").splitlines()) == starting_files | {scope})
+                check("ordinaryFiles", lambda: ordinary_selection_preserved() and
+                      set(private("ls", "-A", "-1", "files").splitlines()) == starting_files | {scope})
         try:
             run.save(run.path("move-death-refusal.json"), {"lastPhase": phase, "failureType": type(failure).__name__,
                      "pid": pid, "operation": operation, "checks": checks, "replayPermitted": False}, durable=True)
