@@ -144,7 +144,7 @@ def observe_populated_move(adb, private, folder, inventory, predecessor, proof, 
     return dict(frozen=frozen, activeIdentity=active_identity, operation=operation, ack=ack, candidate=candidate)
 
 
-def run_witness(run, adb, private, target, current, boot, phases, event_anchor, preserve):
+def run_witness(run, adb, private, target, current, boot, phases, event_anchor, preserve, fixture_scratch):
     """Run one cold Move with separate durable writer/reader spends after the caller pins its guest and APKs."""
     def dispatch(phase, case, timeout, *args, picker=False):
         current()
@@ -177,7 +177,8 @@ def run_witness(run, adb, private, target, current, boot, phases, event_anchor, 
     directories = require_guest_documents(adb)
     document_names = set(adb("shell", "ls", "-A", "-1", "/sdcard/Documents").splitlines())
     grants_before = c.read_app_persisted_grants(adb, with_created=True)
-    fixture = run.path("synthetic-cold-move-predecessor")
+    # Keep SQLite CLI creation under the invocation's short, owned root on Windows.
+    fixture = fixture_scratch / "predecessor"
     inventory = c.make_fixture(fixture, with_scan=True, library=str(uuid4()))
     phases.start("stage-cold-populated-move", str(boot))
     adb("shell", "mkdir", destination)
