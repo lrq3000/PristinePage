@@ -13,7 +13,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 
 class LocalLibrarySettingsBootstrapTest {
-    @get:Rule val roots = TemporaryFolder()
+    @get:Rule val roots: TemporaryFolder = TemporaryFolder.builder().assureDeletion().build()
     private val sync = DirectorySync { true }
 
     @Test fun readingOnlyAnExistingSelectionDoesNotCreateDefaultSettings() {
@@ -45,6 +45,30 @@ class LocalLibrarySettingsBootstrapTest {
         assertEquals(initial, reopened)
         assertEquals(1L, initial.selection.identity.activation)
         assertEquals(Location.Default, initial.selection.location)
+    }
+
+    @Test fun retirementFencesAnOldDefaultPointerBeforeStartupOpensItsGraph() {
+        val files = roots.newFolder().canonicalFile
+        val startup = LocalLibrarySettingsBootstrap(files, sync)
+        assertIs<LocalSelectedLibraryAuthority.Selected.Default>(startup.open().read())
+        val pointer = files.resolve("library-settings/active-library")
+        val before = pointer.readBytes().toList()
+        // Directory visibility can precede its terminal receipt after interruption. That uncertainty does not make the old source available.
+        check(files.resolve("library-default-retirement-v1").mkdir())
+        assertFailsWith<IOException> { startup.observeExistingDefault() }
+        assertFailsWith<IOException> { startup.openExisting() }
+        assertFailsWith<IOException> { startup.open() }
+        assertEquals(before, pointer.readBytes().toList())
+    }
+
+    @Test fun missingSettingsCannotBootstrapOverAnUnresolvedRetirementFence() {
+        val files = roots.newFolder().canonicalFile
+        val retirement = files.resolve("library-default-retirement-v1").apply { writeText("unrecognized retained entry") }
+        val startup = LocalLibrarySettingsBootstrap(files, sync)
+        assertFailsWith<IOException> { startup.open() }
+        assertFailsWith<IOException> { startup.openExisting() }
+        assertEquals(listOf(retirement), files.listFiles().orEmpty().toList())
+        assertEquals("unrecognized retained entry", retirement.readText())
     }
 
     @Test fun aMissingPointerUnderAnExistingSettingsRootNeverReinitializesDefault() {

@@ -16,7 +16,7 @@ from retain_test_apk import retain_apk
 from run_default_settings_import_ldplayer import write_inputs
 from run_isolated_default_move_recovery_ldplayer import observe_destination
 from run_selected_recipe_death_ldplayer import (
-    GUEST_PURPOSE, await_writer_exit_with_evidence, require_guest_documents, require_local_transport, require_released_slot,
+    GUEST_PURPOSE, await_writer_exit_with_evidence, grant_fingerprint, require_guest_documents, require_local_transport, require_released_slot,
 )
 from run_selected_settings_export_ack_ldplayer import c, observe_retained_selected_export, preserved_json
 from run_settings_move_cold_handoff import require_isolated_files_manifest
@@ -25,6 +25,8 @@ from selected_settings_export_readback import HEX, observe_private_backup_attemp
 
 
 CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#reconnectAdoptsACompletedSelectedImportWithoutReplayingTheWriter"
+COLD_WRITE_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#withholdsSelectedImportBeforePointerReplacement"
+COLD_READ_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#coldProcessReconnectsTheCompletedSelectedImport"
 INSTALL = "isolated-selected-import-reviewed-test-install-v1"
 WRITE = "isolated-selected-import-recovery-v1"
 REVIEW = "isolated-selected-import-recovery-review.json"
@@ -131,12 +133,14 @@ def verify_exact_histories(left, right, child):
     c.need(len(p) == len(q) == 3 and pins == sorted(p + q), "Selected Import did not preserve exact logical source pins")
 
 
-def require_cutover(pointer, predecessor, child, grant, destination):
+def require_cutover(pointer, predecessor, child, grant, destination, *, before_adoption=False):
     fields = sealed_fields(grant, 5, 4352)
     c.need(fields[0] == "pristinepage-library-grant-v1" and fields[2] == "3", "Invalid isolated writer grant")
     c.require_bound_recipe_grant_destination(fields[3], destination)
-    c.need(pointer == c.move_pointer(child, 3, grant), "Invalid isolated Selected Import pointer cutover")
-    return c.move_pointer(predecessor, 2, grant)
+    issuing = c.move_pointer(predecessor, 2, grant)
+    expected = issuing if before_adoption else c.move_pointer(child, 3, grant)
+    c.need(pointer == expected, "Invalid isolated Selected Import pointer cutover")
+    return issuing
 
 
 def verify_descriptor_proof(text, source, destination, destination_uri, roots, payloads):
@@ -187,7 +191,14 @@ def verify_descriptor_proof(text, source, destination, destination_uri, roots, p
     return parents
 
 
-def observe_recovered_import(run, adb, private, folder, prior, incoming, before, catalogs):
+def selected_pending_pointer_leaf(settings_names):
+    pending = {leaf for leaf in settings_names if re.fullmatch(r"\.active-library-[0-9]{1,20}\.pending", leaf)}
+    c.need(len(pending) == 1 and settings_names == pending | {"active-library", "default-origin", "folder-grants", "folder-verifications"},
+           "Unexpected private selection records in the isolated Selected witness")
+    return next(iter(pending))
+
+
+def observe_recovered_import(run, adb, private, folder, prior, incoming, before, catalogs, *, pending_operation=None, cold=False):
     left, right = c.independent_fixture_children(folder)
     destination, source = (f"/sdcard/Documents/{folder}/{name}" for name in (left, right))
     scope = f"files/library-import-cutover-{folder}"
@@ -198,17 +209,29 @@ def observe_recovered_import(run, adb, private, folder, prior, incoming, before,
         recorded[path] = (maximum, fingerprint)
         return value, fingerprint
 
-    pointer, _ = read(f"{scope}/library-settings/active-library", 320)
+    pointer_path = f"{scope}/library-settings/active-library"
+    pointer, pointer_node = read(pointer_path, 320)
     fields = sealed_fields(pointer, 7, 320)
-    grant_id, operation = fields[3:5]
+    grant_id, operation = fields[3], fields[4] if pending_operation is None else pending_operation
     c.need(all(re.fullmatch(c.UUID_TEXT, item) for item in (grant_id, operation)), "Invalid isolated Selected pointer identities")
     after = c.observe_move_folders(adb, folder, incoming, prior, operation=operation, baseline=before, destination_first=True)
     grant, _ = read(f"{scope}/library-settings/folder-grants/{grant_id}", 4352)
-    predecessor = require_cutover(pointer, after["destination_marker"], after["child_marker"], grant, destination)
+    predecessor = require_cutover(pointer, after["destination_marker"], after["child_marker"], grant, destination,
+                                 before_adoption=pending_operation is not None)
     for marker in (after["destination_marker"], after["child_marker"]):
         generation = c.parse_move_fixture_marker(marker)[2]
         expected = f"{scope}/library-settings/folder-verifications/{grant_id}-{generation}"
         c.need(read(expected, 256)[0] == marker, "A private Selected Import generation record differs from its external marker")
+    if cold:
+        settings = f"{scope}/library-settings"
+        settings_before = set(private("ls", "-A", "-1", settings).splitlines())
+        stage = selected_pending_pointer_leaf(settings_before)
+        staged_pointer, staged_node = read(f"{settings}/{stage}", 320)
+        c.need(staged_pointer == c.move_pointer(after["child_marker"], 3, grant) and
+               staged_node["node"][:2] != pointer_node["node"][:2],
+               "The interrupted pointer stage does not bind the exact completed child")
+        origin = read(f"{settings}/default-origin", 320)[0]
+        c.default_settings_pointer_id(origin, 1)
     journal = f"{scope}/library-selected-merge-v1/merge-stages"
     c.need(private("ls", "-A", "-1", journal).splitlines() == [operation], "Require exactly one isolated Selected Import attempt")
     attempt = f"{journal}/{operation}"
@@ -232,21 +255,103 @@ def observe_recovered_import(run, adb, private, folder, prior, incoming, before,
         spends[key] = spend_identity
     expected_leaves = {"catalog.sqlite", "merge.intent", "selected-merge.complete"} | {f"{key}.spent" for key in spends}
     local = run.path("selected-import-child.sqlite")
-    adb("pull", f"{destination}/{catalog_name}", local, timeout=25)
+    if not local.exists():
+        adb("pull", f"{destination}/{catalog_name}", local, timeout=25)
     c.need(local.stat().st_size == extent and c.sha(local) == digest, "The exact copied catalog changed")
     verify_exact_histories(*catalogs, local)
     c.verify_selected_append_catalog(local, c.synthetic_scan()[0], c.synthetic_scan(alternate=True)[0])
     cli = shutil.which("sqlite3")
     c.need(cli is not None, "Require the existing SQLite integrity reader")
-    check = subprocess.run([cli, "-batch", "-bail", "-readonly", local, "PRAGMA integrity_check; PRAGMA foreign_key_check;"],
+    # Both phases reopen the same authenticated closed bytes; deep retained run paths need the Windows long-path VFS.
+    database, vfs = str(local.resolve(strict=True)), []
+    if os.name == "nt":
+        vfs = ["-vfs", "win32-longpath"]
+        database = "\\\\?\\UNC\\" + database[2:] if database.startswith("\\\\") else "\\\\?\\" + database
+    check = subprocess.run([cli, "-batch", "-bail", "-readonly", *vfs, database, "PRAGMA integrity_check; PRAGMA foreign_key_check;"],
                            capture_output=True, text=True, timeout=15, check=True)
     c.need(check.stdout.splitlines() == ["ok"] and not check.stderr and local.stat().st_size == extent and c.sha(local) == digest and
            c.observe_move_folders(adb, folder, incoming, prior, operation=operation, baseline=before, destination_first=True) == after and
            set(private("ls", "-A", "-1", attempt).splitlines()) == expected_leaves and
+           (not cold or set(private("ls", "-A", "-1", settings).splitlines()) == settings_before) and
            all(c.read_stable_move_leaf(private, path, maximum, text=False)[1] == fingerprint
                for path, (maximum, fingerprint) in recorded.items()),
            "The independent Selected Import catalog or publication changed")
-    return dict(operation=operation, pointer=pointer, publication=after, spends=spends, replayPermitted=False)
+    return dict(operation=operation, pointer=pointer, pointerNode=pointer_node, publication=after, spends=spends,
+                stable={path: proof for path, (_, proof) in recorded.items() if path != pointer_path},
+                grant=grant, replayPermitted=False)
+
+
+def verify_cold_import_transition(issuing, adopted):
+    published = issuing["publication"]
+    expected = c.move_pointer(published["child_marker"], 3, issuing["grant"])
+    c.need(issuing["pointer"] == c.move_pointer(published["destination_marker"], 2, issuing["grant"]) != expected == adopted["pointer"]
+           and issuing["pointerNode"]["node"][:2] != adopted["pointerNode"]["node"][:2]
+           and all(issuing[key] == adopted[key] for key in ("operation", "publication", "spends", "stable", "grant", "replayPermitted")),
+           "Cold Reconnect did not retain the exact completed Import and replace only the selection")
+    return expected
+
+
+def exercise_cold_import(run, adb, private, current, boot, folder, instrument, start_stage, end_stage, preserved):
+    """Run only after a separately authenticated real two-picker diagnostic; no earlier writer may enter."""
+    c.independent_fixture_children(folder)
+    paths = [run.raw / name for name in ("synthetic-selected-destination", "synthetic-selected-incoming")]
+    fixtures = [c.make_fixture(path, with_scan=True, alternate_scan=index == 1, library=str(uuid4()))
+                for index, path in enumerate(paths)]
+    prior, incoming = fixtures
+    catalogs = [path / next(leaf for leaf in entries if leaf.startswith("catalogs/")) for path, entries in zip(paths, fixtures)]
+    scope = f"files/library-import-cutover-{folder}"
+    root = f"/sdcard/Documents/{folder}"
+    dest = f"{root}/{c.independent_fixture_children(folder)[0]}"
+    quiet = c.read_app_persisted_grants(adb, with_created=True)
+    c.need(len(quiet) <= 8 and f"library-import-cutover-{folder}" not in private("ls", "-A", "-1", "files").splitlines(),
+           "The exact new isolated Selected Import scope is occupied")
+    grants_digest = grant_fingerprint([row[:4] for row in quiet])
+    docs = require_guest_documents(adb)
+    challenge = str(uuid4())
+    baseline = preserved()
+    def admit_stage():
+        current()
+        c.need(require_guest_documents(adb) == docs, "Documents parent changed")
+        start_stage("stage-cold-selected-import", boot)
+    c.stage_independent_fixture_pair(adb, root, folder, tuple(zip(paths, fixtures)), admit_stage)
+    before = c.observe_move_folders(adb, folder, incoming, prior, destination_first=True)
+    end_stage("stage-cold-selected-import")
+    run.save(run.path("cold-selected-import-before.json"), dict(boot=boot, folder=folder, grants=quiet, fixtures=fixtures,
+             publication=before, challenge=challenge), durable=True)
+    common = ("-e", "libraryFixtureFolder", folder, "-e", "libraryImportChallenge", challenge, "-e", "librarySelectedImportBoot", boot)
+    pid = instrument("cold-selected-import-write", COLD_WRITE_CASE, *common,
+                     "-e", "libraryIncomingObject", c.synthetic_scan(alternate=True)[0])
+    current()
+    text, witness = c.read_stable_move_leaf(private, f"{scope}/cold-import-issuing-proof.txt", 280)
+    fields = text.splitlines()
+    c.need(len(fields) == 6 and fields[:3] == [challenge, str(pid), boot] and fields[-1] == grants_digest and
+           re.fullmatch(c.UUID_TEXT, fields[3]) and re.fullmatch(HEX, fields[4]), "The writer proof does not bind this PID and fixture")
+    operation, predecessor = fields[3:5]
+    grants = c.read_app_persisted_grants(adb, with_created=True)
+    delta = set(grants) - set(quiet)
+    c.need(set(quiet) <= set(grants) and len(delta) == 1 and len(grants) == len(quiet) + 1,
+           "Only the exact new Selected destination grant may remain")
+    uri, prefix, provider, mode, created = next(iter(delta))
+    c.need((prefix, provider, mode) == (True, "com.android.externalstorage", 3) and created > 0, "The destination grant is not exact")
+    c.require_bound_recipe_grant_destination(uri, dest)
+    issuing = observe_recovered_import(run, adb, private, folder, prior, incoming, before, catalogs, pending_operation=operation, cold=True)
+    c.need(issuing["grant"].splitlines()[3] == uri and c.sha256(issuing["pointer"].encode("ascii")).hexdigest() == predecessor
+           and preserved() == baseline and require_guest_documents(adb) == docs, "The completed pre-adoption Import or prior state changed")
+    run.save(run.path("cold-selected-import-pending.json"), dict(boot=boot, pid=pid, grants=grants, evidence=issuing), durable=True)
+    reader = instrument("cold-selected-import-read", COLD_READ_CASE, *common, "-e", "librarySelectedImportOperation", operation,
+                        "-e", "librarySelectedImportWriterPid", str(pid), "-e", "librarySelectedImportIssuingPointer", predecessor,
+                        "-e", "librarySelectedImportPriorGrants", grants_digest)
+    current()
+    adopted = observe_recovered_import(run, adb, private, folder, prior, incoming, before, catalogs, cold=True)
+    expected = verify_cold_import_transition(issuing, adopted)
+    read, _ = c.read_stable_move_leaf(private, f"{scope}/cold-import-adopted-proof.txt", 226)
+    c.need(reader != pid and read == f"{challenge}\n{reader}\n{boot}\n{operation}\n{c.sha256(expected.encode('ascii')).hexdigest()}\n"
+           and c.read_stable_move_leaf(private, f"{scope}/cold-import-issuing-proof.txt", 280, text=False)[1] == witness
+           and c.read_app_persisted_grants(adb, with_created=True) == grants and preserved() == baseline and
+           require_guest_documents(adb) == docs, "The cold Selected readback did not preserve source, grants and earlier evidence")
+    run.save(run.path("cold-selected-import-outcome.json"), dict(boot=boot, writerPid=pid, readerPid=reader, operation=operation,
+             providerWriterReplayed=False, predecessorPreserved=True, sourceUnchanged=True, incomingGrantUnwound=True,
+             adopted=adopted), durable=True)
 
 
 def main(args):

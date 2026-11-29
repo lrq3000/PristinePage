@@ -160,7 +160,7 @@ internal class RoomLibraryCatalogStage(private val application: Context) {
         acknowledgeClose()
     }
 
-    private fun database(file: File): PristineDatabase {
+    internal fun database(file: File): PristineDatabase {
         val stagingContext = object : ContextWrapper(application) {
             override fun getDatabasePath(name: String): File {
                 check(name == file.name)

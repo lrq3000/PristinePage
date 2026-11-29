@@ -141,3 +141,7 @@ The operator also authorized replacing buggy LDPlayer test guests as necessary, 
 ### Library portability 0.8.2 source checkpoint
 
 The operator authorized a classic two-parent source checkpoint before the remaining library portability acceptance, followed by a separate patch bump to `0.8.2` with Android version code `15`. Its second parent is the separately sanitized replay of the frozen feature checkpoint; preserve the original local worktree and history. Public records retain scoped results with their limitations, but no exact private runtime receipt, guest assignment or APK is published. Push only `refs/heads/main` to `lrq3000/PristinePage` after the exact public-history guard and outbound review. No tags, feature refs, APKs, extra signing, physical device access, cleanup, or claim of complete portability are included. Continue the remaining LDPlayer work in the assigned feature worktree.
+
+### Library portability 0.8.4 source checkpoint
+
+The operator authorized replay of the remaining portability commits from the prior sanitized source checkpoint, a classic two-parent merge with a self-contained intention, a separate patch bump, and a push of `refs/heads/main` only. Preserve the original worktree and local test evidence. The ordinary Default and interrupted Move observations are scoped to the recorded builds; this checkpoint does not claim native retirement or Selected Import recovery. No APK upload, extra signing, tag, feature-branch push, or physical-device action is included.

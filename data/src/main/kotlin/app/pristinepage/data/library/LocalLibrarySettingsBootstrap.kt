@@ -14,6 +14,15 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.util.UUID
 
+internal const val DEFAULT_LIBRARY_RETIREMENT = "library-default-retirement-v1"
+
+/** Any visible or uncertain retirement entry fences the old Default; only positive absence admits it. */
+internal fun requireDefaultNotRetired(files: Path) {
+    if (!Files.notExists(files.resolve(DEFAULT_LIBRARY_RETIREMENT), NOFOLLOW_LINKS)) {
+        throw IOException("The previous Default library is retired or its retirement is unresolved")
+    }
+}
+
 /** First-use upgrade in the app's durable files directory. A pre-existing settings root can never bootstrap a second selection. */
 internal class LocalLibrarySettingsBootstrap(
     filesDirectory: File, private val sync: DirectorySync = PlatformDirectorySync,
@@ -24,16 +33,23 @@ internal class LocalLibrarySettingsBootstrap(
     /** Selected-folder admission is read-only, including when no durable settings root exists. */
     fun openExisting(): LocalSelectedLibraryAuthority? = synchronized(INITIALIZATION) {
         requireFilesDirectory()
-        if (Files.notExists(settings, NOFOLLOW_LINKS)) null else readExisting(settings)
+        if (!Files.notExists(settings, NOFOLLOW_LINKS)) return@synchronized readExisting(settings)
+        requireDefaultNotRetired(files)
+        null
     }
 
     /** For existing presentation status only; no bootstrap, verification barrier, grant or provider access. */
     fun observeExistingDefault(): Identity? = synchronized(INITIALIZATION) {
         requireFilesDirectory()
-        if (Files.notExists(settings, NOFOLLOW_LINKS)) return@synchronized null
+        if (Files.notExists(settings, NOFOLLOW_LINKS)) {
+            requireDefaultNotRetired(files)
+            return@synchronized null
+        }
         val selection = LocalActiveLibrarySelection(settings.toFile(), sync).observe()
             ?: throw IOException("The existing library settings have no active selection")
-        selection.identity.takeIf { selection.location == Location.Default }
+        if (selection.location != Location.Default) return@synchronized null
+        requireDefaultNotRetired(files)
+        selection.identity
     }
 
     /** A later Default presentation can discover earlier private history only through its exact original identity. */
@@ -53,6 +69,7 @@ internal class LocalLibrarySettingsBootstrap(
     fun open(): LocalSelectedLibraryAuthority = synchronized(INITIALIZATION) {
         requireFilesDirectory()
         if (!Files.notExists(settings, NOFOLLOW_LINKS)) return@synchronized readExisting(settings)
+        requireDefaultNotRetired(files)
         forceFilesAndParent()
         try {
             Files.newDirectoryStream(files, ".library-settings-pending-*").use {
@@ -67,6 +84,7 @@ internal class LocalLibrarySettingsBootstrap(
                 throw IOException("The initial library selection was refused")
             }
             if (!Files.notExists(settings, NOFOLLOW_LINKS)) throw IOException("The library settings location became occupied")
+            requireDefaultNotRetired(files)
         } catch (failure: IOException) {
             retireUnpublished(stage)
             throw failure

@@ -351,6 +351,22 @@ class LocalSelectedLibraryAuthorityTest {
         assertEquals(initial.identity.copy(activation = 5), writer.returnToDefault(reread.selection) {}.selection.identity)
     }
 
+    @Test fun retiredDefaultRefusesReturnWhileLeavingTheSelectedLibraryUsable() {
+        val files = roots.newFolder().canonicalFile
+        val settings = files.resolve("library-settings").apply { check(mkdir()) }
+        val folder = select(LocalSelectedLibraryAuthority(settings, sync), writable = true)
+        val pointer = settings.resolve("active-library")
+        val before = pointer.readBytes().toList()
+        check(files.resolve("library-default-retirement-v1").mkdir())
+        val startup = LocalLibrarySettingsBootstrap(files, sync)
+        val writer = startup.open()
+        assertEquals(folder, writer.read())
+        assertEquals(null, startup.observeExistingDefault())
+        assertFailsWith<IOException> { writer.returnToDefault(folder.selection) {} }
+        assertEquals(folder, startup.open().read())
+        assertEquals(before, pointer.readBytes().toList())
+    }
+
     @Test fun returnedDefaultHistoryNeedsItsOriginalIdentityWithoutForcingThePointer() {
         val files = roots.newFolder().canonicalFile
         val settings = files.resolve("library-settings").apply { check(mkdir()) }

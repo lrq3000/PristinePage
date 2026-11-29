@@ -19,6 +19,12 @@
     <string name="library_move_keep_default">Keep using Default app storage</string>
     <string name="library_move_keep_default_confirm">Stop trying to finish this move? Default app storage will stay active. PristinePage will not remove either copy.</string>
     <string name="library_move_incomplete">An earlier move could not be verified. PristinePage did not remove the source folder.</string>
+    <string name="library_default_copy_review">Review old Default copy</string>
+    <string name="library_default_copy_kept">The old Default copy was kept because it is still needed or could not be verified.</string>
+    <string name="library_default_original_remove">Remove old Default original</string>
+    <string name="library_default_original_confirm">Remove the duplicate original from Default app storage? Your library will stay in %1$s. You will no longer be able to return to the old Default library.</string>
+    <string name="library_default_original_removed">The old Default original was removed.</string>
+    <string name="library_default_cleanup_unconfirmed">Cleanup of the old Default copy could not be confirmed.</string>
     <string name="library_check_move_status">Check move status again</string>
     <string name="library_empty_start">Start an empty library</string>
     <string name="library_import">Import library</string>

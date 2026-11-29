@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 from uuid import uuid4
@@ -35,6 +36,49 @@ def require_fresh_pool(guest, current, reviewed):
            "The reviewed fresh Default Move pool or unoccupied registration changed")
 
 
+def require_add_registration(before, after, guest, status):
+    created = [row for row in after if row[1] == guest]
+    c.need(len(created) == 1 and sorted(row for row in after if row[1] != guest) == sorted(before) and
+           re.fullmatch(r"(?:0|[1-9][0-9]*)", created[0][0]) and
+           all(row[0] != created[0][0] and row[1] != guest for row in before) and
+           created[0][4:7] == ["0", "-1", "-1"] and status in (0, int(created[0][0])),
+           "The ended add does not match the unique stopped fresh registration")
+
+
+def catalog_originals(proof):
+    default, predecessor = ISOLATED_ORIGINAL, synthetic_scan()
+    expected = {default[0]: default[1], predecessor[0]: len(predecessor[1])}
+    # observe_destination separately authenticates all physical leaves, including the unreferenced object.
+    for digest, extent in expected.items():
+        original = proof.get(f"objects/{digest}")
+        c.need(original is not None and original["sha256"] == digest and int(original["node"][2]) == extent,
+               "The closed Move did not preserve the two exact synthetic originals")
+    return expected
+
+
+def retained_pair(storage, review):
+    raw = storage / review["apkRun"]
+    for path in (storage.parent, storage, raw, *(raw / f"{name}.apk" for name in (c.APP, c.TEST)),
+                 *(raw / f"{raw.name}-{leaf}" for leaf in ("final-manifest.json", "artifacts.json",
+                                                           "selected-export-admission-result.json", "selected-export-outcome.json"))):
+        node = path.lstat()
+        c.need(not path.is_symlink() and not getattr(node, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT and
+               (stat.S_ISDIR(node.st_mode) if path in (storage.parent, storage, raw) else stat.S_ISREG(node.st_mode)),
+               "The reviewed retained artifact path is redirected")
+    digest = review["exportManifestSha256"]
+    c.need(re.fullmatch(HEX, digest), "Invalid retained Export manifest digest")
+    anchor = c.settings_run_anchors(raw, digest)
+    prior = json.loads(anchor("artifacts.json"))["review"]
+    pair = review["sha256"]
+    result = json.loads(anchor("selected-export-admission-result.json"))
+    outcome = json.loads(anchor("selected-export-outcome.json"))
+    outcome_path = raw / f"{raw.name}-selected-export-outcome.json"
+    c.need(prior["source"] == review["source"] and prior["sha256"] == pair == result["installedSha256"] and
+           c.sha(outcome_path) == result["outcomeSha256"] and outcome["operation"] == result["operation"],
+           "The ordinary Move pair does not match the complete retained Export receipt")
+    return {name: (raw / f"{name}.apk", checksum) for name, checksum in pair.items()}
+
+
 def copy_closed_private_catalog(target, path, destination, proof):
     extent, digest = proof
     # exec-out preserves binary bytes and head caps the pipe even if the file is substituted.
@@ -50,6 +94,29 @@ def require_fresh_default(adb):
     leaves = adb("shell", "run-as", c.APP, "ls", "-A", "-1", ".", timeout=8).splitlines()
     c.need(len(leaves) == len(set(leaves)) and set(leaves) <= {"cache", "code_cache"},
            "The installed app already has private state; Default is not a fresh baseline")
+
+
+def default_move_source_identity(private, scope=""):
+    # Android's readlink -f can refuse the relative run-as path. Resolve from inside the actual directory and bind both names to the same nonlinked nodes.
+    c.need(not scope or re.fullmatch(r"files/library-default-(?:cold-empty|retirement)-PristinePage-tree-[a-f0-9]{12}/", scope),
+           "Unknown private Default Move scope")
+    store, db_path = f"{scope}files/store", f"{scope}databases/pristinepage.db"
+    canonical = private("sh", "-c", f"'cd {store} && pwd -P'").strip()
+    c.need(canonical in {f"/data/{parent}/{c.APP}/{store}" for parent in ("user/0", "data")},
+           "The canonical Default storage path is not independently established")
+    stat = lambda path: private("stat", "-c", "%F:%d:%i", path).strip()
+    directory = stat(store)
+    database = stat(db_path)
+    store_node = re.fullmatch(r"directory:([0-9]+):([1-9][0-9]*)", directory)
+    db_node = re.fullmatch(r"regular file:([0-9]+):([1-9][0-9]*)", database)
+    c.need(store_node is not None and db_node is not None and stat(canonical) == directory and
+           stat(f"{canonical.removesuffix('/files/store')}/databases/pristinepage.db") == database,
+           "The retained Default physical storage is not identified")
+    dev, inode = store_node.groups()
+    store_key = c.sha256(f"{dev}\n{inode}\n{canonical}".encode("ascii")).hexdigest()
+    dev, inode = db_node.groups()
+    source_key = c.sha256(f"pristinepage-default-move-source-v1\n{store_key}\n{dev}\n{inode}\n".encode("ascii")).hexdigest()
+    return dict(canonical=canonical, directory=directory, database=database, sourceKey=source_key)
 
 
 def observe_success(run, adb, private, target, boot, folder, inventory, before, fixture):
@@ -96,12 +163,7 @@ def observe_success(run, adb, private, target, boot, folder, inventory, before, 
     adb("pull", payload["catalog"], merged, timeout=25)
     c.need((merged.stat().st_size, c.sha(merged)) == candidate and
            c.sha(prior_catalog) == inventory[f"catalogs/{GENERATION}.sqlite"], "The exact Move catalogs changed during delivery")
-    originals = {leaf.removeprefix("objects/"): int(node["node"][2]) for leaf, node in proof.items()
-                 if leaf.startswith("objects/") and leaf.removeprefix("objects/") == node["sha256"]}
-    predecessor_original, predecessor_bytes, _ = synthetic_scan()
-    expected = dict((ISOLATED_ORIGINAL, (predecessor_original, len(predecessor_bytes))))
-    verify_default_move_scan_history(source, prior_catalog, merged, originals)
-    c.need(originals == expected, "The closed Move did not preserve the two exact synthetic originals")
+    verify_default_move_scan_history(source, prior_catalog, merged, catalog_originals(proof))
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
         (blob,), = db.execute("SELECT sourceBlobId FROM SourceBlob LIMIT 2").fetchall()
     c.need(re.fullmatch(c.UUID_TEXT, blob), "Invalid Default original identity")
@@ -109,18 +171,8 @@ def observe_success(run, adb, private, target, boot, folder, inventory, before, 
     _, original_proof = c.read_stable_move_leaf(private, original, 81, text=False)
     c.need((original_proof["sha256"], int(original_proof["node"][2])) == ISOLATED_ORIGINAL,
            "The exact old Default original is not retained")
-    canonical = private("readlink", "-f", "files/store").strip()
-    c.need(canonical in {f"/data/{parent}/{c.APP}/files/store" for parent in ("user/0", "data")},
-           "The canonical Default storage path is not independently established")
-    store_node = re.fullmatch(r"directory:([0-9]+):([1-9][0-9]*)", private("stat", "-c", "%F:%d:%i", "files/store").strip())
-    db_node = re.fullmatch(r"regular file:([0-9]+):([1-9][0-9]*)",
-                           private("stat", "-c", "%F:%d:%i", "databases/pristinepage.db").strip())
-    c.need(store_node is not None and db_node is not None, "The retained Default physical storage is not identified")
-    dev, inode = store_node.groups()
-    store_key = c.sha256(f"{dev}\n{inode}\n{canonical}".encode("ascii")).hexdigest()
-    dev, inode = db_node.groups()
-    source_key = c.sha256(f"pristinepage-default-move-source-v1\n{store_key}\n{dev}\n{inode}\n".encode("ascii")).hexdigest()
-    c.need(private_attempt["intent"].splitlines()[11] == source_key,
+    physical = default_move_source_identity(private)
+    c.need(private_attempt["intent"].splitlines()[11] == physical["sourceKey"],
            "The Default Move intent is not bound to the retained Default root and database")
     for catalog, expected_proof in ((source, private_attempt["source_catalog"]), (merged, candidate)):
         result = subprocess.run([shutil.which("sqlite3"), "-batch", "-bail", "-readonly", catalog,
@@ -132,13 +184,11 @@ def observe_success(run, adb, private, target, boot, folder, inventory, before, 
            observe_destination(adb, folder, inventory, before=before) == after and
            all(c.read_stable_move_leaf(private, leaf, bound, text=False)[1] == observed[leaf][1] for leaf, bound in roots.items()) and
            c.read_stable_move_leaf(private, original, 81, text=False)[1] == original_proof and
-           private("readlink", "-f", "files/store").strip() == canonical and
-           private("stat", "-c", "%F:%d:%i", "files/store").strip() == store_node[0] and
-           private("stat", "-c", "%F:%d:%i", "databases/pristinepage.db").strip() == db_node[0] and
+           default_move_source_identity(private) == physical and
            private("ls", "-A", "-1", "files/library-working-scratch").splitlines() == [],
            "The rechecked Default Move evidence or private scratch changed")
-    return dict(operation=operation, pointer=pointer_after, grants=grants, original=original_proof, private=private_attempt,
-                publication=after, replayPermitted=False)
+    return dict(operation=operation, pointer=pointer_after, grants=grants, original=original_proof, originalPath=original, private=private_attempt,
+                 publication=after, replayPermitted=False)
 
 
 def sealed_tree(grant):
@@ -162,7 +212,7 @@ def main(args):
     changes = subprocess.check_output(["git", "diff", "--name-only", source, head, "--", *c.INPUTS], text=True).splitlines()
     c.need(set(changes) <= {"app/src/androidTest/kotlin/app/pristinepage/LibraryFolderFilesJourneyTest.kt"} and
            set(pair) == {c.APP, c.TEST} and all(re.fullmatch(HEX, value) for value in pair.values()), "Production APK inputs changed")
-    artifacts = {name: (storage / apk_run / f"{name}.apk", digest) for name, digest in pair.items()}
+    artifacts = retained_pair(storage, review)
     proof = {name: c.exact_apk(apk, digest, c.ROOT / "validation/raw/providers/ocr-app-standard-full", name == c.TEST)
              for name, (apk, digest) in artifacts.items()}
     c.require_independent_manifests(proof.values())
@@ -181,17 +231,35 @@ def main(args):
         c.spend_settings_retry(storage, PROVISION, dict(guest=guest, generation=generation, artifacts=pair))
 
     class Run(c.run_type(ns, purpose=PURPOSE, operation="PristinePage ordinary Default Settings Move",
-                         fresh_disk_floor_gib=16, add_statuses=(0, 1, 2, 3, 4), before_claim=before_claim)):
+                         fresh_disk_floor_gib=16, add_statuses=range(256), before_claim=before_claim)):
         writer_may_be_active = False
-        before_registration = True
+        before_registration = None
+        add_status = None
 
         def inventory(self):
             rows = super().inventory()
-            if self.before_registration:
+            if self.before_registration is None:
                 resources()
                 require_fresh_pool(guest, snapshot_pool(ns, rows), review["pool"])
-                self.before_registration = False
+                self.before_registration = rows
+            elif self.add_status is not None:
+                require_add_registration(self.before_registration, rows, guest, self.add_status)
+                self.add_status = None
             return rows
+
+        def command(self, args, **kw):
+            if list(args) == [ns["CONSOLE"], "add", "--name", guest]:
+                # The shared command helper records the host exit synchronously and verifies both new disks before configuration.
+                position = self.transcript.stat().st_size
+                result = super().command(args, **kw)
+                with self.transcript.open("rb") as log:
+                    log.seek(position)
+                    ended = json.loads(log.read(8192))
+                c.need(ended["argv"] == list(map(str, args)) and type(ended["exit"]) is int,
+                       "The exact one-shot registration result is unavailable")
+                self.add_status = ended["exit"]
+                return result
+            return super().command(args, **kw)
 
     require_released_slot(ns["COORD"])
     resources()
@@ -265,6 +333,14 @@ def main(args):
         current()
         c.need({name: run.installed_hash(name) for name in pair} == pair, "The installed package pair changed")
         run.save(run.path("ordinary-move-outcome.json"), observed, durable=True)
+    except BaseException as failure:
+        if run.writer_may_be_active:
+            try:
+                run.save(run.path("ordinary-move-writer-uncertain.json"),
+                         dict(generation=run.generation, failureType=type(failure).__name__, replayPermitted=False), durable=True)
+            except Exception as observation:
+                failure.add_note(f"Could not save the retained claim obligation: {type(observation).__name__}")
+        raise
     finally:
         if run.claimed and not run.writer_may_be_active:
             c.close_owned(run)

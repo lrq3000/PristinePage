@@ -76,6 +76,11 @@ def observe_destination(adb, folder, inventory, *, before=None):
     return dict(marker=marker, directories=directories, proofs=proofs, payload=payload)
 
 
+def destination_snapshot(before):
+    """Restore the typed stat tuples after JSON receipt persistence; compare every observed field."""
+    return dict(before, proofs={leaf: dict(proof, node=tuple(proof["node"])) for leaf, proof in before["proofs"].items()})
+
+
 def record_failed_destination(run, adb, current, folder, inventory, before):
     left, _ = c.independent_fixture_children(folder)
     parent = f"/sdcard/Documents/{folder}"
@@ -88,6 +93,7 @@ def record_failed_destination(run, adb, current, folder, inventory, before):
             result["listings"][path] = adb("shell", f"ls -A -1 {path} 2>&1 | head -c 8192", timeout=10)
         if any(len(value.encode("utf-8")) >= 8192 or len(value.splitlines()) > 16 for value in result["listings"].values()):
             return
+        before = destination_snapshot(before)
         try:
             if observe_destination(adb, folder, inventory) == before:
                 result["state"] = "unchanged"

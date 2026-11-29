@@ -29,6 +29,8 @@ import androidx.lifecycle.viewModelScope
 import app.pristinepage.ApplicationServices
 import app.pristinepage.R
 import app.pristinepage.data.library.AndroidLibraryStartup
+import app.pristinepage.data.library.AndroidLibraryStartup.DefaultCopyStatus
+import app.pristinepage.data.library.AndroidLibraryStartup.DefaultRetirementReview
 import app.pristinepage.data.library.AndroidLibraryStartup.SelectedMoveStatus
 import app.pristinepage.data.library.DefaultFolderImportPreview
 import app.pristinepage.data.library.DefaultImportStatus
@@ -83,6 +85,7 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
         val change: Change? = null, val moveStatus: SelectedMoveStatus = SelectedMoveStatus.Unavailable,
         val pendingDefaultImport: PendingDefaultImport? = null, val defaultImportStatus: DefaultImportStatus = DefaultImportStatus.Unavailable,
         val locationRefreshFailed: Boolean = false, val keepDefaultReview: KeepDefaultReview? = null,
+        val retirementReview: DefaultRetirementReview? = null, val retirementNotice: Int? = null,
     ) {
         val defaultImportUnconfirmed: Boolean get() = pendingDefaultImport != null
 
@@ -92,6 +95,20 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
 
         fun canConfirmKeepDefault(reopened: KeepDefaultReview): Boolean =
             keepDefaultReview === reopened && eligibleToKeepDefault(reopened.issuedAt, reopened.operation)
+
+        fun canReturnToDefault(): Boolean =
+            location?.folderLabel != null && location.defaultCopy in setOf(DefaultCopyStatus.Retained, DefaultCopyStatus.Reviewable) &&
+                !locationRefreshFailed && moveStatus == SelectedMoveStatus.Clear && !busy && review == null &&
+                picker == null && retirementReview == null
+
+        fun canReviewDefaultRetirement(issuedAt: LibraryActivation): Boolean {
+            val selected = location ?: return false
+            return canReturnToDefault() && selected.activation == issuedAt && selected.defaultCopy == DefaultCopyStatus.Reviewable &&
+                selected.selectedRecipeWritable && !selected.needsReconnect && !returnReview
+        }
+
+        fun canConfirmDefaultRetirement(rendered: DefaultRetirementReview): Boolean =
+            retirementReview === rendered && copy(retirementReview = null).canReviewDefaultRetirement(rendered.issuedAt)
     }
     private val current = MutableStateFlow(State())
     val state = current.asStateFlow()
@@ -109,7 +126,7 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
     fun pick(action: Action) {
         val state = current.value
         val location = state.location ?: return
-        if (state.busy || state.review != null || state.picker != null) return
+        if (state.busy || state.review != null || state.picker != null || state.retirementReview != null) return
         if (action != Action.RECONNECT && state.moveStatus != SelectedMoveStatus.Clear) return
         val gate = LibraryBackupConfirmation()
         if (action == Action.IMPORT && !state.permitsImport(location)) return
@@ -390,8 +407,7 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
 
     fun reviewDefault() {
         val state = current.value
-        if (state.location?.folderLabel != null && state.moveStatus == SelectedMoveStatus.Clear && !state.busy &&
-            state.review == null && state.picker == null) {
+        if (state.canReturnToDefault()) {
             current.value = state.copy(returnReview = true)
         }
     }
@@ -401,7 +417,7 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
     fun returnToDefault() {
         val state = current.value
         val before = state.location ?: return
-        if (!state.returnReview || before.folderLabel == null || state.busy) return
+        if (!state.returnReview || !state.canReturnToDefault()) return
         current.value = state.copy(returnReview = false, busy = true, error = false)
         viewModelScope.launch {
             try {
@@ -411,6 +427,51 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
             } catch (canceled: CancellationException) { throw canceled }
             catch (_: Exception) { current.value = current.value.copy(error = true) }
             finally { current.value = current.value.copy(busy = false) }
+        }
+    }
+
+    fun reviewDefaultRetirement(issuedAt: LibraryActivation) {
+        val before = current.value
+        if (!before.canReviewDefaultRetirement(issuedAt)) return
+        current.value = before.copy(busy = true, retirementNotice = null)
+        viewModelScope.launch {
+            try {
+                val review = services.prepareDefaultRetirement(issuedAt)
+                val active = current.value
+                if (active.copy(busy = false).canReviewDefaultRetirement(issuedAt)) {
+                    current.value = active.copy(retirementReview = review)
+                }
+            } catch (canceled: CancellationException) {
+                throw canceled
+            } catch (_: Exception) {
+                current.value = current.value.copy(retirementNotice = R.string.library_default_copy_kept)
+            } finally {
+                current.value = current.value.copy(busy = false)
+            }
+        }
+    }
+
+    fun dismissDefaultRetirement(review: DefaultRetirementReview) {
+        val state = current.value
+        if (state.retirementReview === review) current.value = state.copy(retirementReview = null)
+    }
+
+    fun confirmDefaultRetirement(review: DefaultRetirementReview) {
+        val before = current.value
+        if (!before.canConfirmDefaultRetirement(review)) return
+        current.value = before.copy(busy = true, retirementReview = null, retirementNotice = null)
+        viewModelScope.launch {
+            try {
+                services.retireDefaultOriginal(review)
+                val location = services.existingStorageLocation()
+                if (location.activation == review.issuedAt) current.value = current.value.copy(location = location)
+            } catch (canceled: CancellationException) {
+                throw canceled
+            } catch (_: Exception) {
+                current.value = current.value.copy(retirementNotice = R.string.library_default_cleanup_unconfirmed)
+            } finally {
+                current.value = current.value.copy(busy = false)
+            }
         }
     }
 
@@ -541,8 +602,10 @@ private fun SelectedMoveStatus.defaultMoveToKeep(): String? = when (this) {
     val fallback = stringResource(R.string.library_selected_folder)
     val default = stringResource(R.string.library_default_location)
     val label = location?.folderLabel?.ifBlank { fallback } ?: default
-    val selectable = location != null && location.activation == active && !state.busy && state.picker == null && state.review == null && !state.returnReview &&
+    val controlsAvailable = location != null && location.activation == active && !state.busy && state.picker == null && state.review == null && !state.returnReview &&
         !backupState.busy && !backupState.reviewing && backupState.picker == null
+    val retirementReview = state.retirementReview
+    val selectable = controlsAvailable && retirementReview == null
     val clearForNewAction = state.moveStatus == SelectedMoveStatus.Clear
     val keepDefaultOperation = state.moveStatus.defaultMoveToKeep()?.takeIf { location?.folderLabel == null }
     LaunchedEffect(owner, active, state.busy) { if (!state.busy) owner.refresh() }
@@ -552,6 +615,14 @@ private fun SelectedMoveStatus.defaultMoveToKeep(): String? = when (this) {
     }
     DisposableEffect(owner, keepDefaultReview) {
         onDispose { if (keepDefaultReview != null) owner.dismissKeepDefault(keepDefaultReview) }
+    }
+    LaunchedEffect(owner, retirementReview, controlsAvailable, reconnect) {
+        if (retirementReview != null && (!controlsAvailable || reconnect || !state.canConfirmDefaultRetirement(retirementReview))) {
+            owner.dismissDefaultRetirement(retirementReview)
+        }
+    }
+    DisposableEffect(owner, retirementReview) {
+        onDispose { if (retirementReview != null) owner.dismissDefaultRetirement(retirementReview) }
     }
     Column {
         if (location?.folderLabel != null) Text(label, style = MaterialTheme.typography.titleMedium)
@@ -565,10 +636,25 @@ private fun SelectedMoveStatus.defaultMoveToKeep(): String? = when (this) {
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("library-storage-import")) {
             Text(stringResource(R.string.library_import))
         }
-        if (location?.folderLabel != null) {
-            TextButton(onClick = owner::reviewDefault, enabled = selectable && clearForNewAction,
+        if (location?.folderLabel != null && location.defaultCopy in setOf(DefaultCopyStatus.Retained, DefaultCopyStatus.Reviewable)) {
+            TextButton(onClick = owner::reviewDefault, enabled = selectable && state.canReturnToDefault(),
                 modifier = Modifier.heightIn(min = 48.dp).testTag("library-storage-use-default")) {
                 Text(stringResource(R.string.library_use_default))
+            }
+        }
+        if (location != null) when (location.defaultCopy) {
+            DefaultCopyStatus.Retained -> Unit
+            DefaultCopyStatus.Reviewable -> TextButton(onClick = { owner.reviewDefaultRetirement(location.activation) },
+                enabled = selectable && !reconnect && state.canReviewDefaultRetirement(location.activation),
+                modifier = Modifier.heightIn(min = 48.dp).testTag("library-storage-review-retirement")) {
+                Text(stringResource(R.string.library_default_copy_review))
+            }
+            DefaultCopyStatus.Unconfirmed -> Text(stringResource(R.string.library_default_cleanup_unconfirmed))
+            DefaultCopyStatus.Removed -> Text(stringResource(R.string.library_default_original_removed))
+        }
+        state.retirementNotice?.let { notice ->
+            if (notice != R.string.library_default_cleanup_unconfirmed || location?.defaultCopy != DefaultCopyStatus.Unconfirmed) {
+                Text(stringResource(notice))
             }
         }
         if (location != null) {
@@ -610,7 +696,7 @@ private fun SelectedMoveStatus.defaultMoveToKeep(): String? = when (this) {
         }
         if (state.error || state.locationRefreshFailed) Text(stringResource(R.string.library_folder_unavailable))
         LibraryBackupSettings(backup, allowExport = location != null && location.activation == active && backupState.issuedAt == active && !reconnect &&
-            clearForNewAction && !state.busy && state.picker == null && state.review == null && !state.returnReview,
+            clearForNewAction && !state.busy && state.picker == null && state.review == null && !state.returnReview && retirementReview == null,
             selectedSource = location?.folderLabel?.let { label })
     }
     if (keepDefaultReview != null && selectable && state.canConfirmKeepDefault(keepDefaultReview)) AlertDialog(
@@ -626,6 +712,21 @@ private fun SelectedMoveStatus.defaultMoveToKeep(): String? = when (this) {
             TextButton(onClick = { owner.dismissKeepDefault(keepDefaultReview) }) { Text(stringResource(android.R.string.cancel)) }
         },
     )
+    if (retirementReview != null && controlsAvailable && !reconnect && state.canConfirmDefaultRetirement(retirementReview)) key(retirementReview) { AlertDialog(
+        onDismissRequest = { owner.dismissDefaultRetirement(retirementReview) },
+        title = { Text(stringResource(R.string.library_default_original_remove)) },
+        text = { Text(stringResource(R.string.library_default_original_confirm, label)) },
+        confirmButton = {
+            TextButton(onClick = { owner.confirmDefaultRetirement(retirementReview) },
+                modifier = Modifier.heightIn(min = 48.dp).testTag("library-storage-confirm-retirement")) {
+                Text(stringResource(R.string.library_default_original_remove))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { owner.dismissDefaultRetirement(retirementReview) },
+                modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(android.R.string.cancel)) }
+        },
+    ) }
     if (state.returnReview) AlertDialog(
         onDismissRequest = owner::cancelDefaultReview,
         title = { Text(stringResource(R.string.library_use_default)) },

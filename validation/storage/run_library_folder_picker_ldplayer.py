@@ -1241,7 +1241,7 @@ def require_same_repeat_grants(expected, actual):
     need(actual == expected, "The package's persisted grant inventory changed")
 
 
-def verify_library_move_spend(text, key, size, digest, *, final_node=None):
+def verify_library_move_spend(text, key, size, digest, *, final_node=None, parent_hash=None):
     fields = text.splitlines()
     need(0 < len(text.encode("ascii")) <= 512 and text == "\n".join(fields) + "\n" and len(fields) == 6 and
          fields[:2] == ["pristinepage-library-move-spent-v1", key] and re.fullmatch(r"[a-f0-9]{64}", fields[2]) and
@@ -1249,6 +1249,8 @@ def verify_library_move_spend(text, key, size, digest, *, final_node=None):
          "The library move spend does not bind its exact payload")
     if final_node is not None:
         need(fields[3] == ":".join(final_node), "The library move spend does not bind the exact published file identity")
+    if parent_hash is not None:
+        need(fields[2] == parent_hash, "The library move spend does not bind its exact publication parents")
 
 
 def verify_library_move_spends(adb, stage, actual_names, payloads):
