@@ -54,8 +54,8 @@ def last_event(adb):
 
 
 def package_starts(adb, anchor):
-    # Keep only the anchor and exact package entries; never clear a shared log buffer.
-    command = "events=$(logcat -b events -d -t 1500 -v epoch -s am_proc_start:I) || exit 72; "
+    # A row limit counts unrelated events before tag filtering. Search the existing ring, then require the exact anchor.
+    command = "events=$(logcat -b events -d -v epoch -s am_proc_start:I) || exit 72; "
     command += f"printf '%s\\n' \"$events\" | grep -F -e {quote(anchor)} -e ',app.pristinepage.debug'"
     log = adb("shell", command, timeout=10)
     c.need(len(log.encode("utf8")) <= 64 * 1024, "The scoped process-start window exceeds its budget")
