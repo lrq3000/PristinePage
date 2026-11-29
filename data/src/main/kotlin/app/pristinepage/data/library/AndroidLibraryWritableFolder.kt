@@ -56,7 +56,7 @@ class AndroidLibraryWritableFolder(context: Context) {
                 Math.multiplyExact(volume.f_frsize, volume.f_bavail)
             } catch (_: ArithmeticException) { throw IOException("Writable library capacity is unavailable") }
             requireDirectory(id, anchor)
-            return available
+            return LibraryProviderMutationObservation.available(tree, available)
         }
 
         fun openDirectory(id: String): ParcelFileDescriptor {
