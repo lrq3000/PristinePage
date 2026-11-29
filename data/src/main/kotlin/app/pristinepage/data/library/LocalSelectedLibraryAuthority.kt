@@ -13,6 +13,7 @@ import java.security.MessageDigest
 
 /** Verify the private pointer and its supporting immutable records. The caller owns the cooperative settings lane and must admit the real graph independently. */
 internal class LocalSelectedLibraryAuthority(root: File, sync: DirectorySync = PlatformDirectorySync) {
+    private val files = checkNotNull(root.absoluteFile.toPath().parent)
     private val pointer = LocalActiveLibrarySelection(root, sync)
     private val grants = LocalLibraryFolderGrants(root, sync)
     private val verifications = LocalLibraryDirectory(root, sync)
@@ -33,7 +34,11 @@ internal class LocalSelectedLibraryAuthority(root: File, sync: DirectorySync = P
     /** Positive absence is only meaningful to the first-use policy. A corrupt pointer is never an absent pointer. */
     fun read(): Selected? {
         val current = pointer.readVerified() ?: return null
-        val location = current.location as? Location.Folder ?: return Selected.Default(current)
+        val location = current.location as? Location.Folder
+        if (location == null) {
+            requireDefaultNotRetired(files)
+            return Selected.Default(current)
+        }
         val selected = try {
             val grant = grants.readVerified(location.grantId)
             val generation = readVerifiedGeneration(location)
@@ -49,7 +54,10 @@ internal class LocalSelectedLibraryAuthority(root: File, sync: DirectorySync = P
         return selected
     }
 
-    fun initializeDefault(next: Selection): Boolean = pointer.replace(null, next)
+    fun initializeDefault(next: Selection): Boolean {
+        requireDefaultNotRetired(files)
+        return pointer.replace(null, next, checkpoint = { requireDefaultNotRetired(files) })
+    }
 
     /** Historical private receipts may be shown only after proving continuity of the same default library. */
     fun verifiedDefaultOrigin(current: Selected.Default): LibraryActivation? {
@@ -88,11 +96,16 @@ internal class LocalSelectedLibraryAuthority(root: File, sync: DirectorySync = P
     /** Explicit return only. A missing or inconsistent private origin can never mint a new default library. */
     fun returnToDefault(expected: Selection, requireCurrent: () -> Unit): Selected.Default {
         if (expected.location !is Location.Folder || read()?.selection != expected) throw IOException("The folder is no longer selected")
+        requireDefaultNotRetired(files)
         val origin = pointer.readDefaultOrigin() ?: throw IOException("The original default library identity is unavailable")
         val next = origin.copy(identity = origin.identity.copy(activation = Math.addExact(expected.identity.activation, 1L)))
         val confirmed = Selected.Default(next)
         try {
-            if (!pointer.replace(expected, next, checkpoint = requireCurrent)) throw IOException("The default library was not selected")
+            val published = pointer.replace(expected, next, checkpoint = {
+                requireCurrent()
+                requireDefaultNotRetired(files)
+            })
+            if (!published) throw IOException("The default library was not selected")
         } catch (failure: IOException) {
             if (read() != confirmed) throw failure
         }
@@ -206,6 +219,7 @@ internal class LocalSelectedLibraryAuthority(root: File, sync: DirectorySync = P
         ) throw IOException("The grant, generation and selection disagree")
         val bound = boundSelection(next, grant, generation)
         if (pointer.readVerified() != expected) throw IOException("The expected selection is no longer active")
+        if (expected.location == Location.Default) requireDefaultNotRetired(files)
         checkpoint()
         if (expected.location == Location.Default) {
             val origin = expected.copy(identity = expected.identity.copy(activation = 1L))
@@ -222,7 +236,11 @@ internal class LocalSelectedLibraryAuthority(root: File, sync: DirectorySync = P
         }
         if (readVerifiedGeneration(location) != generation) throw IOException("The folder generation verification conflicts")
         // No provider work or cancellation point may separate the grant handoff from attempting the atomic pointer move.
-        if (!pointer.replace(expected, bound, stageIdentity, beforePointerReplace, checkpoint)) {
+        val published = pointer.replace(expected, bound, stageIdentity, beforePointerReplace) {
+            if (expected.location == Location.Default) requireDefaultNotRetired(files)
+            checkpoint()
+        }
+        if (!published) {
             throw IOException("The selected folder was not published")
         }
         return bound
