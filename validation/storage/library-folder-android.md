@@ -466,6 +466,10 @@ A separate isolated Default-to-empty Move prepared a genuine app-owned synthetic
 
 In a separate first-instrumentation run on the same published pair, both real Files callbacks passed. Android's independent activity trace recorded two open-tree activities and a focused Files window. The host verified the unchanged ordinary pointer, exact original grant inventory, untouched synthetic fixtures and absence of an isolated library scope. This case did not invoke the provider writer. The earlier failed picker admissions remain spent.
 
+### Cold Selected Import on published 0.8.4
+
+The exact published pair then passed one isolated Selected Import with a controlled interruption after completion and before pointer replacement. The writer completed once; Reconnect ran in a different app process on the same boot. It independently reopened the child and adopted the pointer at activation 3, with no provider create, move or writable open. The host verified the closed catalog and exact spends, preserved source and destination predecessor, release of the temporary incoming grant, and preservation of the ordinary Settings Move and earlier retirement. Both owned emulator processes exited and usage was released. This proves recovery from the controlled pre-replacement interruption; the separate cold Move witness killed its writer.
+
 ### Cold Selected Move on the retained feature app
 
 An independent API 28 feature-app witness opened two actual Files folders, completed a Selected Move and killed the writer before pointer replacement. A different process on the same identified Android boot adopted and acknowledged the exact child. Independent readback verified the private transition, preserved both original inventories and recipe histories, and restored the exact six starting grants. The historical interrupted Selected Import stood unchanged; its writer was never replayed. This is isolated same-boot recovery on the feature app, separate from the ordinary published Settings Move.
