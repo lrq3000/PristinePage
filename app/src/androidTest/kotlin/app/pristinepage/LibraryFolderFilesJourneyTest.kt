@@ -7,7 +7,6 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Rect
@@ -153,6 +152,16 @@ import org.junit.rules.TestRule
 import org.junit.runner.RunWith
 import org.junit.runners.model.Statement
 
+private class ColdRecoveryPickerMonitor : Instrumentation.ActivityMonitor() {
+    val requests = AtomicInteger()
+
+    override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
+        if (intent.action != Intent.ACTION_OPEN_DOCUMENT_TREE) return null
+        requests.incrementAndGet()
+        return Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null)
+    }
+}
+
 /** System Files, the exact Android grant and an isolated synthetic library. The opt-in write probe touches only its newly created child. */
 @RunWith(AndroidJUnit4::class)
 class LibraryFolderFilesJourneyTest {
@@ -165,9 +174,6 @@ class LibraryFolderFilesJourneyTest {
     ) { it.activity }
     private val retainedMain = AndroidComposeTestRule(
         RunnerOwnedLibraryActivity(MainActivity::class.java, finishWithInstrumentation = true),
-    ) { it.activity }
-    private val resumedMain = AndroidComposeTestRule(
-        RunnerOwnedLibraryActivity(MainActivity::class.java, finishWithInstrumentation = true, waitForExactResume = true),
     ) { it.activity }
     private fun matchedDeliveryPriorCount() = when (InstrumentationRegistry.getArguments().getString("libraryExpectedPriorImportCount")) {
         null -> 2
@@ -203,12 +209,12 @@ class LibraryFolderFilesJourneyTest {
             object : Statement() {
                 override fun evaluate() {
                     val instrumentation = InstrumentationRegistry.getInstrumentation()
-                    // Block even a transient launch from MainActivity creation through its teardown.
-                    val monitor = instrumentation.addMonitor(IntentFilter(Intent.ACTION_OPEN_DOCUMENT_TREE),
-                        Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null), true)
+                    // IntentFilter.match also accepts an actionless Intent. Match the action explicitly so the guard cannot intercept MainActivity's own launch.
+                    val monitor = ColdRecoveryPickerMonitor()
+                    instrumentation.addMonitor(monitor)
                     try {
                         next.evaluate()
-                        assertEquals("Cold recovery tried to open a folder chooser", 0, monitor.hits)
+                        assertEquals("Cold recovery tried to open a folder chooser", 0, monitor.requests.get())
                     } finally {
                         instrumentation.removeMonitor(monitor)
                     }
@@ -216,16 +222,12 @@ class LibraryFolderFilesJourneyTest {
             }
     }
     private val chooseHost = TestRule { next, description ->
-        if (description.methodName == undeliveredDefaultReadback ||
-            (description.methodName == withholdDefaultDelivery && matchedDeliveryPriorCount() == 3)) {
-            return@TestRule resumedMain.apply(next, description)
-        }
         if (description.methodName in setOf("retainedDefaultSettingsCancelsFilesWithoutStartingAMove",
                 "settingsMovesTheRetainedSyntheticDefaultIntoANewFilesLibrary",
                 "settingsReturnsToTheRetainedDefaultAfterPopulatedMove", "settingsMovesTheReturnedDefaultIntoAnEmptyFilesFolder",
                 "settingsReturnsToTheRetainedDefaultAfterEmptyMove", "settingsConfirmsTheSameMatchedDefaultBackupTwice",
                 "settingsExportsTheFreshMatchedDefaultBaseline",
-                withholdDefaultDelivery)) {
+                withholdDefaultDelivery, undeliveredDefaultReadback)) {
             return@TestRule retainedMain.apply(next, description)
         }
         if (description.methodName == "returnsTwoIndependentFilesResultsWithoutOpeningTheLibrary") {
@@ -242,7 +244,7 @@ class LibraryFolderFilesJourneyTest {
         }
         if (description.methodName in setOf("coldProcessReconnectsTheCompletedRecipeWithoutRepublishing",
                 "coldProcessAdoptsTheCompletedMoveWithoutRepublishing", "endsInstrumentedProcessWithoutOpeningTheLibrary",
-                selectedBackupAcknowledgment)) return@TestRule next
+                "coldPickerGuardBlocksOnlyTheExactFilesAction", selectedBackupAcknowledgment)) return@TestRule next
         val rule = if (description.methodName in setOf("endsProcessAfterPayloadBeforeTheCompletionMarker", "persistsIndependentFilesRootsAndAnchor",
                  "separatesIndependentlySelectedRootsWithoutAParentGrant", "selectedFilesMergeAppendsOnlyTheMissingOriginalAndKeepsItsPredecessor",
                  "selectedFilesMergeCanAppendTwiceWithoutReusingAnOlderStage", "endsProcessAfterSelectedAppendCompletionBeforeDelivery",
@@ -1128,7 +1130,7 @@ class LibraryFolderFilesJourneyTest {
         val (source, _) = witness.paths(folder)
         val before = witness.inventory(app)
         val priorCount = matchedDeliveryPriorCount()
-        val ui = if (priorCount == 2) retainedMain else resumedMain
+        val ui = retainedMain
         val owner = ui.runOnUiThread { ViewModelProvider(ui.activity)[LibraryStorageViewModel::class.java] }
         val database = app.getDatabasePath("pristinepage.db")
         val proof = File(app.filesDir.canonicalFile,
@@ -1214,7 +1216,7 @@ class LibraryFolderFilesJourneyTest {
         }
         val revision = 2L + count * 2L
         check(UUID.fromString(operation).toString() == operation)
-        val ui = resumedMain
+        val ui = retainedMain
         val owner = ui.runOnUiThread { ViewModelProvider(ui.activity)[LibraryStorageViewModel::class.java] }
         ui.onNodeWithTag("atelier-settings").performClick()
         ui.onNodeWithTag("settings-open-library_storage").performClick()
@@ -1229,6 +1231,16 @@ class LibraryFolderFilesJourneyTest {
         assertEquals(revision, editable.recipeRevision)
         assertEquals(source, editable.sourceId.value)
         assertEquals(expectedProducer, readMatchedLiveProducer(app.getDatabasePath("pristinepage.db"), document, page, source, revision).first)
+    }
+
+    @Test fun coldPickerGuardBlocksOnlyTheExactFilesAction() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val guard = ColdRecoveryPickerMonitor()
+        assertEquals(null, guard.onStartActivity(Intent(app, MainActivity::class.java)))
+        assertEquals(null, guard.onStartActivity(Intent(Intent.ACTION_OPEN_DOCUMENT)))
+        assertEquals(0, guard.requests.get())
+        assertEquals(Activity.RESULT_CANCELED, guard.onStartActivity(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE))?.resultCode)
+        assertEquals(1, guard.requests.get())
     }
 
     @Test fun settingsMovesTheReturnedDefaultIntoAnEmptyFilesFolder() {

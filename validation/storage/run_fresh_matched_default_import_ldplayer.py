@@ -32,6 +32,7 @@ REVIEW = f"{LANE}-review.json"
 REPLACEMENT_LANE = "fresh-matched-default-v2"
 REPLACEMENT_REVIEW = f"{REPLACEMENT_LANE}-review.json"
 SEED_CASE = f"{TEST_CLASS}#settingsExportsTheFreshMatchedDefaultBaseline"
+PICKER_GUARD_CASE = f"{TEST_CLASS}#coldPickerGuardBlocksOnlyTheExactFilesAction"
 MIN_FREE = 23 * 1024**3  # 16 GiB provisioning floor plus up to 7 GiB for this run's single new guest.
 HEX = r"[a-f0-9]{64}"
 PHASES = ("provision", "install", "stage-baseline", "seed-and-export", "stage-source", "two-confirmations", "withhold-delivery",
@@ -189,7 +190,7 @@ def baseline_fields(witness, marker, library):
     return [doc, page, source], name, generation, int(fields[5]), fields[6][:-1]
 
 
-def qualify(storage, review, head):
+def qualify(storage, review, head, *, extra_cases=()):
     def git(*args):
         return subprocess.check_output(["git", "--no-optional-locks", *args], text=True, timeout=15).strip()
 
@@ -224,7 +225,8 @@ def qualify(storage, review, head):
              for name, (path, digest) in apks.items()}
     c.require_independent_manifests(proof.values())
     require_isolated_files_manifest(proof[c.TEST]["manifest"])
-    wanted = {case.split("#")[1].encode("ascii") + b"\0" for case in (SEED_CASE, MATCH_CASE, WITHHOLD_CASE, READ_CASE, PICKER_CASE)}
+    wanted = {case.split("#")[1].encode("ascii") + b"\0" for case in
+              (SEED_CASE, MATCH_CASE, WITHHOLD_CASE, READ_CASE, PICKER_CASE, *extra_cases)}
     with ZipFile(apks[c.TEST][0]) as archive:
         for leaf in archive.namelist():
             if wanted and re.fullmatch(r"classes(?:[1-9][0-9]*)?\.dex", leaf):
@@ -407,6 +409,7 @@ def exercise(run, ns, phases, folder, backup_folder, picker_folder, apks, *, pre
                c.read_stable_move_leaf(private, witness_path, 38)[0] == operations[-1] + "\n",
                "The three retained writers or last withheld delivery changed")
         # Qualify the corrected read-only Activity path before admitting another native writer.
+        instrument("picker-guard-control", PICKER_GUARD_CASE)
         instrument("read-original-settings", READ_CASE, "-e", "libraryExpectedDefaultId", library,
                    "-e", "libraryExpectedImportOperation", operations[-1], "-e", "libraryExpectedImportProducer",
                    earlier[operations[-1]]["producer"], "-e", "libraryExpectedImportDocument", identity[0],
