@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -46,6 +47,28 @@ def private_transport(root, read=lambda path, content: content):
 
 
 class SelectedMoveDeathEvidenceTest(unittest.TestCase):
+    def test_recipe_death_refuses_ordinary_app_state_before_staging_a_fixture(self):
+        from run_selected_recipe_death_ldplayer import exercise
+
+        def adb(*args):
+            if args[3:] == ("ls", "-A", "-1", "."):
+                return "files\n"
+            if args[3:] == ("ls", "-A", "-1", "files"):
+                return "library-settings\n"
+            self.fail(f"Unexpected command before initial selection admission: {args}")
+
+        fixture = {"generations/fixture.complete": "b" * 64}
+        with (TemporaryDirectory() as temporary,
+              patch("run_selected_recipe_death_ldplayer.require_guest_documents", return_value="1:2"),
+              patch("run_library_folder_picker_ldplayer.recheck_target"),
+              patch("run_library_folder_picker_ldplayer.stage_independent_fixture_pair",
+                    side_effect=AssertionError("Staging reached with an occupied ordinary selection"))):
+            root = Path(temporary)
+            run = SimpleNamespace(raw=root)
+            with self.assertRaisesRegex(RuntimeError, "Unexpected ordinary selection"):
+                exercise(run, {}, root, fixture, "PristinePage-tree-0123456789ab", OPERATION, adb)
+            self.assertEqual([], list(root.iterdir()))
+
     def test_settings_move_death_requires_positive_counts_from_the_real_provider_writer(self):
         from run_library_folder_picker_ldplayer import read_settings_move_writer_death
 
@@ -136,6 +159,19 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
         ):
             with self.subTest(changed_slot=changed_slot, changed_rows=changed_rows, changed_scope=changed_scope), self.assertRaises(RuntimeError):
                 require_fresh_admission(receipt, changed_slot, **changed_scope, rows=changed_rows)
+
+    def test_retained_move_cannot_stage_with_room_for_only_one_grant(self):
+        from run_selected_recipe_death_ldplayer import exercise_move
+
+        folder = "PristinePage-tree-123456abcdef"
+        grants = tuple((f"content://fixture.documents/tree/{i}", True, "fixture.documents", 3) for i in range(7))
+        with TemporaryDirectory() as temporary:
+            run = SimpleNamespace(raw=Path(temporary), generation=OPERATION)
+            with self.assertRaisesRegex(RuntimeError, "two spare grant slots"):
+                exercise_move(run, None, folder, [(Path("left"), {}), (Path("right"), {})],
+                              require_target=lambda: self.fail("The unsafe request reached the guest"),
+                              starting_grants=grants, expected_boot=12, retained_pointer=("verified", {}))
+            self.assertEqual([], list(run.raw.iterdir()))
 
     def test_only_an_exact_armed_move_can_nominate_cold_process_readback(self):
         from run_library_folder_picker_ldplayer import read_move_writer_death

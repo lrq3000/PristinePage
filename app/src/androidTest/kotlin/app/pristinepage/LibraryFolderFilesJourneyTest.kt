@@ -195,9 +195,11 @@ class LibraryFolderFilesJourneyTest {
     private val withholdDefaultDelivery = "cancelsMatchedDefaultImportCallerAfterItsExactCommit"
     private val undeliveredDefaultReadback = "settingsFindsTheUndeliveredMatchedDefaultImport"
     private val selectedBackupAcknowledgment = "settingsAcknowledgesTheRetainedSelectedBackupWithoutProviderAccess"
-    private val coldMoveMutations = TestRule { next, description ->
-        if (description.methodName !in setOf("coldSettingsRecoversTheExactCompletedMoveWithoutWriting", defaultReadback,
-                undeliveredDefaultReadback, selectedBackupAcknowledgment)) next else
+    private val coldSelectedReads = setOf("coldProcessAdoptsTheCompletedMoveWithoutRepublishing",
+        "coldProcessReconnectsTheCompletedRecipeWithoutRepublishing")
+    private val coldLibraryMutations = TestRule { next, description ->
+        if (description.methodName !in coldSelectedReads + setOf("coldSettingsRecoversTheExactCompletedMoveWithoutWriting",
+                defaultReadback, undeliveredDefaultReadback, selectedBackupAcknowledgment)) next else
             object : Statement() {
                 override fun evaluate() {
                     LibraryProviderMutationWitness.start().use { witness ->
@@ -207,12 +209,15 @@ class LibraryFolderFilesJourneyTest {
                         if (description.methodName in setOf(defaultReadback, undeliveredDefaultReadback, selectedBackupAcknowledgment)) {
                             assertEquals(0, witness.readAttemptCount())
                         }
+                        if (description.methodName in coldSelectedReads) {
+                            assertTrue("Cold recovery must actually read the selected folder", witness.readAttemptCount() > 0)
+                        }
                     }
                 }
             }
     }
     private val noColdRecoveryPicker = TestRule { next, description ->
-        if (description.methodName !in setOf("coldSettingsRecoversTheExactCompletedBackupWithoutWriting",
+        if (description.methodName !in coldSelectedReads + setOf("coldSettingsRecoversTheExactCompletedBackupWithoutWriting",
                 "coldSettingsRecoversTheExactCompletedMoveWithoutWriting", defaultReadback, undeliveredDefaultReadback, selectedBackupAcknowledgment)) next else
             object : Statement() {
                 override fun evaluate() {
@@ -239,6 +244,7 @@ class LibraryFolderFilesJourneyTest {
             return@TestRule retainedMain.apply(next, description)
         }
         if (description.methodName in setOf("returnsTwoIndependentFilesResultsWithoutOpeningTheLibrary", coldImportWriter, coldDefaultMoveWriter,
+                "endsProcessAfterSelectedRecipeCompletionBeforeAdoption", "endsProcessAfterSelectedMoveCompletionBeforePointerReplacement",
                 "confirmedRetirementReclaimsOnlyTheDefaultOriginalAfterAnAcknowledgedMove",
                 "retirementRefusesAnOldOriginalStillPinnedByItsFrozenExport",
                 "interruptedRetirementKeepsTheExactPrivateCustodyCopy")) {
@@ -261,8 +267,6 @@ class LibraryFolderFilesJourneyTest {
                  "separatesIndependentlySelectedRootsWithoutAParentGrant", "selectedFilesMergeAppendsOnlyTheMissingOriginalAndKeepsItsPredecessor",
                  "selectedFilesMergeCanAppendTwiceWithoutReusingAnOlderStage", "endsProcessAfterSelectedAppendCompletionBeforeDelivery",
                   "oneFilesSelectionPublishesOnlyAClosedEditedCatalog", "selectedRecipeReceiptBindsTheExactIssuingActivation",
-                   "endsProcessAfterSelectedRecipeCompletionBeforeAdoption",
-                     "endsProcessAfterSelectedMoveCompletionBeforePointerReplacement",
                      "endsProcessWithAnUnacknowledgedSettingsMove",
                      "competingSelectedApplyCannotStrandAnInterruptedMove",
                      "moveDoesNotAcknowledgeAfterLosingTheDestinationWriteGrant",
@@ -289,7 +293,7 @@ class LibraryFolderFilesJourneyTest {
             }
         }, description)
     }
-    @get:Rule val rules: RuleChain = RuleChain.outerRule(coldMoveMutations).around(noColdRecoveryPicker).around(chooseHost)
+    @get:Rule val rules: RuleChain = RuleChain.outerRule(coldLibraryMutations).around(noColdRecoveryPicker).around(chooseHost)
 
     private fun finishColdWitnessActivity(scenario: androidx.test.core.app.ActivityScenario<out Activity>) {
         if (scenario.state == Lifecycle.State.DESTROYED) return
@@ -1750,7 +1754,7 @@ class LibraryFolderFilesJourneyTest {
         assertTrue(Uri.parse(sourceGrant) in grants.spellings(source))
         val retainedGrants = baseline + (sourceGrant to (true to true))
         assertEquals(retainedGrants, grants.inventory(app))
-        val observedRootKey = observeSelectedBackupRoot(app, Uri.parse(sourceGrant))
+        val observedRootKey = observeSelectedRoot(app, Uri.parse(sourceGrant))
         val pointer = File(files, "library-settings/active-library")
         val pointerBefore = pointer.readBytes()
         val album = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000001")
@@ -1781,7 +1785,7 @@ class LibraryFolderFilesJourneyTest {
         assertEquals(listOf(completed.operationId, issuing.libraryId, issuing.number.toString()), intent.subList(1, 4))
         assertEquals(binding.subList(3, 6), intent.subList(18, 21))
         assertEquals(observedRootKey, intent[21])
-        assertEquals(observedRootKey, observeSelectedBackupRoot(app, Uri.parse(sourceGrant)))
+        assertEquals(observedRootKey, observeSelectedRoot(app, Uri.parse(sourceGrant)))
         assertEquals(listOf("pristinepage-selected-library-export-complete-v1", completed.operationId,
             sha256(File(attempt, "export.intent").readBytes())), terminal)
         Files.write(evidence.toPath(), (listOf(source, destination, completed.operationId, completed.libraryId,
@@ -1791,7 +1795,7 @@ class LibraryFolderFilesJourneyTest {
     }
 
     /** Independently observe the source key through the actual grant, without asking the production writer for its key. */
-    private fun observeSelectedBackupRoot(app: Context, tree: Uri): String {
+    private fun observeSelectedRoot(app: Context, tree: Uri): String {
         val document = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
         return checkNotNull(app.contentResolver.openFileDescriptor(document, "r")).use { held ->
             val stat = Os.fstat(held.fileDescriptor)
@@ -2647,10 +2651,9 @@ class LibraryFolderFilesJourneyTest {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val operation = requireNotNull(InstrumentationRegistry.getArguments().getString("librarySelectedAppendOperation"))
         require(UUID.fromString(operation).toString() == operation)
-        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, singleDestination = true) { app, _, selections, before ->
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, singleDestination = true,
+            verifiedTouchResult = true, requireFocusedLaunch = true, pickerCompose = retainedPicker) { app, _, selections, before ->
             val tree = selections.single()
-            // A resumed picker host can be recreated by Android when the process dies. Only the persisted grant should survive this test.
-            interruptionCompose.activityRule.scenario.close()
             val files = File(app.filesDir.canonicalFile, "library-recipe-death-$operation").apply { check(mkdir()) }
             val scope = isolatedFolderDeathContext(app, files)
             val scratch = File(files, "scratch").apply { check(mkdir()) }
@@ -2737,7 +2740,15 @@ class LibraryFolderFilesJourneyTest {
         runBlocking {
             val issuing = startup.location().activation
             assertEquals(2L, issuing.number)
-            val adopted = startup.reconnectSelectedFolder(scratch, issuing, tree)
+            val beforeRecovery = recipeRecoveryInputs(app, tree, liveAttempt) { published.first().third }
+            val adopted = try {
+                startup.reconnectSelectedFolder(scratch, issuing, tree)
+            } catch (failure: IOException) {
+                val afterRecovery = recipeRecoveryInputs(app, tree, liveAttempt) {
+                    reconnectPublication(app.contentResolver, tree, operation).first().third
+                }
+                throw AssertionError("Cold recipe inputs before Reconnect: $beforeRecovery; after refusal: $afterRecovery", failure)
+            }
             assertEquals(issuing.copy(number = 3L), adopted)
             val page = startup.useSelectedCatalog(scratch) { observed, catalog ->
                 assertEquals(adopted, observed)
@@ -2763,6 +2774,36 @@ class LibraryFolderFilesJourneyTest {
     private fun isolatedFolderDeathContext(app: Context, files: File): Context = object : ContextWrapper(app) {
         override fun getApplicationContext(): Context = this
         override fun getFilesDir(): File = files
+    }
+
+    /** A failed diagnostic read must not prevent Reconnect or hide its exception. */
+    private fun recipeRecoveryInputs(app: Context, tree: Uri, attempt: File, markerSha256: () -> String): String {
+        fun observe(check: () -> Boolean): String = try {
+            if (check()) "match" else "mismatch"
+        } catch (_: Exception) { "unavailable" }
+
+        val intent = runCatching {
+            val leaf = File(attempt, "recipe-edit.intent")
+            check(leaf.length() in 1L..1024L)
+            leaf.readBytes()
+        }.getOrNull()
+        val fields = intent?.toString(Charsets.US_ASCII)?.split('\n')?.takeIf { it.size == 20 && it.last().isEmpty() }
+        val completion = observe {
+            val leaf = File(attempt, "recipe-edit.complete")
+            check(leaf.length() in 1L..256L)
+            leaf.readText(Charsets.US_ASCII) == "pristinepage-recipe-edit-complete-v1\n${sha256(checkNotNull(intent))}\n"
+        }
+        val unacknowledged = observe {
+            val leaf = File(attempt, "recipe-edit.adopted").toPath()
+            check(Files.exists(leaf, NOFOLLOW_LINKS) || Files.notExists(leaf, NOFOLLOW_LINKS))
+            Files.notExists(leaf, NOFOLLOW_LINKS)
+        }
+        val successor = observe {
+            val expected = checkNotNull(fields).subList(12, 19).joinToString("\n", postfix = "\n")
+            sha256(expected.toByteArray(Charsets.US_ASCII)) == markerSha256()
+        }
+        val root = observe { observeSelectedRoot(app, tree) == checkNotNull(fields)[4] }
+        return "exactCompletion=$completion; unacknowledged=$unacknowledged; exactSuccessor=$successor; exactRoot=$root"
     }
 
     @Test fun competingSelectedApplyCannotStrandAnInterruptedMove() {
@@ -2837,9 +2878,9 @@ class LibraryFolderFilesJourneyTest {
 
     @Test fun endsProcessAfterSelectedMoveCompletionBeforePointerReplacement() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
-        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, bothWritable = true) { app, folder, trees, before ->
+        withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, bothWritable = true,
+            verifiedTouchResult = true, requireFocusedLaunch = true, pickerCompose = retainedPicker) { app, folder, trees, before ->
             val (source, target) = trees
-            interruptionCompose.activityRule.scenario.close()
             val files = File(app.filesDir.canonicalFile, "library-move-death-$folder").apply { check(mkdir()) }
             val scope = isolatedFolderDeathContext(app, files)
             val scratch = File(files, "scratch").apply { check(mkdir()) }
