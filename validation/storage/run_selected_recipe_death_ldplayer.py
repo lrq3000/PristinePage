@@ -249,8 +249,12 @@ def grant_fingerprint(inventory):
     return sha256("".join(records).encode("ascii")).hexdigest()
 
 
-def retained_recipe_spends(storage, *, first_on_boot):
+def retained_recipe_spends(storage, *, first_on_boot, released_from=None):
     lane = "first-on-boot" if first_on_boot else "retained-app"
+    if released_from is not None:
+        c.need(first_on_boot and re.fullmatch(r"[a-f0-9]{64}", released_from),
+               "The new first-on-boot admission requires an exact verified release")
+        lane += "-" + released_from
     labels = tuple(f"isolated-recipe-{phase}-{lane}-v1" for phase in ("writer", "reader"))
     c.need(not any((storage / f"settings-retry-spent-{label}.json").exists() for label in labels),
            "The retained recipe admission is spent")
@@ -258,7 +262,7 @@ def retained_recipe_spends(storage, *, first_on_boot):
 
 
 def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_writer=None, baseline=(), require_boot=None,
-             retained_pointer=None, first_on_boot=False):
+             retained_pointer=None, first_on_boot=False, released_from=None, before_writer=lambda: None):
     guest_root = f"/sdcard/Documents/{folder}"
 
     def private(*args):
@@ -274,10 +278,11 @@ def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_wr
     c.recheck_target(run, ns)
     require_ordinary_selection()
     c.need(not first_on_boot or retained_pointer is not None, "The first-on-boot recipe requires an exact retained selection")
+    c.need(released_from is None or first_on_boot, "The exact verified release is only for a first-on-boot recipe")
     if retained_pointer is not None:
         c.need(retained_writer is None and require_boot is not None and len(baseline) < 8 and
                c.default_settings_pointer_id(retained_pointer[0], 1), "The retained recipe requires a qualified Default and a spare grant slot")
-        writer_spend, reader_spend = retained_recipe_spends(run.raw.parent, first_on_boot=first_on_boot)
+        writer_spend, reader_spend = retained_recipe_spends(run.raw.parent, first_on_boot=first_on_boot, released_from=released_from)
     else:
         writer_spend = "recipe-writer-death-headless-v2" if require_boot else "recipe-writer-death-v1"
         reader_spend = "recipe-cold-headless-v2" if require_boot else "recipe-cold-reconnect-v1"
@@ -336,6 +341,7 @@ def exercise(run, ns, fixture, inventory, folder, operation, adb, *, retained_wr
         if require_boot is not None:
             require_boot()
             c.require_selected_cold_process(adb, None)
+        before_writer()
         # The invocation is permanently spent even if the writer's device response is lost.
         c.spend_settings_retry(run.raw.parent, writer_spend,
                                dict(operation=operation, folder=folder, generation=run.generation))

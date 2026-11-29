@@ -61,6 +61,23 @@ class SelectedMoveDeathEvidenceTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "admission is spent"):
                 retained_recipe_spends(storage, first_on_boot=True)
 
+    def test_recipe_release_admission_preserves_both_spent_predecessor_lanes(self):
+        from run_selected_recipe_death_ldplayer import retained_recipe_spends
+
+        with TemporaryDirectory() as temporary:
+            storage = Path(temporary)
+            for previous in ("retained-app", "first-on-boot"):
+                (storage / f"settings-retry-spent-isolated-recipe-writer-{previous}-v1.json").touch()
+            release = "c" * 64
+            admitted = ("isolated-recipe-writer-first-on-boot-" + release + "-v1",
+                        "isolated-recipe-reader-first-on-boot-" + release + "-v1")
+            self.assertEqual(admitted, retained_recipe_spends(storage, first_on_boot=True, released_from=release))
+            (storage / f"settings-retry-spent-{admitted[0]}.json").touch()
+            with self.assertRaisesRegex(RuntimeError, "admission is spent"):
+                retained_recipe_spends(storage, first_on_boot=True, released_from=release)
+            with self.assertRaisesRegex(RuntimeError, "verified release"):
+                retained_recipe_spends(storage, first_on_boot=True, released_from="../unknown")
+
     def test_recipe_death_refuses_ordinary_app_state_before_staging_a_fixture(self):
         from run_selected_recipe_death_ldplayer import exercise
 
