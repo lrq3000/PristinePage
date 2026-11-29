@@ -1,5 +1,6 @@
 package app.pristinepage.data.library
 
+import android.net.Uri
 import java.util.concurrent.atomic.AtomicIntegerArray
 import java.util.concurrent.atomic.AtomicReference
 
@@ -43,6 +44,7 @@ class LibraryProviderMutationWitness private constructor(private val beforeQuery
 }
 
 internal object LibraryProviderMutationObservation {
+    fun available(tree: Uri, measured: Long): Long = LibraryBackupCapacityWitness.observe(tree, measured)
     fun create() = LibraryProviderMutationWitness.create()
     fun move() = LibraryProviderMutationWitness.move()
     fun writeOpen() = LibraryProviderMutationWitness.writeOpen()
