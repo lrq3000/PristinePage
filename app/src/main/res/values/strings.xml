@@ -349,6 +349,7 @@
     <string name="atelier_created">Show creation date</string>
     <string name="atelier_date_setting_note">When sorting by name, choose which date to show. Sorting by date always shows that date.</string>
     <string name="atelier_rename">Rename album</string>
+    <string name="atelier_album_rename_unconfirmed">The rename could not be confirmed. Reconnect the library in Settings before trying again.</string>
     <string name="atelier_title">Album name</string>
     <string name="atelier_save_title">Save name</string>
     <string name="atelier_use_current_revision">Use the latest album version</string>

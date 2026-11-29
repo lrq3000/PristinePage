@@ -52,6 +52,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextReplacement
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.Lifecycle
@@ -430,6 +431,9 @@ class LibraryFolderFilesJourneyTest {
     }
 
     @Test fun mainSettingsOpensAnExistingLibraryAndReturnsToTheUnchangedDefault() = mainSettingsJourney(applyEdit = false)
+
+    @Test fun mainSettingsRenamesTheWritableSelectedAlbumWithoutWritingItsOriginal() =
+        mainSettingsJourney(applyEdit = false, renameAlbum = true)
 
     @Test fun mainSettingsAppliesOneSelectedEditAndReopensTheSamePage() = mainSettingsJourney(applyEdit = true)
 
@@ -1791,10 +1795,18 @@ class LibraryFolderFilesJourneyTest {
         }
     }
 
-    private fun mainSettingsJourney(applyEdit: Boolean, reconnectEdit: Boolean = false, ordinaryApply: Boolean = false) {
+    private fun mainSettingsJourney(applyEdit: Boolean, reconnectEdit: Boolean = false, ordinaryApply: Boolean = false,
+        renameAlbum: Boolean = false,
+    ) {
         val args = InstrumentationRegistry.getArguments()
-        check(!(applyEdit && reconnectEdit) && (!ordinaryApply || applyEdit))
-        val mode = if (ordinaryApply) "ordinary-apply" else if (reconnectEdit) "reconnect-edit" else if (applyEdit) "apply" else "fresh"
+        check(!(applyEdit && reconnectEdit) && (!ordinaryApply || applyEdit) && (!renameAlbum || !applyEdit && !reconnectEdit))
+        val mode = when {
+            renameAlbum -> "rename"
+            ordinaryApply -> "ordinary-apply"
+            reconnectEdit -> "reconnect-edit"
+            applyEdit -> "apply"
+            else -> "fresh"
+        }
         check(args.getString("librarySettingsOpenFixture") == mode) {
             "This journey requires an independently admitted synthetic app graph"
         }
@@ -1839,7 +1851,7 @@ class LibraryFolderFilesJourneyTest {
         check(!restoreHidden || applyEdit)
         check(!reconnectEdit || hint)
         if (hint) {
-            check((applyEdit || reconnectEdit) && !restoreHidden && Build.VERSION.SDK_INT == 28)
+            check((applyEdit || reconnectEdit || renameAlbum) && !restoreHidden && Build.VERSION.SDK_INT == 28)
             selectHintedSettingsFiles(instrumentation, app, storage, initial, folder, select = true)
         } else {
             compose.waitUntil(10_000) { enabled(folderButton) }
@@ -1910,6 +1922,7 @@ class LibraryFolderFilesJourneyTest {
             compose.waitUntil(20_000) { enabled(albumTag) }
         }
         compose.onNodeWithTag(albumTag).performClick()
+        if (renameAlbum) selected = renameSelectedAlbumWithUnchangedOriginal(app, exact, selected, album)
         val page = runBlocking { app.services.loadLibraryAlbum(selected, album).pages.single() }
         val pageTag = "original-page-${page.pageId.value}"
         compose.waitUntil(20_000) { enabled(pageTag) }
@@ -2023,6 +2036,57 @@ class LibraryFolderFilesJourneyTest {
         app.contentResolver.releasePersistableUriPermission(exact,
             Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         assertEquals(before, witness.inventory(app))
+    }
+
+    private fun renameSelectedAlbumWithUnchangedOriginal(app: PristinePageApplication, tree: Uri,
+        issuing: LibraryActivation, album: DocumentId,
+    ): LibraryActivation {
+        val pointer = File(app.filesDir.canonicalFile, "library-settings/active-library")
+        val beforePointer = pointer.readBytes()
+        val predecessor = String(beforePointer, Charsets.US_ASCII).lines()[4]
+        val root = DocumentsContract.getTreeDocumentId(tree)
+        fun names(directory: String): List<String> {
+            val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, "$root/$directory")
+            return checkNotNull(app.contentResolver.query(uri, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null, null, null)).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getString(0)) }.sorted() }
+        }
+        val originalName = names("objects").single()
+        check(originalName.matches(Regex("[a-f0-9]{64}")))
+        val originalUri = DocumentsContract.buildDocumentUriUsingTree(tree, "$root/objects/$originalName")
+        val extent = checkNotNull(app.contentResolver.openFileDescriptor(originalUri, "r")).use { Os.fstat(it.fileDescriptor).st_size }
+        val original = originalName to extent
+        val originalPublication = reconnectPublication(app.contentResolver, tree, predecessor, original)
+        assertEquals(originalName, originalPublication.last().third)
+        val before = runBlocking { app.services.loadLibraryAlbum(issuing, album) }
+        val saveTitle = "atelier-save-title"
+        compose.onNodeWithTag("atelier-rename").assertIsEnabled().performClick()
+        compose.onNodeWithTag(saveTitle).performClick()
+        compose.waitUntil(20_000) { compose.onAllNodes(hasTestTag(saveTitle)).fetchSemanticsNodes().isEmpty() }
+        assertArrayEquals(beforePointer, pointer.readBytes())
+        assertEquals(listOf("$predecessor.complete"), names("generations"))
+
+        val title = "Selected album renamed in Files"
+        compose.onNodeWithTag("atelier-rename").performClick()
+        compose.onNodeWithTag("atelier-title-field").performTextReplacement(title)
+        compose.onNodeWithTag(saveTitle).performClick()
+        compose.waitUntil(30_000) { compose.onAllNodes(hasTestTag("atelier-album-title") and hasText(title), useUnmergedTree = true)
+            .fetchSemanticsNodes().size == 1 }
+        val next = issuing.copy(number = issuing.number + 1)
+        assertEquals(next, runBlocking { app.services.storageLocation() }.activation)
+        val after = runBlocking { app.services.loadLibraryAlbum(next, album) }
+        assertEquals(before.pages, after.pages)
+        assertEquals(before.document.createdAt, after.document.createdAt)
+        assertEquals(before.document.documentRevision + 1, after.document.documentRevision)
+        assertEquals(title, after.document.title)
+        val operation = pointer.readLines()[4]
+        check(UUID.fromString(operation).toString() == operation && operation != predecessor)
+        assertEquals(listOf("$predecessor.complete", "$operation.complete").sorted(), names("generations"))
+        assertEquals(listOf("$predecessor.sqlite", "$operation.sqlite").sorted(), names("catalogs"))
+        assertEquals(listOf(originalName), names("objects"))
+        assertEquals(originalPublication, reconnectPublication(app.contentResolver, tree, predecessor, original))
+        assertEquals(originalPublication.last(), reconnectPublication(app.contentResolver, tree, operation, original).last())
+        assertTrue(File(app.filesDir, "catalog-recipe-acknowledged-v1/$operation/recipe-edit.adopted").isFile)
+        return next
     }
 
     private fun cancelExactFiles(instrumentation: Instrumentation, picker: String, appPackage: String,

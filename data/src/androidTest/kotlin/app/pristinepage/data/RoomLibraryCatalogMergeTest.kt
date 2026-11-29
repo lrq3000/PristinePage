@@ -138,8 +138,8 @@ class RoomLibraryCatalogMergeTest {
             val recipe = current.recipe.copy(geometry = current.recipe.geometry.withOutputQuarterTurns(1))
             val stage = RoomLibraryCatalogStage(context)
             val prepared = stage.stageRecipeEdit(initial, file, source.document, committed.pageId, current.recipeRevision,
-                recipe, RecipeAdmission { _, _ -> null }) as RoomLibraryCatalogStage.RecipeEdit.Ready
-            assertEquals(current.recipeRevision + 1, prepared.saved.recipeRevision)
+                recipe, RecipeAdmission { _, _ -> null }) as RoomLibraryCatalogStage.CatalogEdit.Ready<SaveRecipeResult.Saved>
+            assertEquals(current.recipeRevision + 1, prepared.result.recipeRevision)
             assertEquals(file.length(), prepared.catalog.byteCount)
             assertEquals(listOf("edit.sqlite"), root.list().orEmpty().toList())
             val reader = RoomLibraryCatalogReader(context, RoomLibraryCatalogReader.MAX_PORTABLE_BYTES)
@@ -157,7 +157,7 @@ class RoomLibraryCatalogMergeTest {
 
             val stale = stage.stageRecipeEdit(prepared.snapshot, File(root, "stale.sqlite"), source.document, committed.pageId,
                 current.recipeRevision, recipe, RecipeAdmission { _, _ -> null })
-            assertTrue(stale is RoomLibraryCatalogStage.RecipeEdit.Refused && stale.result is SaveRecipeResult.Conflict)
+            assertTrue(stale is RoomLibraryCatalogStage.CatalogEdit.Refused && stale.result is SaveRecipeResult.Conflict)
         }
     }
 
@@ -182,7 +182,7 @@ class RoomLibraryCatalogMergeTest {
             val directory = File(context.filesDir.canonicalFile, "library-editor-ocr-${UUID.randomUUID()}").apply { check(mkdir()) }
             val catalog = File(directory, "edit.sqlite")
             assertTrue(RoomLibraryCatalogStage(context).stageRecipeEdit(baseline, catalog, source.document, changing.pageId,
-                changing.recipeRevision, edited, RecipeAdmission { _, _ -> null }) is RoomLibraryCatalogStage.RecipeEdit.Ready)
+                changing.recipeRevision, edited, RecipeAdmission { _, _ -> null }) is RoomLibraryCatalogStage.CatalogEdit.Ready)
             val reopened = RoomLibraryCatalogReader(context, RoomLibraryCatalogReader.MAX_PORTABLE_BYTES)
                 .read(catalog) { LibraryPortableCatalogProjection(it, verifyDerivedOcr = true) {}.snapshot() }
             assertNull(reopened.albums.single().pages.first().savedOcr)

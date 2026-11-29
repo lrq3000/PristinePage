@@ -13,7 +13,6 @@ import android.system.OsConstants
 import app.pristinepage.core.io.transferExactBytes
 import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.Recipe
-import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.data.files.PlatformDirectorySync
 import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
 import app.pristinepage.data.library.RoomLibraryCatalogReader.Companion.MAX_PORTABLE_BYTES
@@ -535,15 +534,15 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
 
     internal data class SelectedAppend(val generation: LibraryGeneration, val completion: LocalLibraryMergeJournal.SelectedCompletion)
 
-    internal sealed interface SelectedRecipeEdit {
-        data class Refused(val result: SaveRecipeResult) : SelectedRecipeEdit
+    internal sealed interface SelectedCatalogEdit<out S : Any, out R : Any> {
+        data class Refused<R : Any>(val result: R) : SelectedCatalogEdit<Nothing, R>
         /** The detached successor is verified. There is no active-pointer change or user-visible save receipt. */
-        data class Published(val generation: LibraryGeneration) : SelectedRecipeEdit
+        data class Published(val generation: LibraryGeneration) : SelectedCatalogEdit<Nothing, Nothing>
         /** Private proof and projection only. Do not deliver the ordinary Room save before activation. */
-        class Completed(
-            val receipt: LocalLibraryRecipeEditJournal.Receipt, val projection: SaveRecipeResult.Saved,
+        class Completed<S : Any>(
+            val receipt: LocalLibraryRecipeEditJournal.Receipt, val projection: S,
             private val issuer: SelectedLibraryWriteLease,
-        ) : SelectedRecipeEdit {
+        ) : SelectedCatalogEdit<S, Nothing> {
             fun requireIssuingLease(lease: SelectedLibraryWriteLease, files: Path) {
                 if (lease !== issuer) throw IOException("The live edit receipt belongs to a different writer")
                 issuer.requireCurrent(files)
@@ -551,9 +550,9 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         }
     }
 
-    private data class PendingRecipeCompletion(
+    private data class PendingCatalogCompletion<S : Any>(
         val journal: LocalLibraryRecipeEditJournal, val intent: LocalLibraryRecipeEditJournal.Intent,
-        val live: LocalLibraryRecipeEditJournal.LiveCompletion, val projection: SaveRecipeResult.Saved,
+        val live: LocalLibraryRecipeEditJournal.LiveCompletion, val projection: S,
     )
 
     private class HeldRevisionRoot(
@@ -567,21 +566,21 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     internal suspend fun appendSelectedRecipeEdit(
         verified: Verified, operation: String, document: DocumentId, page: PageId, expectedRevision: Long,
         admission: RecipeAdmission, requireAuthority: () -> Unit, edit: (Recipe) -> Recipe,
-    ): SelectedRecipeEdit = withContext(Dispatchers.IO) {
+    ): SelectedCatalogEdit<SaveRecipeResult.Saved, SaveRecipeResult> = withContext(Dispatchers.IO) {
         val files = app.filesDir.toPath().toRealPath()
         val checkpoint = { coroutineContext.ensureActive() }
         withSelectedLibraryWriteLane(files) { lease ->
-            appendRecipeUnderLease(files, lease, verified, operation, document, page, expectedRevision, admission,
-                requireAuthority, checkpoint, null, edit = edit)
+            appendCatalogEditUnderLease(files, lease, verified, operation, requireAuthority, checkpoint, null) { baseline, file ->
+                stageRecipeChange(baseline, file, document, page, expectedRevision, admission, edit)
+            }
         }
     }
 
-    internal suspend fun <T : Any> appendBoundRecipeEdit(
+    internal suspend fun <S : Any, R : Any, T : Any> appendBoundCatalogEdit(
         binding: LocalSelectedLibraryAuthority.Selected.Folder, authority: LocalSelectedLibraryAuthority,
-        operation: String, document: DocumentId, page: PageId,
-        expectedRevision: Long, admission: RecipeAdmission, requireAuthority: () -> Unit, edit: (Recipe) -> Recipe,
-        onPublicationStarted: (LibraryGeneration) -> Unit,
-        consume: suspend (SelectedRecipeEdit, SelectedLibraryWriteLease) -> T,
+        operation: String, requireAuthority: () -> Unit, onPublicationStarted: (LibraryGeneration) -> Unit,
+        stage: suspend RoomLibraryCatalogStage.(RoomLibrarySavedCatalog.Snapshot, File) -> RoomLibraryCatalogStage.CatalogEdit<S, R>,
+        consume: suspend (SelectedCatalogEdit<S, R>, SelectedLibraryWriteLease) -> T,
     ): T = withContext(Dispatchers.IO) {
         requireOpaqueId(operation)
         requireAuthority()
@@ -596,8 +595,8 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
             requireSelection()
             val verified = confirmRecipeBeforePublication(files, binding, authority, checkpoint, ::requireSelection, operation)
                 ?: verifyRecipeEditTarget(Uri.parse(binding.grant.exactUri), binding.expectedGeneration, ::requireSelection)
-            val result = appendRecipeUnderLease(files, lease, verified, operation, document, page, expectedRevision, admission,
-                ::requireSelection, checkpoint, binding, onPublicationStarted, edit)
+            val result = appendCatalogEditUnderLease(files, lease, verified, operation, ::requireSelection, checkpoint, binding,
+                onPublicationStarted, stage)
             consume(result, lease)
         }
     }
@@ -831,7 +830,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
 
     /** Only the still-owned writer may offer its live receipt. Reopen the full successor, then keep the exact grant, stage and tip checked at the private pointer swap. */
     internal suspend fun <T : Any> withBoundRecipeAdoption(
-        edit: SelectedRecipeEdit.Completed, lease: SelectedLibraryWriteLease, requirePredecessor: () -> Unit,
+        edit: SelectedCatalogEdit.Completed<*>, lease: SelectedLibraryWriteLease, requirePredecessor: () -> Unit,
         advance: (() -> Unit) -> T, requireAdvanced: (T) -> Unit,
     ): T = withContext(Dispatchers.IO) {
         val files = app.filesDir.toPath().toRealPath()
@@ -882,7 +881,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     }
 
     internal suspend fun settleLiveRecipeAdoption(
-        edit: SelectedRecipeEdit.Completed, lease: SelectedLibraryWriteLease,
+        edit: SelectedCatalogEdit.Completed<*>, lease: SelectedLibraryWriteLease,
         adopted: LocalSelectedLibraryAuthority.Selected.Folder, authority: LocalSelectedLibraryAuthority,
     ): Boolean = withContext(Dispatchers.IO) {
         val files = app.filesDir.toPath().toRealPath()
@@ -896,12 +895,12 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     private fun recipeRootKey(tree: String, root: AndroidLibraryDescriptorAncestry.Observation) =
         backupSha256("pristinepage-selected-root-v1\n$tree\n$root".toByteArray(Charsets.UTF_8))
 
-    private suspend fun appendRecipeUnderLease(
-        files: Path, lease: SelectedLibraryWriteLease, verified: Verified, operation: String, document: DocumentId,
-        page: PageId, expectedRevision: Long, admission: RecipeAdmission, requireAuthority: () -> Unit,
+    private suspend fun <S : Any, R : Any> appendCatalogEditUnderLease(
+        files: Path, lease: SelectedLibraryWriteLease, verified: Verified, operation: String, requireAuthority: () -> Unit,
         checkpoint: () -> Unit, binding: LocalSelectedLibraryAuthority.Selected.Folder?,
-        onPublicationStarted: (LibraryGeneration) -> Unit = {}, edit: (Recipe) -> Recipe,
-    ): SelectedRecipeEdit {
+        onPublicationStarted: (LibraryGeneration) -> Unit = {},
+        stage: suspend RoomLibraryCatalogStage.(RoomLibrarySavedCatalog.Snapshot, File) -> RoomLibraryCatalogStage.CatalogEdit<S, R>,
+    ): SelectedCatalogEdit<S, R> {
         requireOpaqueId(operation)
         val selection = requireVerifiedTree(verified)
         val identity = selection.editRoot ?: throw IOException("The selected catalog edit requires the confirmed physical root")
@@ -924,8 +923,8 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         val attempts = androidRecipeAttempts(files, checkpoint)
         val attempt = attempts.requireNew(operation)
         val namespace = checkNotNull(attempt.parent)
-        var pending: PendingRecipeCompletion? = null
-        val published = LibraryProviderAttempt.runOwned { owner ->
+        var pending: PendingCatalogCompletion<S>? = null
+        val published: SelectedCatalogEdit<S, R> = LibraryProviderAttempt.runOwned { owner ->
             val providerCheckpoint = owner::requireCurrent
             val result = withRevisionAnchor(selection, files, providerCheckpoint, ::requirePrivateOwner) { anchor ->
                 if (AndroidLibraryDescriptorAncestry.observe(anchor) != identity) {
@@ -941,18 +940,18 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                 val baseline = withRevisionIo(selection, attempt, anchor, providerCheckpoint, ::requireAttempt) { root ->
                     readCatalog(root.read, selection.generation, root.checkpoint) { _, snapshot -> snapshot }.value
                 }
-                val savedPage = baseline.albums.singleOrNull { it.row.documentId == document.value }
-                    ?.pages?.singleOrNull { it.row.pageId == page.value && it.row.state == "ACTIVE" }
-                    ?: throw IOException("The selected page does not belong to the requested album")
-                if (savedPage.row.currentRecipeRevision != expectedRevision) {
-                    return@withRevisionAnchor SelectedRecipeEdit.Refused(SaveRecipeResult.Conflict(savedPage.row.currentRecipeRevision))
-                }
-                val recipe = edit(RecipeCodec.decode(savedPage.revisions.single { it.recipeRevision == expectedRevision }.canonicalRecipe))
                 val file = attempt.resolve("catalog.sqlite")
-                val candidate = when (val prepared = RoomLibraryCatalogStage(app).stageRecipeEdit(baseline, file.toFile(),
-                    document, page, expectedRevision, recipe, admission)) {
-                    is RoomLibraryCatalogStage.RecipeEdit.Ready -> prepared
-                    is RoomLibraryCatalogStage.RecipeEdit.Refused -> return@withRevisionAnchor SelectedRecipeEdit.Refused(prepared.result)
+                val catalog = RoomLibraryCatalogStage(app, requireRefusalCurrent = {
+                    withRevisionIo(selection, attempt, anchor, providerCheckpoint, ::requireAttempt) { root ->
+                        root.read.requireCurrent(selection.generation)
+                    }
+                })
+                val candidate = when (val prepared = catalog.stage(baseline, file.toFile())) {
+                    is RoomLibraryCatalogStage.CatalogEdit.Ready -> prepared
+                    is RoomLibraryCatalogStage.CatalogEdit.Refused -> {
+                        if (prepared.retireEmptyAttempt) retireEmptyCatalogAttempt(attempt, namespace, ::requireAttempt)
+                        return@withRevisionAnchor SelectedCatalogEdit.Refused(prepared.result)
+                    }
                 }
                 requireAttempt()
                 val successor = LibraryGeneration(selection.generation.libraryId, operation, selection.generation.id, candidate.schema, candidate.catalog)
@@ -965,9 +964,9 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                         // A persisted-grant inspection borrows no provider descriptor or provider lane after closure.
                         revisionWriter(selection, CancellationSignal(), checkpoint).requireExactAccess()
                     }
-                    pending = PendingRecipeCompletion(receiptJournal, intent, live, candidate.saved)
+                    pending = PendingCatalogCompletion(receiptJournal, intent, live, candidate.result)
                 }
-                SelectedRecipeEdit.Published(publishSelectedRecipeCandidate(selection, identity, anchor, attempt,
+                SelectedCatalogEdit.Published(publishSelectedCatalogCandidate(selection, identity, anchor, attempt,
                     file, successor, baseline, candidate, lease, journal, providerCheckpoint, ::requireAttempt, onPublicationStarted))
             }
             requirePrivateOwner()
@@ -978,15 +977,26 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         }
         val completion = pending
         return if (completion == null) published else {
-            val detached = published as? SelectedRecipeEdit.Published ?: throw IOException("The recipe edit did not publish its exact successor")
+            val detached = published as? SelectedCatalogEdit.Published ?: throw IOException("The catalog edit did not publish its exact successor")
             val receipt = completion.live.recordAfterProviderClosure(detached.generation)
             if (completion.journal.inspect(completion.intent) != LocalLibraryRecipeEditJournal.Phase.COMPLETED) {
                 throw IOException("The private recipe edit receipt could not be reopened")
             }
             requirePrivateOwner()
             revisionWriter(selection, CancellationSignal(), checkpoint).requireExactAccess()
-            SelectedRecipeEdit.Completed(receipt, completion.projection, lease)
+            SelectedCatalogEdit.Completed(receipt, completion.projection, lease)
         }
+    }
+
+    /** A definite refusal may retire its owned empty directory; a remaining entry is not cleanup authority. */
+    private fun retireEmptyCatalogAttempt(attempt: Path, parent: Path, requireAttempt: () -> Unit) {
+        requireAttempt()
+        val parentOwner = localLibraryRootKey(parent)
+        requireAttempt()
+        Files.delete(attempt)
+        if (localLibraryRootKey(parent) != parentOwner || !PlatformDirectorySync.sync(parent.toFile()) ||
+            localLibraryRootKey(parent) != parentOwner
+        ) throw IOException("The refused catalog removal is unconfirmed")
     }
 
     private fun createRevisionAttempt(files: Path, namespace: Path, attempt: Path, requireAuthority: () -> Unit) {
@@ -1011,10 +1021,10 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         if (!PlatformDirectorySync.sync(namespace.toFile())) throw IOException("The private recipe edit attempt is not durable")
     }
 
-    private suspend fun publishSelectedRecipeCandidate(
+    private suspend fun publishSelectedCatalogCandidate(
         selection: VerifiedTree, identity: AndroidLibraryDescriptorAncestry.Observation, anchor: ParcelFileDescriptor,
         attempt: Path, file: Path, successor: LibraryGeneration, baseline: RoomLibrarySavedCatalog.Snapshot,
-        candidate: RoomLibraryCatalogStage.RecipeEdit.Ready, lease: SelectedLibraryWriteLease, journal: LocalLibraryDirectory,
+        candidate: RoomLibraryCatalogStage.CatalogEdit.Ready<*>, lease: SelectedLibraryWriteLease, journal: LocalLibraryDirectory,
         checkpoint: () -> Unit, requireAuthority: () -> Unit, onPublicationStarted: (LibraryGeneration) -> Unit,
     ): LibraryGeneration = withRevisionIo(selection, attempt, anchor, checkpoint, requireAuthority) { root ->
         val predecessor = selection.generation

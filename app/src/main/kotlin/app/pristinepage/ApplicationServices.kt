@@ -84,6 +84,7 @@ import app.pristinepage.library.HomePageCursor
 import app.pristinepage.library.HomePageSearchHit
 import app.pristinepage.library.HomePageSearchPage
 import app.pristinepage.library.LibraryStartup
+import app.pristinepage.library.SelectedAlbumRenameProgress
 import app.pristinepage.library.LibraryFolderPickerContract
 import app.pristinepage.library.queryHomePages
 import java.io.FileNotFoundException
@@ -776,6 +777,26 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
 
     internal suspend fun renameDefaultAlbum(issuedAt: LibraryActivation?, album: DocumentId, revision: Long, title: String): DocumentMutationResult =
         withDefaultLibrary(issuedAt ?: activationChanged()) { it.store.documents.renameDocument(album, revision, title) } ?: activationChanged()
+
+    internal suspend fun renameSelectedAlbum(issuedAt: LibraryActivation, document: DocumentId, revision: Long, title: String,
+        progress: SelectedAlbumRenameProgress): DocumentMutationResult = withSelectedLibraryLane {
+        val scratch = selectedLibraryScratch()
+        val edit = try {
+            libraryStartup.advanceSelectedAlbumRename(scratch, issuedAt, java.util.UUID.randomUUID().toString(),
+                document, revision, title, onPublicationStarted = progress::spent, onPointerVerified = progress::verified)
+        } catch (_: CatalogRevisionSpendUnconfirmed) {
+            if (!progress.hasSpent) progress.spent()
+            throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, false, "album_rename_unconfirmed", document.value))
+        }
+        when (edit) {
+            is AndroidLibraryStartup.SelectedAlbumRename.Refused -> edit.result
+            is AndroidLibraryStartup.SelectedAlbumRename.Activated -> {
+                val reopened = libraryStartup.useIssuedSelectedCatalog(scratch, edit.activation) { catalog, _ -> catalog.load(document).document }
+                if (reopened.documentRevision != edit.result.documentRevision || reopened.title != title) activationChanged()
+                edit.result
+            }
+        }
+    }
 
     internal suspend fun loadDefaultAlbumExport(issuedAt: LibraryActivation, review: AlbumExportReview): List<ExportPagePlan> =
         readDefaultHome(issuedAt) { graph ->

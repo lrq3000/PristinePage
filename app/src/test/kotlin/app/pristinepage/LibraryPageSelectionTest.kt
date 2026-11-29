@@ -562,10 +562,10 @@ class LibraryPageSelectionTest {
         val f = Fixture()
         val session = ImportLibrarySession(f, LibraryIdentity(f.doc), this)
         advanceUntilIdle()
-        session.accept(LibraryEvent.RenameAlbum(f.doc, 1, " Synthetic selection "))
+        session.accept(LibraryEvent.RenameAlbum(f.doc, 1, " Synthetic selection ", f.activation))
         assertTrue(session.state.value.renameResult is DocumentMutationResult.Applied)
         session.accept(LibraryEvent.ClearRenameResult)
-        session.accept(LibraryEvent.RenameAlbum(f.doc, 2, "Changed"))
+        session.accept(LibraryEvent.RenameAlbum(f.doc, 2, "Changed", f.activation))
         advanceUntilIdle()
         assertEquals(DocumentMutationResult.Conflict(1), session.state.value.renameResult)
         assertEquals(0, f.renameWrites)
@@ -580,11 +580,82 @@ class LibraryPageSelectionTest {
             f.revision = 2
             DocumentMutationResult.Conflict(2)
         }
-        session.accept(LibraryEvent.RenameAlbum(f.doc, 1, "New title"))
+        session.accept(LibraryEvent.RenameAlbum(f.doc, 1, "New title", f.activation))
         advanceUntilIdle()
         assertEquals(DocumentMutationResult.Conflict(2), session.state.value.renameResult)
         assertEquals(2L, session.state.value.document?.document?.documentRevision)
         assertEquals(1, f.renameWrites)
+    }
+
+    @Test fun selectedRenameReopensTheSameAlbumAndPageUnderItsVerifiedSuccessor() = runTest {
+        val f = Fixture().apply {
+            selectedFolder = true
+            selectedWritable = true
+        }
+        val next = f.activation.copy(number = f.activation.number + 1)
+        val session = ImportLibrarySession(f, LibraryIdentity(f.doc, selectedAt = f.activation), this)
+        advanceUntilIdle()
+        choose(session, f.second)
+        f.selectedRename = { document, revision, title, issuedAt, progress ->
+            assertEquals(f.doc, document)
+            assertEquals(1L, revision)
+            assertEquals("Renamed album", title)
+            assertEquals(f.activation, issuedAt)
+            progress.spent()
+            f.nextPresentation = next
+            f.revision = 2L
+            f.title = title
+            progress.verified(next)
+            DocumentMutationResult.Applied(2L, emptyList(), null)
+        }
+        session.accept(LibraryEvent.RenameAlbum(f.doc, 1, "Renamed album", f.activation))
+        advanceUntilIdle()
+        assertEquals(next, session.state.value.activation)
+        assertEquals(f.doc, session.state.value.selectedId)
+        assertEquals(f.second, session.state.value.selectedPage)
+        assertEquals(2L, session.state.value.document?.document?.documentRevision)
+        assertEquals("Renamed album", session.state.value.document?.document?.title)
+    }
+
+    @Test fun selectedRenameWithAnUnconfirmedWriteDoesNotIssueAnotherWrite() = runTest {
+        val f = Fixture().apply {
+            selectedFolder = true
+            selectedWritable = true
+        }
+        val session = ImportLibrarySession(f, LibraryIdentity(f.doc, selectedAt = f.activation), this)
+        advanceUntilIdle()
+        f.selectedRename = { _, _, _, _, progress ->
+            progress.spent()
+            throw java.io.IOException("Synthetic end before pointer verification")
+        }
+        session.accept(LibraryEvent.RenameAlbum(f.doc, 1, "Renamed album", f.activation))
+        advanceUntilIdle()
+        assertEquals(f.activation, session.state.value.settingsReconnectAt)
+        assertEquals("album_rename_unconfirmed", (session.state.value.renameResult as DocumentMutationResult.Rejected).error.safeMessageKey)
+        session.accept(LibraryEvent.RenameAlbum(f.doc, 1, "Renamed again", f.activation))
+        advanceUntilIdle()
+        assertEquals(1, f.renameWrites)
+    }
+
+    @Test fun selectedRenameFromAnOlderPresentationCannotWriteAnIdenticalSuccessorAlbum() = runTest {
+        val f = Fixture().apply {
+            selectedFolder = true
+            selectedWritable = true
+            selectedRename = { _, _, _, _, _ -> DocumentMutationResult.Applied(2L, emptyList(), null) }
+        }
+        val successor = f.activation.copy(number = f.activation.number + 1)
+        val session = ImportLibrarySession(f, LibraryIdentity(f.doc, selectedAt = f.activation), this)
+        advanceUntilIdle()
+        val oldConfirmation = LibraryEvent.RenameAlbum(f.doc, 1, "Obsolete title", f.activation)
+        f.nextPresentation = successor
+        session.reloadAfterLibraryChange(f.activation, LibraryIdentity(f.doc, selectedAt = successor))
+        advanceUntilIdle()
+        assertEquals(successor, session.state.value.activation)
+        assertEquals(f.doc, session.state.value.selectedId)
+        session.accept(oldConfirmation)
+        advanceUntilIdle()
+        assertEquals(0, f.renameWrites)
+        assertNull(session.state.value.renameResult)
     }
 
     @Test fun selectionSurvivesRefreshAndIdentityCaptureWithoutOpeningAnImport() = runTest {
@@ -625,7 +696,7 @@ class LibraryPageSelectionTest {
     private fun selected(value: LibraryState) = value.selectedPage
     private fun selected(value: LibraryIdentity) = value.selectedPage
 
-    private class Fixture : LibraryActions, SearchableLibraryActions, SearchablePageActions {
+    private class Fixture : LibraryActions, SearchableLibraryActions, SearchablePageActions, SelectedAlbumRenameActions {
         val activation = LibraryActivation("00000000-0000-0000-0000-000000000007", 1)
         val doc = DocumentId("00000000-0000-0000-0000-000000000001"); val other = DocumentId("00000000-0000-0000-0000-000000000002")
         val first = PageId("00000000-0000-0000-0000-000000000003"); val second = PageId("00000000-0000-0000-0000-000000000004"); val foreign = PageId("00000000-0000-0000-0000-000000000005")
@@ -642,14 +713,23 @@ class LibraryPageSelectionTest {
             return RecoveryReport(0, 0, 0, 0, 0, emptyList())
         }
         var selectedFolder = false
+        var selectedWritable = false
         override var supportsSelectedPageSearch = false
         var nextPresentation: LibraryActivation? = null
-        override suspend fun openLibrary() = LibraryStartup(startup(), nextPresentation ?: activation, selectedFolder = selectedFolder)
+        override suspend fun openLibrary() = LibraryStartup(startup(), nextPresentation ?: activation,
+            selectedFolder = selectedFolder, selectedRecipeWritable = selectedWritable)
         var catalogUnavailable = false
         var refuseIssuedLoads = false
         var revision = 1L
         var renameWrites = 0
         var afterRename: () -> DocumentMutationResult = { error("Unexpected rename write") }
+        var selectedRename: suspend (DocumentId, Long, String, LibraryActivation, SelectedAlbumRenameProgress) -> DocumentMutationResult =
+            { _, _, _, _, _ -> error("Unexpected Selected rename write") }
+        override suspend fun renameSelected(document: DocumentId, revision: Long, title: String, issuedAt: LibraryActivation,
+            progress: SelectedAlbumRenameProgress): DocumentMutationResult {
+            renameWrites++
+            return selectedRename(document, revision, title, issuedAt, progress)
+        }
         var find: (suspend (AlbumSearchQuery, AlbumPosition?) -> AlbumPage)? = null
         var textMatches: (suspend (String) -> HomePageSearchPage) = { HomePageSearchPage(emptyList(), null) }
         val searchChanges = MutableSharedFlow<Unit>()
@@ -686,7 +766,7 @@ class LibraryPageSelectionTest {
             return snapshot
         }
         override suspend fun loadIssued(id: DocumentId, issuedAt: LibraryActivation): DocumentOverview {
-            assertEquals(activation, issuedAt)
+            assertEquals(if (selectedWritable) nextPresentation ?: activation else activation, issuedAt)
             scopedLoads += id to issuedAt
             if (refuseIssuedLoads) throw RepositoryFailure(
                 OperationError(OperationErrorCode.SOURCE_UNAVAILABLE, false, "library_activation_changed", null),
@@ -698,7 +778,8 @@ class LibraryPageSelectionTest {
             scopedImportLookups += id to issuedAt
             return pendingBatch?.let { PhotoImportRequest.abandonmentOnly(it, issuedAt) }
         }
-        private fun summary(id: DocumentId) = DocumentSummary(id, "Synthetic selection", revision,
+        var title = "Synthetic selection"
+        private fun summary(id: DocumentId) = DocumentSummary(id, title, revision,
             if (id == doc) pages.size else 0, id == doc && pendingBatch != null)
         override suspend fun activeImport(id: DocumentId): ImportSessionId? = null
         override suspend fun create(title: String): DocumentId = error("Selection does not create documents")
