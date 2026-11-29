@@ -352,7 +352,11 @@ internal class AtelierCaptureViewModel(
                 android.util.Log.w("PristinePage", "atelier-save ${failure.error.code} ${failure.error.safeMessageKey}")
                 current.value = current.value.copy(error = failure.error.copy(affectedId = null))
             }
-            catch (_: Exception) { current.value = current.value.copy(error = OperationError(OperationErrorCode.STORAGE_FAILED, true, "draft_storage_failed", null)) }
+            catch (failure: Exception) {
+                // Only the class name is logged; it identifies the failing boundary without exposing content.
+                android.util.Log.w("PristinePage", "atelier-save draft_storage_failed ${failure.javaClass.simpleName}")
+                current.value = current.value.copy(error = OperationError(OperationErrorCode.STORAGE_FAILED, true, "draft_storage_failed", null))
+            }
             finally {
                 departing?.setAnalysisTransition(false)
                 current.value = current.value.copy(busy = false)
