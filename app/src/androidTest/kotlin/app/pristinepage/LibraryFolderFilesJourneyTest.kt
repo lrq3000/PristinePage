@@ -3286,6 +3286,11 @@ class LibraryFolderFilesJourneyTest {
 
     private fun importPublicationProof(app: Context, tree: Uri, operation: String, incoming: String, root: String): List<String> {
         check(UUID.fromString(operation).toString() == operation)
+        return publicationDescriptorProof(app, tree, root, "merge-staging-$operation",
+            listOf("catalogs/$operation.sqlite", "generations/$operation.complete", "objects/$incoming"))
+    }
+
+    private fun publicationDescriptorProof(app: Context, tree: Uri, root: String, stage: String, leaves: List<String>): List<String> {
         fun assertNamed(parent: ParcelFileDescriptor, name: String, child: ParcelFileDescriptor, directory: Boolean) {
             val nameStat = Os.lstat("/proc/self/fd/${parent.fd}/$name")
             val heldStat = Os.fstat(child.fileDescriptor)
@@ -3295,11 +3300,9 @@ class LibraryFolderFilesJourneyTest {
         }
         return openImportProofDescriptor(app, tree, "").use { heldRoot ->
             check(importDescriptorDirectory(heldRoot) == root)
-            val stage = "merge-staging-$operation"
             openImportProofDescriptor(app, tree, "/$stage").use { stageDescriptor ->
                 assertNamed(heldRoot, stage, stageDescriptor, true)
-                listOf(importDescriptorDirectory(stageDescriptor)) +
-                    listOf("catalogs/$operation.sqlite", "generations/$operation.complete", "objects/$incoming").map { leaf ->
+                listOf(importDescriptorDirectory(stageDescriptor)) + leaves.map { leaf ->
                         val name = leaf.substringBefore('/')
                         openImportProofDescriptor(app, tree, "/$name").use { parent ->
                             assertNamed(heldRoot, name, parent, true)
@@ -3449,6 +3452,7 @@ class LibraryFolderFilesJourneyTest {
         val challenge = requireNotNull(args.getString("libraryEmptyMoveChallenge"))
         require(UUID.fromString(challenge).toString() == challenge)
         val proofRoot = File(app.filesDir.canonicalFile, "library-default-cold-empty-$folder")
+        var preserveDestination = false
         retainedPicker.waitUntil(10_000) {
             retainedPicker.runOnUiThread {
                 val host = retainedPicker.activity
@@ -3456,7 +3460,8 @@ class LibraryFolderFilesJourneyTest {
             }
         }
         withIndependentFilesSelections(chooseAnchor = false, writableDestination = true, singleDestination = true,
-            verifiedTouchResult = true, pickerCompose = retainedPicker, emptyLeft = true) { _, _, trees, baseline ->
+            verifiedTouchResult = true, pickerCompose = retainedPicker, emptyLeft = true,
+            retainWritableDestination = { preserveDestination }) { _, _, trees, baseline ->
             val destination = trees.single()
             val context = isolatedDefaultMoveContext(app, proofRoot, create = true)
             val scratch = File(context.filesDir, "scratch").apply { check(mkdir()) }
@@ -3475,13 +3480,19 @@ class LibraryFolderFilesJourneyTest {
                 val original = graph.store.committedSources.load(page.sourceId).file
                 val root = importProofRoot(app, destination)
                 val preview = storage.inspectLibraryFolder(issuing, destination) as AndroidLibraryStartup.FolderPreview.Empty
-                graph.store.moveDefaultToEmptyFolder(scratch, preview, retainDestination = {}) {
+                graph.store.moveDefaultToEmptyFolder(scratch, preview, retainDestination = { preserveDestination = true }) {
+                    assertTrue(preserveDestination)
                     assertArrayEquals(before, pointer.readBytes())
                     assertArrayEquals(image, original.readBytes())
                     val move = File(context.filesDir, "library-empty-move-v1").listFiles()!!.single()
                     check(File(move, "move-empty.complete").isFile)
                     check(provider.counts().all { it > 0 })
                     assertEquals(baseline + (destination.toString() to (true to true)), LibraryIndependentRootGrants.inventory(app))
+                    val leaves = listOf("catalogs/${move.name}.sqlite", "generations/${move.name}.complete", "objects/${sha256(image)}")
+                    val descriptors = (listOf(root) + publicationDescriptorProof(app, destination, root, "staging", leaves))
+                        .joinToString("\n", postfix = "\n").toByteArray(Charsets.US_ASCII)
+                    Files.write(File(proofRoot, "cold-move-descriptors.txt").toPath(), descriptors, CREATE_NEW,
+                        java.nio.file.StandardOpenOption.SYNC)
                     instrument.sendStatus(77, Bundle().apply {
                         putString("coldEmptyMoveChallenge", challenge)
                         putInt("coldEmptyMovePid", Process.myPid())
@@ -3490,6 +3501,7 @@ class LibraryFolderFilesJourneyTest {
                         putString("coldEmptyMoveIssuing", sha256(before))
                         putString("coldEmptyMoveLibrary", issuing.libraryId)
                         putString("coldEmptyMoveRoot", root)
+                        putString("coldEmptyMoveDescriptors", sha256(descriptors))
                         putString("coldEmptyMoveCatalogIdentity", "${album.value}/${page.pageId.value}/${page.sourceId.value}")
                         putString("coldEmptyMoveOriginal", original.parentFile!!.name)
                     })

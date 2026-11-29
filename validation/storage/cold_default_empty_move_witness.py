@@ -20,20 +20,54 @@ TEST = "app.pristinepage.LibraryFolderFilesJourneyTest"
 WRITER = f"{TEST}#endsProcessBeforeAdoptingTheCompletedEmptyDefaultMove"
 READER = f"{TEST}#coldProcessReadsTheCompletedEmptyDefaultMove"
 HEX = r"[a-f0-9]{64}"
+DIRECTORY = r"[1-9][0-9]{0,18}:[0-9]{1,19}:[1-9][0-9]{0,18}"
 
 
 def read_writer_checkpoint(output, boot, challenge):
     error = "The Empty Move writer did not prove its exact interrupted boundary"
     fields = c.read_deliberate_process_death(output, WRITER, "77", error)
-    keys = ("Challenge", "Pid", "Boot", "Operation", "Issuing", "Library", "Root", "CatalogIdentity", "Original")
+    keys = ("Challenge", "Pid", "Boot", "Operation", "Issuing", "Library", "Root", "Descriptors", "CatalogIdentity", "Original")
     c.need(set(fields) == {"coldEmptyMove" + key for key in keys}, error)
     proof = {key: fields["coldEmptyMove" + key] for key in keys}
     catalog = proof["CatalogIdentity"].split("/")
     c.need(re.fullmatch(c.UUID_TEXT, challenge) and proof["Challenge"] == challenge and proof["Boot"] == str(boot) and
            re.fullmatch(r"[1-9][0-9]{0,8}", proof["Pid"]) and re.fullmatch(HEX, proof["Issuing"]) and
-           re.fullmatch(r"[1-9][0-9]{0,18}:[0-9]{1,19}:[1-9][0-9]{0,18}", proof["Root"]) and len(catalog) == 3 and
+           re.fullmatch(DIRECTORY, proof["Root"]) and re.fullmatch(HEX, proof["Descriptors"]) and len(catalog) == 3 and
            all(re.fullmatch(c.UUID_TEXT, value) for value in (*catalog, proof["Operation"], proof["Library"], proof["Original"])), error)
     return proof
+
+
+def verify_publication_spends(descriptors, tree, root, payloads, spends):
+    error = "The Empty Move descriptor proof does not bind the exact publication"
+    rows = descriptors.splitlines()
+    c.need(descriptors == "\n".join(rows) + "\n" and len(rows) == 5 and rows[0] == root and
+           payloads.keys() == spends.keys() and len(payloads) == 3, error)
+
+    def directory(node):
+        c.need(re.fullmatch(DIRECTORY, node), error)
+        return node.split(":")
+
+    mount, device, inode = directory(root)
+    stage_mount, stage_device, stage_inode = directory(rows[1])
+    c.need((stage_mount, stage_device) == (mount, device) and stage_inode != inode, error)
+    root_id = c.unquote(tree.rsplit("/", 1)[1])
+    root_record = f"{root_id}\t({device}, {inode})\n"
+    seen_names, seen_nodes = set(), {inode, stage_inode}
+    for row in rows[2:]:
+        fields = row.split("\t")
+        c.need(len(fields) == 3, error)
+        name, parent, node = fields
+        parent_mount, parent_dev, parent_inode = directory(parent)
+        final = node.split(":")
+        c.need(name in payloads and name not in seen_names and (parent_mount, parent_dev) == (mount, device) and
+               re.fullmatch(r"[0-9]+:[1-9][0-9]*", node) and final[0] == device and
+               parent_inode != final[1] and not (seen_nodes & {parent_inode, final[1]}), error)
+        seen_names.add(name)
+        seen_nodes.update((parent_inode, final[1]))
+        namespace = name.split("/")[0]
+        record = root_record * 2 + f"{root_id}/staging\t({device}, {stage_inode})\n{root_id}/{namespace}\t({device}, {parent_inode})"
+        c.verify_library_move_spend(spends[name], sha256(name.encode("ascii")).hexdigest(), *payloads[name],
+                                    final_node=final, parent_hash=sha256(record.encode("ascii")).hexdigest())
 
 
 def observe_move(run, adb, private, folder, empty, proof, *, phase, catalog):
@@ -66,6 +100,7 @@ def observe_move(run, adb, private, folder, empty, proof, *, phase, catalog):
     c.need(stored[pending_path][1]["node"][:2] != active_node["node"][:2], error)
     grant = leaf(f"{settings}/folder-grants/{operation}", 4352)
     tree = sealed_fields(grant, 5, 4352)[3]
+    c.require_bound_recipe_grant_destination(tree, root)
     marker = leaf(f"{settings}/folder-verifications/{operation}-{operation}", 256)
     fields = c.parse_move_fixture_marker(marker)
     extent, digest = int(fields[4]), fields[5]
@@ -84,13 +119,17 @@ def observe_move(run, adb, private, folder, empty, proof, *, phase, catalog):
     c.need(all((int(published[key]["node"][2]), published[key]["sha256"]) == value for key, value in objects.items()), error)
     intent = leaf(f"{attempt}/move-empty.intent", 10 * 1024)
     complete = leaf(f"{attempt}/move-empty.complete", 512)
-    ack = c.read_stable_move_leaf(private, f"{attempt}/move-empty.ack", 512) if phase == "adopted" else None
-    spends = set()
-    for name, value in objects.items():
+    ack_path = f"{attempt}/move-empty.ack"
+    ack, ack_node = c.read_stable_move_leaf(private, ack_path, 512) if phase == "adopted" else (None, None)
+    descriptors = leaf(f"{scope}cold-move-descriptors.txt", 1024)
+    c.need(sha256(descriptors.encode("ascii")).hexdigest() == proof["Descriptors"], error)
+    spends, spend_names = {}, set()
+    for name in objects:
         key = sha256(name.encode("ascii")).hexdigest()
         spend = f"{key}.spent"
-        c.verify_library_move_spend(leaf(f"{attempt}/{spend}", 512), key, *value)
-        spends.add(spend)
+        spends[name] = leaf(f"{attempt}/{spend}", 512)
+        spend_names.add(spend)
+    verify_publication_spends(descriptors, tree, proof["Root"], objects, spends)
     leaf(f"{attempt}/catalog.sqlite", extent, text=False)
     closed = stored[f"{attempt}/catalog.sqlite"][1]
     c.need((int(closed["node"][2]), closed["sha256"]) == (extent, digest), error)
@@ -124,7 +163,7 @@ def observe_move(run, adb, private, folder, empty, proof, *, phase, catalog):
            "/".join(str(row[i]) for i in (1, 2, 12)) == proof["CatalogIdentity"] and originals == dict((ISOLATED_ORIGINAL,)) and
            recipe["geometry"]["kind"] == recipe["appearance"]["kind"] == "none_v1" and recipe["geometry"]["outputQuarterTurns"] == 0 and
            result.stdout.splitlines() == ["ok"] and not result.stderr, error)
-    expected_names = {"catalog.sqlite", "move-empty.intent", "move-empty.complete", *spends}
+    expected_names = {"catalog.sqlite", "move-empty.intent", "move-empty.complete", *spend_names}
     if ack is not None:
         expected_names.add("move-empty.ack")
     c.need(private("ls", "-A", "-1", namespace).splitlines() == [operation] and
@@ -134,9 +173,10 @@ def observe_move(run, adb, private, folder, empty, proof, *, phase, catalog):
            private("ls", "-A", "-1", f"{settings}/folder-verifications").splitlines() == [f"{operation}-{operation}"] and
            all(not private("ls", "-A", "-1", directory).splitlines() for directory in scratch_roots) and
            all(c.read_stable_move_leaf(private, path, limit, text=False)[1] == node for path, (limit, node) in stored.items()) and
+           (ack_node is None or c.read_stable_move_leaf(private, ack_path, 512) == (ack, ack_node)) and
            external() == published and default_move_source_identity(private, scope) == physical, error)
     return dict(evidence=evidence, origin=origin, pending=stage, active=active, activeNode=active_node,
-                ack=None if ack is None else ack[0], stable=stored, publication=published, physical=physical)
+                ack=ack, ackNode=ack_node, stable=stored, publication=published, physical=physical)
 
 
 def recover(run, adb, private, current, boot, folder, empty, proof, before, grants, catalog, instrument):
@@ -168,6 +208,25 @@ def recover(run, adb, private, current, boot, folder, empty, proof, before, gran
            same_evidence("activeNode") != same and c.read_app_persisted_grants(adb, with_created=True) == grants,
            "The cold Move changed a retained original, receipt, grant or unexpected pointer")
     return dict(status=status, boot=boot, readerPid=pid, writerPid=int(writer), operation=proof["Operation"], after=after)
+
+
+def observe_two_moves(run, adb, private, current, adopted, ready, refused):
+    """Seal both disjoint fixtures only while their terminal observations still agree."""
+    current()
+    folder, empty, proof, _, grants, catalog = adopted
+    other_folder, other_empty, other_proof, before, held, other_catalog = refused
+    first = observe_move(run, adb, private, folder, empty, proof, phase="adopted", catalog=catalog)
+    second = observe_move(run, adb, private, other_folder, other_empty, other_proof, phase="pending", catalog=other_catalog)
+    c.need(first == ready["after"] and second == before and folder != other_folder and
+           not (set(empty[1].values()) & set(other_empty[1].values())) and
+           first["evidence"]["tree"] != second["evidence"]["tree"] and
+           all(proof[key] != other_proof[key] for key in ("Operation", "Library", "Pid", "Challenge", "Root")) and
+           proof["Boot"] == other_proof["Boot"] == str(ready["boot"]) and
+           int(other_proof["Pid"]) != ready["readerPid"] and set(grants) < set(held) and
+           c.read_app_persisted_grants(adb, with_created=True) == held,
+           "The adopted witness and the separate refusal fixture were not both preserved")
+    current()
+    return dict(adopted=ready, adoptedWriter=proof, pendingWriter=other_proof, pending=second, grants=held, replayPermitted=False)
 
 
 def prepare_move(run, adb, private, current, boot, phases, write, *, prefix):

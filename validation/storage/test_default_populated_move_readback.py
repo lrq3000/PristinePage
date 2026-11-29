@@ -200,7 +200,7 @@ class DefaultPopulatedMoveReadbackTest(unittest.TestCase):
 
         test_class, method = WRITER.split("#")
         expected = dict(Challenge=self.operation, Pid="2441", Boot="24", Operation=self.predecessor,
-                        Issuing="b" * 64, Library=self.default, Root="7:10:11",
+                        Issuing="b" * 64, Library=self.default, Root="7:10:11", Descriptors="c" * 64,
                         CatalogIdentity="/".join((self.default, self.operation, self.predecessor)), Original=self.operation)
         start = f"INSTRUMENTATION_STATUS: class={test_class}\nINSTRUMENTATION_STATUS: test={method}\nINSTRUMENTATION_STATUS_CODE: 1\n"
         details = "".join(f"INSTRUMENTATION_STATUS: coldEmptyMove{key}={value}\n" for key, value in expected.items())
@@ -211,6 +211,29 @@ class DefaultPopulatedMoveReadbackTest(unittest.TestCase):
                            start + details.replace("coldEmptyMoveRoot=7:10:11", "coldEmptyMoveRoot=0:10:11") + boundary):
             with self.subTest(output=transcript), self.assertRaises(RuntimeError):
                 read_writer_checkpoint(transcript, 24, self.operation)
+
+    def test_cold_empty_move_refuses_spends_for_identical_bytes_at_a_different_identity(self):
+        from cold_default_empty_move_witness import verify_publication_spends
+
+        catalog = f"catalogs/{self.operation}.sqlite"
+        marker = f"generations/{self.operation}.complete"
+        original = f"objects/{'a' * 64}"
+        descriptor = f"9:7:10\n9:7:11\n{catalog}\t9:7:12\t7:21\n{marker}\t9:7:13\t7:22\n{original}\t9:7:14\t7:23\n"
+        root = "home:PristinePage-tree-123456abcdef/Library-Left"
+        payloads = {catalog: (4096, "b" * 64), marker: (157, "c" * 64), original: (81, "a" * 64)}
+        spends = {}
+        for name, parent, inode in ((catalog, 12, 21), (marker, 13, 22), (original, 14, 23)):
+            namespace = name.split("/")[0]
+            parent_record = f"{root}\t(7, 10)\n{root}\t(7, 10)\n{root}/staging\t(7, 11)\n{root}/{namespace}\t(7, {parent})"
+            parent_hash = sha256(parent_record.encode("ascii")).hexdigest()
+            key = sha256(name.encode("ascii")).hexdigest()
+            extent, digest = payloads[name]
+            spends[name] = f"pristinepage-library-move-spent-v1\n{key}\n{parent_hash}\n7:{inode}\n{digest}\n{extent}\n"
+        verify_publication_spends(descriptor, self.uri, "9:7:10", payloads, spends)
+        for changed in (spends[catalog].replace("\n7:21\n", "\n7:31\n"),
+                        spends[catalog].replace(spends[catalog].splitlines()[2], "0" * 64)):
+            with self.subTest(spend=changed), self.assertRaises(RuntimeError):
+                verify_publication_spends(descriptor, self.uri, "9:7:10", payloads, {**spends, catalog: changed})
 
     def test_live_attempt_readback_requires_closed_owned_catalogs_and_exact_spends(self):
         with TemporaryDirectory(prefix="pristinepage-ordinary-move-attempt-") as temp:
