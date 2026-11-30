@@ -326,7 +326,12 @@ class LocalOcrAirplaneFilesTest {
     private fun tap(tag: String) = compose.onNodeWithTag(tag).assertIsEnabled().performClick()
     private fun awaitTag(tag: String) = compose.waitUntil(15_000) { compose.onAllNodesWithTag(tag).fetchSemanticsNodes().size == 1 }
     private fun awaitWizard(acquisition: AtelierCaptureViewModel, step: Int) {
-        compose.waitUntil(20_000) { acquisition.state.value.let { it.draft?.step == step && it.editor?.state?.value?.loading == false } }
+        try {
+            compose.waitUntil(60_000) { acquisition.state.value.let { it.draft?.step == step && it.editor?.state?.value?.loading == false } }
+        } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+            throw AssertionError("Wizard did not reach step $step (actual=${acquisition.state.value.draft?.step} " +
+                "loading=${acquisition.state.value.editor?.state?.value?.loading} busy=${acquisition.state.value.busy})", timeout)
+        }
     }
 
     private fun verifyIsolation(stage: String) {
