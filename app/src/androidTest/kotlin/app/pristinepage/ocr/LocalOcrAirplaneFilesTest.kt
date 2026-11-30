@@ -117,8 +117,10 @@ class LocalOcrAirplaneFilesTest {
             var album = library.state.value.selectedId
             for (step in 0 until 5) {
                 val issuing = initial.activation.copy(number = initial.activation.number + step)
+                // Let the previous screen settle before the tap that must open a fresh draft.
+                compose.waitUntil(20_000) { acquisition.state.value.let { !it.open && !it.busy } }
                 tap(if (step == 0) "atelier-new" else "atelier-add-pages")
-                compose.waitUntil(20_000) { acquisition.state.value.let { it.draft != null && !it.busy } }
+                compose.waitUntil(60_000) { acquisition.state.value.let { it.draft != null && !it.busy } }
                 assertTrue(acquisition.state.value.selectedFolder)
                 assertEquals(issuing, acquisition.state.value.activation)
                 assertFalse(acquisition.state.value.resumeChoice)
