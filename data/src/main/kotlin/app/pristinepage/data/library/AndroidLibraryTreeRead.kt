@@ -1486,8 +1486,12 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
             val checkpoint = { coroutineContext.ensureActive() }
             val scratch = canonicalLibraryDirectory(scratchDirectory, app.filesDir.toPath().toRealPath())
             if (scratch.toFile().usableSpace < 3 * MAX_PORTABLE_BYTES) throw IOException("Not enough private space for a library working catalog")
-            Files.newDirectoryStream(scratch, "library-working-*").use {
-                if (it.asSequence().take(4).count() >= 4) throw IOException("Retained working catalogs need attention")
+            // The WORKING lock excludes any live operation, so every existing library-working-* directory is
+            // abandoned scratch from an earlier failed open. Retire it instead of blocking the library forever.
+            Files.newDirectoryStream(scratch, "library-working-*").use { leftovers ->
+                for (leftover in leftovers) {
+                    runCatching { leftover.toFile().deleteRecursively() }
+                }
             }
             checkpoint()
             val attempt = Files.createTempDirectory(scratch, "library-working-")
