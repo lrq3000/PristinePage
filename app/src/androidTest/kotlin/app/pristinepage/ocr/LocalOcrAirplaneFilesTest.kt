@@ -107,13 +107,7 @@ class LocalOcrAirplaneFilesTest {
                 throw AssertionError("initial=${initial.activation} presented=${library.state.value.activation} " +
                     "loading=${library.state.value.loading} folder=${initial.folderLabel != null}", timeout)
             }
-            // The witness creates a new album, so an already populated selected library is admissible; only the draft must start empty.
-            tap("atelier-new")
-            compose.waitUntil(20_000) { acquisition.state.value.let { it.draft != null && !it.busy } }
-            val discarded = checkNotNull(acquisition.state.value.draft)
-            assertTrue(discarded.pages.isEmpty())
-            assertTrue(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
-            compose.waitUntil(30_000) { !acquisition.state.value.open }
+            // The empty-draft discard control has its own fixtures; this witness starts directly with the album's first page.
             var album = library.state.value.selectedId
             for (step in 0 until 5) {
                 val issuing = initial.activation.copy(number = initial.activation.number + step)
