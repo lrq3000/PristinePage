@@ -622,7 +622,11 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
             action()
         } catch (canceled: CancellationException) { throw canceled }
         catch (failure: RepositoryFailure) { onFailure(failure.error) }
-        catch (_: Exception) { onFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "library_operation_failed", current.value.request?.batchId ?: current.value.selectedId?.value)) }
+        catch (failure: Exception) {
+            // The class name identifies the failing boundary without exposing content.
+            android.util.Log.w("PristinePage", "library-op-unmapped ${failure.javaClass.name}")
+            onFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "library_operation_failed", current.value.request?.batchId ?: current.value.selectedId?.value))
+        }
     }
 
     private fun requiresSelectedReconnect(value: LibraryState, error: OperationError) =
