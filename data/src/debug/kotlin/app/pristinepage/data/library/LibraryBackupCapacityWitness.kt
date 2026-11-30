@@ -10,12 +10,14 @@ import java.util.concurrent.atomic.AtomicReference
 /** Tests the real provider's second capacity gate without writing a fixture to fill the volume. */
 object LibraryBackupCapacityWitness {
     /** Only the exact synthetic Files tree can return a lower value, after the real descriptor was checked. */
-    class Refusal internal constructor(private val trees: Set<String>, private val onRefusal: () -> Unit) : AutoCloseable {
+    class Refusal internal constructor(
+        private val trees: Set<String>, private val measurement: Int, private val onRefusal: () -> Unit,
+    ) : AutoCloseable {
         private val seen = AtomicInteger()
         fun measurements(): Int = seen.get()
         override fun close() { active.compareAndSet(this, null) }
         internal fun observe(tree: Uri, available: Long): Long {
-            if (tree.toString() !in trees || seen.incrementAndGet() != 2) return available
+            if (tree.toString() !in trees || seen.incrementAndGet() != measurement) return available
             onRefusal()
             return 0
         }
@@ -23,11 +25,18 @@ object LibraryBackupCapacityWitness {
 
     private val active = AtomicReference<Refusal?>()
 
-    fun refuseSecondMeasurement(trees: Set<String>, onRefusal: () -> Unit): Refusal {
+    fun refuseSecondMeasurement(trees: Set<String>, onRefusal: () -> Unit): Refusal = refuse(trees, 2, onRefusal)
+
+    fun refuseMeasurement(tree: Uri, measurement: Int): Refusal {
+        require(measurement in 1..3)
+        return refuse(setOf(tree.toString()), measurement) {}
+    }
+
+    private fun refuse(trees: Set<String>, measurement: Int, onRefusal: () -> Unit): Refusal {
         require(trees.isNotEmpty() && trees.all {
             Regex("content://com\\.android\\.externalstorage\\.documents/tree/(primary%3ADocuments%2F|home%3A)PristinePage-tree-[a-f0-9]{12}").matches(it)
         })
-        return Refusal(trees.toSet(), onRefusal).also { check(active.compareAndSet(null, it)) }
+        return Refusal(trees.toSet(), measurement, onRefusal).also { check(active.compareAndSet(null, it)) }
     }
 
     internal fun observe(tree: Uri, available: Long): Long = active.get()?.observe(tree, available) ?: available

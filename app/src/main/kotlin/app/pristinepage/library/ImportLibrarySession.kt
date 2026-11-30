@@ -264,7 +264,7 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
     private fun rename(event: LibraryEvent.RenameAlbum) {
         val value = current.value
         val document = value.document?.document ?: return
-        if (value.selectedFolder || value.renaming || value.request != null || value.preparingImport ||
+        if (event.issuedAt != value.activation || !value.canRenameAlbum || value.renaming || value.request != null || value.preparingImport ||
             value.selectedId != event.documentId || document.documentId != event.documentId) return
         val title = event.title.trim()
         if (event.expectedDocumentRevision != document.documentRevision) {
@@ -272,8 +272,12 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
             refresh(true, includeList = false)
             return
         }
-        if (title == document.title) {
+        if (!value.selectedFolder && title == document.title) {
             current.value = value.copy(renameResult = DocumentMutationResult.Applied(document.documentRevision, emptyList(), null))
+            return
+        }
+        if (value.selectedFolder) {
+            renameSelected(value, document, title)
             return
         }
         current.value = value.copy(renaming = true, renameResult = null)
@@ -285,6 +289,56 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
             if (!stillIssued()) return@run
             current.value = current.value.copy(renaming = false, renameResult = result)
             if (result !is DocumentMutationResult.Rejected) refresh(true, includeList = false).join()
+        }
+    }
+
+    private fun renameSelected(value: LibraryState, document: DocumentSummary, title: String) {
+        val writer = actions as? SelectedAlbumRenameActions ?: return
+        val issuedAt = checkNotNull(value.activation)
+        val progress = SelectedAlbumRenameProgress(issuedAt)
+        current.value = value.copy(renaming = true, renameResult = null)
+        fun reopen(next: LibraryActivation) {
+            val latest = current.value
+            val identity = LibraryIdentity(document.documentId,
+                selectedPage = latest.selectedPage.takeIf { latest.selectedId == document.documentId }, selectedAt = next)
+            reloadAfterLibraryChange(issuedAt, identity.takeIf { latest.selectedId == document.documentId })
+        }
+        fun unconfirmed() {
+            if (current.value.activation != issuedAt) return
+            val successor = progress.successor
+            if (successor != null) reopen(successor)
+            else {
+                invalidateSelectedRecipeWritability(issuedAt)
+                current.value = current.value.copy(renaming = false, renameResult = DocumentMutationResult.Rejected(
+                    OperationError(OperationErrorCode.STORAGE_FAILED, false, "album_rename_unconfirmed", document.documentId.value)))
+            }
+        }
+        run(initialize = false, onFailure = { error ->
+            if (current.value.activation == issuedAt) {
+                when {
+                    progress.hasSpent -> unconfirmed()
+                    requiresNewSelectedPresentation(current.value, error) -> failed(error)
+                    else -> current.value = current.value.copy(renaming = false, renameResult = DocumentMutationResult.Rejected(error))
+                }
+            }
+        }) {
+            val result = try {
+                writer.renameSelected(document.documentId, document.documentRevision, title, issuedAt, progress).also {
+                    currentCoroutineContext().ensureActive()
+                }
+            } catch (canceled: CancellationException) {
+                if (progress.hasSpent) unconfirmed()
+                else if (current.value.activation == issuedAt) current.value = current.value.copy(renaming = false)
+                throw canceled
+            }
+            if (current.value.activation != issuedAt) return@run
+            val successor = progress.successor
+            if (successor != null && result is DocumentMutationResult.Applied) reopen(successor)
+            else if (progress.hasSpent) unconfirmed()
+            else {
+                current.value = current.value.copy(renaming = false, renameResult = result)
+                if (result is DocumentMutationResult.Conflict) refresh(true, includeList = false).join()
+            }
         }
     }
 
@@ -568,7 +622,11 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
             action()
         } catch (canceled: CancellationException) { throw canceled }
         catch (failure: RepositoryFailure) { onFailure(failure.error) }
-        catch (_: Exception) { onFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "library_operation_failed", current.value.request?.batchId ?: current.value.selectedId?.value)) }
+        catch (failure: Exception) {
+            // The class name identifies the failing boundary without exposing content.
+            android.util.Log.w("PristinePage", "library-op-unmapped ${failure.javaClass.name} ${failure.message}")
+            onFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "library_operation_failed", current.value.request?.batchId ?: current.value.selectedId?.value))
+        }
     }
 
     private fun requiresSelectedReconnect(value: LibraryState, error: OperationError) =
@@ -581,6 +639,8 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
         requiresSelectedReconnect(value, error) || selectedActivationChanged(value, error)
 
     private fun failed(error: OperationError) {
+        // Stable identifiers only; this is what the library banner hides from the screen.
+        android.util.Log.w("PristinePage", "library-failed ${error.code} ${error.safeMessageKey} retryable=${error.retryable}")
         val value = current.value
         if (selectedActivationChanged(value, error) && value.activation != null) {
             reloadAfterLibraryChange(value.activation)

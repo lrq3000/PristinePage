@@ -100,6 +100,9 @@ import app.pristinepage.image.preview.OriginalPreviewBitmap
 private fun actionModifier() = Modifier.fillMaxWidth().heightIn(min = 48.dp)
 
 @Composable internal fun acquisitionError(error: app.pristinepage.data.model.OperationError): String = when (error.safeMessageKey) {
+    "album_rename_unconfirmed" -> stringResource(R.string.atelier_album_rename_unconfirmed)
+    "selected_rename_no_space" -> stringResource(R.string.atelier_rename_no_space)
+    "selected_atelier_save_unconfirmed" -> stringResource(R.string.atelier_selected_save_unconfirmed)
     "gallery_unavailable" -> stringResource(R.string.gallery_unavailable)
     "files_picker_unavailable" -> stringResource(R.string.files_picker_unavailable)
     "camera_permission_denied" -> stringResource(R.string.camera_permission_denied)

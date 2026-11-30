@@ -13,6 +13,9 @@ import java.nio.file.Path
 /** The private spend was attempted but could not be acknowledged. No destination file has been opened for writing. */
 class CatalogRevisionSpendUnconfirmed internal constructor() : IOException("The private catalog revision spend was not confirmed")
 
+internal fun catalogRevisionJournalBudget(catalogBytes: Long): Long = catalogBytes + 128L * 1024
+internal class CatalogRevisionCapacityRefused : IOException("Not enough space for the edited catalog")
+
 /** An immutable successor of one held library. The caller owns the durable attempt and the exact writable scope. */
 internal class LibraryCatalogRevisionPublication(
     private val destination: LibraryMergePublication.Destination,
@@ -21,6 +24,7 @@ internal class LibraryCatalogRevisionPublication(
     private val requireOwner: () -> Unit,
     private val checkpoint: () -> Unit = {},
     private val onPublicationStarted: (LibraryGeneration) -> Unit = {},
+    private val beforeRevisionSpend: () -> Unit = {},
 ) {
     fun publish(
         predecessor: LibraryGeneration, successor: LibraryGeneration,
@@ -38,12 +42,20 @@ internal class LibraryCatalogRevisionPublication(
         originalObjects: Collection<ObjectId>, editedObjects: Collection<ObjectId>,
         availableBytes: Long, catalogAndJournalBytes: Long,
         openStage: () -> InputStream, verifyReopened: (File) -> Unit,
+    ): LibraryGeneration = publishCatalogOnlyUnderLease(lease, predecessor, successor, originalObjects, editedObjects,
+        { availableBytes }, catalogAndJournalBytes, openStage, verifyReopened)
+
+    fun publishCatalogOnlyUnderLease(
+        lease: SelectedLibraryWriteLease, predecessor: LibraryGeneration, successor: LibraryGeneration,
+        originalObjects: Collection<ObjectId>, editedObjects: Collection<ObjectId>,
+        availableBytes: () -> Long, catalogAndJournalBytes: Long,
+        openStage: () -> InputStream, verifyReopened: (File) -> Unit,
     ): LibraryGeneration {
         val originals = LibraryBackupRead.admitOriginals(originalObjects, Long.MAX_VALUE, checkpoint).toSet()
         if (LibraryBackupRead.admitOriginals(editedObjects, Long.MAX_VALUE, checkpoint).toSet() != originals) {
             throw IOException("A catalog-only edit cannot change original objects")
         }
-        return publishUnderLease(lease, predecessor, successor, originals, emptyMap(), { availableBytes }, catalogAndJournalBytes,
+        return publishUnderLease(lease, predecessor, successor, originals, emptyMap(), availableBytes, catalogAndJournalBytes,
             openStage, verifyReopened)
     }
 
@@ -77,20 +89,23 @@ internal class LibraryCatalogRevisionPublication(
         // Charge both catalogs in case they share a volume. The adapter's overhead estimate must also cover the exact records.
         val available = availableBytes()
         if (catalogAndJournalBytes < bytes + records || available < bytes || catalogAndJournalBytes > available - bytes) {
-            throw IOException("Not enough space for the edited catalog")
+            throw CatalogRevisionCapacityRefused()
         }
         if (!scratch.isAbsolute || !Files.isDirectory(scratch, NOFOLLOW_LINKS) || scratch.toRealPath() != scratch) {
             throw IOException("Catalog revision scratch must be an absolute canonical directory")
         }
         // Private scratch and journal can also share a volume; do not let both spend the same free bytes.
-        if (scratch.toFile().usableSpace < catalogAndJournalBytes || journal.rootPath.toFile().usableSpace < catalogAndJournalBytes) {
-            throw IOException("Not enough private space to verify the edited catalog")
+        fun requirePrivateCapacity() {
+            if (scratch.toFile().usableSpace < catalogAndJournalBytes || journal.rootPath.toFile().usableSpace < catalogAndJournalBytes) {
+                throw CatalogRevisionCapacityRefused()
+            }
         }
+        requirePrivateCapacity()
         requireOwner()
         destination.requireIndependentScratch(scratch)
         destination.requireIndependentRevisionJournal(journal.rootPath)
         return publishOwned(predecessor, successor, originals, missing, available - bytes, catalogAndJournalBytes,
-            openStage, verifyReopened, { availableBytes() - bytes }) {
+            openStage, verifyReopened, { requirePrivateCapacity(); availableBytes() - bytes }) {
             lease.requireCurrent(journal.rootPath)
             requireOwner()
         }
@@ -166,9 +181,8 @@ internal class LibraryCatalogRevisionPublication(
                 }
         }
         requireTip(predecessor)
-        if (acquisitionCopy != null && recheckAvailable() < acquisitionCopy.requiredBytes) {
-            throw IOException("Available space changed before the acquisition write")
-        }
+        if (recheckAvailable() < (acquisitionCopy?.requiredBytes ?: catalogAndJournalBytes)) throw CatalogRevisionCapacityRefused()
+        beforeRevisionSpend()
         journal.spendCatalogRevision(predecessor, successor) { requireTip(predecessor) }
         // This attempt has spent its write authority. The observer receives an obligation, not proof that any destination bytes are visible.
         onPublicationStarted(successor)

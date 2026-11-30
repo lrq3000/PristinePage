@@ -241,9 +241,13 @@ class MainActivity : ComponentActivity() {
                 val document = batch.savedDocument
                 if (issuing != null && document != null && batch.savedRevision != null) refreshBatchAlbum(issuing, document)
             }
-            LaunchedEffect(acquiring.saved, acquiring.activation, library.activation) {
+            LaunchedEffect(acquiring.saved, acquiring.activation, acquiring.publishedFrom, library.activation) {
                 acquiring.saved?.let { album ->
-                    if (library.activation == acquiring.activation) {
+                    val issuing = acquiring.publishedFrom
+                    val adopted = acquiring.activation
+                    if (issuing != null && adopted != null && library.activation == issuing) {
+                        retained.reloadAfterLibraryChange(issuing, LibraryIdentity(album, selectedAt = adopted))
+                    } else if (library.activation == adopted) {
                         retained.accept(if (library.selectedId == album) LibraryEvent.RefreshAlbum else LibraryEvent.Open(album))
                     }
                     acquisition.acknowledgeSave()
@@ -252,9 +256,14 @@ class MainActivity : ComponentActivity() {
             if (acquiring.open) {
                 val draft = acquiring.draft
                 val issuing = checkNotNull(acquiring.activation)
+                suspend fun loadDraftOriginal(source: String, longEdge: Int): OriginalPreviewBitmap {
+                    val current = checkNotNull(draft)
+                    return if (acquiring.selectedFolder) services.useSelectedAtelier { original(issuing, current, source, longEdge) }
+                    else services.originalDefaultAtelier(issuing, current, source, longEdge)
+                }
                 AtelierCaptureScreen(acquiring, acquisition, activityResultRegistry, settings.showCameraGrid, window,
-                    loadOriginal = { source -> services.originalDefaultAtelier(issuing, checkNotNull(draft), source, 1024) },
-                    loadQueueTile = { source -> services.originalDefaultAtelier(issuing, checkNotNull(draft), source, 224) })
+                    loadOriginal = { source -> loadDraftOriginal(source, 1024) },
+                    loadQueueTile = { source -> loadDraftOriginal(source, 224) })
             }
             else if (batch.album != null) BatchEditScreen(batch, batchOwner, services,
                  onReconcile = { issuing, album -> refreshBatchAlbum(issuing, album.document.documentId) }) { issuing, album, pages ->
@@ -309,7 +318,7 @@ class MainActivity : ComponentActivity() {
                          },
                          openAtelier = { title, target ->
                              retained.accept(LibraryEvent.LeaveHomeSearch)
-                             issuing?.let { acquisition.open(it, title, target) }
+                             issuing?.let { acquisition.open(it, title, target, selectedFolder = library.selectedFolder) }
                           }, onReconnect = {
                               settingsPage = SettingsPage.LIBRARY_STORAGE
                           }, onSettings = {

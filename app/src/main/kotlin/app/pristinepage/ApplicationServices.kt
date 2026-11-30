@@ -11,11 +11,14 @@ import app.pristinepage.core.pipeline.RenderResult
 import app.pristinepage.capture.PhotoImportController
 import app.pristinepage.capture.PhotoImportKind
 import app.pristinepage.capture.PhotoImportRequest
+import app.pristinepage.capture.SelectedAtelierDraftActions
 import app.pristinepage.data.library.AndroidLibraryStartup
 import app.pristinepage.data.library.AndroidLibraryBackupHistory
 import app.pristinepage.data.library.DefaultImportStatus
 import app.pristinepage.data.library.DefaultLibraryOperations
 import app.pristinepage.data.library.LibraryActivation
+import app.pristinepage.data.library.SelectedAtelierAppendTarget
+import app.pristinepage.data.library.SelectedAtelierDraftStore
 import app.pristinepage.data.library.LibraryFolderExportReceipt
 import app.pristinepage.data.library.LibraryFolderExportRequest
 import app.pristinepage.data.library.LibraryFolderExportState
@@ -84,6 +87,7 @@ import app.pristinepage.library.HomePageCursor
 import app.pristinepage.library.HomePageSearchHit
 import app.pristinepage.library.HomePageSearchPage
 import app.pristinepage.library.LibraryStartup
+import app.pristinepage.library.SelectedAlbumRenameProgress
 import app.pristinepage.library.LibraryFolderPickerContract
 import app.pristinepage.library.queryHomePages
 import java.io.FileNotFoundException
@@ -116,6 +120,32 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     // The selected reader rebuilds one bounded working graph at a time. Queue metadata and pixels before that lease, together with generation transitions.
     private val selectedLibraryTransition = Mutex()
     private val selectedDecodeQueue = Mutex()
+    private val selectedDrafts by lazy {
+        val inspector = AndroidSourceInspector(budget)
+        val queuedInspector = object : SourceInspector {
+            override suspend fun inspect(file: File, expectedByteSha256: String) =
+                selectedDecodeQueue.withLock { inspector.inspect(file, expectedByteSha256) }
+
+            override suspend fun inspectForIngest(file: File, expectedByteSha256: String) =
+                selectedDecodeQueue.withLock { inspector.inspectForIngest(file, expectedByteSha256) }
+        }
+        SelectedAtelierDraftStore(context, provider, queuedInspector, ClassicalRecipeAdmission())
+    }
+    private val selectedAtelier by lazy {
+        SelectedAtelierDraftActions(context, selectedDrafts, budget, selectedDecodeQueue,
+            requireSelected = { issued ->
+                val current = existingStorageLocation()
+                if (current.activation != issued || current.folderLabel == null) activationChanged()
+                if (!current.selectedRecipeWritable) throw RepositoryFailure(
+                    OperationError(OperationErrorCode.PERMISSION_LOST, false, "library_reconnect_required", null))
+            },
+            requireAppendTarget = { issued, target ->
+                requireSelectedAppendCapacity(issued, target, additionalPages = 1)
+            })
+    }
+
+    internal suspend fun <T> useSelectedAtelier(action: suspend SelectedAtelierDraftActions.() -> T): T =
+        withSelectedLibraryLane { selectedAtelier.action() }
     private var initialized: ApplicationImports? = null
     private var defaultOperations: DefaultLibraryOperations<ApplicationImports>? = null
     private data class OperationDelivery<T : Any>(val value: T?)
@@ -623,7 +653,16 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
             ActiveImport(batch)
         } ?: activationChanged()).batch
 
-    internal data class AtelierOpening(val draft: AtelierDraftView, val needsResume: Boolean)
+    internal data class AtelierOpening(val draft: AtelierDraftView, val needsResume: Boolean,
+        val frozen: SelectedAtelierDraftStore.FrozenReview? = null,
+    )
+
+    internal suspend fun openSelectedAtelier(issued: LibraryActivation, title: String, target: DocumentSummary?): AtelierOpening =
+        useSelectedAtelier {
+            val append = target?.let { SelectedAtelierAppendTarget(it.documentId, it.documentRevision) }
+            val opened = open(issued, title, append)
+            AtelierOpening(opened.draft, opened.needsResume, opened.frozen)
+        }
 
     internal suspend fun openDefaultAtelier(issuedAt: LibraryActivation, title: String, target: DocumentSummary?): AtelierOpening =
         useDefaultAtelier(issuedAt) { atelier, _ ->
@@ -669,24 +708,63 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
 
     internal suspend fun freezeDefaultAtelierSave(issuedAt: LibraryActivation, draft: AtelierDraftView, selected: EditablePage): AtelierSave =
         useDefaultAtelier(issuedAt) { atelier, _ ->
-            if (!draft.editing || draft.step != 2 || draft.selected != selected.pageId) atelierReviewChanged()
-            val ordered = draft.pages.map { item ->
-                val live = atelier.load(draft, item.pageId)
-                val isSelected = item.pageId == selected.pageId
-                val revision = if (isSelected) selected.recipeRevision else item.recipeRevision
-                if (live.sourceId != item.sourceId || live.recipeRevision != revision ||
-                    isSelected && (live.documentId != selected.documentId || live.recipeHash != selected.recipeHash)) atelierReviewChanged()
-                live
-            }
-            if (ordered.none { it.pageId == selected.pageId }) atelierReviewChanged()
-            AtelierSave(issuedAt, draft, ordered)
+            freezeAtelierReview(issuedAt, draft, selected) { atelier.load(draft, it) }
         }
+
+    internal suspend fun freezeSelectedAtelierSave(issuedAt: LibraryActivation, draft: AtelierDraftView, selected: EditablePage): AtelierSave =
+        useSelectedAtelier { freezeAtelierReview(issuedAt, draft, selected) { load(issuedAt, draft, it) } }
+
+    private suspend fun freezeAtelierReview(issuedAt: LibraryActivation, draft: AtelierDraftView, selected: EditablePage,
+        load: suspend (PageId) -> EditablePage,
+    ): AtelierSave {
+        if (!draft.editing || draft.step != 2 || draft.selected != selected.pageId) atelierReviewChanged()
+        val ordered = draft.pages.map { item ->
+            val live = load(item.pageId)
+            val isSelected = item.pageId == selected.pageId
+            val revision = if (isSelected) selected.recipeRevision else item.recipeRevision
+            if (live.sourceId != item.sourceId || live.recipeRevision != revision ||
+                isSelected && (live.documentId != selected.documentId || live.recipeHash != selected.recipeHash)) atelierReviewChanged()
+            live
+        }
+        if (ordered.none { it.pageId == selected.pageId }) atelierReviewChanged()
+        return AtelierSave(issuedAt, draft, ordered)
+    }
 
     internal suspend fun saveDefaultAtelier(input: AtelierSave): AtelierSavedPages =
         useDefaultAtelier(input.issuedAt) { atelier, renderer -> atelier.save(input.draft, input.reviewed, renderer) }
 
     internal suspend fun recoverDefaultAtelierSave(input: AtelierSave): AtelierSavedPages? =
         useDefaultAtelier(input.issuedAt) { atelier, _ -> EditorValue(atelier.inspectSaved(input.draft, input.reviewed)) }.value
+
+    internal suspend fun saveSelectedAtelier(input: AtelierSave, onSpent: () -> Unit): AndroidLibraryStartup.SelectedAtelierSave =
+        withSelectedLibraryLane {
+            selectedAtelier.publicationTarget(input.issuedAt, input.draft)?.let { target ->
+                // Refuse a known oversize append while its draft can still be corrected or abandoned.
+                requireSelectedAppendCapacity(input.issuedAt, target, input.reviewed.size)
+            }
+            val scratch = selectedLibraryScratch()
+            val outcome = try {
+                libraryStartup.advanceSelectedAtelierSave(scratch, input.issuedAt, selectedDrafts, input.draft, input.reviewed,
+                    { originals -> selectedRenderer(SourceDecoder(originals, AndroidSourceInspector(budget))) }, onSpent, {})
+            } catch (_: CatalogRevisionSpendUnconfirmed) {
+                onSpent()
+                throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, false, "selected_atelier_save_unconfirmed", null))
+            }
+            libraryStartup.useIssuedSelectedCatalog(scratch, outcome.activation) { catalog, _ ->
+                val reopened = catalog.load(outcome.saved.document)
+                if (reopened.pages.takeLast(outcome.saved.pages.size).map(DocumentPage::pageId) != outcome.saved.pages) activationChanged()
+            }
+            outcome
+        }
+
+    private suspend fun requireSelectedAppendCapacity(issued: LibraryActivation, target: SelectedAtelierAppendTarget, additionalPages: Int) {
+        libraryStartup.useIssuedSelectedCatalog(selectedLibraryScratch(), issued) { catalog, _ ->
+            val live = catalog.load(target.documentId).document
+            if (live.documentRevision != target.expectedRevision || live.hasPendingImport) atelierReviewChanged()
+            if (live.pageCount > 100 - additionalPages || live.documentRevision == Long.MAX_VALUE) throw RepositoryFailure(
+                OperationError(OperationErrorCode.RESOURCE_LIMIT, false, "document_page_limit", null))
+        }
+    }
 
     private fun atelierReviewChanged(): Nothing =
         throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT, false, "draft_preview_changed", null))
@@ -776,6 +854,26 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
 
     internal suspend fun renameDefaultAlbum(issuedAt: LibraryActivation?, album: DocumentId, revision: Long, title: String): DocumentMutationResult =
         withDefaultLibrary(issuedAt ?: activationChanged()) { it.store.documents.renameDocument(album, revision, title) } ?: activationChanged()
+
+    internal suspend fun renameSelectedAlbum(issuedAt: LibraryActivation, document: DocumentId, revision: Long, title: String,
+        progress: SelectedAlbumRenameProgress): DocumentMutationResult = withSelectedLibraryLane {
+        val scratch = selectedLibraryScratch()
+        val edit = try {
+            libraryStartup.advanceSelectedAlbumRename(scratch, issuedAt, java.util.UUID.randomUUID().toString(),
+                document, revision, title, onPublicationStarted = progress::spent, onPointerVerified = progress::verified)
+        } catch (_: CatalogRevisionSpendUnconfirmed) {
+            if (!progress.hasSpent) progress.spent()
+            throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, false, "album_rename_unconfirmed", document.value))
+        }
+        when (edit) {
+            is AndroidLibraryStartup.SelectedAlbumRename.Refused -> edit.result
+            is AndroidLibraryStartup.SelectedAlbumRename.Activated -> {
+                val reopened = libraryStartup.useIssuedSelectedCatalog(scratch, edit.activation) { catalog, _ -> catalog.load(document).document }
+                if (reopened.documentRevision != edit.result.documentRevision || reopened.title != title) activationChanged()
+                edit.result
+            }
+        }
+    }
 
     internal suspend fun loadDefaultAlbumExport(issuedAt: LibraryActivation, review: AlbumExportReview): List<ExportPagePlan> =
         readDefaultHome(issuedAt) { graph ->

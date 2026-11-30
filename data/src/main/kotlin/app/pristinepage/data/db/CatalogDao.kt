@@ -197,6 +197,11 @@ internal data class SavedCaptureDayLocator(val documentId: String, val pageId: S
     @Query("SELECT EXISTS(SELECT 1 FROM ImportSession WHERE documentId=:documentId AND kind='BATCH' AND state NOT IN ('COMMITTED','CANCELED','FAILED','QUARANTINED'))") abstract override fun hasPendingImport(documentId: String): Boolean
     @Insert(onConflict = OnConflictStrategy.ABORT) abstract override fun insertDocument(row: DocumentRow)
     @Update(onConflict = OnConflictStrategy.ABORT) abstract override fun updateDocument(row: DocumentRow): Int
+    // Bind UTF-8 as a BLOB and store it as TEXT so Android's UTF-16 binder cannot consume a leading U+FEFF.
+    override fun renameDocumentTitle(id: String, expected: Long, title: String, revision: Long, updatedAt: Long): Int =
+        renameDocumentTitleUtf8(id, expected, title.encodeToByteArray(), revision, updatedAt)
+    @Query("UPDATE Document SET title=CAST(:title AS TEXT),documentRevision=:revision,updatedAt=:updatedAt WHERE documentId=:id AND documentRevision=:expected")
+    protected abstract fun renameDocumentTitleUtf8(id: String, expected: Long, title: ByteArray, revision: Long, updatedAt: Long): Int
     @Query("UPDATE Document SET documentRevision=:revision,updatedAt=:updatedAt WHERE documentId=:id AND documentRevision=:expected")
     abstract override fun advanceDocumentRevision(id: String, expected: Long, revision: Long, updatedAt: Long): Int
     @Insert(onConflict = OnConflictStrategy.ABORT) abstract override fun insertPage(row: PageRow)

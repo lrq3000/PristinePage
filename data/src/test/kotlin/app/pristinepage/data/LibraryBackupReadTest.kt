@@ -49,6 +49,19 @@ class LibraryBackupReadTest {
         }
     }
 
+    @Test fun rememberedReadbackRefusesASuccessorAppearingDuringThePhysicalRebind() {
+        val f = fixture()
+        val prior = f.generation
+        val successor = prior.copy(id = "1bbb6a89-836f-4858-811d-e73237b95422", predecessorId = prior.id)
+        assertThrows(IOException::class.java) {
+            f.reader.requireCurrentAfterRebind(prior) {
+                f.store.createCatalog(successor) { it.write(f.catalog) }
+                f.store.createMarker(successor, successor.encode())
+            }
+        }
+        assertArrayEquals(f.catalog, File(f.backup, prior.catalogPath).readBytes())
+    }
+
     @Test fun originalBudgetCountsUniqueObjectsAndRefusesBeforeOpeningAnyOriginal() {
         val fixture = fixture()
         fun verify(store: StreamBackup, maximum: Long) =

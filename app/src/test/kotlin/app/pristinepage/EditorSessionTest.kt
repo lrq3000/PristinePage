@@ -31,8 +31,12 @@ class EditorSessionTest {
         val requests = mutableListOf<RenderRequest>()
         val outputs = mutableListOf<RenderResult>()
         var releases = 0
+        var storedConversionSupported = true
         override suspend fun render(request: RenderRequest): RenderResult {
             requests += request
+            if (!storedConversionSupported) {
+                return RenderResult(request, RenderStatus.UNAVAILABLE, null, emptyList(), listOf("source_conversion_unavailable"))
+            }
             val size = request.output.size
             return RenderResult(request,RenderStatus.OK,RgbImage(size.width,size.height,size.width*3,ByteArray(size.width*size.height*3) { 40 }),emptyList(),emptyList(),AutoCloseable { releases++ }).also { outputs += it }
         }
@@ -136,6 +140,21 @@ class EditorSessionTest {
             assertEquals(7L,s.page!!.recipeRevision); assertEquals(original,s.page!!.recipe); assertEquals(white,s.draft); assertTrue(s.field("Dirty")); assertFalse(s.field("Saving"))
             assertEquals(if (failure is SaveRecipeResult.Conflict) OperationErrorCode.REVISION_CONFLICT else OperationErrorCode.STORAGE_FAILED,s.error!!.code)
             assertFalse(s.field("ExitReady")); s.close()
+        }
+    }
+
+    @Test fun aKnownUnsupportedStoredConversionBlocksEvenRotationWithoutLosingPageMetadata() = runTest {
+        val f = Fixture().apply { renderer.storedConversionSupported = false }
+        f.session(this).use { s ->
+            advanceUntilIdle()
+            s.command("rotateClockwise")
+            // Apply can be pressed while the next preview is still queued.
+            s.command("apply")
+            s.command("applyAndBack")
+            advanceUntilIdle()
+            assertTrue(f.saves.isEmpty())
+            assertEquals(page(), s.page)
+            assertFalse(s.field("ExitReady"))
         }
     }
 

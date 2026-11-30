@@ -115,7 +115,7 @@ object LibraryDescriptorAncestryWitness {
         val result = AndroidLibraryStartup(context).publishSelectedRecipeEdit(scratch, issuedAt, operation, document, page,
             expectedRevision, RecipeAdmission { _, _ -> null }) { previous ->
             previous.copy(geometry = previous.geometry.withOutputQuarterTurns(turns))
-        } as AndroidLibraryTreeRead.SelectedRecipeEdit.Completed
+        } as AndroidLibraryTreeRead.SelectedCatalogEdit.Completed<SaveRecipeResult.Saved>
         val intent = result.receipt.intent
         val identity = intent.binding.selection.identity
         return BoundRecipeReceipt(intent.successor.id, LibraryActivation(identity.libraryId, identity.activation),
@@ -192,7 +192,7 @@ object LibraryDescriptorAncestryWitness {
             RecipeAdmission { _, _ -> null }, requireAuthority) { previous ->
             previous.copy(geometry = previous.geometry.withOutputQuarterTurns(turns))
         }
-        return (result as AndroidLibraryTreeRead.SelectedRecipeEdit.Published).generation.id
+        return (result as AndroidLibraryTreeRead.SelectedCatalogEdit.Published).generation.id
     }
 
     fun requireSameIdentity(held: ParcelFileDescriptor, reopened: ParcelFileDescriptor) {

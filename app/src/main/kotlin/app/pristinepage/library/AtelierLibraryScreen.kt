@@ -97,11 +97,17 @@ import kotlinx.coroutines.launch
         session.accept(LibraryEvent.SetAlbumSort(preferencesState.order, locale))
     }
     var sheet by rememberSaveable { mutableStateOf<String?>(null) }
+    var renameOwner by rememberSaveable { mutableStateOf<String?>(null) }
     fun nextTitle() = defaultAlbumTitle(template = preferencesState.albumTitleTemplate)
     val home = state.selectedId == null
     val overview = state.document
+    val presentedRenameOwner = overview?.document?.let { "${state.activation?.libraryId}:${state.activation?.number}:${it.documentId.value}" }
+    LaunchedEffect(presentedRenameOwner, state.loading) {
+        if (sheet == "rename" && !state.loading && renameOwner != presentedRenameOwner) sheet = null
+    }
     val canOpenPage = !state.reconnect && !state.loading && !state.preparingImport && state.request == null && !state.renaming
     val canAcquire = !state.selectedFolder && canOpenPage
+    val canUseAtelier = canOpenPage && (canAcquire || openAtelier != null && state.canAcquireInSelectedFolder)
     val canClose = state.request == null && !state.preparingImport && !state.renaming
     fun acquire(kind: PhotoImportKind) {
         sheet = null
@@ -125,9 +131,13 @@ import kotlinx.coroutines.launch
                         style = if (home) MaterialTheme.typography.displaySmall else MaterialTheme.typography.headlineSmall)
                 } else {
                     val renameLabel = stringResource(R.string.atelier_rename)
-                    val rename = { session.accept(LibraryEvent.ClearRenameResult); sheet = "rename" }
+                     val rename = {
+                         session.accept(LibraryEvent.ClearRenameResult)
+                         renameOwner = presentedRenameOwner
+                         sheet = "rename"
+                     }
                     TextButton(
-                        onClick = rename, enabled = canAcquire, shape = RectangleShape,
+                         onClick = rename, enabled = state.canRenameAlbum && canOpenPage, shape = RectangleShape,
                         modifier = Modifier.fillMaxWidth().heightIn(min = AtelierStyle.touchTarget).testTag("atelier-rename")
                             .semantics { onClick(label = renameLabel, action = null) },
                         contentPadding = PaddingValues(0.dp),
@@ -223,7 +233,7 @@ import kotlinx.coroutines.launch
             HorizontalDivider(color = AtelierStyle.divider)
             Row(Modifier.fillMaxWidth().heightIn(min = 76.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.atelier_albums), Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
-                 FilledIconButton(onClick = { if (openAtelier == null) sheet = "sources" else openAtelier(nextTitle(), null) }, enabled = canAcquire,
+                 FilledIconButton(onClick = { if (openAtelier == null) sheet = "sources" else openAtelier(nextTitle(), null) }, enabled = canUseAtelier,
                      modifier = Modifier.size(58.dp).testTag("atelier-new"), shape = CircleShape) {
                     Icon(painterResource(R.drawable.ic_atelier_plus), stringResource(R.string.atelier_new), Modifier.size(29.dp))
                 }
@@ -297,7 +307,7 @@ import kotlinx.coroutines.launch
                 Button(onClick = {
                     val album = overview?.document
                      if (openAtelier != null && album != null) openAtelier(album.title, album) else sheet = "sources"
-                }, enabled = canAcquire, modifier = Modifier.fillMaxWidth()
+                }, enabled = canUseAtelier, modifier = Modifier.fillMaxWidth()
                     .heightIn(min = AtelierStyle.touchTarget).testTag("atelier-add-pages")) {
                     Text(stringResource(R.string.atelier_add_pages))
                 }
@@ -326,7 +336,7 @@ import kotlinx.coroutines.launch
                 session.accept(LibraryEvent.NewDocument(nextTitle()))
             }
         }
-        "rename" -> overview?.document?.let { album ->
+        "rename" -> overview?.document?.takeIf { renameOwner == presentedRenameOwner }?.let { album ->
             RenameSheet(album, state, session) { stopSheet() }
         }
     }
@@ -553,8 +563,8 @@ private fun AlbumPageThumbnail(
             else -> Unit
         }
         Button(
-            enabled = !state.renaming && !state.loading && text.trim().length in 1..160 && failure !is DocumentMutationResult.Conflict,
-            onClick = { session.accept(LibraryEvent.RenameAlbum(album.documentId, revision, text)) },
+            enabled = state.canRenameAlbum && !state.renaming && !state.loading && text.trim().length in 1..160 && failure !is DocumentMutationResult.Conflict,
+            onClick = { session.accept(LibraryEvent.RenameAlbum(album.documentId, revision, text, state.activation)) },
             modifier = Modifier.fillMaxWidth().heightIn(min = AtelierStyle.touchTarget).testTag("atelier-save-title"),
         ) { Text(stringResource(R.string.atelier_save_title)) }
     }

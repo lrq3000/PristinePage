@@ -207,6 +207,27 @@ class PrivateImportStore private constructor(
     }
 
     companion object {
+        /** Compose the same Room ingress and Atelier ports for an already independently admitted private database and byte root. */
+        internal fun bindAtelier(
+            database: PristineDatabase, files: SourceFiles, owners: FileOperationOwners, provider: SourceInput,
+            inspector: SourceInspector, admission: RecipeAdmission, recoverDefault: Boolean,
+        ): AtelierPorts {
+            val metadata = RoomMetadataAccess(database)
+            val sessions = RoomImportSessions(database)
+            val completion = RoomIngestCompletion(database, files)
+            val sources = RoomSourceStore(files, provider, inspector, RoomIngestPreparation(database), RoomIngestLookup(database),
+                completion, completion, RoomIngestPhases(database), RoomJobLeases(database, owners), owners,
+                restarts = if (recoverDefault) RoomIngestRestarts(database, files, owners) else null)
+            // A temporary provider reference is not a retained read grant. Selected drafts do not run the Default recovery pass.
+            val recovery = if (recoverDefault) RoomStoreRecovery(database, RoomRecoveryCoordinator(database, files, owners)) else null
+            val documents = RoomDocumentRepository(metadata, admission, recovery = recovery)
+            val draftRows = database.atelierDrafts()
+            val drafts = RoomAtelierDrafts(metadata, draftRows, sessions)
+            val editable = RoomEditablePages(metadata, database.catalog())
+            val originals = RoomCommittedSources(metadata, database.catalog(), files)
+            return AtelierPorts(metadata, sessions, sources, originals, editable, documents, drafts, AtelierAcquisition(drafts, draftRows, editable, documents))
+        }
+
         /** No destructive migration fallback, provider resumption or optimistic renderer admission. Opening verifies Room on IO; cancellation during result dispatch closes the database even if the caller never receives the constructed owner. */
         @JvmStatic @JvmOverloads suspend fun open(context: Context, provider: SourceInput, inspector: SourceInspector, admission: RecipeAdmission = RecipeAdmission { _, _ -> OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, "renderer_unavailable", null) }): PrivateImportStore =
             openStore(context, provider, inspector, admission, null)
@@ -228,31 +249,21 @@ class PrivateImportStore private constructor(
                     coroutineContext.ensureActive()
                     val privateFiles = context.applicationContext.filesDir.canonicalFile.toPath()
                     requireDefaultNotRetired(privateFiles)
-                 val database = Room.databaseBuilder(context.applicationContext, PristineDatabase::class.java, "pristinepage.db")
-                     .addMigrations(AtelierDraftMigration, OcrIndexMigration, OcrWorkMigration, SourceCaptureDayMigration,
-                          OcrTextPublicationMigration, OcrTextPublicationRetryMigration, LibraryScanNameMigration).build()
+                    val database = Room.databaseBuilder(context.applicationContext, PristineDatabase::class.java, "pristinepage.db")
+                        .addMigrations(AtelierDraftMigration, OcrIndexMigration, OcrWorkMigration, SourceCaptureDayMigration,
+                            OcrTextPublicationMigration, OcrTextPublicationRetryMigration, LibraryScanNameMigration).build()
                     opened = database
-                     val sql = database.openHelper.writableDatabase
-                     val root = privateFiles.resolve("store").toFile().canonicalFile
+                    val sql = database.openHelper.writableDatabase
+                    val root = privateFiles.resolve("store").toFile().canonicalFile
                     val files = SourceFiles(root)
                     val owners = FileOperationOwners(root)
-                    val metadata = RoomMetadataAccess(database)
-                    val sessions = RoomImportSessions(database)
-                    val completion = RoomIngestCompletion(database, files)
-                    val sources = RoomSourceStore(files, provider, inspector, RoomIngestPreparation(database), RoomIngestLookup(database), completion, completion, RoomIngestPhases(database), RoomJobLeases(database, owners), owners, restarts = RoomIngestRestarts(database, files, owners))
-                    // A temporary provider reference is not a retained read grant. Reconcile private proof and metadata only; foreground result routing must explicitly establish any future provider handoff.
-                    val recovery = RoomStoreRecovery(database, RoomRecoveryCoordinator(database, files, owners))
                     // Direct/test callers remain fail-closed by default. Application supplies the image-owned structural policy explicitly; data never imports rendering or infers capability from a stored recipe name.
-                    val documents = RoomDocumentRepository(metadata, admission, recovery = recovery)
+                    val atelier = bindAtelier(database, files, owners, provider, inspector, admission, recoverDefault = true)
                     coroutineContext.ensureActive()
-                    val drafts = database.atelierDrafts()
-                    val draftOwner = RoomAtelierDrafts(metadata, drafts, sessions)
-                    val editable = RoomEditablePages(metadata, database.catalog())
-                      PrivateImportStore(context.applicationContext, database, root, privateFiles, RoomDefaultImportHistory(sql, privateFiles, root),
-                         owners, verification, documents, sessions, sessions, sessions, sources,
-                        RoomCommittedSources(metadata, database.catalog(), files),
-                        RoomDocumentCatalog(metadata, database.catalog()),
-                        editable, draftOwner, AtelierAcquisition(draftOwner, drafts, editable, documents))
+                    PrivateImportStore(context.applicationContext, database, root, privateFiles, RoomDefaultImportHistory(sql, privateFiles, root),
+                        owners, verification, atelier.documents, atelier.sessions, atelier.sessions, atelier.sessions, atelier.sources,
+                        atelier.originals, RoomDocumentCatalog(atelier.metadata, database.catalog()),
+                        atelier.editable, atelier.drafts, atelier.acquisition)
                 }
             } catch (failure: Throwable) {
                 // Preserve the initiating structured failure/cancellation even if close encounters another storage fault. No reset, schema rewrite or file cleanup is attempted.
@@ -266,4 +277,9 @@ class PrivateImportStore private constructor(
             }
         }
     }
+
+    internal class AtelierPorts(
+        val metadata: RoomMetadataAccess, val sessions: RoomImportSessions, val sources: BoundSourceIngest, val originals: RoomCommittedSources,
+        val editable: EditablePages, val documents: DocumentRepository, val drafts: RoomAtelierDrafts, val acquisition: AtelierAcquisition,
+    )
 }

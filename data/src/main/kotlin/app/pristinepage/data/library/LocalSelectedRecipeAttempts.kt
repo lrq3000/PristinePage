@@ -32,6 +32,29 @@ internal class LocalSelectedRecipeAttempts(
         return live ?: archived
     }
 
+    /** Prove the recorded root before optional private cleanup; a torn stage may no longer admit strict journal inspection. */
+    fun requireRecordedAcquisitionRoot(
+        selected: LocalSelectedLibraryAuthority.Selected.Folder,
+        observedRoot: String,
+        readPredecessor: (Long, String, LibraryGeneration) -> LocalSelectedLibraryAuthority.Selected.Folder?,
+    ) {
+        val generation = selected.expectedGeneration
+        val path = find(generation.id)
+        if (path == null) {
+            LocalLibraryDirectory(files.toFile(), sync).requireUnspentCatalogRevision(generation.id)
+            return
+        }
+        val intent = open(path).readArchivedIntent(readPredecessor)
+        if (intent.successor != generation) unavailable()
+        if (intent.acquisition != null && intent.adoptedSelection() == selected && intent.rootSha256 != observedRoot) unavailable()
+    }
+
+    fun hasPreviousActiveDraft(selected: LocalSelectedLibraryAuthority.Selected.Folder): Boolean {
+        val previousActivation = selected.selection.identity.activation - 1
+        val slot = files.resolve("library-selected-atelier-v1").resolve("activation-$previousActivation")
+        return !Files.notExists(slot, NOFOLLOW_LINKS)
+    }
+
     fun requireNew(id: String): Path {
         requireUnused(id)
         val parents = parentKeys()
@@ -58,6 +81,7 @@ internal class LocalSelectedRecipeAttempts(
         readCurrent: () -> LocalSelectedLibraryAuthority.Selected?,
         verifyCurrentChild: suspend (LocalLibraryRecipeEditJournal.Intent) -> Unit,
         readArchivedPredecessor: (Long, String, LibraryGeneration) -> LocalSelectedLibraryAuthority.Selected.Folder? = { _, _, _ -> null },
+        settleDraft: suspend (LocalLibraryRecipeEditJournal.Intent) -> Unit = { unavailable() },
         requireOwner: () -> Unit,
     ): Path {
         requireOwner()
@@ -66,7 +90,8 @@ internal class LocalSelectedRecipeAttempts(
         requireUnused(operation)
         val generation = selected.expectedGeneration
         if (operation == generation.id || operation == generation.predecessorId) unavailable()
-        settleCurrentForPublication(selected, readPredecessor, verifySpend, readCurrent, verifyCurrentChild, readArchivedPredecessor, requireOwner)
+        settleCurrentForPublication(selected, readPredecessor, verifySpend, readCurrent, verifyCurrentChild, readArchivedPredecessor,
+            settleDraft, requireOwner = requireOwner)
         val attempt = requireNew(operation)
         requireOwner()
         if (readCurrent() != selected) unavailable()
@@ -82,6 +107,8 @@ internal class LocalSelectedRecipeAttempts(
         readCurrent: () -> LocalSelectedLibraryAuthority.Selected?,
         verifyCurrentChild: suspend (LocalLibraryRecipeEditJournal.Intent) -> Unit,
         readArchivedPredecessor: (Long, String, LibraryGeneration) -> LocalSelectedLibraryAuthority.Selected.Folder?,
+        settleDraft: suspend (LocalLibraryRecipeEditJournal.Intent) -> Unit = { unavailable() },
+        acquisitionOnly: Boolean = false,
         requireOwner: () -> Unit,
     ) {
         fun requireSelected() {
@@ -89,26 +116,37 @@ internal class LocalSelectedRecipeAttempts(
             if (readCurrent() != selected) unavailable()
             requireOwner()
         }
+        suspend fun settleExactDraft(intent: LocalLibraryRecipeEditJournal.Intent, verifiedLiveChild: Boolean) {
+            if (intent.acquisition == null || intent.adoptedSelection() != selected) return
+            requireSelected()
+            if (!verifiedLiveChild) verifyCurrentChild(intent)
+            settleDraft(intent)
+            requireSelected()
+        }
         requireSelected()
         val generation = selected.expectedGeneration
         val currentAttempt = find(generation.id)
         if (currentAttempt == null) {
             // A matching private spend with neither attempt present is not an empty history.
-            LocalLibraryDirectory(files.toFile(), sync).requireUnspentCatalogRevision(generation.id)
+            if (!acquisitionOnly) LocalLibraryDirectory(files.toFile(), sync).requireUnspentCatalogRevision(generation.id)
         } else if (currentAttempt.parent == active) {
             val prior = readPredecessor() ?: unavailable()
             val proof = open(currentAttempt).observeForRecovery(prior)
             val intent = proof.intent
+            if (acquisitionOnly && intent.acquisition == null) return requireSelected()
             if (proof.phase == LocalLibraryRecipeEditJournal.Phase.INTENT_ONLY || intent.adoptedSelection() != selected) unavailable()
             verifySpend(intent)
             requireSelected()
             verifyCurrentChild(intent)
             if (!settleRecordedAdoption(intent, selected, readCurrent, requireOwner)) unavailable()
+            settleExactDraft(intent, verifiedLiveChild = true)
         } else {
             val intent = open(currentAttempt).readArchivedIntent(readArchivedPredecessor)
+            if (acquisitionOnly && intent.acquisition == null) return requireSelected()
             if (intent.successor != generation || intent.adoptedSelection().selection.identity.activation > selected.selection.identity.activation) unavailable()
             verifySpend(intent)
             requireArchiveEvidence(intent, ::requireSelected)
+            settleExactDraft(intent, verifiedLiveChild = false)
         }
         requireSelected()
     }
@@ -124,6 +162,16 @@ internal class LocalSelectedRecipeAttempts(
         requireSelected()
     }
 
+    fun requireTerminalAcquisition(intent: LocalLibraryRecipeEditJournal.Intent,
+        adopted: LocalSelectedLibraryAuthority.Selected.Folder, requireSelected: () -> Unit,
+    ): SelectedAtelierDraftTerminalProof {
+        if (intent.adoptedSelection() != adopted) unavailable()
+        val acquisition = intent.acquisition ?: unavailable()
+        if (acquisition.draftId != intent.successor.id) unavailable()
+        requireSelected()
+        requireArchiveEvidence(intent, requireSelected)
+        return SelectedAtelierDraftTerminalProof(acquisition.draftId, acquisition.draftGeneration, acquisition.reviewSha256)
+    }
     /** False is unresolved private cleanup, not a judgment about the already-adopted pointer or the provider write. */
     fun settleAdopted(
         intent: LocalLibraryRecipeEditJournal.Intent,

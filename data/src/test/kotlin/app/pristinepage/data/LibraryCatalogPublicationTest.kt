@@ -194,6 +194,27 @@ class LibraryCatalogPublicationTest {
         assertFalse(local.marker.exists())
     }
 
+    @Test fun catalogOnlyCapacityDropAtTheSpendBoundaryCreatesNoIntentOrCatalog() {
+        val local = localRevisionFixture()
+        var measured = 0
+        withSelectedLibraryWriteLane(local.journal.rootPath) { lease ->
+            val writer = LibraryCatalogRevisionPublication(local.store, temporary.newFolder().canonicalFile.toPath(),
+                local.journal, requireOwner = {},
+                beforeRevisionSpend = { error("A late capacity refusal must precede the intent") },
+                onPublicationStarted = { error("A late capacity refusal cannot spend publication") })
+            assertThrows(IOException::class.java) {
+                writer.publishCatalogOnlyUnderLease(lease, local.prior, generation, listOf(local.objectId), listOf(local.objectId),
+                    availableBytes = { if (++measured == 1) 4096 else 0 }, catalogAndJournalBytes = 1024,
+                    openStage = { error("There is no provider catalog stage") },
+                    verifyReopened = { error("There is no provider catalog to verify") })
+            }
+        }
+        assertEquals(2, measured)
+        local.journal.requireUnspentCatalogRevision(generation.id)
+        assertFalse(local.catalog.exists())
+        assertFalse(local.marker.exists())
+    }
+
     @Test fun privateSpendBarrierFailureIsDistinctFromCapacityRefusalAndCannotWriteTheDestination() {
         val journalSync = DirectorySync { directory ->
             !directory.resolve("${generation.id}.spent").isFile

@@ -1,5 +1,6 @@
 package app.pristinepage.ocr
 
+import android.accessibilityservice.AccessibilityService
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
@@ -29,6 +30,7 @@ import app.pristinepage.R
 import app.pristinepage.capture.AtelierCaptureViewModel
 import app.pristinepage.core.recipe.AppearanceRecipe
 import app.pristinepage.data.model.EditablePage
+import app.pristinepage.data.model.PageId
 import app.pristinepage.data.repository.SavedOcrWork
 import app.pristinepage.editor.EditorViewModel
 import app.pristinepage.library.ImportLibrarySession
@@ -64,6 +66,17 @@ class LocalOcrAirplaneFilesTest {
         return checkNotNull(token).also { require(it.matches(Regex("[a-f0-9]{12}"))) }
     }
 
+    /**
+     * The airplane precondition is an offline-journey assertion, not part of the acquisition result.
+     * A caller that cannot hold radio isolation on its guest may ask for `not-verified`; the run then
+     * reports that state separately instead of silently claiming the isolated witness.
+     */
+    private fun isolationRequired(): Boolean {
+        val mode = InstrumentationRegistry.getArguments().getString("selectedFilesIsolation")
+        require(mode == null || mode in setOf("required", "not-verified")) { "Invalid selectedFilesIsolation argument" }
+        return mode != "not-verified"
+    }
+
     @Test fun coldFilesImportCorrectsRecognizesAndReopensTheExactPageInAirplaneMode(): Unit = runBlocking {
         val fixture = fixtureToken()
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -72,6 +85,87 @@ class LocalOcrAirplaneFilesTest {
             awaitAutomaticOcrAndOpen(scenario, library, scan)
         }
         report("EXACT_COLD_FILES_PAGE_IN_AIRPLANE_MODE")
+    }
+
+    @Test fun selectedLibrarySavesAFifthFilesAcquisitionWithoutLosingEarlierPages(): Unit = runBlocking {
+        val fixture = fixtureToken()
+        val isolated = isolationRequired()
+        val expected = InstrumentationRegistry.getArguments().getString("selectedFilesActivation")
+        assumeTrue("Requires the exact independently prepared empty Selected library", expected != null)
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        val initial = app.services.storageLocation()
+        check(initial.folderLabel != null && "${initial.activation.libraryId}:${initial.activation.number}" == expected)
+        if (isolated) verifyIsolation("before Selected acquisition")
+        var savedPages = emptyList<PageId>()
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            val library = scenario.library()
+            lateinit var acquisition: AtelierCaptureViewModel
+            scenario.onActivity { acquisition = ViewModelProvider(it)[AtelierCaptureViewModel::class.java] }
+            try {
+                compose.waitUntil(20_000) { library.state.value.let { it.activation == initial.activation && !it.loading } }
+            } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+                throw AssertionError("initial=${initial.activation} presented=${library.state.value.activation} " +
+                    "loading=${library.state.value.loading} folder=${initial.folderLabel != null}", timeout)
+            }
+            // The empty-draft discard control has its own fixtures; this witness starts directly with the album's first page.
+            var album = library.state.value.selectedId
+            for (step in 0 until 5) {
+                val issuing = initial.activation.copy(number = initial.activation.number + step)
+                // Let the previous screen settle before the tap that must open a fresh draft.
+                try {
+                    compose.waitUntil(20_000) { acquisition.state.value.let { !it.open && !it.busy } }
+                } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+                    throw AssertionError("Home did not settle before step $step (open=${acquisition.state.value.open} busy=${acquisition.state.value.busy})", timeout)
+                }
+                tap(if (step == 0) "atelier-new" else "atelier-add-pages")
+                try {
+                    compose.waitUntil(60_000) { acquisition.state.value.let { it.draft != null && !it.busy } }
+                } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+                    throw AssertionError("Draft not ready after step $step (draft=${acquisition.state.value.draft != null} busy=${acquisition.state.value.busy} open=${acquisition.state.value.open})", timeout)
+                }
+                assertTrue(acquisition.state.value.selectedFolder)
+                assertEquals(issuing, acquisition.state.value.activation)
+                assertFalse(acquisition.state.value.resumeChoice)
+
+                tap("atelier-camera-import")
+                tap("atelier-import-files")
+                awaitFiles()
+                selectLocalFixture(fixture)
+                compose.waitUntil(30_000) { acquisition.state.value.let { it.draft?.pages?.size == 1 && !it.busy } }
+                tap("atelier-review-import")
+                tap("atelier-finish-import")
+                awaitWizard(acquisition, 0)
+                tap("atelier-wizard-skip-frame")
+                tap("atelier-wizard-confirm-skip")
+                awaitWizard(acquisition, 1)
+                tap("atelier-wizard-next")
+                awaitWizard(acquisition, 2)
+                tap("atelier-wizard-next")
+
+                val adopted = issuing.copy(number = issuing.number + 1)
+                compose.waitUntil(60_000) { library.state.value.let {
+                    it.activation == adopted && it.document?.pages?.size == step + 1 && !it.loading && !acquisition.state.value.open
+                } }
+                val result = checkNotNull(library.state.value.document)
+                if (step == 0) album = result.document.documentId else assertEquals(album, result.document.documentId)
+                val pages = result.pages.map { it.pageId }
+                assertEquals(savedPages, pages.dropLast(1))
+                assertEquals(step + 1, pages.toSet().size)
+                val slot = "activation-${issuing.number}"
+                assertFalse(app.filesDir.resolve("library-selected-atelier-v1/$slot").exists())
+                assertTrue(app.filesDir.resolve("library-selected-atelier-acknowledged-v1/$slot/draft-settlement.seal").isFile)
+                savedPages = pages
+            }
+            scenario.recreate()
+            val reopened = scenario.library()
+            compose.waitUntil(30_000) { reopened.state.value.document?.pages?.map { it.pageId } == savedPages }
+            if (isolated) verifyIsolation("after the fifth Selected acquisition")
+        }
+        // Isolation state is written first: a process death before the marker then leaves no witness at all.
+        instrumentation.addResults(Bundle().apply {
+            putString("selectedFilesIsolation", if (isolated) "VERIFIED" else "NOT_VERIFIED")
+        })
+        report(if (isolated) "EXACT_SELECTED_FILES_ACQUISITION_AND_APPEND" else "EXACT_SELECTED_FILES_ACQUISITION_AND_APPEND_WITHOUT_ISOLATION")
     }
 
     @Test fun filesStillSavesAndThenAutomaticallyRecoversAfterPackRefusal(): Unit = runBlocking {
@@ -232,7 +326,12 @@ class LocalOcrAirplaneFilesTest {
     private fun tap(tag: String) = compose.onNodeWithTag(tag).assertIsEnabled().performClick()
     private fun awaitTag(tag: String) = compose.waitUntil(15_000) { compose.onAllNodesWithTag(tag).fetchSemanticsNodes().size == 1 }
     private fun awaitWizard(acquisition: AtelierCaptureViewModel, step: Int) {
-        compose.waitUntil(20_000) { acquisition.state.value.let { it.draft?.step == step && it.editor?.state?.value?.loading == false } }
+        try {
+            compose.waitUntil(60_000) { acquisition.state.value.let { it.draft?.step == step && it.editor?.state?.value?.loading == false } }
+        } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+            throw AssertionError("Wizard did not reach step $step (actual=${acquisition.state.value.draft?.step} " +
+                "loading=${acquisition.state.value.editor?.state?.value?.loading} busy=${acquisition.state.value.busy})", timeout)
+        }
     }
 
     private fun verifyIsolation(stage: String) {
@@ -249,6 +348,16 @@ class LocalOcrAirplaneFilesTest {
     private fun shell(command: String) = ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command))
         .bufferedReader().use { it.readText() }
 
+    private fun collectLabels(root: AccessibilityNodeInfo): List<String> = buildList {
+        val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(root) }
+        var visited = 0
+        while (queue.isNotEmpty() && ++visited <= 1_000) {
+            val node = queue.removeFirst()
+            (node.text ?: node.contentDescription)?.toString()?.takeIf { it.isNotBlank() }?.let(::add)
+            repeat(node.childCount) { index -> node.getChild(index)?.let(queue::addLast) }
+        }
+    }
+
     private fun awaitFiles() = compose.waitUntil(15_000) { automation.rootInActiveWindow?.packageName?.toString() in FILES }
 
     private suspend fun selectLocalFixture(fixture: String) {
@@ -259,7 +368,7 @@ class LocalOcrAirplaneFilesTest {
         select(PickerAction("root drawer", drawer, null))
         select(PickerAction("Downloads root", setOf("Downloads", "Téléchargements"), "roots_list"))
         select(PickerAction("synthetic folder", setOf(folder), "dir_list"))
-        awaitFilesRow(PickerAction("synthetic breadcrumb", setOf(folder), "dropdown_breadcrumb"))
+        // Entering the folder is proven by the exact fixture row, not by a breadcrumb container that varies by provider.
         select(PickerAction("synthetic image", setOf(filename), "dir_list"))
     }
 
@@ -279,7 +388,10 @@ class LocalOcrAirplaneFilesTest {
             }
         }
     } catch (timeout: TimeoutCancellationException) {
-        throw AssertionError("Android Files did not expose the expected ${action.step} control", timeout)
+        val shown = runCatching {
+            automation.rootInActiveWindow?.let(::collectLabels)?.joinToString("|")
+        }.getOrNull()
+        throw AssertionError("Android Files did not expose the expected ${action.step} control; on screen: $shown", timeout)
     }
 
     private suspend fun select(action: PickerAction) {

@@ -1,0 +1,359 @@
+package app.pristinepage.data.library
+
+import app.pristinepage.data.model.DocumentId
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.Path
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlinx.coroutines.runBlocking
+
+class SelectedAtelierDraftNamespaceTest {
+    @Test fun sameActivationWithChangedBindingCannotOpenOrReplaceItsDraft() = inPrivateFiles { files ->
+        val original = seal("original")
+        val database = namespace(files).use(7, original, true, ::initialize) { it.database }!!
+        assertEquals("retained", namespace(files).use(7, original, false, ::unexpectedInit) { Files.readString(it.database) })
+        expectIo { namespace(files).use(7, seal("successor"), true, ::unexpectedInit) { error("Different binding opened") } }
+        assertEquals("retained", Files.readString(database))
+    }
+
+    @Test fun newActivationDoesNotDiscoverAnOldDraft() = inPrivateFiles { files ->
+        val original = namespace(files).use(7, seal("original"), true, ::initialize) { it.database }!!
+        assertNull(namespace(files).use(8, seal("successor"), false, ::unexpectedInit) { error("No draft should open") })
+        assertEquals("retained", Files.readString(original))
+    }
+
+    @Test fun interruptedInitializationIsRetainedAndNeverRetried() = inPrivateFiles { files ->
+        var leftBehind: Path? = null
+        expectIo {
+            namespace(files).use(7, seal("original"), true, {
+                initialize(it)
+                leftBehind = it
+                throw IOException("Injected interrupted initialization")
+            }) { error("Interrupted initialization was acknowledged") }
+        }
+        expectIo { namespace(files).use(7, seal("original"), true, ::unexpectedInit) { error("Unsealed draft opened") } }
+        assertEquals("retained", Files.readString(checkNotNull(leftBehind)))
+    }
+
+    @Test fun sealedNamespaceWithoutItsDatabaseCannotCreateAnEmptyReplacement() = inPrivateFiles { files ->
+        val database = namespace(files).use(7, seal("original"), true, ::initialize) { it.database }!!
+        Files.delete(database)
+        expectIo { namespace(files).use(7, seal("original"), true, ::unexpectedInit) { error("Empty replacement opened") } }
+        assertFalse(Files.exists(database))
+    }
+
+    @Test fun retainedSlotsStopNewOwnersButExistingOwnersStillReopen() = inPrivateFiles { files ->
+        val retained = (7L..10L).map { activation ->
+            namespace(files).use(activation, seal("$activation"), true, ::initialize) { it.database }!!
+        }
+        expectIo { namespace(files).use(11, seal("11"), true, ::unexpectedInit) { error("Unexpected new slot") } }
+        assertEquals(retained[0], namespace(files).use(7, seal("7"), false, ::unexpectedInit) { it.database })
+        assertTrue(retained.all(Files::isRegularFile))
+    }
+
+    @Test fun replacedDatabaseDoesNotBorrowThroughTheOriginalSeal() = inPrivateFiles { files ->
+        val database = namespace(files).use(7, seal("original"), true, ::initialize) { it.database }!!
+        val backup = database.resolveSibling("moved-fixture")
+        Files.move(database, backup)
+        Files.writeString(database, "retained")
+        expectIo { namespace(files).use(7, seal("original"), true, ::unexpectedInit) { error("Replacement database opened") } }
+        assertEquals("retained", Files.readString(backup))
+        assertEquals("retained", Files.readString(database))
+    }
+
+    @Test fun failedDurabilityDoesNotDeliverAndExactReopenNeedsNoNewDatabase() = inPrivateFiles { files ->
+        expectIo {
+            SelectedAtelierDraftNamespace(files) { false }.use(7, seal("original"), true, ::initialize) {
+                error("Unacknowledged slot was lent")
+            }
+        }
+        assertEquals("retained", namespace(files).use(7, seal("original"), false, ::unexpectedInit) { Files.readString(it.database) })
+    }
+
+    @Test fun secondBorrowCannotOpenRoomWhileTheFirstHoldsItsSlot() = inPrivateFiles { files ->
+        val borrowed = namespace(files).use(7, seal("original"), true, ::initialize) { slot ->
+            expectIo { namespace(files).use(7, seal("original"), false, ::unexpectedInit) { error("Second slot borrow opened") } }
+            slot.requireCurrent()
+            Files.readString(slot.database)
+        }
+        assertEquals("retained", borrowed)
+    }
+
+    @Test fun eachDraftReopensWithItsExactTargetOrExplicitNewAlbumBinding() = inPrivateFiles { files ->
+        namespace(files).use(7, seal("current"), true, ::initialize) { slot ->
+            assertEquals(draft, slot.bindings.create(target) { draft })
+            assertEquals(otherDraft, slot.bindings.create(null) { otherDraft })
+        }
+        val reopened = namespace(files).use(7, seal("current"), false, ::unexpectedInit) { slot ->
+            slot.bindings.verifiedFor(setOf(draft, otherDraft))
+        }
+        assertEquals(mapOf(draft to target, otherDraft to null), reopened)
+    }
+
+    @Test fun partialTargetRecordFencesTheSlotBeforeAnyLaterRoomBorrow() = inPrivateFiles { files ->
+        var database: Path? = null
+        expectIo {
+            namespace(files).use(7, seal("current"), true, ::initialize) { slot ->
+                database = slot.database
+                slot.bindings.create(target) {
+                    Files.writeString(slot.database, "Room draft committed")
+                    throw IOException("Interrupted after Room returned")
+                }
+            }
+        }
+        expectIo {
+            namespace(files).use(7, seal("current"), false, ::unexpectedInit) { error("Partial record lent a slot") }
+        }
+        assertEquals("Room draft committed", Files.readString(checkNotNull(database)))
+    }
+
+    @Test fun noBindingForAnExistingDraftCannotBeReadAsNewAlbum() = inPrivateFiles { files ->
+        expectIo {
+            namespace(files).use(7, seal("current"), true, ::initialize) { slot ->
+                slot.bindings.verifiedFor(setOf(draft))
+            }
+        }
+    }
+
+    @Test fun appendIntentMustBeDurableBeforeTheRoomDraftCanBeCreated() = inPrivateFiles { files ->
+        var allowSync = true
+        expectIo {
+            SelectedAtelierDraftNamespace(files) { allowSync }.use(7, seal("current"), true, ::initialize) { slot ->
+                allowSync = false
+                slot.bindings.create(target) { error("Room ran before the intent was durable") }
+            }
+        }
+    }
+
+    @Test fun aCompleteUnacknowledgedBindingCanOnlyReopenWithItsExactTarget() = inPrivateFiles { files ->
+        var allowSync = true
+        expectIo {
+            SelectedAtelierDraftNamespace(files) { allowSync }.use(7, seal("current"), true, ::initialize) { slot ->
+                slot.bindings.create(target) { allowSync = false; draft }
+                error("An unacknowledged target was delivered")
+            }
+        }
+        val observed = namespace(files).use(7, seal("current"), false, ::unexpectedInit) { slot ->
+            slot.bindings.verifiedFor(setOf(draft))
+        }
+        assertEquals(mapOf(draft to target), observed)
+    }
+
+    @Test fun completeRecordCannotBeBorrowedUnderAnotherGeneration() = inPrivateFiles { files ->
+        val source = namespace(files).use(7, seal("one"), true, ::initialize) { slot ->
+            slot.bindings.create(target) { draft }
+            slot.database.parent
+        }!!
+        val successor = namespace(files).use(8, seal("two"), true, ::initialize) { it.database.parent }!!
+        val name = "draft-binding-1.seal"
+        Files.copy(source.resolve(name), successor.resolve(name))
+        expectIo {
+            namespace(files).use(8, seal("two"), false, ::unexpectedInit) { error("Foreign record opened") }
+        }
+        val original = namespace(files).use(7, seal("one"), false, ::unexpectedInit) { it.bindings.verifiedFor(setOf(draft)) }
+        assertEquals(mapOf(draft to target), original)
+    }
+
+    @Test fun aLegacySlotCanReopenItsNewAlbumButCannotMintAnAppendBinding() = inPrivateFiles { files ->
+        namespace(files).use(7, seal("legacy"), true, ::initialize) {}
+        val reopened = namespace(files).use(7, seal("current"), false, ::unexpectedInit, legacySeal = seal("legacy")) { slot ->
+            expectIo { slot.bindings.create(target) { error("Legacy slot started an append") } }
+            slot.bindings.verifiedFor(setOf(draft))
+        }
+        assertEquals(mapOf(draft to null), reopened)
+    }
+
+    @Test fun settledSlotMakesRoomForAFifthWithoutForgivingItsPayloadCharge() = inPrivateFiles { files ->
+        val retained = (7L..10L).map { activation ->
+            namespace(files).use(activation, seal("$activation"), true, ::initialize) { it.database }!!
+        }
+        val archived = settleFixture(files, 7)
+        assertFalse(Files.exists(retained[0]))
+        assertEquals("retained", Files.readString(archived.resolve(retained[0].fileName)))
+        namespace(files).use(11, seal("11"), true, ::initialize) { slot ->
+            val charges = slot.otherRetainedAttempts { catalog ->
+                assertEquals("retained", Files.readString(catalog))
+                1
+            }
+            assertEquals(4, charges)
+            checkSelectedAtelierCopies(charges, 12)
+            expectIo { checkSelectedAtelierCopies(charges, 13) }
+        }
+        assertTrue(retained.drop(1).all(Files::isRegularFile))
+    }
+
+    @Test fun refusedOrUnknownTerminalEvidenceLeavesTheActiveSlotIntact() = inPrivateFiles { files ->
+        val active = namespace(files).use(7, seal("7"), true, ::initialize) { it.database }!!
+        val unknown = Files.writeString(active.resolveSibling("unknown-fixture"), "keep")
+        expectIo { settleFixture(files, 7) }
+        assertEquals("retained", Files.readString(active))
+        assertEquals("keep", Files.readString(unknown))
+    }
+
+    @Test fun aVisibleMoveWithLostAcknowledgmentOnlyReopensTheExactArchive() = inPrivateFiles { files ->
+        val active = namespace(files).use(7, seal("7"), true, ::initialize) { it.database }!!
+        val interrupted = SelectedAtelierDraftNamespace(files) { Files.exists(active) }
+        expectIo { settleFixture(files, 7, interrupted) }
+        assertFalse(Files.exists(active))
+        val archived = settleFixture(files, 7)
+        assertEquals("retained", Files.readString(archived.resolve(active.fileName)))
+        expectIo { settleFixture(files, 7, receipt = "different\n".toByteArray()) }
+    }
+
+    @Test fun aSpentButNotMovedActiveSlotCannotBeMovedAgain() = inPrivateFiles { files ->
+        val unknown = SelectedAtelierDraftNamespace(files, key = { null }) { true }
+        val active = unknown.use(7, seal("7"), true, ::initialize) { it.database }!!
+        val failBeforeMove = SelectedAtelierDraftNamespace(files, key = { null }) { directory ->
+            !Files.exists(directory.resolve("draft-settlement.seal"))
+        }
+        expectIo { settleFixture(files, 7, failBeforeMove) }
+        assertTrue(Files.exists(active))
+        expectIo { settleFixture(files, 7, unknown) }
+        assertEquals("retained", Files.readString(active))
+    }
+
+    @Test fun aPositivelyUnmovedPrivateSlotCompletesWithoutCreatingAnotherSeal() = inPrivateFiles { files ->
+        val interrupted = recoverableNamespace(files) { !Files.exists(it.resolve("draft-settlement.seal")) }
+        val active = interrupted.use(7, seal("7"), true, ::initialize) { it.database }!!
+        expectIo { settleFixture(files, 7, interrupted) }
+        val record = Files.readAllBytes(active.resolveSibling("draft-settlement.seal"))
+        val recovered = settleFixture(files, 7, recoverableNamespace(files) { true })
+        assertFalse(Files.exists(active))
+        assertTrue(Files.readAllBytes(recovered.resolve("draft-settlement.seal")).contentEquals(record))
+        assertEquals("retained", Files.readString(recovered.resolve(active.fileName)))
+    }
+
+    @Test fun replacedPrivateNodesDoNotAuthorizeFinishingAnActiveArchive() = inPrivateFiles { files ->
+        val interrupted = recoverableNamespace(files) { !Files.exists(it.resolve("draft-settlement.seal")) }
+        val active = interrupted.use(7, seal("7"), true, ::initialize) { it.database }!!
+        expectIo { settleFixture(files, 7, interrupted) }
+        val substituted = SelectedAtelierDraftNamespace(files, key = { path ->
+            Files.getAttribute(path, "basic:creationTime") to (path == active)
+        }) { true }
+        expectIo { settleFixture(files, 7, substituted) }
+        assertEquals("retained", Files.readString(active))
+    }
+
+    @Test fun aLeafAddedDuringTerminalVerificationStaysInTheActiveSlot() = inPrivateFiles { files ->
+        val active = namespace(files).use(7, seal("7"), true, ::initialize) { it.database }!!
+        val unexplained = active.resolveSibling("unexplained")
+        expectIo {
+            namespace(files).archive(7, seal("7"), "terminal\n".toByteArray(), requireAdopted = {}) { slot ->
+                assertEquals("retained", Files.readString(slot.database))
+                Files.writeString(unexplained, "keep")
+            }
+        }
+        assertEquals("retained", Files.readString(active))
+        assertEquals("keep", Files.readString(unexplained))
+        assertFalse(Files.exists(active.resolveSibling("draft-settlement.seal")))
+    }
+
+    @Test fun unconfirmedArchiveBarrierDoesNotFreeCapacityForAnotherSlot() = inPrivateFiles { files ->
+        val catalogs = (7L..10L).associateWith { activation ->
+            namespace(files).use(activation, seal("$activation"), true, ::initialize) { it.database }!!
+        }
+        val active = catalogs.getValue(7)
+        val interrupted = SelectedAtelierDraftNamespace(files) { Files.exists(active) }
+        expectIo { settleFixture(files, 7, interrupted) }
+        assertFalse(Files.exists(active))
+        expectIo { interrupted.use(11, seal("11"), true, ::unexpectedInit) { error("Unconfirmed capacity delivered") } }
+        val archived = settleFixture(files, 7)
+        assertEquals("retained", Files.readString(archived.resolve(active.fileName)))
+        assertEquals("retained", namespace(files).use(11, seal("11"), true, ::initialize) { Files.readString(it.database) })
+    }
+
+    @Test fun exactPrivatePayloadAndOwnershipNodesArePreservedInTheArchive() = inPrivateFiles { files ->
+        val original = namespace(files).use(7, seal("7"), true, ::initialize) { slot ->
+            slot.bindings.create(target) { draft }
+            installArchivedPayloadFixture(slot)
+        }!!
+        suspend fun archive() = namespace(files).archive(7, seal("7"), "terminal\n".toByteArray(), requireAdopted = {}) { slot ->
+            assertEquals(mapOf(draft to target), slot.bindings.verifiedFor(setOf(draft)))
+            requireExactSelectedAtelierSlotFiles(slot, listOf(terminalImport)) {}
+        }
+        val archived = archive()
+        assertFalse(Files.exists(original))
+        assertEquals("original", Files.readString(archived.resolve("store/sources/$otherDraft/original.bin")))
+        assertEquals(archived, archive())
+    }
+
+    @Test fun changedPrivatePayloadAndExpiredAdoptionRefuseTheMove() = inPrivateFiles { files ->
+        val original = namespace(files).use(7, seal("7"), true, ::initialize) { installArchivedPayloadFixture(it) }!!
+        Files.writeString(original, "altered!")
+        expectIo {
+            namespace(files).archive(7, seal("7"), "terminal\n".toByteArray(), requireAdopted = {}) { slot ->
+                requireExactSelectedAtelierSlotFiles(slot, listOf(terminalImport)) {}
+            }
+        }
+        assertEquals("altered!", Files.readString(original))
+        Files.writeString(original, "original")
+        var adoptionIsCurrent = true
+        expectIo {
+            namespace(files).archive(7, seal("7"), "terminal\n".toByteArray(), requireAdopted = {
+                if (!adoptionIsCurrent) throw IOException("Adoption was superseded")
+            }) { slot ->
+                requireExactSelectedAtelierSlotFiles(slot, listOf(terminalImport)) {}
+                adoptionIsCurrent = false
+            }
+        }
+        assertEquals("original", Files.readString(original))
+    }
+
+    private fun installArchivedPayloadFixture(slot: SelectedAtelierDraftNamespace.Slot): Path {
+        fun write(relative: String, body: String): Path {
+            val path = slot.originals.resolve(relative)
+            Files.createDirectories(path.parent)
+            return Files.writeString(path, body)
+        }
+        write("staging/$draft/seal.json", "seal")
+        write("ownership/operations/$draft.owner", "pristinepage-operation-owner-v1\n$draft\n$otherDraft\n")
+        write("ownership/processes/$otherDraft.lock", "pristinepage-process-owner-v1\n$otherDraft\n")
+        return write("sources/$otherDraft/original.bin", "original")
+    }
+
+    private suspend fun settleFixture(
+        files: Path, activation: Long, owner: SelectedAtelierDraftNamespace = namespace(files),
+        receipt: ByteArray = "terminal\n".toByteArray(),
+    ): Path = owner.archive(activation, seal("$activation"), receipt, requireAdopted = {}) { slot ->
+        assertEquals("retained", Files.readString(slot.database))
+        Files.newDirectoryStream(slot.database.parent).use { entries ->
+            if (entries.any { it.fileName.toString() == "unknown-fixture" }) throw IOException("Unowned leaf")
+        }
+    }
+
+    private fun namespace(files: Path) = SelectedAtelierDraftNamespace(files) { true }
+    private fun recoverableNamespace(files: Path, sync: (Path) -> Boolean) =
+        SelectedAtelierDraftNamespace(files, key = { Files.getAttribute(it, "basic:creationTime") to false }, syncDirectory = sync)
+    private fun seal(key: String) = "seal:$key\n".toByteArray()
+    private fun initialize(path: Path) { Files.writeString(path, "retained") }
+    private fun unexpectedInit(path: Path): Nothing = error("Unexpected initialization of ${path.fileName}")
+
+    private suspend fun expectIo(action: suspend () -> Unit) {
+        try {
+            action()
+            error("Expected a private-storage refusal")
+        } catch (_: IOException) { /* Refusal leaves the fixture intact for the caller's assertion. */ }
+    }
+
+    private fun inPrivateFiles(action: suspend (Path) -> Unit) {
+        val root = Files.createTempDirectory("selected-atelier-draft-test-").toRealPath()
+        try {
+            runBlocking { action(root) }
+        } finally {
+            check(root.toFile().deleteRecursively() && Files.notExists(root))
+        }
+    }
+
+    private companion object {
+        const val draft = "00000000-0000-4000-8000-000000000001"
+        const val otherDraft = "00000000-0000-4000-8000-000000000002"
+        val target = SelectedAtelierAppendTarget(DocumentId("00000000-0000-4000-8000-000000000003"), 13)
+        val terminalImport = SelectedAtelierTerminalImport(draft, otherDraft,
+            "f0f668bf610e5cf9f11d2aa50f924ada10797100e8f05de085842ddb6370a867", 8,
+            "0682c5f2076f099c34cfdd15a9e063849ed437a49677e6fcc5b4198c76575be5")
+    }
+}

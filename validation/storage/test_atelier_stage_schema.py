@@ -12,6 +12,7 @@ import test_room_schema
 
 ROOT = Path(__file__).resolve().parents[2]
 DB = ROOT / "data/src/main/kotlin/app/pristinepage/data/db"
+LIBRARY = DB.parent / "library"
 
 
 def migrate(db):
@@ -76,6 +77,25 @@ class AtelierStageSchemaTest(unittest.TestCase):
         self.db.execute("UPDATE AtelierDraft SET state='ACQUIRING', generation=3, activeBatchId='second'")
         self.assertEqual(1, refused("first"))
         self.assertEqual(0, refused("second"))
+
+    def test_empty_discarded_selected_draft_does_not_block_exact_terminal_receipt(self):
+        migrate(self.db)
+        source = (LIBRARY / "SelectedAtelierDraftSettlement.kt").read_text(encoding="utf-8")
+        bindings = (LIBRARY / "SelectedAtelierDraftBindings.kt").read_text(encoding="utf-8")
+        limit = int(re.search(r"const val MAX_DRAFTS = (\d+)", bindings)[1])
+        query = re.search(r'private fun readTerminalDraftIds.*?database.rawQuery\("""(.*?)"""', source, re.S)[1]
+        query = query.replace("${maxDrafts + 1}", str(limit + 1))
+        completed, discarded, published, empty, batch = (str(UUID(int=index)) for index in range(1, 6))
+        for album in (published, empty):
+            self.db.execute("INSERT INTO Document VALUES (?,'Synthetic',1,'ACTIVE',0,0,NULL)", (album,))
+        self.db.execute("""INSERT INTO AtelierDraft
+            (draftId,stagingDocumentId,state,generation,step,createdAt,committedDocumentId,receiptPageIds)
+            VALUES (?,?,'COMMITTED',4,2,0,?,'receipt')""", (completed, published, published))
+        self.db.execute("""INSERT INTO AtelierDraft (draftId,stagingDocumentId,state,generation,step,createdAt)
+            VALUES (?,?,'ABANDONED',2,0,0)""", (discarded, empty))
+        self.assertEqual({(completed,), (discarded,)}, set(self.db.execute(query, (completed,))))
+        self.db.execute("UPDATE AtelierDraft SET activeBatchId=? WHERE draftId=?", (batch, discarded))
+        self.assertEqual({(completed,), (None,)}, set(self.db.execute(query, (completed,))))
 
     def test_room_exported_v2_and_v1_migration_have_equivalent_staging_layout(self):
         migrate(self.db)

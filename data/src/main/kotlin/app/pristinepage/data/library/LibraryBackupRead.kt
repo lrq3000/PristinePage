@@ -58,6 +58,7 @@ internal class LibraryBackupRead(
         requireCurrent(generation)
         rebind()
         openCatalog(generation).use { generation.verifyCatalog(it, checkpoint) }
+        checkTip(generation)
         checkpoint()
     }
 
@@ -89,6 +90,9 @@ internal class LibraryBackupRead(
     /** Within a held catalog/root scope only. The caller checked membership in the admitted projection and owns verification and close. */
     fun openAdmittedOriginal(objectId: ObjectId): InputStream =
         store.open(objectId) ?: throw IOException("The verified library original is missing")
+
+    /** The acquisition planner owns the exact predecessor/root scope; only positive absence may plan a new object. */
+    fun openAcquisitionOriginal(objectId: ObjectId): InputStream? = store.open(objectId)
 
     private fun checkTip(generation: LibraryGeneration, retainedPredecessor: LibraryGeneration? = null) {
         checkpoint()

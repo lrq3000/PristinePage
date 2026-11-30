@@ -21,7 +21,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /** The preview is borrowed from the scheduler, not another owner. A view must copy/convert it within the owning lifecycle; neither the result nor its pixels belong in saved state. Previous explicitly distinguishes an older completed same-page image from the requested selection. */
-data class PreviewState(val request: RenderRequest? = null, val preview: RenderResult? = null, val processing: Boolean = false, val failure: RenderStatus? = null, val previous: Boolean = false, val display: RenderedPreviewBitmap? = null, val view: EditorView = EditorView.RESULT)
+data class PreviewState(val request: RenderRequest? = null, val preview: RenderResult? = null, val processing: Boolean = false, val failure: RenderStatus? = null, val previous: Boolean = false, val display: RenderedPreviewBitmap? = null, val view: EditorView = EditorView.RESULT, val storedConversionUnavailable: Boolean = false)
 
 /** Main-confined selected-only interactive work, never WorkManager or a second render queue. The Application renderer still serializes/admit processes. The session calls close before its scope ends; native work that ignores cancellation may finish privately but cannot publish or escape ownership. Neighbor/card prioritization, debounce, bitmap lifetime and durable source pins are separate consumers. */
 class PreviewScheduler @JvmOverloads constructor(private val renderer: RenderCoordinator, private val scope: CoroutineScope, private val converter: RenderedPreviewBitmaps? = null) : AutoCloseable {
@@ -30,6 +30,7 @@ class PreviewScheduler @JvmOverloads constructor(private val renderer: RenderCoo
     private var work: Job? = null
     private var generation = 0L
     private var closed = false
+    private var unsupportedSource: Pair<String, SourceBinding>? = null
 
     @JvmOverloads fun schedule(request: RenderRequest, view: EditorView = EditorView.RESULT) =
         schedule(request, view, interactive = false)
@@ -39,6 +40,12 @@ class PreviewScheduler @JvmOverloads constructor(private val renderer: RenderCoo
         // Never reuse a generation after Undo, retry or a page switch. Pixel identity alone does not distinguish an obsolete in-flight request from a newly selected identical recipe (ABA).
         require(request.generation > generation && request.recipeRevision > 0) { "A preview request needs a newer positive generation and retained revision" }
         generation = request.generation
+        // A different recipe or comparison view cannot repair the stored conversion for this exact source.
+        if (unsupportedSource == (request.sourceId to request.recipe.geometry.source)) {
+            replace(PreviewState(request, failure = RenderStatus.UNAVAILABLE, view = view, storedConversionUnavailable = true),
+                request.pageId, request.sourceId, request.recipe.geometry.source)
+            return
+        }
         replace(PreviewState(request, processing = true, view = view), request.pageId, request.sourceId, request.recipe.geometry.source)
         work = scope.launch {
             var candidate: RenderResult? = null
@@ -51,7 +58,8 @@ class PreviewScheduler @JvmOverloads constructor(private val renderer: RenderCoo
                 val image = candidate.image
                 when {
                     candidate.request != request -> fail(request, RenderStatus.PROCESSING_FAILED)
-                    candidate.status != RenderStatus.OK -> fail(request, candidate.status)
+                    candidate.status != RenderStatus.OK -> fail(request, candidate.status,
+                        candidate.status == RenderStatus.UNAVAILABLE && STORED_CONVERSION_UNAVAILABLE in candidate.warnings)
                     image == null || image.width != request.output.size.width || image.height != request.output.size.height -> fail(request, RenderStatus.PROCESSING_FAILED)
                     else -> {
                         // Keep the complete RGB/accounting owner private and alive through native conversion. Publishing first and converting the borrowed image asynchronously would race replacement/close.
@@ -80,7 +88,8 @@ class PreviewScheduler @JvmOverloads constructor(private val renderer: RenderCoo
                     OperationErrorCode.CANCELED -> RenderStatus.CANCELED
                     OperationErrorCode.PROVIDER_UNAVAILABLE, OperationErrorCode.UNSUPPORTED_VERSION -> RenderStatus.UNAVAILABLE
                     else -> RenderStatus.PROCESSING_FAILED
-                })
+                }, failure.error.code == OperationErrorCode.UNSUPPORTED_VERSION &&
+                    failure.error.safeMessageKey == STORED_CONVERSION_UNAVAILABLE)
             } catch (_: Exception) {
                 // A broken adapter is not a user-visible exception message/path and must not erase a completed previous preview.
                 fail(request, RenderStatus.PROCESSING_FAILED)
@@ -89,13 +98,18 @@ class PreviewScheduler @JvmOverloads constructor(private val renderer: RenderCoo
     }
 
     private fun isCurrent(request: RenderRequest) = !closed && current.value.request == request
-    private fun fail(request: RenderRequest, status: RenderStatus) {
-        if (isCurrent(request)) current.value = current.value.copy(processing = false, failure = status, previous = current.value.preview != null)
+    private fun fail(request: RenderRequest, status: RenderStatus, storedConversionUnavailable: Boolean = false) {
+        if (!isCurrent(request)) return
+        if (storedConversionUnavailable) unsupportedSource = request.sourceId to request.recipe.geometry.source
+        current.value = current.value.copy(processing = false, failure = status,
+            previous = current.value.preview != null, storedConversionUnavailable = storedConversionUnavailable)
     }
 
     /** Sizing can reject a quad before there is an OutputSpec. Cancel the obsolete job and keep only a previous image from this source; no request can prove readiness here. */
     internal fun rejectSizing(pageId: String, sourceId: String, source: SourceBinding, status: RenderStatus) {
-        replace(PreviewState(failure = status), pageId, sourceId, source)
+        val unavailable = unsupportedSource == (sourceId to source)
+        replace(PreviewState(failure = if (unavailable) RenderStatus.UNAVAILABLE else status, storedConversionUnavailable = unavailable),
+            pageId, sourceId, source)
     }
 
     private fun replace(next: PreviewState, pageId: String, sourceId: String, source: SourceBinding) {
@@ -124,5 +138,9 @@ class PreviewScheduler @JvmOverloads constructor(private val renderer: RenderCoo
         if (closed) return
         closed = true
         clear()
+    }
+
+    private companion object {
+        const val STORED_CONVERSION_UNAVAILABLE = "source_conversion_unavailable"
     }
 }

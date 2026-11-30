@@ -10,6 +10,7 @@ import app.pristinepage.data.db.PristineDatabase
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import kotlinx.coroutines.ensureActive
 
@@ -33,12 +34,16 @@ internal class RoomLibraryFolderExport(
             history.requireSelection(files, request.issuedAt)
         }
         val attempt = RoomLibraryFolderBackupAttempt(files, request, checkpoint, ::checkSelection)
-        val source = canonicalLibraryDirectory(originalRoot, files)
         val destination = AndroidLibraryWritableFolder(app)
         val observed = destination.availableBytes(tree, request.access)
         val snapshot = RoomLibrarySavedCatalog(database).capture()
+        // A never-used Default library has no original store. Reserve its existing private parent as the separation anchor.
+        val expectedRoot = files.resolve("store")
+        val source = if (snapshot.originals.isEmpty() && originalRoot.toPath() == expectedRoot &&
+            Files.notExists(expectedRoot, NOFOLLOW_LINKS)
+        ) files else canonicalLibraryDirectory(originalRoot, files)
         attempt.write(observed, privateSource = source, beforeMarker = beforeMarker, prepare = { closed ->
-            RoomLibraryExportInput.prepare(app, snapshot, source.toFile(), closed, checkpoint)
+            RoomLibraryExportInput.prepare(app, snapshot, originalRoot, closed, checkpoint)
         }) { publication, input ->
             destination.useTree(tree, request.access) { provider ->
                 publication.write(provider, input.requirements, checkpoint, ::checkSelection)

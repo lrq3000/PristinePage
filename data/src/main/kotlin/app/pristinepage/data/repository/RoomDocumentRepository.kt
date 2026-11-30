@@ -340,7 +340,9 @@ class RoomDocumentRepository @JvmOverloads constructor(private val metadata: Met
                 if (doc.title == normalized) reject(OperationErrorCode.INVALID_INPUT, "document_title_unchanged", documentId.value)
                 val revision = next(doc.documentRevision); val now = clock()
                 coroutineContext.ensureActive()
-                updateDocument(doc.copy(title = normalized, documentRevision = revision, updatedAt = now))
+                if (q.renameDocumentTitle(doc.documentId, doc.documentRevision, normalized, revision, now) != 1) {
+                    reject(OperationErrorCode.INTEGRITY_FAILED, "document_unavailable", doc.documentId)
+                }
                 DocumentMutationResult.Applied(revision, emptyList(), null)
             }
         }
