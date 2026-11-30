@@ -91,7 +91,14 @@ class LocalFilesJourney:
     def wait(self, packages, check, seconds=20):
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            tree, package = self.tree()
+            try:
+                tree, package = self.tree()
+            except RuntimeError as error:
+                # API 28 uiautomator can return a null/partial hierarchy while a window transitions.
+                if "No complete UI hierarchy" not in str(error):
+                    raise
+                time.sleep(0.4)
+                continue
             if package not in packages:
                 raise RuntimeError(f"Unmatched foreground package {package}; no further input")
             match = check(tree, package)
