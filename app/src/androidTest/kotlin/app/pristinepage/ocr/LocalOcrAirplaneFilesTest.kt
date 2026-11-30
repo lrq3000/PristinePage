@@ -339,6 +339,16 @@ class LocalOcrAirplaneFilesTest {
     private fun shell(command: String) = ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command))
         .bufferedReader().use { it.readText() }
 
+    private fun collectLabels(root: AccessibilityNodeInfo): List<String> = buildList {
+        val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(root) }
+        var visited = 0
+        while (queue.isNotEmpty() && ++visited <= 1_000) {
+            val node = queue.removeFirst()
+            (node.text ?: node.contentDescription)?.toString()?.takeIf { it.isNotBlank() }?.let(::add)
+            repeat(node.childCount) { index -> node.getChild(index)?.let(queue::addLast) }
+        }
+    }
+
     private fun awaitFiles() = compose.waitUntil(15_000) { automation.rootInActiveWindow?.packageName?.toString() in FILES }
 
     private suspend fun selectLocalFixture(fixture: String) {
@@ -369,7 +379,10 @@ class LocalOcrAirplaneFilesTest {
             }
         }
     } catch (timeout: TimeoutCancellationException) {
-        throw AssertionError("Android Files did not expose the expected ${action.step} control", timeout)
+        val shown = runCatching {
+            automation.rootInActiveWindow?.let(::collectLabels)?.joinToString("|")
+        }.getOrNull()
+        throw AssertionError("Android Files did not expose the expected ${action.step} control; on screen: $shown", timeout)
     }
 
     private suspend fun select(action: PickerAction) {
