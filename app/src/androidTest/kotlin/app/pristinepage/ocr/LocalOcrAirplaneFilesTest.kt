@@ -112,9 +112,17 @@ class LocalOcrAirplaneFilesTest {
             for (step in 0 until 5) {
                 val issuing = initial.activation.copy(number = initial.activation.number + step)
                 // Let the previous screen settle before the tap that must open a fresh draft.
-                compose.waitUntil(20_000) { acquisition.state.value.let { !it.open && !it.busy } }
+                try {
+                    compose.waitUntil(20_000) { acquisition.state.value.let { !it.open && !it.busy } }
+                } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+                    throw AssertionError("Home did not settle before step $step (open=${acquisition.state.value.open} busy=${acquisition.state.value.busy})", timeout)
+                }
                 tap(if (step == 0) "atelier-new" else "atelier-add-pages")
-                compose.waitUntil(60_000) { acquisition.state.value.let { it.draft != null && !it.busy } }
+                try {
+                    compose.waitUntil(60_000) { acquisition.state.value.let { it.draft != null && !it.busy } }
+                } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+                    throw AssertionError("Draft not ready after step $step (draft=${acquisition.state.value.draft != null} busy=${acquisition.state.value.busy} open=${acquisition.state.value.open})", timeout)
+                }
                 assertTrue(acquisition.state.value.selectedFolder)
                 assertEquals(issuing, acquisition.state.value.activation)
                 assertFalse(acquisition.state.value.resumeChoice)
