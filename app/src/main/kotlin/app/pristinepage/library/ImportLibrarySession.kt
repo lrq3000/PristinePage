@@ -635,6 +635,8 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
         requiresSelectedReconnect(value, error) || selectedActivationChanged(value, error)
 
     private fun failed(error: OperationError) {
+        // Stable identifiers only; this is what the library banner hides from the screen.
+        android.util.Log.w("PristinePage", "library-failed ${error.code} ${error.safeMessageKey} retryable=${error.retryable}")
         val value = current.value
         if (selectedActivationChanged(value, error) && value.activation != null) {
             reloadAfterLibraryChange(value.activation)
