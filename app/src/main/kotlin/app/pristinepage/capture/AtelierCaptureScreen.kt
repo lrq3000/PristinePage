@@ -100,7 +100,8 @@ import kotlinx.coroutines.withTimeoutOrNull
             state.error?.let { Text(acquisitionError(it), color = MaterialTheme.colorScheme.error) }
             Button(owner::resumeChoice, enabled = !state.busy) { Text(stringResource(R.string.atelier_import_resume)) }
             TextButton({ owner.leave(false) }, enabled = !state.busy) { Text(stringResource(R.string.atelier_back)) }
-            TextButton({ confirmExit = true }, enabled = !state.busy && draft?.pending == null && !state.photoNeedsRefresh) { Text(stringResource(R.string.atelier_import_abandon)) }
+            TextButton({ confirmExit = true }, enabled = !state.busy && draft?.pending == null && !state.photoNeedsRefresh,
+                modifier = Modifier.testTag("atelier-resume-abandon")) { Text(stringResource(R.string.atelier_import_abandon)) }
         }
     } else
     if (draft?.editing == true && editor != null && edit != null && preview != null) {
@@ -187,7 +188,8 @@ import kotlinx.coroutines.withTimeoutOrNull
         } },
         dismissButton = {
                 TextButton({ confirmExit = false; owner.leave(true) },
-                    enabled = canLeave && draft?.pending == null && !state.photoNeedsRefresh && !state.saveNeedsCheck) {
+                    enabled = canLeave && draft?.pending == null && !state.photoNeedsRefresh && !state.saveNeedsCheck,
+                    modifier = Modifier.testTag("atelier-resume-abandon-confirm")) {
                 Text(stringResource(R.string.atelier_import_abandon))
             }
         })
