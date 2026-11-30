@@ -113,20 +113,7 @@ class LocalOcrAirplaneFilesTest {
             val discarded = checkNotNull(acquisition.state.value.draft)
             assertTrue(discarded.pages.isEmpty())
             assertTrue(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
-            // Back may ask what to do with the empty draft; choose the discard-and-leave action once, then require the closed state.
-            var discardChosen = false
-            compose.waitUntil(20_000) {
-                if (!acquisition.state.value.open) return@waitUntil true
-                if (!discardChosen) {
-                    try {
-                        compose.onNodeWithText(app.getString(R.string.editor_discard_exit)).performClick()
-                        discardChosen = true
-                    } catch (_: AssertionError) {
-                        // The choice is not offered yet; keep waiting without failing the wait.
-                    }
-                }
-                !acquisition.state.value.open
-            }
+            compose.waitUntil(30_000) { !acquisition.state.value.open }
             var album = library.state.value.selectedId
             for (step in 0 until 5) {
                 val issuing = initial.activation.copy(number = initial.activation.number + step)
