@@ -128,7 +128,13 @@ class LocalOcrAirplaneFilesTest {
                 if (acquisition.state.value.resumeChoice) {
                     // A draft left by an earlier interrupted run is offered for resume; abandon it so this witness owns a fresh draft.
                     compose.onNodeWithText(app.getString(R.string.atelier_import_abandon)).performClick()
-                    compose.waitUntil(20_000) { acquisition.state.value.let { !it.resumeChoice && !it.busy } }
+                    try {
+                        // Abandoning either clears the choice in place or closes the capture screen.
+                        compose.waitUntil(60_000) { acquisition.state.value.let { (!it.resumeChoice && !it.busy) || !it.open } }
+                    } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+                        throw AssertionError("Abandon did not settle (resume=${acquisition.state.value.resumeChoice} " +
+                            "busy=${acquisition.state.value.busy} open=${acquisition.state.value.open})", timeout)
+                    }
                     if (!acquisition.state.value.open) {
                         tap("atelier-new")
                         compose.waitUntil(60_000) { acquisition.state.value.let { it.draft != null && !it.busy } }
