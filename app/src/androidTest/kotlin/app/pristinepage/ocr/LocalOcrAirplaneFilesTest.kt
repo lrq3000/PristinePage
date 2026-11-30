@@ -127,8 +127,12 @@ class LocalOcrAirplaneFilesTest {
                 assertEquals(issuing, acquisition.state.value.activation)
                 if (acquisition.state.value.resumeChoice) {
                     // A draft left by an earlier interrupted run is offered for resume; abandon it so this witness owns a fresh draft.
-                    // Click the actionable button, not a paragraph that merely contains the label.
+                    // The first tap opens the abandon confirmation, whose own confirm button carries the same label.
                     compose.onNodeWithText(app.getString(R.string.atelier_import_abandon)).performClick()
+                    runCatching {
+                        compose.waitUntil(10_000) { acquisition.state.value.resumeChoice }
+                        compose.onNodeWithText(app.getString(R.string.atelier_import_abandon)).performClick()
+                    }
                     try {
                         // Abandoning either clears the choice in place or closes the capture screen.
                         compose.waitUntil(60_000) { acquisition.state.value.let { (!it.resumeChoice && !it.busy) || !it.open } }
