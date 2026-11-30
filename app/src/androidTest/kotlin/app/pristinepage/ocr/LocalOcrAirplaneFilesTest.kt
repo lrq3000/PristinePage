@@ -125,6 +125,15 @@ class LocalOcrAirplaneFilesTest {
                 }
                 assertTrue(acquisition.state.value.selectedFolder)
                 assertEquals(issuing, acquisition.state.value.activation)
+                if (acquisition.state.value.resumeChoice) {
+                    // A draft left by an earlier interrupted run is offered for resume; abandon it so this witness owns a fresh draft.
+                    compose.onNodeWithText(app.getString(R.string.atelier_import_abandon)).performClick()
+                    compose.waitUntil(20_000) { acquisition.state.value.let { !it.resumeChoice && !it.busy } }
+                    if (!acquisition.state.value.open) {
+                        tap("atelier-new")
+                        compose.waitUntil(60_000) { acquisition.state.value.let { it.draft != null && !it.busy } }
+                    }
+                }
                 assertFalse(acquisition.state.value.resumeChoice)
 
                 tap("atelier-camera-import")
