@@ -301,6 +301,8 @@ def run_type(ns, *, purpose="pristinepage-ocr-qualification", operation="Pristin
                 self.command([console, "launch", "--index", str(self.index)], timeout=25)
                 deadline = time.monotonic() + 170
                 self.serial = None
+                transport_reconnects = 0
+                stale_polls = 0
                 while time.monotonic() < deadline:
                     row = self.exact(self.inventory())
                     if int(row[5]) > 0 and int(row[6]) > 0:
@@ -325,10 +327,23 @@ def run_type(ns, *, purpose="pristinepage-ocr-qualification", operation="Pristin
                                     if boot == "1" and self.command([*targeted, "shell", "pm", "path", "android"],
                                                                     allowed=(0, 1)).strip().startswith("package:"):
                                         break
+                                    stale_polls = stale_polls + 1 if boot != "1" else 0
+                                else:
+                                    # A dead transport can survive a guest stop as a cached "device" serial; reread it.
+                                    self.serial = None if transport_reconnects else self.serial
+                                    stale_polls = 0
                             except subprocess.TimeoutExpired:
                                 # LDPlayer can report an attached serial before Android responds to shell requests.
                                 # Retry the read within the existing boot deadline, never repeat a launch or input.
-                                pass
+                                stale_polls += 1
+                            if stale_polls >= 3 and transport_reconnects == 0:
+                                # One reconnect only, scoped to this exact serial and recorded as evidence.
+                                transport_reconnects = 1
+                                self.command([*targeted, "reconnect"], timeout=20, allowed=(0, 1))
+                                record["stale_transport_reconnect"] = {"serial": self.serial, "at": now(), "afterPolls": stale_polls}
+                                self.save(self.record, record, durable=True)
+                                stale_polls = 0
+                                time.sleep(2)
                     time.sleep(2)
                 else:
                     raise RuntimeError("Owned guest boot or ADB readiness deadline exceeded")
