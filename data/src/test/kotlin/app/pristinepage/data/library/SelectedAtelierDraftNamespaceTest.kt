@@ -304,6 +304,23 @@ class SelectedAtelierDraftNamespaceTest {
         assertEquals("original", Files.readString(original))
     }
 
+    @Test fun everyRetainedImportNeedsItsOwnOwnershipMarker() = inPrivateFiles { files ->
+        var root: Path? = null
+        val original = namespace(files).use(7, seal("7"), true, ::initialize) { slot ->
+            root = slot.originals
+            installArchivedPayloadFixture(slot)
+        }!!
+        val store = checkNotNull(root)
+        Files.delete(store.resolve("ownership/operations/$secondTransaction.owner"))
+        expectIo {
+            namespace(files).archive(7, seal("7"), "terminal\n".toByteArray(), requireAdopted = {}) { slot ->
+                requireExactSelectedAtelierSlotFiles(slot, listOf(terminalImport, secondTerminalImport)) {}
+            }
+        }
+        assertEquals("original", Files.readString(store.resolve("sources/$otherDraft/original.bin")))
+        assertEquals("original", Files.readString(original))
+    }
+
     private fun installArchivedPayloadFixture(slot: SelectedAtelierDraftNamespace.Slot): Path {
         fun write(relative: String, body: String): Path {
             val path = slot.originals.resolve(relative)

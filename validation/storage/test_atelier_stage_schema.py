@@ -138,6 +138,50 @@ class AtelierStageSchemaTest(unittest.TestCase):
         self.assertEqual({(published, published_page, published_tx, published_blob)},
             {(row[0], row[1], row[2], row[3]) for row in self.db.execute(imports, (published,)) if row[7] == 1})
 
+    def test_parent_empty_only_predicate_rejected_the_retained_non_empty_draft(self):
+        migrate(self.db)
+        completed, discarded, published, retained = (str(UUID(int=index)) for index in range(1, 5))
+        self.seed_committed_import(published, str(UUID(int=5)), str(UUID(int=6)), str(UUID(int=7)),
+                                   str(UUID(int=8)), str(UUID(int=9)), str(UUID(int=10)), "a")
+        self.seed_committed_import(retained, str(UUID(int=11)), str(UUID(int=12)), str(UUID(int=13)),
+                                   str(UUID(int=14)), str(UUID(int=15)), str(UUID(int=16)), "b")
+        self.db.execute("""INSERT INTO AtelierDraft
+            (draftId,stagingDocumentId,state,generation,step,createdAt,committedDocumentId,receiptPageIds)
+            VALUES (?,?,'COMMITTED',4,2,0,?,'receipt')""", (completed, published, published))
+        self.db.execute("""INSERT INTO AtelierDraft (draftId,stagingDocumentId,state,generation,step,createdAt)
+            VALUES (?,?,'ABANDONED',3,2,0)""", (discarded, retained))
+        parent = """SELECT CASE WHEN typeof(draftId)='text' AND length(CAST(draftId AS BLOB))=36 AND
+            (draftId IS ? OR (state='ABANDONED' AND activeBatchId IS NULL AND committedDocumentId IS NULL AND receiptPageIds IS NULL
+                AND targetDocumentId IS NULL AND targetRevision IS NULL
+                AND NOT EXISTS (SELECT 1 FROM Page WHERE documentId IS d.stagingDocumentId)
+                AND NOT EXISTS (SELECT 1 FROM ImportSession WHERE documentId IS d.stagingDocumentId)))
+            THEN draftId END FROM AtelierDraft d LIMIT 9"""
+        observed = list(self.db.execute(parent, (completed,)))
+        self.assertIn((completed,), observed)
+        self.assertNotIn((discarded,), observed, "The parent predicate must reject the retained non-empty draft")
+        self.assertIn((None,), observed)
+
+    def test_quarantined_retry_transaction_is_not_admitted(self):
+        migrate(self.db)
+        document, page, source, blob = (str(UUID(int=index)) for index in range(1, 5))
+        transaction, item, batch = (str(UUID(int=index)) for index in range(5, 8))
+        retry = str(UUID(int=8))
+        self.seed_committed_import(document, page, source, blob, transaction, item, batch, "a")
+        self.db.execute("""INSERT INTO FileTransaction
+            (transactionId,kind,ownerId,state,stagingPath,finalPath,sealSha256,expectedByteSha256,expectedByteCount,
+             payload,attempt,errorCode,updatedAt)
+            VALUES (?,'INGEST',?,'QUARANTINED',?,?,?,NULL,NULL,X'01',2,'INTEGRITY_FAILED',0)""",
+            (retry, item, "staging/" + retry + "/original.part", "sources/" + blob + "/original.bin", "e" * 64))
+        source_text = (LIBRARY / "SelectedAtelierDraftSettlement.kt").read_text(encoding="utf-8")
+        admitted = re.search(r'private const val ADMITTED_ABANDONED_DRAFT =\s*"""(.*?)"""', source_text, re.S)[1]
+        function = re.search(r"private fun readTerminalImports.*?(?=\nprivate fun |\ninternal fun |\nprivate const )", source_text, re.S)[0]
+        query = next(q for q in re.findall(r'database.rawQuery\("""(.*?)"""', function, re.S) if "FROM FileTransaction t" in q)
+        query = (query.replace("${ADMITTED_ABANDONED_DRAFT}", admitted)
+                 .replace("$TERMINAL_IMPORT_LOOKAHEAD", "65"))
+        rows = list(self.db.execute(query, (document,)))
+        self.assertEqual(1, sum(1 for row in rows if row[7] == 1), "Only the committed import is admitted")
+        self.assertEqual(1, sum(1 for row in rows if row[7] == 0), "A quarantined retry must not pass the CASE")
+
     def seed_committed_import(self, document, page, source, blob, transaction, item, batch, digest):
         sha = digest * 64
         self.db.execute("INSERT INTO Document VALUES (?,'Synthetic',1,'ACTIVE',0,0,NULL)", (document,))
