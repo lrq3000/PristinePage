@@ -624,7 +624,7 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
         catch (failure: RepositoryFailure) { onFailure(failure.error) }
         catch (failure: Exception) {
             // The class name identifies the failing boundary without exposing content.
-            android.util.Log.w("PristinePage", "library-op-unmapped ${failure.javaClass.name}")
+            android.util.Log.w("PristinePage", "library-op-unmapped ${failure.javaClass.name} ${failure.message}")
             onFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "library_operation_failed", current.value.request?.batchId ?: current.value.selectedId?.value))
         }
     }
