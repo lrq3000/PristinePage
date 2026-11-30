@@ -125,6 +125,26 @@ class LocalOcrAirplaneFilesTest {
                 }
                 assertTrue(acquisition.state.value.selectedFolder)
                 assertEquals(issuing, acquisition.state.value.activation)
+                if (acquisition.state.value.resumeChoice) {
+                    // A draft left by an earlier interrupted run is offered for resume; abandon it so this witness owns a fresh draft.
+                    // Ask, wait for the confirmation itself, then confirm; both controls carry stable test tags.
+                    compose.onNodeWithTag("atelier-resume-abandon").performClick()
+                    compose.waitUntil(10_000) {
+                        compose.onAllNodesWithTag("atelier-resume-abandon-confirm").fetchSemanticsNodes().size == 1
+                    }
+                    compose.onNodeWithTag("atelier-resume-abandon-confirm").performClick()
+                    try {
+                        // Abandoning either clears the choice in place or closes the capture screen.
+                        compose.waitUntil(60_000) { acquisition.state.value.let { (!it.resumeChoice && !it.busy) || !it.open } }
+                    } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+                        throw AssertionError("Abandon did not settle (resume=${acquisition.state.value.resumeChoice} " +
+                            "busy=${acquisition.state.value.busy} open=${acquisition.state.value.open})", timeout)
+                    }
+                    if (!acquisition.state.value.open) {
+                        tap("atelier-new")
+                        compose.waitUntil(60_000) { acquisition.state.value.let { it.draft != null && !it.busy } }
+                    }
+                }
                 assertFalse(acquisition.state.value.resumeChoice)
 
                 tap("atelier-camera-import")

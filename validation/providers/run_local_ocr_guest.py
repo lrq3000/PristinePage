@@ -296,9 +296,13 @@ def run_type(ns, *, purpose="pristinepage-ocr-qualification", operation="Pristin
 
                 if enable_adb:
                     self.configure_local_adb(console)
+                record.update(self.ensure_nat(console))
+                self.save(self.record, record, durable=True)
                 self.command([console, "launch", "--index", str(self.index)], timeout=25)
                 deadline = time.monotonic() + 170
                 self.serial = None
+                transport_reconnects = 0
+                stale_polls = 0
                 while time.monotonic() < deadline:
                     row = self.exact(self.inventory())
                     if int(row[5]) > 0 and int(row[6]) > 0:
@@ -323,10 +327,23 @@ def run_type(ns, *, purpose="pristinepage-ocr-qualification", operation="Pristin
                                     if boot == "1" and self.command([*targeted, "shell", "pm", "path", "android"],
                                                                     allowed=(0, 1)).strip().startswith("package:"):
                                         break
+                                    stale_polls = stale_polls + 1 if boot != "1" else 0
+                                else:
+                                    # A dead transport can survive a guest stop as a cached "device" serial; reread it.
+                                    self.serial = None if transport_reconnects else self.serial
+                                    stale_polls = 0
                             except subprocess.TimeoutExpired:
                                 # LDPlayer can report an attached serial before Android responds to shell requests.
                                 # Retry the read within the existing boot deadline, never repeat a launch or input.
-                                pass
+                                stale_polls += 1
+                            if stale_polls >= 3 and transport_reconnects == 0:
+                                # One reconnect only, scoped to this exact serial and recorded as evidence.
+                                transport_reconnects = 1
+                                self.command([*targeted, "reconnect"], timeout=20, allowed=(0, 1))
+                                record["stale_transport_reconnect"] = {"serial": self.serial, "at": now(), "afterPolls": stale_polls}
+                                self.save(self.record, record, durable=True)
+                                stale_polls = 0
+                                time.sleep(2)
                     time.sleep(2)
                 else:
                     raise RuntimeError("Owned guest boot or ADB readiness deadline exceeded")
@@ -368,6 +385,50 @@ def run_type(ns, *, purpose="pristinepage-ocr-qualification", operation="Pristin
             need(json.loads(config.read_bytes()) == expected, "Guest configuration read-back mismatch")
             self.save(self.path("local-adb.json"), {"targetIndex": self.index, "setting": key, "before": original.get(key),
                                                    "after": 1, "allOtherSettingsUnchanged": True}, durable=True)
+
+        def ensure_nat(self, console):
+            """The per-instance LDPlayer NAT engine can die while the guest disk stays healthy.
+            Without it the player never adds the ADB forwarding rule, so the guest boots but
+            no serial appears. Start the exact engine for this index, once, before launch."""
+            network = f"LdNatNetwork{self.index}"
+            query = ("$rows = @(Get-CimInstance Win32_Process -Filter \"Name='VBoxNetNAT.exe'\" | "
+                     "ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }); "
+                     "[Console]::Out.Write(($rows -join \"`n\"))")
+            observed = self.observe_nat(query)
+            for pid, command_line in observed:
+                if f"--network {network} " in command_line + " ":
+                    process = self.process(pid)
+                    need(process is not None and process["running"], "Observed LDPlayer NAT engine is not running")
+                    return {"nat_process": [pid, network]}
+            executable = None
+            for _, command_line in observed:
+                quoted = re.match(r'^"([^"]*VBoxNetNAT\.exe)"', command_line, re.I)
+                if quoted:
+                    executable = Path(quoted[1])
+                    break
+            if executable is None:
+                executable = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ldplayer9box/VBoxNetNAT.exe"
+            need(executable.is_absolute() and executable.is_file(), "No LDPlayer NAT engine executable")
+            script = (f"$p = Start-Process -FilePath '{executable}' -ArgumentList "
+                      f"@('--network','{network}','--trunk-type','whatever','--ip-address','172.16.1.1',"
+                      "'--netmask','255.255.255.0') -WindowStyle Hidden -PassThru; "
+                      "[Console]::Out.Write($p.Id)")
+            started = int(self.command(["pwsh", "-NoProfile", "-Command", script], timeout=45).strip())
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                observed = self.observe_nat(query)
+                for pid, command_line in observed:
+                    if f"--network {network} " in command_line + " ":
+                        return {"nat_process": [pid, network], "nat_started": now(), "nat_request_pid": started}
+                time.sleep(1)
+            raise RuntimeError("LDPlayer NAT engine did not start for the owned guest network")
+
+        def observe_nat(self, query):
+            rows = self.command(["pwsh", "-NoProfile", "-Command", query], timeout=45).splitlines()
+            observed = [line.split("|", 1) for line in rows if "|" in line]
+            for pid, command_line in observed:
+                need(pid.isdigit() and command_line, "Malformed LDPlayer NAT engine observation")
+            return [(int(pid), command_line) for pid, command_line in observed]
 
         def owned_provision(self, rows, generation, console):
             record = json.loads(self.record.read_text())
