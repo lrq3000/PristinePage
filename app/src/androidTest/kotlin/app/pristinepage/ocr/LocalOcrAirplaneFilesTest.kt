@@ -9,9 +9,11 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNode
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -127,7 +129,8 @@ class LocalOcrAirplaneFilesTest {
                 assertEquals(issuing, acquisition.state.value.activation)
                 if (acquisition.state.value.resumeChoice) {
                     // A draft left by an earlier interrupted run is offered for resume; abandon it so this witness owns a fresh draft.
-                    compose.onNodeWithText(app.getString(R.string.atelier_import_abandon)).performClick()
+                    // Click the actionable button, not a paragraph that merely contains the label.
+                    compose.onNode(hasText(app.getString(R.string.atelier_import_abandon)) and hasClickAction()).performClick()
                     try {
                         // Abandoning either clears the choice in place or closes the capture screen.
                         compose.waitUntil(60_000) { acquisition.state.value.let { (!it.resumeChoice && !it.busy) || !it.open } }
