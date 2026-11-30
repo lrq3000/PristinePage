@@ -118,10 +118,11 @@ class LocalOcrAirplaneFilesTest {
             compose.waitUntil(20_000) {
                 if (!acquisition.state.value.open) return@waitUntil true
                 if (!discardChosen) {
-                    val leave = compose.onAllNodesWithText(app.getString(R.string.editor_discard_exit)).fetchSemanticsNodes()
-                    if (leave.isNotEmpty()) {
+                    try {
                         compose.onNodeWithText(app.getString(R.string.editor_discard_exit)).performClick()
                         discardChosen = true
+                    } catch (_: AssertionError) {
+                        // The choice is not offered yet; keep waiting without failing the wait.
                     }
                 }
                 !acquisition.state.value.open
