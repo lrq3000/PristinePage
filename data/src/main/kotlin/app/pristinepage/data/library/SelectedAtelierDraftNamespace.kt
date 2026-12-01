@@ -96,17 +96,21 @@ internal class SelectedAtelierDraftNamespace(
             requireDirectory(owner)
             val source = owner.resolve(slotName(activation))
             val destination = history.resolve(source.fileName)
-            val entries = inventory()
-            val hasSource = source in entries
-            val hasDestination = destination in entries
+            val hasSource = !Files.notExists(source, NOFOLLOW_LINKS)
+            val hasDestination = !Files.notExists(destination, NOFOLLOW_LINKS)
             if (hasSource == hasDestination) unavailable()
             val from = if (hasSource) source else destination
+            requireDirectory(from)
+            // Prove ownership leaves are distinct before opening any slot file, including an archive seal or catalog that could alias a process lock.
+            val before = selectedAtelierArchiveNodes(from, key)
+            requireDistinctSelectedAtelierOwnershipNodes(before)
+            val entries = inventory()
+            if ((source in entries) != hasSource || (destination in entries) != hasDestination) unavailable()
             val slot = admit(from, expectedSeal, expectedLegacy, ::requireCurrent)
             val leaf = from.resolve(SETTLEMENT)
             val hasSeal = !Files.notExists(leaf, NOFOLLOW_LINKS)
             if (hasDestination && !hasSeal) unavailable()
             slot.bindings.acknowledge()
-            val before = selectedAtelierArchiveNodes(from, key)
             verifyTerminalSlot(slot)
             if (selectedAtelierArchiveNodes(from, key) != before) unavailable()
             if (hasSource) {
@@ -238,6 +242,8 @@ internal class SelectedAtelierDraftNamespace(
                 if (name != slotName(activation)) unavailable()
                 requireDirectory(path)
                 if (directory == history) {
+                    // The seal itself can be an alias, so inspect this slot's ownership nodes before opening it.
+                    requireDistinctSelectedAtelierOwnershipNodes(selectedAtelierArchiveNodes(path, key))
                     val record = readSeal(path.resolve(SETTLEMENT), MAX_TERMINAL_BYTES)
                     val fields = record.toString(Charsets.US_ASCII).split('\n', limit = 7)
                     val digest = fields.getOrNull(3)

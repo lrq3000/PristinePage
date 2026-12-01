@@ -43,6 +43,9 @@ private const val TERMINAL_IMPORT_LOOKAHEAD =
 private const val ADMITTED_ABANDONED_DRAFT =
     """d.state='ABANDONED' AND d.activeBatchId IS NULL AND d.committedDocumentId IS NULL AND d.receiptPageIds IS NULL AND d.targetDocumentId IS NULL AND d.targetRevision IS NULL"""
 
+private const val OPERATION_OWNERS = "store/ownership/operations/"
+private const val PROCESS_LOCKS = "store/ownership/processes/"
+
 internal data class SelectedAtelierArchiveNode(
     val identity: Any?, val directory: Boolean, val size: Long?, val modified: FileTime?,
 )
@@ -62,6 +65,17 @@ internal fun selectedAtelierArchiveNodes(root: Path, identity: (Path) -> Any?): 
                 attributes.size().takeIf { attributes.isRegularFile }, attributes.lastModifiedTime().takeIf { attributes.isRegularFile })
         }
     }
+
+/** A marker or process-lock leaf must be a distinct file within this slot, even if several markers name one lock. */
+internal fun requireDistinctSelectedAtelierOwnershipNodes(nodes: Map<String, SelectedAtelierArchiveNode>) {
+    val files = nodes.filterValues { !it.directory }
+    val ownershipFiles = files.filterKeys { it.startsWith(OPERATION_OWNERS) || it.startsWith(PROCESS_LOCKS) }
+    if (ownershipFiles.isEmpty()) return
+    // Unknown file identity cannot exclude aliases. Count all names, but enforce uniqueness only for ownership leaves; Room's catalog has a deliberate hard-link owner.
+    if (files.values.any { it.identity == null }) settlementUnavailable()
+    val namesPerIdentity = files.values.groupingBy { it.identity }.eachCount()
+    if (ownershipFiles.values.any { namesPerIdentity[it.identity] != 1 }) settlementUnavailable()
+}
 
 /** Inspect the closed local Room metadata and all accounted file names. Extra/uncertain material remains in the active slot. */
 internal fun verifySelectedAtelierTerminalSlot(
@@ -165,6 +179,8 @@ private fun readTerminalImports(
                      AND child.kind='ITEM' AND child.documentId IS i.documentId AND child.state='COMMITTED'))
              WHEN 'ITEM' THEN i.uriText IS NULL AND typeof(i.plannedPageId)='text'
                  AND length(CAST(i.plannedPageId AS BLOB))=36
+                 AND i.plannedPageId GLOB '????????-????-????-????-????????????'
+                 AND length(replace(i.plannedPageId,'-',''))=32 AND i.plannedPageId NOT GLOB '*[^0-9a-f-]*'
                  AND typeof(i.selectionOrdinal)='integer'
                  AND i.selectionOrdinal>=0 AND i.selectionOrdinal<${RoomAtelierDrafts.MAX_ITEMS_PER_DRAFT}
                  AND EXISTS (SELECT 1 FROM ImportSession parent WHERE parent.sessionId=i.parentSessionId
@@ -186,9 +202,10 @@ private fun readTerminalImports(
          CASE WHEN t.kind='INGEST' AND t.state='COMMITTED' AND t.attempt IS 1 AND b.state='READY'
              AND (i.documentId IS ? OR EXISTS (SELECT 1 FROM AtelierDraft d WHERE ${ADMITTED_ABANDONED_DRAFT}
                  AND d.stagingDocumentId IS i.documentId))
-             AND i.state='COMMITTED' AND i.kind='ITEM' AND i.transactionId IS t.transactionId
-             AND p.documentId IS i.documentId AND p.state='ACTIVE' AND s.state='READY' AND s.sourceBlobId IS b.sourceBlobId
-             AND t.expectedByteCount IS b.byteCount AND t.expectedByteSha256 IS b.byteSha256
+              AND i.state='COMMITTED' AND i.kind='ITEM' AND i.transactionId IS t.transactionId
+              AND p.documentId IS i.documentId AND p.state='ACTIVE' AND s.state='READY' AND s.sourceBlobId IS b.sourceBlobId
+              AND typeof(t.expectedByteCount)='integer' AND typeof(b.byteCount)='integer'
+              AND t.expectedByteCount IS b.byteCount AND t.expectedByteSha256 IS b.byteSha256
              AND b.relativePath IS ('sources/'||b.sourceBlobId||'/original.bin')
              AND t.finalPath IS b.relativePath AND t.stagingPath IS ('staging/'||t.transactionId||'/original.part')
              THEN 1 ELSE 0 END
@@ -261,13 +278,11 @@ internal fun requireExactSelectedAtelierSlotFiles(
         leaves += "store/sources/${file.blobId}/original.bin"
         leaves += "store/staging/${file.transactionId}/seal.json"
     }
-    val ownersPrefix = "store/ownership/operations/"
-    val processPrefix = "store/ownership/processes/"
-    val owners = observed.keys.filter { it.startsWith(ownersPrefix) }
+    val owners = observed.keys.filter { it.startsWith(OPERATION_OWNERS) }
     if (owners.size != imports.size) settlementUnavailable()
     for (owner in owners) {
         checkpoint()
-        val name = owner.removePrefix(ownersPrefix)
+        val name = owner.removePrefix(OPERATION_OWNERS)
         val id = name.removeSuffix(".owner").also(::requireOpaqueId)
         if (name != "$id.owner") settlementUnavailable()
         val marker = readSmallSlotLeaf(root.resolve(owner))
@@ -275,7 +290,7 @@ internal fun requireExactSelectedAtelierSlotFiles(
         if (lines.size != 4 || lines[0] != "pristinepage-operation-owner-v1" || lines[1] != id || lines[3] != "") settlementUnavailable()
         val process = lines[2].also(::requireOpaqueId)
         leaves += owner
-        val lock = "$processPrefix$process.lock"
+        val lock = "$PROCESS_LOCKS$process.lock"
         // Never open a second descriptor on the process-lifetime lock; retain the exact node in the moved tree.
         if (observed[lock]?.size != "pristinepage-process-owner-v1\n$process\n".length.toLong()) settlementUnavailable()
         leaves += lock

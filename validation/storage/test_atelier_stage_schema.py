@@ -130,15 +130,20 @@ class AtelierStageSchemaTest(unittest.TestCase):
             {(row[0], row[1], row[2], row[3]) for row in self.terminal_import_rows(published) if row[7] == 1})
 
     def test_committed_batch_needs_a_committed_item(self):
-        document, _, _, _, _, item, _ = self.seed_terminal_import()
-        self.db.execute("DELETE FROM FileTransaction")
-        self.db.execute("DELETE FROM ImportSession WHERE sessionId=?", (item,))
+        document, _, _, _, _, _, _ = self.seed_terminal_import()
+        self.db.execute("""INSERT INTO ImportSession
+            (sessionId,kind,documentId,state,expectedMembershipToken,createdAt,expiresAt)
+            VALUES (?,'BATCH',?,'COMMITTED',?,0,10)""", (str(UUID(int=20)), document, "d" * 64))
+        self.assertEqual([1], [row[7] for row in self.terminal_import_rows(document)])
         self.assertIsNotNone(self.terminal_session_refusal(document))
 
     def test_committed_item_needs_its_own_transaction_and_page_evidence(self):
-        document, _, _, _, _, item, _ = self.seed_terminal_import()
-        self.db.execute("DELETE FROM FileTransaction")
-        self.db.execute("UPDATE ImportSession SET plannedPageId=? WHERE sessionId=?", (str(UUID(int=20)), item))
+        document, _, _, _, _, _, batch = self.seed_terminal_import()
+        self.db.execute("""INSERT INTO ImportSession
+            (sessionId,parentSessionId,kind,documentId,selectionOrdinal,plannedPageId,state,expectedMembershipToken,transactionId,createdAt,expiresAt)
+            VALUES (?,?,'ITEM',?,1,?,'COMMITTED',?,?,0,10)""",
+            (str(UUID(int=18)), batch, document, str(UUID(int=19)), "f" * 64, str(UUID(int=20))))
+        self.assertEqual([1], [row[7] for row in self.terminal_import_rows(document)])
         self.assertIsNotNone(self.terminal_session_refusal(document))
 
     def test_committed_item_needs_a_same_document_batch(self):
@@ -156,6 +161,14 @@ class AtelierStageSchemaTest(unittest.TestCase):
         self.db.execute("UPDATE ImportSession SET transactionId=? WHERE kind='ITEM' AND state='CANCELED'",
                         (str(UUID(int=20)),))
         self.assertIsNotNone(self.terminal_session_refusal(document))
+
+    def test_canceled_item_requires_a_canonical_reserved_page_id(self):
+        document, _, _, _, _, _, batch = self.seed_terminal_import()
+        self.insert_canceled_sibling(document, batch)
+        for invalid in ("x" * 36, "abcd0000-0000-0000-0000-00000000000F", "abcd-000-0000-0000-0000-00000000000f"):
+            with self.subTest(planned=invalid):
+                self.db.execute("UPDATE ImportSession SET plannedPageId=? WHERE kind='ITEM' AND state='CANCELED'", (invalid,))
+                self.assertIsNotNone(self.terminal_session_refusal(document))
 
     def test_canceled_item_cannot_retain_a_provider_reference_or_a_page(self):
         document, _, source, _, _, _, batch = self.seed_terminal_import()
@@ -192,6 +205,12 @@ class AtelierStageSchemaTest(unittest.TestCase):
     def test_a_purported_committed_retry_is_not_admitted(self):
         document, _, _, _, transaction, _, _ = self.seed_terminal_import()
         self.db.execute("UPDATE FileTransaction SET attempt=2 WHERE transactionId=?", (transaction,))
+        self.assertEqual([0], [row[7] for row in self.terminal_import_rows(document)])
+
+    def test_committed_byte_counts_cannot_be_narrowed_from_fractional_values(self):
+        document, _, _, blob, transaction, _, _ = self.seed_terminal_import()
+        self.db.execute("UPDATE SourceBlob SET byteCount=4.5 WHERE sourceBlobId=?", (blob,))
+        self.db.execute("UPDATE FileTransaction SET expectedByteCount=4.5 WHERE transactionId=?", (transaction,))
         self.assertEqual([0], [row[7] for row in self.terminal_import_rows(document)])
 
     def test_empty_canceled_batch_and_mixed_canceled_batch_are_terminal(self):
