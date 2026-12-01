@@ -149,13 +149,41 @@ internal data class SelectedAtelierTerminalImport(
 private fun readTerminalImports(
     database: SQLiteDatabase, receipt: AtelierPublicationReceipt, abandoned: List<SelectedAtelierTerminalDraft>,
 ): List<SelectedAtelierTerminalImport> {
+    // Validate the historical reservation independently of final page order; only the forward import proof uses the active pages.
     if (database.rawQuery("""SELECT 1 FROM ImportSession i WHERE i.state NOT IN ('COMMITTED','CANCELED')
-        OR (i.documentId IS NOT ? AND NOT EXISTS (SELECT 1 FROM AtelierDraft d WHERE ${ADMITTED_ABANDONED_DRAFT}
-            AND d.stagingDocumentId IS i.documentId))
-        UNION ALL SELECT 1 FROM Job WHERE kind!='RECONCILE' OR state!='SUCCEEDED' OR leaseOwner IS NOT NULL OR leaseUntil IS NOT NULL LIMIT 1""",
+         OR (i.documentId IS NOT ? AND NOT EXISTS (SELECT 1 FROM AtelierDraft d WHERE ${ADMITTED_ABANDONED_DRAFT}
+             AND d.stagingDocumentId IS i.documentId))
+         OR (CASE i.kind
+             WHEN 'BATCH' THEN i.parentSessionId IS NULL AND i.selectionOrdinal IS NULL
+                 AND i.plannedPageId IS NULL AND i.transactionId IS NULL
+                 AND (i.uriText IS NULL OR (typeof(i.uriText)='text'
+                     AND length(CAST(i.uriText AS BLOB))=83 AND length(i.uriText)=83
+                     AND substr(i.uriText,1,19)='photo-selection-v1:'
+                     AND substr(i.uriText,20) NOT GLOB '*[^0-9a-f]*'))
+                 AND (i.state='CANCELED' OR EXISTS (
+                     SELECT 1 FROM ImportSession child WHERE child.parentSessionId=i.sessionId
+                     AND child.kind='ITEM' AND child.documentId IS i.documentId AND child.state='COMMITTED'))
+             WHEN 'ITEM' THEN i.uriText IS NULL AND typeof(i.plannedPageId)='text'
+                 AND length(CAST(i.plannedPageId AS BLOB))=36
+                 AND typeof(i.selectionOrdinal)='integer'
+                 AND i.selectionOrdinal>=0 AND i.selectionOrdinal<${RoomAtelierDrafts.MAX_ITEMS_PER_DRAFT}
+                 AND EXISTS (SELECT 1 FROM ImportSession parent WHERE parent.sessionId=i.parentSessionId
+                     AND parent.kind='BATCH' AND parent.state IN ('COMMITTED','CANCELED')
+                     AND parent.documentId IS i.documentId AND parent.anchorPageId IS i.anchorPageId)
+                 AND (i.selectionOrdinal=0 OR EXISTS (SELECT 1 FROM ImportSession previous
+                     WHERE previous.parentSessionId=i.parentSessionId AND previous.selectionOrdinal=i.selectionOrdinal-1))
+                 AND (CASE i.state
+                     WHEN 'COMMITTED' THEN EXISTS (SELECT 1 FROM FileTransaction owned
+                         WHERE owned.transactionId=i.transactionId AND owned.ownerId=i.sessionId
+                         AND owned.kind='INGEST' AND owned.state='COMMITTED')
+                     WHEN 'CANCELED' THEN i.transactionId IS NULL
+                         AND NOT EXISTS (SELECT 1 FROM Page retained WHERE retained.pageId=i.plannedPageId)
+                     END)
+             END) IS NOT 1
+         UNION ALL SELECT 1 FROM Job WHERE kind!='RECONCILE' OR state!='SUCCEEDED' OR leaseOwner IS NOT NULL OR leaseUntil IS NOT NULL LIMIT 1""",
         arrayOf(receipt.document.value)).use { it.moveToFirst() }) settlementUnavailable()
     val imports = database.rawQuery("""SELECT i.documentId,p.pageId,t.transactionId,b.sourceBlobId,t.sealSha256,b.byteCount,b.byteSha256,
-        CASE WHEN t.kind='INGEST' AND t.state='COMMITTED' AND b.state='READY'
+         CASE WHEN t.kind='INGEST' AND t.state='COMMITTED' AND t.attempt IS 1 AND b.state='READY'
              AND (i.documentId IS ? OR EXISTS (SELECT 1 FROM AtelierDraft d WHERE ${ADMITTED_ABANDONED_DRAFT}
                  AND d.stagingDocumentId IS i.documentId))
              AND i.state='COMMITTED' AND i.kind='ITEM' AND i.transactionId IS t.transactionId

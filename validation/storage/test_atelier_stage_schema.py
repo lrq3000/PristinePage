@@ -102,19 +102,10 @@ class AtelierStageSchemaTest(unittest.TestCase):
         migrate(self.db)
         source = (LIBRARY / "SelectedAtelierDraftSettlement.kt").read_text(encoding="utf-8")
         bindings = (LIBRARY / "SelectedAtelierDraftBindings.kt").read_text(encoding="utf-8")
-        repository = (LIBRARY.parent / "repository/RoomAtelierDrafts.kt").read_text(encoding="utf-8")
         limit = int(re.search(r"const val MAX_DRAFTS = (\d+)", bindings)[1])
-        per_draft = int(re.search(r"const val MAX_ITEMS_PER_DRAFT = (\d+)", repository)[1])
         admitted = re.search(r'private const val ADMITTED_ABANDONED_DRAFT =\s*"""(.*?)"""', source, re.S)[1]
         terminal = re.search(r'private fun readTerminalDraftIds.*?database.rawQuery\("""(.*?)"""', source, re.S)[1]
         terminal = terminal.replace("${ADMITTED_ABANDONED_DRAFT}", admitted).replace("${maxDrafts + 1}", str(limit + 1))
-        function = re.search(r"private fun readTerminalImports.*?(?=\nprivate fun |\ninternal fun |\nprivate const )", source, re.S)[0]
-        queries = re.findall(r'database.rawQuery\("""(.*?)"""', function, re.S)
-        sessions = next(q for q in queries if "FROM Job" in q)
-        imports = next(q for q in queries if "FROM FileTransaction t" in q)
-        sessions = sessions.replace("${ADMITTED_ABANDONED_DRAFT}", admitted)
-        imports = (imports.replace("${ADMITTED_ABANDONED_DRAFT}", admitted)
-            .replace("$TERMINAL_IMPORT_LOOKAHEAD", str(limit * per_draft + 1)))
         completed, discarded, published, abandoned = (str(UUID(int=index)) for index in range(1, 5))
         published_page, abandoned_page, published_blob, abandoned_blob = (str(UUID(int=index)) for index in range(5, 9))
         published_source, abandoned_source, published_tx, abandoned_tx = (str(UUID(int=index)) for index in range(9, 13))
@@ -127,16 +118,93 @@ class AtelierStageSchemaTest(unittest.TestCase):
         self.db.execute("""INSERT INTO AtelierDraft (draftId,stagingDocumentId,state,generation,step,createdAt)
             VALUES (?,?,'ABANDONED',3,2,0)""", (discarded, abandoned))
         self.assertEqual({(completed, published), (discarded, abandoned)}, set(self.db.execute(terminal, (completed,))))
-        self.assertIsNone(self.db.execute(sessions, (published,)).fetchone(), "A retained committed import is not a pending session")
+        self.assertIsNone(self.terminal_session_refusal(published), "A retained committed import is not a pending session")
         self.assertEqual(
             {(published, published_page, published_tx, published_blob), (abandoned, abandoned_page, abandoned_tx, abandoned_blob)},
-            {(row[0], row[1], row[2], row[3]) for row in self.db.execute(imports, (published,)) if row[7] == 1},
+            {(row[0], row[1], row[2], row[3]) for row in self.terminal_import_rows(published) if row[7] == 1},
         )
         self.db.execute("UPDATE AtelierDraft SET activeBatchId=? WHERE draftId=?", (abandoned_batch, discarded))
         self.assertEqual({(completed, published), (None, abandoned)}, set(self.db.execute(terminal, (completed,))))
-        self.assertIsNotNone(self.db.execute(sessions, (published,)).fetchone(), "An abandoned writer must not pass as terminal")
+        self.assertIsNotNone(self.terminal_session_refusal(published), "An abandoned writer must not pass as terminal")
         self.assertEqual({(published, published_page, published_tx, published_blob)},
-            {(row[0], row[1], row[2], row[3]) for row in self.db.execute(imports, (published,)) if row[7] == 1})
+            {(row[0], row[1], row[2], row[3]) for row in self.terminal_import_rows(published) if row[7] == 1})
+
+    def test_committed_batch_needs_a_committed_item(self):
+        document, _, _, _, _, item, _ = self.seed_terminal_import()
+        self.db.execute("DELETE FROM FileTransaction")
+        self.db.execute("DELETE FROM ImportSession WHERE sessionId=?", (item,))
+        self.assertIsNotNone(self.terminal_session_refusal(document))
+
+    def test_committed_item_needs_its_own_transaction_and_page_evidence(self):
+        document, _, _, _, _, item, _ = self.seed_terminal_import()
+        self.db.execute("DELETE FROM FileTransaction")
+        self.db.execute("UPDATE ImportSession SET plannedPageId=? WHERE sessionId=?", (str(UUID(int=20)), item))
+        self.assertIsNotNone(self.terminal_session_refusal(document))
+
+    def test_committed_item_needs_a_same_document_batch(self):
+        document, _, _, _, _, _, batch = self.seed_terminal_import()
+        abandoned = str(UUID(int=20))
+        self.db.execute("INSERT INTO Document VALUES (?,'Synthetic',1,'ACTIVE',0,0,NULL)", (abandoned,))
+        self.db.execute("""INSERT INTO AtelierDraft (draftId,stagingDocumentId,state,generation,step,createdAt)
+            VALUES (?,?,'ABANDONED',2,0,0)""", (str(UUID(int=21)), abandoned))
+        self.db.execute("UPDATE ImportSession SET documentId=? WHERE sessionId=?", (abandoned, batch))
+        self.assertIsNotNone(self.terminal_session_refusal(document))
+
+    def test_canceled_item_with_a_dangling_transaction_is_refused(self):
+        document, _, _, _, _, _, batch = self.seed_terminal_import()
+        self.insert_canceled_sibling(document, batch)
+        self.db.execute("UPDATE ImportSession SET transactionId=? WHERE kind='ITEM' AND state='CANCELED'",
+                        (str(UUID(int=20)),))
+        self.assertIsNotNone(self.terminal_session_refusal(document))
+
+    def test_canceled_item_cannot_retain_a_provider_reference_or_a_page(self):
+        document, _, source, _, _, _, batch = self.seed_terminal_import()
+        self.insert_canceled_sibling(document, batch)
+        with self.subTest(retained="provider reference"):
+            self.db.execute("UPDATE ImportSession SET uriText='content://synthetic/pending' WHERE kind='ITEM' AND state='CANCELED'")
+            self.assertIsNotNone(self.terminal_session_refusal(document))
+        self.db.execute("UPDATE ImportSession SET uriText=NULL WHERE kind='ITEM' AND state='CANCELED'")
+        with self.subTest(retained="page"):
+            page = str(UUID(int=19))
+            self.db.execute("INSERT INTO Page VALUES (?,?,?,1,'ACTIVE',1,NULL,0)", (page, document, source))
+            self.db.execute("INSERT INTO RecipeRevision VALUES (?,1,?,1,?,?,NULL,0)", (page, source, b"recipe", "c" * 64))
+            self.assertIsNotNone(self.terminal_session_refusal(document))
+
+    def test_contiguous_integer_reservation_ordinals_are_required(self):
+        document, _, _, _, _, _, batch = self.seed_terminal_import()
+        self.insert_canceled_sibling(document, batch)
+        for ordinal in (None, -1, 1.5, 2, 8):
+            with self.subTest(ordinal=ordinal):
+                self.db.execute("UPDATE ImportSession SET selectionOrdinal=? WHERE kind='ITEM' AND state='CANCELED'", (ordinal,))
+                self.assertIsNotNone(self.terminal_session_refusal(document))
+
+    def test_batch_has_no_item_fields_and_retains_only_a_selection_token(self):
+        document, _, _, _, _, _, batch = self.seed_terminal_import()
+        for field, value in (("plannedPageId", str(UUID(int=20))), ("selectionOrdinal", 0),
+                             ("parentSessionId", batch), ("transactionId", str(UUID(int=21))),
+                             ("uriText", "content://synthetic/batch")):
+            with self.subTest(field=field):
+                self.db.execute(f"UPDATE ImportSession SET {field}=? WHERE sessionId=?", (value, batch))
+                refusal = self.terminal_session_refusal(document)
+                self.db.execute(f"UPDATE ImportSession SET {field}=NULL WHERE sessionId=?", (batch,))
+                self.assertIsNotNone(refusal)
+
+    def test_a_purported_committed_retry_is_not_admitted(self):
+        document, _, _, _, transaction, _, _ = self.seed_terminal_import()
+        self.db.execute("UPDATE FileTransaction SET attempt=2 WHERE transactionId=?", (transaction,))
+        self.assertEqual([0], [row[7] for row in self.terminal_import_rows(document)])
+
+    def test_empty_canceled_batch_and_mixed_canceled_batch_are_terminal(self):
+        document, _, _, _, _, _, batch = self.seed_terminal_import()
+        self.db.execute("UPDATE ImportSession SET state='CANCELED',errorCode='CANCELED',uriText=? WHERE sessionId=?",
+                        ("photo-selection-v1:" + "a" * 64, batch))
+        self.insert_canceled_sibling(document, batch)
+        self.db.execute("""INSERT INTO ImportSession
+            (sessionId,kind,documentId,state,expectedMembershipToken,createdAt,expiresAt,errorCode)
+            VALUES (?,'BATCH',?,'CANCELED',?,0,10,'CANCELED')""",
+            (str(UUID(int=20)), document, "b" * 64))
+        self.assertIsNone(self.terminal_session_refusal(document))
+        self.assertEqual([1], [row[7] for row in self.terminal_import_rows(document)])
 
     def test_parent_empty_only_predicate_rejected_the_retained_non_empty_draft(self):
         migrate(self.db)
@@ -172,15 +240,39 @@ class AtelierStageSchemaTest(unittest.TestCase):
              payload,attempt,errorCode,updatedAt)
             VALUES (?,'INGEST',?,'QUARANTINED',?,?,?,NULL,NULL,X'01',2,'INTEGRITY_FAILED',0)""",
             (retry, item, "staging/" + retry + "/original.part", "sources/" + blob + "/original.bin", "e" * 64))
-        source_text = (LIBRARY / "SelectedAtelierDraftSettlement.kt").read_text(encoding="utf-8")
-        admitted = re.search(r'private const val ADMITTED_ABANDONED_DRAFT =\s*"""(.*?)"""', source_text, re.S)[1]
-        function = re.search(r"private fun readTerminalImports.*?(?=\nprivate fun |\ninternal fun |\nprivate const )", source_text, re.S)[0]
-        query = next(q for q in re.findall(r'database.rawQuery\("""(.*?)"""', function, re.S) if "FROM FileTransaction t" in q)
-        query = (query.replace("${ADMITTED_ABANDONED_DRAFT}", admitted)
-                 .replace("$TERMINAL_IMPORT_LOOKAHEAD", "65"))
-        rows = list(self.db.execute(query, (document,)))
+        rows = self.terminal_import_rows(document)
         self.assertEqual(1, sum(1 for row in rows if row[7] == 1), "Only the committed import is admitted")
         self.assertEqual(1, sum(1 for row in rows if row[7] == 0), "A quarantined retry must not pass the CASE")
+
+    def terminal_query(self, query_marker):
+        source = (LIBRARY / "SelectedAtelierDraftSettlement.kt").read_text(encoding="utf-8")
+        bindings = (LIBRARY / "SelectedAtelierDraftBindings.kt").read_text(encoding="utf-8")
+        repository = (LIBRARY.parent / "repository/RoomAtelierDrafts.kt").read_text(encoding="utf-8")
+        drafts = int(re.search(r"const val MAX_DRAFTS = (\d+)", bindings)[1])
+        items = int(re.search(r"const val MAX_ITEMS_PER_DRAFT = (\d+)", repository)[1])
+        admitted = re.search(r'private const val ADMITTED_ABANDONED_DRAFT =\s*"""(.*?)"""', source, re.S)[1]
+        query = next(q for q in re.findall(r'database.rawQuery\("""(.*?)"""', source, re.S) if query_marker in q)
+        return (query.replace("${ADMITTED_ABANDONED_DRAFT}", admitted)
+                .replace("$TERMINAL_IMPORT_LOOKAHEAD", str(drafts * items + 1))
+                .replace("${RoomAtelierDrafts.MAX_ITEMS_PER_DRAFT}", str(items)))
+
+    def terminal_session_refusal(self, document):
+        return self.db.execute(self.terminal_query("FROM Job"), (document,)).fetchone()
+
+    def terminal_import_rows(self, document):
+        return list(self.db.execute(self.terminal_query("FROM FileTransaction t LEFT JOIN"), (document,)))
+
+    def seed_terminal_import(self):
+        migrate(self.db)
+        ids = tuple(str(UUID(int=index)) for index in range(1, 8))
+        self.seed_committed_import(*ids, "a")
+        return ids
+
+    def insert_canceled_sibling(self, document, batch):
+        self.db.execute("""INSERT INTO ImportSession
+            (sessionId,parentSessionId,kind,documentId,selectionOrdinal,plannedPageId,state,expectedMembershipToken,createdAt,expiresAt,errorCode)
+            VALUES (?,?,'ITEM',?,1,?,'CANCELED',?,0,10,'CANCELED')""",
+            (str(UUID(int=18)), batch, document, str(UUID(int=19)), "f" * 64))
 
     def seed_committed_import(self, document, page, source, blob, transaction, item, batch, digest):
         sha = digest * 64
@@ -196,8 +288,8 @@ class AtelierStageSchemaTest(unittest.TestCase):
         self.db.execute("""INSERT INTO ImportSession
             (sessionId,parentSessionId,kind,documentId,anchorPageId,selectionOrdinal,plannedPageId,uriText,state,
              expectedMembershipToken,transactionId,createdAt,expiresAt,errorCode)
-            VALUES (?,?,'ITEM',?,?,0,?,NULL,'COMMITTED',?,?,0,10,NULL)""",
-            (item, batch, document, page, page, "d" * 64, transaction))
+             VALUES (?,?,'ITEM',?,NULL,0,?,NULL,'COMMITTED',?,?,0,10,NULL)""",
+             (item, batch, document, page, "f" * 64, transaction))
         self.db.execute("""INSERT INTO FileTransaction
             (transactionId,kind,ownerId,state,stagingPath,finalPath,sealSha256,expectedByteSha256,expectedByteCount,
              payload,attempt,errorCode,updatedAt)
