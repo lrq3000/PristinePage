@@ -31,6 +31,18 @@ internal const val SELECTED_ATELIER_CHARGED_COPIES_SQL =
 
 private const val PAGE_LOOKAHEAD = RoomAtelierDrafts.MAX_ITEMS_PER_DRAFT + 1
 
+/** One terminal import per committed draft page, across every retained draft still in this activation slot. */
+private const val TERMINAL_IMPORT_LOOKAHEAD =
+    SelectedAtelierDraftBindings.MAX_DRAFTS * RoomAtelierDrafts.MAX_ITEMS_PER_DRAFT + 1
+
+/**
+ * A discarded draft stays terminal only while no writer, publication or append intent remains.
+ * The abandon path deliberately retains every imported original and seal for later recovery, so
+ * settlement accounts for those exact committed imports instead of rejecting the whole slot.
+ */
+private const val ADMITTED_ABANDONED_DRAFT =
+    """d.state='ABANDONED' AND d.activeBatchId IS NULL AND d.committedDocumentId IS NULL AND d.receiptPageIds IS NULL AND d.targetDocumentId IS NULL AND d.targetRevision IS NULL"""
+
 internal data class SelectedAtelierArchiveNode(
     val identity: Any?, val directory: Boolean, val size: Long?, val modified: FileTime?,
 )
@@ -59,10 +71,10 @@ internal fun verifySelectedAtelierTerminalSlot(
     slot.requireCurrent()
     val imports = reader.read(slot.database.toFile()) { database ->
         val receipt = readDraftReceipt(database, proof)
-        val ids = readTerminalDraftIds(database, proof.draftId)
-        val target = slot.bindings.verifiedFor(ids).getValue(proof.draftId)
+        val drafts = readTerminalDraftIds(database, proof.draftId)
+        val target = slot.bindings.verifiedFor(drafts.mapTo(HashSet()) { it.draftId }).getValue(proof.draftId)
         if (FrozenSelectedAtelierDraft.reviewSha256(target, receipt) != proof.reviewSha256) settlementUnavailable()
-        readTerminalImports(database, receipt)
+        readTerminalImports(database, receipt, drafts.filter { it.draftId != proof.draftId })
     }
     requireExactSelectedAtelierSlotFiles(slot, imports, checkpoint)
     slot.requireCurrent()
@@ -100,35 +112,52 @@ private fun readDraftReceipt(database: SQLiteDatabase, proof: SelectedAtelierDra
     return receipt
 }
 
-/** A discarded empty draft has a retained binding and catalog row but no copy-owner evidence to move separately. */
-private fun readTerminalDraftIds(database: SQLiteDatabase, committedId: String): Set<String> {
+/** The published draft and every discarded sibling still retained in this activation slot. */
+private data class SelectedAtelierTerminalDraft(val draftId: String, val stagingDocumentId: String)
+
+/** A discarded draft keeps a retained binding and catalog row; its committed imports stay exact file evidence. */
+private fun readTerminalDraftIds(database: SQLiteDatabase, committedId: String): List<SelectedAtelierTerminalDraft> {
     val maxDrafts = SelectedAtelierDraftBindings.MAX_DRAFTS
-    return database.rawQuery("""SELECT CASE WHEN typeof(draftId)='text' AND length(CAST(draftId AS BLOB))=36 AND
-        (draftId IS ? OR (state='ABANDONED' AND activeBatchId IS NULL AND committedDocumentId IS NULL AND receiptPageIds IS NULL
-            AND targetDocumentId IS NULL AND targetRevision IS NULL
-            AND NOT EXISTS (SELECT 1 FROM Page WHERE documentId IS d.stagingDocumentId)
-            AND NOT EXISTS (SELECT 1 FROM ImportSession WHERE documentId IS d.stagingDocumentId)))
-        THEN draftId END FROM AtelierDraft d LIMIT ${maxDrafts + 1}""", arrayOf(committedId)).use { rows ->
-        buildSet {
+    val drafts = database.rawQuery("""SELECT CASE WHEN typeof(d.draftId)='text' AND length(CAST(d.draftId AS BLOB))=36 AND
+        (d.draftId IS ? OR (${ADMITTED_ABANDONED_DRAFT}))
+        THEN d.draftId END,
+        CASE WHEN typeof(d.stagingDocumentId)='text' AND length(CAST(d.stagingDocumentId AS BLOB))=36
+        THEN d.stagingDocumentId END
+        FROM AtelierDraft d LIMIT ${maxDrafts + 1}""", arrayOf(committedId)).use { rows ->
+        buildList<SelectedAtelierTerminalDraft> {
             while (rows.moveToNext()) {
-                if (size == maxDrafts || rows.isNull(0)) settlementUnavailable()
-                if (!add(rows.getString(0).also(::requireOpaqueId))) settlementUnavailable()
+                if (size == maxDrafts || rows.isNull(0) || rows.isNull(1)) settlementUnavailable()
+                val draft = SelectedAtelierTerminalDraft(
+                    rows.getString(0).also(::requireOpaqueId),
+                    rows.getString(1).also(::requireOpaqueId),
+                )
+                // A staging document belongs to one draft; a repeated or shared owner is not terminal evidence.
+                if (any { it.draftId == draft.draftId || it.stagingDocumentId == draft.stagingDocumentId }) settlementUnavailable()
+                add(draft)
             }
-            if (committedId !in this) settlementUnavailable()
         }
     }
+    if (drafts.none { it.draftId == committedId }) settlementUnavailable()
+    return drafts
 }
 
 internal data class SelectedAtelierTerminalImport(
+    val documentId: String, val pageId: String,
     val transactionId: String, val blobId: String, val sealHash: String, val length: Long, val hash: String,
 )
 
-private fun readTerminalImports(database: SQLiteDatabase, receipt: AtelierPublicationReceipt): List<SelectedAtelierTerminalImport> {
-    if (database.rawQuery("""SELECT 1 FROM ImportSession WHERE documentId IS NOT ? OR state NOT IN ('COMMITTED','CANCELED')
+private fun readTerminalImports(
+    database: SQLiteDatabase, receipt: AtelierPublicationReceipt, abandoned: List<SelectedAtelierTerminalDraft>,
+): List<SelectedAtelierTerminalImport> {
+    if (database.rawQuery("""SELECT 1 FROM ImportSession i WHERE i.state NOT IN ('COMMITTED','CANCELED')
+        OR (i.documentId IS NOT ? AND NOT EXISTS (SELECT 1 FROM AtelierDraft d WHERE ${ADMITTED_ABANDONED_DRAFT}
+            AND d.stagingDocumentId IS i.documentId))
         UNION ALL SELECT 1 FROM Job WHERE kind!='RECONCILE' OR state!='SUCCEEDED' OR leaseOwner IS NOT NULL OR leaseUntil IS NOT NULL LIMIT 1""",
         arrayOf(receipt.document.value)).use { it.moveToFirst() }) settlementUnavailable()
-    val imports = database.rawQuery("""SELECT t.transactionId,b.sourceBlobId,t.sealSha256,b.byteCount,b.byteSha256,
-        CASE WHEN t.kind='INGEST' AND t.state='COMMITTED' AND b.state='READY' AND i.documentId IS ?
+    val imports = database.rawQuery("""SELECT i.documentId,p.pageId,t.transactionId,b.sourceBlobId,t.sealSha256,b.byteCount,b.byteSha256,
+        CASE WHEN t.kind='INGEST' AND t.state='COMMITTED' AND b.state='READY'
+             AND (i.documentId IS ? OR EXISTS (SELECT 1 FROM AtelierDraft d WHERE ${ADMITTED_ABANDONED_DRAFT}
+                 AND d.stagingDocumentId IS i.documentId))
              AND i.state='COMMITTED' AND i.kind='ITEM' AND i.transactionId IS t.transactionId
              AND p.documentId IS i.documentId AND p.state='ACTIVE' AND s.state='READY' AND s.sourceBlobId IS b.sourceBlobId
              AND t.expectedByteCount IS b.byteCount AND t.expectedByteSha256 IS b.byteSha256
@@ -138,25 +167,57 @@ private fun readTerminalImports(database: SQLiteDatabase, receipt: AtelierPublic
         FROM FileTransaction t LEFT JOIN SourceBlob b ON b.ingestTransactionId=t.transactionId
         LEFT JOIN ImportSession i ON i.sessionId=t.ownerId
         LEFT JOIN Page p ON p.pageId=i.plannedPageId
-        LEFT JOIN Source s ON s.sourceId=p.sourceId LIMIT $PAGE_LOOKAHEAD""", arrayOf(receipt.document.value)).use { rows ->
+        LEFT JOIN Source s ON s.sourceId=p.sourceId LIMIT $TERMINAL_IMPORT_LOOKAHEAD""", arrayOf(receipt.document.value)).use { rows ->
         buildList {
             while (rows.moveToNext()) {
-                if (rows.getInt(5) != 1) settlementUnavailable()
-                val transaction = rows.getString(0).also(::requireOpaqueId)
-                val blob = rows.getString(1).also(::requireOpaqueId)
-                val seal = rows.getString(2)?.also(::requireSha256) ?: settlementUnavailable()
-                val length = rows.getLong(3)
+                if (rows.getInt(7) != 1) settlementUnavailable()
+                val document = rows.getString(0).also(::requireOpaqueId)
+                val page = rows.getString(1).also(::requireOpaqueId)
+                val transaction = rows.getString(2).also(::requireOpaqueId)
+                val blob = rows.getString(3).also(::requireOpaqueId)
+                val seal = rows.getString(4)?.also(::requireSha256) ?: settlementUnavailable()
+                val length = rows.getLong(5)
                 if (length !in 1..104_857_600L) settlementUnavailable()
-                add(SelectedAtelierTerminalImport(transaction, blob, seal, length, rows.getString(4).also(::requireSha256)))
+                add(SelectedAtelierTerminalImport(document, page, transaction, blob, seal, length,
+                    rows.getString(6).also(::requireSha256)))
             }
         }
     }
-    if (imports.size != receipt.saved.size ||
+    if (imports.size == TERMINAL_IMPORT_LOOKAHEAD ||
         imports.map { it.transactionId }.toSet().size != imports.size ||
         imports.map { it.blobId }.toSet().size != imports.size
     ) settlementUnavailable()
+    val published = imports.filter { it.documentId == receipt.document.value }
+    if (published.size != receipt.saved.size ||
+        published.mapTo(HashSet()) { it.pageId } != receipt.witnessed.mapTo(HashSet()) { it.page.value }
+    ) settlementUnavailable()
+    val byDocument = imports.groupBy { it.documentId }
+    for (draft in abandoned) {
+        val retained = byDocument[draft.stagingDocumentId].orEmpty()
+        // A retained page without one committed import, or an extra committed import, is not terminal evidence.
+        if (retained.size != readAbandonedPageCount(database, draft.stagingDocumentId) ||
+            retained.mapTo(HashSet()) { it.pageId }.size != retained.size
+        ) settlementUnavailable()
+    }
+    if (byDocument.keys.any { document -> document != receipt.document.value && abandoned.none { it.stagingDocumentId == document } }) {
+        settlementUnavailable()
+    }
     return imports
 }
+
+/** A discarded draft's retained pages must be one exact active sequence; their committed imports are joined separately. */
+private fun readAbandonedPageCount(database: SQLiteDatabase, documentId: String): Int =
+    database.rawQuery("""SELECT p.state,p.ordinal,p.removedAt FROM Page p WHERE p.documentId=? ORDER BY p.ordinal LIMIT $PAGE_LOOKAHEAD""",
+        arrayOf(documentId)).use { rows ->
+        var count = 0
+        while (rows.moveToNext()) {
+            if (count == RoomAtelierDrafts.MAX_ITEMS_PER_DRAFT || rows.getString(0) != "ACTIVE" ||
+                rows.isNull(1) || rows.getLong(1) != count.toLong() || !rows.isNull(2)
+            ) settlementUnavailable()
+            count++
+        }
+        count
+    }
 
 internal fun requireExactSelectedAtelierSlotFiles(
     slot: SelectedAtelierDraftNamespace.Slot, imports: List<SelectedAtelierTerminalImport>, checkpoint: () -> Unit,

@@ -273,11 +273,12 @@ class SelectedAtelierDraftNamespaceTest {
         }!!
         suspend fun archive() = namespace(files).archive(7, seal("7"), "terminal\n".toByteArray(), requireAdopted = {}) { slot ->
             assertEquals(mapOf(draft to target), slot.bindings.verifiedFor(setOf(draft)))
-            requireExactSelectedAtelierSlotFiles(slot, listOf(terminalImport)) {}
+            requireExactSelectedAtelierSlotFiles(slot, listOf(terminalImport, secondTerminalImport)) {}
         }
         val archived = archive()
         assertFalse(Files.exists(original))
         assertEquals("original", Files.readString(archived.resolve("store/sources/$otherDraft/original.bin")))
+        assertEquals("original", Files.readString(archived.resolve("store/sources/$secondBlob/original.bin")))
         assertEquals(archived, archive())
     }
 
@@ -286,7 +287,7 @@ class SelectedAtelierDraftNamespaceTest {
         Files.writeString(original, "altered!")
         expectIo {
             namespace(files).archive(7, seal("7"), "terminal\n".toByteArray(), requireAdopted = {}) { slot ->
-                requireExactSelectedAtelierSlotFiles(slot, listOf(terminalImport)) {}
+                requireExactSelectedAtelierSlotFiles(slot, listOf(terminalImport, secondTerminalImport)) {}
             }
         }
         assertEquals("altered!", Files.readString(original))
@@ -296,10 +297,27 @@ class SelectedAtelierDraftNamespaceTest {
             namespace(files).archive(7, seal("7"), "terminal\n".toByteArray(), requireAdopted = {
                 if (!adoptionIsCurrent) throw IOException("Adoption was superseded")
             }) { slot ->
-                requireExactSelectedAtelierSlotFiles(slot, listOf(terminalImport)) {}
+                requireExactSelectedAtelierSlotFiles(slot, listOf(terminalImport, secondTerminalImport)) {}
                 adoptionIsCurrent = false
             }
         }
+        assertEquals("original", Files.readString(original))
+    }
+
+    @Test fun everyRetainedImportNeedsItsOwnOwnershipMarker() = inPrivateFiles { files ->
+        var root: Path? = null
+        val original = namespace(files).use(7, seal("7"), true, ::initialize) { slot ->
+            root = slot.originals
+            installArchivedPayloadFixture(slot)
+        }!!
+        val store = checkNotNull(root)
+        Files.delete(store.resolve("ownership/operations/$secondTransaction.owner"))
+        expectIo {
+            namespace(files).archive(7, seal("7"), "terminal\n".toByteArray(), requireAdopted = {}) { slot ->
+                requireExactSelectedAtelierSlotFiles(slot, listOf(terminalImport, secondTerminalImport)) {}
+            }
+        }
+        assertEquals("original", Files.readString(store.resolve("sources/$otherDraft/original.bin")))
         assertEquals("original", Files.readString(original))
     }
 
@@ -312,7 +330,11 @@ class SelectedAtelierDraftNamespaceTest {
         write("staging/$draft/seal.json", "seal")
         write("ownership/operations/$draft.owner", "pristinepage-operation-owner-v1\n$draft\n$otherDraft\n")
         write("ownership/processes/$otherDraft.lock", "pristinepage-process-owner-v1\n$otherDraft\n")
-        return write("sources/$otherDraft/original.bin", "original")
+        write("staging/$secondTransaction/seal.json", "seal")
+        write("ownership/operations/$secondTransaction.owner", "pristinepage-operation-owner-v1\n$secondTransaction\n$secondProcess\n")
+        write("ownership/processes/$secondProcess.lock", "pristinepage-process-owner-v1\n$secondProcess\n")
+        write("sources/$otherDraft/original.bin", "original")
+        return write("sources/$secondBlob/original.bin", "original")
     }
 
     private suspend fun settleFixture(
@@ -351,8 +373,18 @@ class SelectedAtelierDraftNamespaceTest {
     private companion object {
         const val draft = "00000000-0000-4000-8000-000000000001"
         const val otherDraft = "00000000-0000-4000-8000-000000000002"
+        const val secondTransaction = "00000000-0000-4000-8000-000000000004"
+        const val secondBlob = "00000000-0000-4000-8000-000000000005"
+        const val secondProcess = "00000000-0000-4000-8000-000000000006"
+        const val publishedDocument = "00000000-0000-4000-8000-000000000007"
+        const val publishedPage = "00000000-0000-4000-8000-000000000008"
+        const val retainedDocument = "00000000-0000-4000-8000-000000000009"
+        const val retainedPage = "00000000-0000-4000-8000-000000000010"
         val target = SelectedAtelierAppendTarget(DocumentId("00000000-0000-4000-8000-000000000003"), 13)
-        val terminalImport = SelectedAtelierTerminalImport(draft, otherDraft,
+        val terminalImport = SelectedAtelierTerminalImport(publishedDocument, publishedPage, draft, otherDraft,
+            "f0f668bf610e5cf9f11d2aa50f924ada10797100e8f05de085842ddb6370a867", 8,
+            "0682c5f2076f099c34cfdd15a9e063849ed437a49677e6fcc5b4198c76575be5")
+        val secondTerminalImport = SelectedAtelierTerminalImport(retainedDocument, retainedPage, secondTransaction, secondBlob,
             "f0f668bf610e5cf9f11d2aa50f924ada10797100e8f05de085842ddb6370a867", 8,
             "0682c5f2076f099c34cfdd15a9e063849ed437a49677e6fcc5b4198c76575be5")
     }

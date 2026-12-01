@@ -83,8 +83,9 @@ class AtelierStageSchemaTest(unittest.TestCase):
         source = (LIBRARY / "SelectedAtelierDraftSettlement.kt").read_text(encoding="utf-8")
         bindings = (LIBRARY / "SelectedAtelierDraftBindings.kt").read_text(encoding="utf-8")
         limit = int(re.search(r"const val MAX_DRAFTS = (\d+)", bindings)[1])
+        admitted = re.search(r'private const val ADMITTED_ABANDONED_DRAFT =\s*"""(.*?)"""', source, re.S)[1]
         query = re.search(r'private fun readTerminalDraftIds.*?database.rawQuery\("""(.*?)"""', source, re.S)[1]
-        query = query.replace("${maxDrafts + 1}", str(limit + 1))
+        query = query.replace("${ADMITTED_ABANDONED_DRAFT}", admitted).replace("${maxDrafts + 1}", str(limit + 1))
         completed, discarded, published, empty, batch = (str(UUID(int=index)) for index in range(1, 6))
         for album in (published, empty):
             self.db.execute("INSERT INTO Document VALUES (?,'Synthetic',1,'ACTIVE',0,0,NULL)", (album,))
@@ -93,9 +94,116 @@ class AtelierStageSchemaTest(unittest.TestCase):
             VALUES (?,?,'COMMITTED',4,2,0,?,'receipt')""", (completed, published, published))
         self.db.execute("""INSERT INTO AtelierDraft (draftId,stagingDocumentId,state,generation,step,createdAt)
             VALUES (?,?,'ABANDONED',2,0,0)""", (discarded, empty))
-        self.assertEqual({(completed,), (discarded,)}, set(self.db.execute(query, (completed,))))
+        self.assertEqual({(completed, published), (discarded, empty)}, set(self.db.execute(query, (completed,))))
         self.db.execute("UPDATE AtelierDraft SET activeBatchId=? WHERE draftId=?", (batch, discarded))
-        self.assertEqual({(completed,), (None,)}, set(self.db.execute(query, (completed,))))
+        self.assertEqual({(completed, published), (None, empty)}, set(self.db.execute(query, (completed,))))
+
+    def test_non_empty_abandoned_draft_keeps_its_exact_committed_import_terminal(self):
+        migrate(self.db)
+        source = (LIBRARY / "SelectedAtelierDraftSettlement.kt").read_text(encoding="utf-8")
+        bindings = (LIBRARY / "SelectedAtelierDraftBindings.kt").read_text(encoding="utf-8")
+        repository = (LIBRARY.parent / "repository/RoomAtelierDrafts.kt").read_text(encoding="utf-8")
+        limit = int(re.search(r"const val MAX_DRAFTS = (\d+)", bindings)[1])
+        per_draft = int(re.search(r"const val MAX_ITEMS_PER_DRAFT = (\d+)", repository)[1])
+        admitted = re.search(r'private const val ADMITTED_ABANDONED_DRAFT =\s*"""(.*?)"""', source, re.S)[1]
+        terminal = re.search(r'private fun readTerminalDraftIds.*?database.rawQuery\("""(.*?)"""', source, re.S)[1]
+        terminal = terminal.replace("${ADMITTED_ABANDONED_DRAFT}", admitted).replace("${maxDrafts + 1}", str(limit + 1))
+        function = re.search(r"private fun readTerminalImports.*?(?=\nprivate fun |\ninternal fun |\nprivate const )", source, re.S)[0]
+        queries = re.findall(r'database.rawQuery\("""(.*?)"""', function, re.S)
+        sessions = next(q for q in queries if "FROM Job" in q)
+        imports = next(q for q in queries if "FROM FileTransaction t" in q)
+        sessions = sessions.replace("${ADMITTED_ABANDONED_DRAFT}", admitted)
+        imports = (imports.replace("${ADMITTED_ABANDONED_DRAFT}", admitted)
+            .replace("$TERMINAL_IMPORT_LOOKAHEAD", str(limit * per_draft + 1)))
+        completed, discarded, published, abandoned = (str(UUID(int=index)) for index in range(1, 5))
+        published_page, abandoned_page, published_blob, abandoned_blob = (str(UUID(int=index)) for index in range(5, 9))
+        published_source, abandoned_source, published_tx, abandoned_tx = (str(UUID(int=index)) for index in range(9, 13))
+        published_item, abandoned_item, published_batch, abandoned_batch = (str(UUID(int=index)) for index in range(13, 17))
+        self.seed_committed_import(published, published_page, published_source, published_blob, published_tx, published_item, published_batch, "a")
+        self.seed_committed_import(abandoned, abandoned_page, abandoned_source, abandoned_blob, abandoned_tx, abandoned_item, abandoned_batch, "b")
+        self.db.execute("""INSERT INTO AtelierDraft
+            (draftId,stagingDocumentId,state,generation,step,createdAt,committedDocumentId,receiptPageIds)
+            VALUES (?,?,'COMMITTED',4,2,0,?,'receipt')""", (completed, published, published))
+        self.db.execute("""INSERT INTO AtelierDraft (draftId,stagingDocumentId,state,generation,step,createdAt)
+            VALUES (?,?,'ABANDONED',3,2,0)""", (discarded, abandoned))
+        self.assertEqual({(completed, published), (discarded, abandoned)}, set(self.db.execute(terminal, (completed,))))
+        self.assertIsNone(self.db.execute(sessions, (published,)).fetchone(), "A retained committed import is not a pending session")
+        self.assertEqual(
+            {(published, published_page, published_tx, published_blob), (abandoned, abandoned_page, abandoned_tx, abandoned_blob)},
+            {(row[0], row[1], row[2], row[3]) for row in self.db.execute(imports, (published,)) if row[7] == 1},
+        )
+        self.db.execute("UPDATE AtelierDraft SET activeBatchId=? WHERE draftId=?", (abandoned_batch, discarded))
+        self.assertEqual({(completed, published), (None, abandoned)}, set(self.db.execute(terminal, (completed,))))
+        self.assertIsNotNone(self.db.execute(sessions, (published,)).fetchone(), "An abandoned writer must not pass as terminal")
+        self.assertEqual({(published, published_page, published_tx, published_blob)},
+            {(row[0], row[1], row[2], row[3]) for row in self.db.execute(imports, (published,)) if row[7] == 1})
+
+    def test_parent_empty_only_predicate_rejected_the_retained_non_empty_draft(self):
+        migrate(self.db)
+        completed, discarded, published, retained = (str(UUID(int=index)) for index in range(1, 5))
+        self.seed_committed_import(published, str(UUID(int=5)), str(UUID(int=6)), str(UUID(int=7)),
+                                   str(UUID(int=8)), str(UUID(int=9)), str(UUID(int=10)), "a")
+        self.seed_committed_import(retained, str(UUID(int=11)), str(UUID(int=12)), str(UUID(int=13)),
+                                   str(UUID(int=14)), str(UUID(int=15)), str(UUID(int=16)), "b")
+        self.db.execute("""INSERT INTO AtelierDraft
+            (draftId,stagingDocumentId,state,generation,step,createdAt,committedDocumentId,receiptPageIds)
+            VALUES (?,?,'COMMITTED',4,2,0,?,'receipt')""", (completed, published, published))
+        self.db.execute("""INSERT INTO AtelierDraft (draftId,stagingDocumentId,state,generation,step,createdAt)
+            VALUES (?,?,'ABANDONED',3,2,0)""", (discarded, retained))
+        parent = """SELECT CASE WHEN typeof(draftId)='text' AND length(CAST(draftId AS BLOB))=36 AND
+            (draftId IS ? OR (state='ABANDONED' AND activeBatchId IS NULL AND committedDocumentId IS NULL AND receiptPageIds IS NULL
+                AND targetDocumentId IS NULL AND targetRevision IS NULL
+                AND NOT EXISTS (SELECT 1 FROM Page WHERE documentId IS d.stagingDocumentId)
+                AND NOT EXISTS (SELECT 1 FROM ImportSession WHERE documentId IS d.stagingDocumentId)))
+            THEN draftId END FROM AtelierDraft d LIMIT 9"""
+        observed = list(self.db.execute(parent, (completed,)))
+        self.assertIn((completed,), observed)
+        self.assertNotIn((discarded,), observed, "The parent predicate must reject the retained non-empty draft")
+        self.assertIn((None,), observed)
+
+    def test_quarantined_retry_transaction_is_not_admitted(self):
+        migrate(self.db)
+        document, page, source, blob = (str(UUID(int=index)) for index in range(1, 5))
+        transaction, item, batch = (str(UUID(int=index)) for index in range(5, 8))
+        retry = str(UUID(int=8))
+        self.seed_committed_import(document, page, source, blob, transaction, item, batch, "a")
+        self.db.execute("""INSERT INTO FileTransaction
+            (transactionId,kind,ownerId,state,stagingPath,finalPath,sealSha256,expectedByteSha256,expectedByteCount,
+             payload,attempt,errorCode,updatedAt)
+            VALUES (?,'INGEST',?,'QUARANTINED',?,?,?,NULL,NULL,X'01',2,'INTEGRITY_FAILED',0)""",
+            (retry, item, "staging/" + retry + "/original.part", "sources/" + blob + "/original.bin", "e" * 64))
+        source_text = (LIBRARY / "SelectedAtelierDraftSettlement.kt").read_text(encoding="utf-8")
+        admitted = re.search(r'private const val ADMITTED_ABANDONED_DRAFT =\s*"""(.*?)"""', source_text, re.S)[1]
+        function = re.search(r"private fun readTerminalImports.*?(?=\nprivate fun |\ninternal fun |\nprivate const )", source_text, re.S)[0]
+        query = next(q for q in re.findall(r'database.rawQuery\("""(.*?)"""', function, re.S) if "FROM FileTransaction t" in q)
+        query = (query.replace("${ADMITTED_ABANDONED_DRAFT}", admitted)
+                 .replace("$TERMINAL_IMPORT_LOOKAHEAD", "65"))
+        rows = list(self.db.execute(query, (document,)))
+        self.assertEqual(1, sum(1 for row in rows if row[7] == 1), "Only the committed import is admitted")
+        self.assertEqual(1, sum(1 for row in rows if row[7] == 0), "A quarantined retry must not pass the CASE")
+
+    def seed_committed_import(self, document, page, source, blob, transaction, item, batch, digest):
+        sha = digest * 64
+        self.db.execute("INSERT INTO Document VALUES (?,'Synthetic',1,'ACTIVE',0,0,NULL)", (document,))
+        self.db.execute("""INSERT INTO SourceBlob VALUES (?,?,4,'image/png',3,2,?,'READY',1,?,0)""",
+            (blob, sha, "sources/" + blob + "/original.bin", transaction))
+        self.db.execute("""INSERT INTO Source VALUES (?,?,?,3,2,1,'srgb-v1',NULL,1,'READY',0)""", (source, blob, sha))
+        self.db.execute("INSERT INTO Page VALUES (?,?,?,1,'ACTIVE',0,NULL,0)", (page, document, source))
+        self.db.execute("INSERT INTO RecipeRevision VALUES (?,1,?,1,?,?,NULL,0)", (page, source, b"recipe", "c" * 64))
+        self.db.execute("""INSERT INTO ImportSession
+            (sessionId,kind,documentId,state,expectedMembershipToken,createdAt,expiresAt)
+            VALUES (?,'BATCH',?,'COMMITTED',?,0,10)""", (batch, document, "d" * 64))
+        self.db.execute("""INSERT INTO ImportSession
+            (sessionId,parentSessionId,kind,documentId,anchorPageId,selectionOrdinal,plannedPageId,uriText,state,
+             expectedMembershipToken,transactionId,createdAt,expiresAt,errorCode)
+            VALUES (?,?,'ITEM',?,?,0,?,NULL,'COMMITTED',?,?,0,10,NULL)""",
+            (item, batch, document, page, page, "d" * 64, transaction))
+        self.db.execute("""INSERT INTO FileTransaction
+            (transactionId,kind,ownerId,state,stagingPath,finalPath,sealSha256,expectedByteSha256,expectedByteCount,
+             payload,attempt,errorCode,updatedAt)
+            VALUES (?,'INGEST',?,'COMMITTED',?,?,?,?,4,X'01',1,NULL,0)""",
+            (transaction, item, "staging/" + transaction + "/original.part",
+             "sources/" + blob + "/original.bin", "e" * 64, sha))
 
     def test_room_exported_v2_and_v1_migration_have_equivalent_staging_layout(self):
         migrate(self.db)
