@@ -78,6 +78,30 @@ class LibraryCatalogMergeTest {
         }
     }
 
+    @Test fun differingUndoAndSavedOcrEachPreventAnIdenticalBackupRefusal() {
+        val original = byteArrayOf(1, 2, 3, 4, 5)
+        val active = editedBackup(original)
+        val backup = editedBackup(original)
+        val album = backup.albums.single()
+        val page = album.pages.single()
+        val saved = checkNotNull(page.savedOcr)
+        val changedOcr = RoomLibrarySavedCatalog.Page(page.row, page.filename, page.revisions,
+            LibrarySavedOcr(saved.producerId, saved.intent, OcrText("different saved text"), saved.attempt, saved.createdAt, saved.updatedAt))
+        val originalUndo = album.undo.single().row
+        val changedUndo = PortableUndoEntry.admit(originalUndo.copy(expiresAt = originalUndo.expiresAt - 1), album.row,
+            { key -> page.row.takeIf { key == it.pageId } },
+            { key, rev -> page.revisions.singleOrNull { key == it.pageId && rev == it.recipeRevision } })
+        val controls = listOf(
+            RoomLibrarySavedCatalog.Album(album.row, album.pages, listOf(changedUndo)),
+            RoomLibrarySavedCatalog.Album(album.row, listOf(changedOcr), album.undo),
+        )
+        for (different in controls) {
+            val incoming = RoomLibrarySavedCatalog.Snapshot(listOf(different), backup.sources, backup.originals, backup.days)
+            assertFalse(matchesVerifiedPortableBackup(active, incoming, 5,
+                { error("Opened originals after saved metadata differed") }, { error("Opened backup after saved metadata differed") }) {})
+        }
+    }
+
     private fun editedBackup(original: ByteArray, firstRevisionTurns: Int? = null): RoomLibrarySavedCatalog.Snapshot {
         val fixture = withRecipeUndo(Fixture(1, "Saved receipts",
             Scan(1, "one.jpg", 'a', ocrJob = 8, secondRevision = true, day = null, firstRevisionTurns = firstRevisionTurns)))

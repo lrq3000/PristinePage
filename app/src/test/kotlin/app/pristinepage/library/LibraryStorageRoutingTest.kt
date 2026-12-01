@@ -35,6 +35,65 @@ class LibraryStorageRoutingTest {
         location.requireDistinctImportSource(tree.replace("%2FScans", "%2FBackup"))
     }
 
+    @Test fun importRefusalsWithholdReviewAndWriterAndReturnOnlyProvisionalGrantBeforeNotice() = runTest {
+        val tree = "content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FScans"
+        val alias = "content://com.android.externalstorage.documents/tree/home%3AScans"
+        val backup = "content://com.android.externalstorage.documents/tree/home%3ABackup"
+        val location = AndroidLibraryStartup.Location(active, "Scans", false, selectedTreeUri = tree)
+        for ((source, reason) in listOf(tree to LibraryImportRefusal.Reason.ACTIVE_FOLDER,
+            alias to LibraryImportRefusal.Reason.ACTIVE_FOLDER, backup to LibraryImportRefusal.Reason.IDENTICAL_BACKUP)) {
+            val events = mutableListOf<String>()
+            val grants = mutableSetOf(tree, "unrelated")
+            var review: String? = null
+            var writes = 0
+            prepareLibraryImport(location, source, acquire = {
+                events += "acquire"
+                assertTrue(grants.add(source))
+                AutoCloseable { events += "cleanup"; assertTrue(grants.remove(source)) }
+            }, inspect = {
+                events += "inspect"
+                // The platform read supplies the typed physical-alias or exact-content verdict at this boundary.
+                throw LibraryImportRefusal(reason)
+            }, showReview = { result: String, _ -> review = result }, showNotice = {
+                assertEquals(setOf(tree, "unrelated"), grants)
+                events += "notice"
+                assertEquals(LibraryStorageViewModel.ImportNotice.Refused(reason), it)
+            })
+            if (review != null) writes++
+            assertEquals(null, review)
+            assertEquals(0, writes)
+            assertEquals(if (source == tree) listOf("notice") else listOf("acquire", "inspect", "cleanup", "notice"), events)
+        }
+    }
+
+    @Test fun inaccessibleBackupClosesPreviewAndShowsABackupSpecificVerificationNotice() = runTest {
+        val location = AndroidLibraryStartup.Location(active, null, false)
+        val events = mutableListOf<String>()
+        prepareLibraryImport(location, "backup", acquire = { AutoCloseable { events += "cleanup" } },
+            inspect = { throw java.io.IOException("Backup original is unreadable") },
+            showReview = { _: Unit, _ -> error("Unverified backup reached review") },
+            showNotice = {
+                assertEquals(listOf("cleanup"), events)
+                assertEquals(LibraryStorageViewModel.ImportNotice.BackupUnverified, it)
+                assertEquals(R.string.library_import_backup_unverified, it.messageResource())
+                events += "notice"
+            })
+        assertEquals(listOf("cleanup", "notice"), events)
+    }
+
+    @Test fun replacingTheLocationForCutoverClearsBothNoticesEvenAtTheSameActivation() {
+        val location = AndroidLibraryStartup.Location(active, "Selected scans", false)
+        val state = LibraryStorageViewModel.State(location = location,
+            importNotice = LibraryStorageViewModel.ImportNotice.Refused(LibraryImportRefusal.Reason.ACTIVE_FOLDER),
+            setupAttemptNotice = LibraryStorageViewModel.SetupAttemptNotice.Checked(EmptyLibraryAttemptCheck(1, 3)))
+        for (next in listOf(location, location.copy(activation = active.copy(number = active.number + 1), folderLabel = null), null)) {
+            val updated = state.withNewLocation(next)
+            assertEquals(next, updated.location)
+            assertEquals(null, updated.importNotice)
+            assertEquals(null, updated.setupAttemptNotice)
+        }
+    }
+
     @Test fun identicalBackupHasItsOwnLibraryStorageImportNotice() {
         assertEquals(R.string.library_import_identical_backup, LibraryImportRefusal.Reason.IDENTICAL_BACKUP.messageResource())
     }

@@ -83,7 +83,7 @@ class LocalEmptyLibraryAttemptsTest {
         assertTrue(Files.isDirectory(archive))
         assertTrue(Files.exists(scratch.resolve("files-empty-attempts-v2/settlement-unconfirmed")))
         assertThrows(IOException::class.java) { checkSetups(scratch, failed) }
-        assertEquals(EmptyLibraryAttemptCheck(1, 3), checkSetups(scratch))
+        assertEquals(EmptyLibraryAttemptCheck(0, 3, settled = 1), checkSetups(scratch))
         assertEquals(EmptyLibraryAttemptCheck(0, 3), checkSetups(scratch))
     }
 
@@ -101,6 +101,22 @@ class LocalEmptyLibraryAttemptsTest {
         assertEquals(original, node(scratch.resolve("files-empty-history-v2/empty-1")))
     }
 
+    @Test fun aLaterBarrierFailureDoesNotUndoAnEarlierDurableSlotRelease() {
+        val scratch = temporary.newFolder().canonicalFile.toPath().let { Files.createDirectory(it.resolve("scratch")) }
+        val active = Files.createDirectory(scratch.resolve("files-empty-attempts-v2"))
+        val history = Files.createDirectory(scratch.resolve("files-empty-history-v2"))
+        val first = Files.createDirectory(active.resolve("empty-1"))
+        val second = Files.createDirectory(active.resolve("empty-2"))
+        val firstNode = node(first)
+        val failed = DirectorySync { it.toPath() != second }
+        assertThrows(IOException::class.java) { checkSetups(scratch, failed) }
+        assertFalse(Files.exists(first))
+        assertEquals(firstNode, node(history.resolve(first.fileName)))
+        assertTrue(Files.isDirectory(second))
+        assertTrue(Files.notExists(active.resolve("settlement-unconfirmed")))
+        assertEquals(EmptyLibraryAttemptCheck(1, 0), checkSetups(scratch))
+    }
+
     @Test fun aSubstitutedEmptyArchiveDoesNotSettleAVisibleDisposition() {
         val scratch = saturatedSetups()
         val archive = scratch.resolve("files-empty-history-v2/empty-1")
@@ -116,12 +132,12 @@ class LocalEmptyLibraryAttemptsTest {
         assertTrue(Files.exists(scratch.resolve("files-empty-attempts-v2/settlement-unconfirmed")))
     }
 
-    @Test fun completedExistingPublicationDispositionReleasesOnceWithoutReplayingIt() {
+    @Test fun completedExistingPublicationDispositionSettlesOnceWithoutCountingAnAlreadyAbsentSlot() {
         val files = temporary.newFolder().canonicalFile.toPath()
         val scratch = Files.createDirectory(files.resolve("scratch"))
         val archived = interruptArchive(scratch)
         val records = archived.toFile().listFiles()!!.associate { it.name to it.readBytes().toList() }
-        assertEquals(EmptyLibraryAttemptCheck(1, 0), checkSetups(scratch))
+        assertEquals(EmptyLibraryAttemptCheck(0, 0, settled = 1), checkSetups(scratch))
         assertEquals(EmptyLibraryAttemptCheck(0, 0), checkSetups(scratch))
         assertEquals(records, archived.toFile().listFiles()!!.associate { it.name to it.readBytes().toList() })
     }

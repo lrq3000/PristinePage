@@ -13,7 +13,7 @@ import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
 
-data class EmptyLibraryAttemptCheck(val released: Int, val blocked: Int)
+data class EmptyLibraryAttemptCheck(val released: Int, val blocked: Int, val settled: Int = 0)
 
 /** Entry point for the explicit Settings check. Start empty and this check share the same private lease. */
 internal fun checkEarlierEmptyLibraryAttempts(files: Path, scratch: Path, sync: DirectorySync,
@@ -79,9 +79,11 @@ internal class LocalEmptyLibraryAttempts(
         }
 
         var released = 0
+        var settled = 0
         if (!Files.notExists(pendingSettlement, NOFOLLOW_LINKS)) {
             if (reconcileSettlement(preserveUnfinishedLegacy = true, requireOwner = ::requireRoots)) {
-                released++
+                // The active name was already absent. This check confirmed the earlier disposition, rather than freeing another slot.
+                settled++
             } else if (!Files.notExists(pendingSettlement, NOFOLLOW_LINKS)) {
                 return EmptyLibraryAttemptCheck(0, inventory().size)
             }
@@ -95,7 +97,7 @@ internal class LocalEmptyLibraryAttempts(
             attempt.archiveEmpty(empty, ::requireRoots)
             released++
         }
-        return EmptyLibraryAttemptCheck(released, inventory().size)
+        return EmptyLibraryAttemptCheck(released, inventory().size, settled)
     }
 
     private fun observeEmptyDirectory(directory: Path): String? = try {

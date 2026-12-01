@@ -42,6 +42,8 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.assertIsDisplayed
@@ -76,6 +78,7 @@ import app.pristinepage.data.library.AndroidLibraryWritableFolder
 import app.pristinepage.data.library.DefaultImportStatus
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryProviderMutationWitness
+import app.pristinepage.data.library.LibraryImportRefusal
 import app.pristinepage.data.repository.SourceInput
 import app.pristinepage.data.library.LibraryBackupCapacityWitness
 import app.pristinepage.library.ImportLibraryViewModel
@@ -162,6 +165,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Rule
 import org.junit.Test
@@ -1708,16 +1712,71 @@ class LibraryFolderFilesJourneyTest {
         assertEquals(grants, LibraryIndependentRootGrants.inventory(app))
     }
 
+    @Test fun settingsRejectsExactAndPhysicallyAliasedImportSourcesBeforeReviewOrWriter() {
+        val args = InstrumentationRegistry.getArguments()
+        check(args.getString("libraryImportSelfFixture") == "true") { "Requires an admitted synthetic Documents fixture" }
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        val folder = settingsFixtureFolder()
+        val initial = runBlocking { app.services.storageLocation() }
+        check(initial.folderLabel == null && !initial.needsReconnect)
+        val originalGrants = LibraryIndependentRootGrants.inventory(app)
+        val spellings = LibraryIndependentRootGrants.spellings(folder)
+        check(originalGrants.keys.none { Uri.parse(it) in spellings })
+        val storage = compose.runOnUiThread { ViewModelProvider(compose.activity)[LibraryStorageViewModel::class.java] }
+        compose.onNodeWithTag("atelier-settings").performClick()
+        compose.onNodeWithTag("settings-open-library_storage").performClick()
+        selectHintedSettingsFiles(instrumentation, app, storage, initial.activation, folder, select = true)
+        compose.waitUntil(20_000) { storage.state.value.review != null }
+        compose.onNodeWithTag("library-storage-open").performClick()
+        compose.waitUntil(20_000) {
+            storage.state.value.let { it.location?.activation?.number == initial.activation.number + 1 && !it.busy }
+        }
+        val issued = checkNotNull(storage.state.value.location).activation
+        val retained = LibraryIndependentRootGrants.inventory(app)
+        val selected = Uri.parse((retained.keys - originalGrants.keys).single())
+        check(selected in spellings)
+        val alias = spellings.single { it != selected }
+        val pointer = File(app.filesDir.canonicalFile, "library-settings/active-library")
+        val before = pointer.readBytes()
+        val notice = LibraryStorageViewModel.ImportNotice.Refused(LibraryImportRefusal.Reason.ACTIVE_FOLDER)
+        val message = app.getString(R.string.library_import_active_folder)
+        for (tree in listOf(selected, alias)) {
+            val sawAliasReadGrant = AtomicBoolean()
+            LibraryProviderMutationWitness.start {
+                if (LibraryIndependentRootGrants.inventory(app)[alias.toString()] == (true to false)) sawAliasReadGrant.set(true)
+            }.use { provider ->
+                selectHintedSettingsFiles(instrumentation, app, storage, issued, folder, select = true,
+                    action = LibraryStorageViewModel.Action.IMPORT, initialDocumentId = DocumentsContract.getTreeDocumentId(tree))
+                compose.waitUntil(10_000) {
+                    storage.state.value.let { !it.busy && it.picker == null && (it.importNotice != null || it.review != null || it.error) }
+                }
+                assertEquals(notice, storage.state.value.importNotice)
+                assertNull(storage.state.value.review)
+                assertNull(storage.state.value.change)
+                compose.onNodeWithText(app.getString(R.string.library_copy_and_merge)).assertDoesNotExist()
+                val rendered = compose.onNodeWithText(message).performScrollTo().assertIsDisplayed().fetchSemanticsNode()
+                assertEquals(LiveRegionMode.Polite, rendered.config[SemanticsProperties.LiveRegion])
+                assertEquals(listOf(0, 0, 0), provider.counts())
+                // This distinguishes Files returning the alternate grant from Files silently canonicalizing it to the active URI.
+                assertEquals(tree == alias, sawAliasReadGrant.get())
+                assertArrayEquals(before, pointer.readBytes())
+                assertEquals(retained, LibraryIndependentRootGrants.inventory(app))
+            }
+        }
+    }
+
     private fun selectHintedSettingsFiles(instrumentation: Instrumentation, app: Context, storage: LibraryStorageViewModel,
         activation: LibraryActivation, folder: String, select: Boolean,
         action: LibraryStorageViewModel.Action = LibraryStorageViewModel.Action.CHANGE,
         ui: AndroidComposeTestRule<*, out ComponentActivity> = compose,
         emptyFolder: Boolean = false,
         expectedChildren: Set<String> = if (emptyFolder) emptySet() else setOf("catalogs", "generations", "objects"),
+        initialDocumentId: String = "primary:Documents/$folder",
     ) {
         val expected = LibraryFolderPickerContract(writable = action != LibraryStorageViewModel.Action.IMPORT).createIntent(app, Unit)
         val component = checkNotNull(expected.component)
-        val initial = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Documents/$folder")
+        val initial = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", initialDocumentId)
         val hinted = AtomicBoolean()
         val unexpected = AtomicReference<String>()
         // Only the outgoing launch is hinted. Returning null lets the real Files activity and real cancellation run normally.
