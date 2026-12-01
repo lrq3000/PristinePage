@@ -5,6 +5,7 @@ import app.pristinepage.data.library.AndroidLibraryStartup.DefaultCopyStatus
 import app.pristinepage.data.library.AndroidLibraryStartup.SelectedMoveStatus
 import app.pristinepage.data.library.DefaultImportStatus
 import app.pristinepage.data.library.LibraryActivation
+import app.pristinepage.data.library.LibraryImportRefusal
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -12,11 +13,25 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LibraryStorageRoutingTest {
     private val active = LibraryActivation("aaaaaaaa-aaaa-4aaa-8aaa-000000000001", 2)
+
+    @Test fun exactActiveFilesResultIsRefusedBeforePreviewAccess() {
+        val tree = "content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FScans"
+        val location = AndroidLibraryStartup.Location(active, "Scans", false, selectedTreeUri = tree)
+        var previews = 0
+        val refusal = assertThrows(LibraryImportRefusal::class.java) {
+            location.requireDistinctImportSource(tree)
+            previews++
+        }
+        assertEquals(LibraryImportRefusal.Reason.ACTIVE_FOLDER, refusal.reason)
+        assertEquals(0, previews)
+        location.requireDistinctImportSource(tree.replace("%2FScans", "%2FBackup"))
+    }
 
     @Test fun anExactRootOrTipRefusalRequiresReconnectEvenIfTheRecordedModesAreStillRetained() {
         val location = AndroidLibraryStartup.Location(active, "Synthetic folder", false)

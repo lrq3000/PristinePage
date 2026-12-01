@@ -28,6 +28,7 @@
     <string name="library_check_move_status">Check move status again</string>
     <string name="library_empty_start">Start an empty library</string>
     <string name="library_import">Import library</string>
+    <string name="library_import_active_folder">This is your active library folder. Choose a different folder to import.</string>
     <string name="library_copy">Copy library</string>
     <string name="library_copy_and_merge">Copy and merge</string>
     <string name="library_copy_confirm">Copy the library in %2$s into %1$s? PristinePage will not change the source folder or its files.</string>

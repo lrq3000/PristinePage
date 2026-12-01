@@ -35,6 +35,7 @@ import app.pristinepage.data.library.AndroidLibraryStartup.SelectedMoveStatus
 import app.pristinepage.data.library.DefaultFolderImportPreview
 import app.pristinepage.data.library.DefaultImportStatus
 import app.pristinepage.data.library.LibraryActivation
+import app.pristinepage.data.library.LibraryImportRefusal
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
@@ -86,6 +87,7 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
         val pendingDefaultImport: PendingDefaultImport? = null, val defaultImportStatus: DefaultImportStatus = DefaultImportStatus.Unavailable,
         val locationRefreshFailed: Boolean = false, val keepDefaultReview: KeepDefaultReview? = null,
         val retirementReview: DefaultRetirementReview? = null, val retirementNotice: Int? = null,
+        val importRefusal: LibraryImportRefusal.Reason? = null,
     ) {
         val defaultImportUnconfirmed: Boolean get() = pendingDefaultImport != null
 
@@ -130,7 +132,8 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
         if (action != Action.RECONNECT && state.moveStatus != SelectedMoveStatus.Clear) return
         val gate = LibraryBackupConfirmation()
         if (action == Action.IMPORT && !state.permitsImport(location)) return
-        current.value = state.copy(picker = Picker(gate, checkNotNull(gate.confirm(location.activation)), action), error = false)
+        current.value = state.copy(picker = Picker(gate, checkNotNull(gate.confirm(location.activation)), action), error = false,
+            importRefusal = null)
     }
 
     fun pickerUnavailable(picker: Picker) {
@@ -165,6 +168,7 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
             try {
                 val location = services.storageLocation()
                 if (!delivery.consume(location.activation)) return@launch
+                if (picker.action == Action.IMPORT) location.requireDistinctImportSource(picked.uri.toString())
                 val destination = checkNotNull(AndroidLibraryTreeReadLabel.forUri(picked.uri))
                 // Register the provisional grant inside IO before dispatch can lose its cleanup owner.
                 val reconnectPolicy = if (picker.action == Action.RECONNECT) {
@@ -199,6 +203,9 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
             } catch (canceled: CancellationException) {
                 if (replacingPointer.get()) reportUnconfirmedCutover(picker.ticket.issuedAt)
                 throw canceled
+            }
+            catch (refusal: LibraryImportRefusal) {
+                current.value = current.value.copy(importRefusal = refusal.reason)
             }
             catch (_: Exception) {
                 if (replacingPointer.get()) reportUnconfirmedCutover(picker.ticket.issuedAt)
@@ -546,7 +553,8 @@ internal suspend fun refreshStorageLocation(current: MutableStateFlow<LibrarySto
         currentCoroutineContext().ensureActive()
         if (current.value === before) {
             val next = before.withDefaultImportStatus(observed, importStatus)
-                .copy(location = observed, moveStatus = status, locationRefreshFailed = false)
+                .copy(location = observed, moveStatus = status, locationRefreshFailed = false,
+                    importRefusal = before.importRefusal.takeIf { before.location?.activation == observed.activation })
             current.value = if (next.keepDefaultReview?.let(next::canConfirmKeepDefault) == false) next.copy(keepDefaultReview = null) else next
         }
     } catch (canceled: CancellationException) { throw canceled }
@@ -695,6 +703,9 @@ private fun SelectedMoveStatus.defaultMoveToKeep(): String? = when (this) {
             }
         }
         if (state.error || state.locationRefreshFailed) Text(stringResource(R.string.library_folder_unavailable))
+        if (state.importRefusal == LibraryImportRefusal.Reason.ACTIVE_FOLDER) {
+            Text(stringResource(R.string.library_import_active_folder))
+        }
         LibraryBackupSettings(backup, allowExport = location != null && location.activation == active && backupState.issuedAt == active && !reconnect &&
             clearForNewAction && !state.busy && state.picker == null && state.review == null && !state.returnReview && retirementReview == null,
             selectedSource = location?.folderLabel?.let { label })

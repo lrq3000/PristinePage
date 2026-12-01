@@ -79,7 +79,13 @@ class AndroidLibraryStartup(context: Context) {
     enum class DefaultCopyStatus { Retained, Reviewable, Unconfirmed, Removed }
 
     data class Location(val activation: LibraryActivation, val folderLabel: String?, val needsReconnect: Boolean,
-        val selectedRecipeWritable: Boolean = false, val defaultCopy: DefaultCopyStatus = DefaultCopyStatus.Retained)
+        val selectedRecipeWritable: Boolean = false, val defaultCopy: DefaultCopyStatus = DefaultCopyStatus.Retained,
+        private val selectedTreeUri: String? = null,
+    ) {
+        fun requireDistinctImportSource(source: String) {
+            selectedTreeUri?.let { requireDistinctLibraryImportSource(it, source) }
+        }
+    }
 
     class DefaultRetirementReview internal constructor(
         val issuedAt: LibraryActivation,
@@ -196,7 +202,7 @@ class AndroidLibraryStartup(context: Context) {
                     val granted = canUseRecordedGrant(state.grant)
                     val writable = granted && state.grant.returnedModes == 3
                     Location(state.activation(), leaf, !granted, selectedRecipeWritable = writable,
-                        defaultCopy = observedDefaultCopy(state.takeIf { writable }))
+                        defaultCopy = observedDefaultCopy(state.takeIf { writable }), selectedTreeUri = state.grant.exactUri)
                 }
             }
         }
@@ -397,6 +403,7 @@ class AndroidLibraryStartup(context: Context) {
         val (authority, before) = readSelection(allowBootstrap = false) ?: folderNotSelected()
         if (before.activation() != issuedAt) activationChanged()
         val selected = before as? LocalSelectedLibraryAuthority.Selected.Folder ?: folderNotSelected()
+        requireDistinctLibraryImportSource(selected.grant.exactUri, source.toString())
         if (selected.grant.returnedModes != 3) reconnect()
         val reader = AndroidLibraryTreeRead(app, scratchDirectory)
         val tree = Uri.parse(selected.grant.exactUri)
@@ -404,7 +411,7 @@ class AndroidLibraryStartup(context: Context) {
         val target = reader.verifyRecipeEditTarget(tree, selected.expectedGeneration, ::requireActive)
         val operation = UUID.randomUUID().toString()
         val preview = RoomLibraryTreeMergePreflight(app, scratchDirectory).verify(operation,
-            AndroidLibraryTreeRead.PairInput(tree, selected.expectedGeneration), AndroidLibraryTreeRead.PairInput(source), ::requireActive)
+            reader.confirmedWritableInput(target), AndroidLibraryTreeRead.PairInput(source), forImport = true, requireAuthority = ::requireActive)
         reader.requireConfirmedRoot(target, checkNotNull(preview.plan.destination.root))
         return SelectedImportPreview(operation, issuedAt, selected, preview.plan.destination, preview.plan.incoming, target.albums > 0)
     }
