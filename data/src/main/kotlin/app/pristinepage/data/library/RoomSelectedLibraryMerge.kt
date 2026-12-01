@@ -66,7 +66,7 @@ internal class RoomSelectedLibraryMerge(context: Context, private val scratchDir
         val attempts = LocalSelectedMergeAttempts(storage) { journal(it, files) }
         attempts.requireUnused(operationId)
         val reader = AndroidLibraryTreeRead(app, scratchDirectory)
-        val plan = reader.planMerge(operationId, destination, incoming, requireAuthority)
+        val plan = reader.planMerge(operationId, destination, incoming, requireAuthority = requireAuthority)
         if (files.toFile().usableSpace < 3 * maximum) throw IOException("Not enough private space to stage the merged library")
         requireAuthority()
         checkpoint()

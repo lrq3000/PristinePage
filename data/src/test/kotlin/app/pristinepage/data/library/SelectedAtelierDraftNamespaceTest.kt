@@ -3,7 +3,9 @@ package app.pristinepage.data.library
 import app.pristinepage.data.model.DocumentId
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -271,7 +273,7 @@ class SelectedAtelierDraftNamespaceTest {
             slot.bindings.create(target) { draft }
             installArchivedPayloadFixture(slot)
         }!!
-        suspend fun archive() = namespace(files).archive(7, seal("7"), "terminal\n".toByteArray(), requireAdopted = {}) { slot ->
+        suspend fun archive() = payloadNamespace(files).archive(7, seal("7"), "terminal\n".toByteArray(), requireAdopted = {}) { slot ->
             assertEquals(mapOf(draft to target), slot.bindings.verifiedFor(setOf(draft)))
             requireExactSelectedAtelierSlotFiles(slot, listOf(terminalImport, secondTerminalImport)) {}
         }
@@ -286,7 +288,7 @@ class SelectedAtelierDraftNamespaceTest {
         val original = namespace(files).use(7, seal("7"), true, ::initialize) { installArchivedPayloadFixture(it) }!!
         Files.writeString(original, "altered!")
         expectIo {
-            namespace(files).archive(7, seal("7"), "terminal\n".toByteArray(), requireAdopted = {}) { slot ->
+            payloadNamespace(files).archive(7, seal("7"), "terminal\n".toByteArray(), requireAdopted = {}) { slot ->
                 requireExactSelectedAtelierSlotFiles(slot, listOf(terminalImport, secondTerminalImport)) {}
             }
         }
@@ -294,7 +296,7 @@ class SelectedAtelierDraftNamespaceTest {
         Files.writeString(original, "original")
         var adoptionIsCurrent = true
         expectIo {
-            namespace(files).archive(7, seal("7"), "terminal\n".toByteArray(), requireAdopted = {
+            payloadNamespace(files).archive(7, seal("7"), "terminal\n".toByteArray(), requireAdopted = {
                 if (!adoptionIsCurrent) throw IOException("Adoption was superseded")
             }) { slot ->
                 requireExactSelectedAtelierSlotFiles(slot, listOf(terminalImport, secondTerminalImport)) {}
@@ -311,9 +313,9 @@ class SelectedAtelierDraftNamespaceTest {
             installArchivedPayloadFixture(slot)
         }!!
         val store = checkNotNull(root)
-        Files.delete(store.resolve("ownership/operations/$secondTransaction.owner"))
+        Files.delete(store.resolve("ownership/operations/$secondOperation.owner"))
         expectIo {
-            namespace(files).archive(7, seal("7"), "terminal\n".toByteArray(), requireAdopted = {}) { slot ->
+            payloadNamespace(files).archive(7, seal("7"), "terminal\n".toByteArray(), requireAdopted = {}) { slot ->
                 requireExactSelectedAtelierSlotFiles(slot, listOf(terminalImport, secondTerminalImport)) {}
             }
         }
@@ -321,18 +323,91 @@ class SelectedAtelierDraftNamespaceTest {
         assertEquals("original", Files.readString(original))
     }
 
-    private fun installArchivedPayloadFixture(slot: SelectedAtelierDraftNamespace.Slot): Path {
+    @Test fun sameLengthProcessLockAliasRefusesArchiveWithoutChangingPrivateBytes() = inPrivateFiles { files ->
+        val original = namespace(files).use(7, seal("7"), true, ::initialize) { installArchivedPayloadFixture(it) }!!
+        val store = original.parent.parent.parent
+        val active = store.parent
+        val processLock = store.resolve("ownership/processes/$otherDraft.lock")
+        val secondLock = store.resolve("ownership/processes/$secondProcess.lock")
+        assertEquals(Files.size(secondLock), Files.size(processLock))
+        Files.delete(secondLock)
+        Files.createLink(secondLock, processLock)
+        assertTrue(Files.isSameFile(secondLock, processLock))
+
+        expectIo { archivePayload(files) }
+        assertEquals("retained", Files.readString(active.resolve("atelier.sqlite")))
+        assertEquals("original", Files.readString(original))
+        assertEquals("original", Files.readString(store.resolve("sources/$otherDraft/original.bin")))
+        assertEquals("seal", Files.readString(store.resolve("staging/$draft/seal.json")))
+        assertEquals("seal", Files.readString(store.resolve("staging/$secondTransaction/seal.json")))
+        assertTrue(Files.isSameFile(secondLock, processLock))
+        assertFalse(Files.exists(active.resolve("draft-settlement.seal")))
+        assertFalse(Files.exists(files.resolve("library-selected-atelier-acknowledged-v1/activation-7")))
+    }
+
+    @Test fun distinctOperationIdsCanShareOneNamedProcessLock() = inPrivateFiles { files ->
+        val original = namespace(files).use(7, seal("7"), true, ::initialize) { installArchivedPayloadFixture(it, sharedProcess = true) }!!
+        val archived = archivePayload(files)
+        val archivedStore = archived.resolve("store")
+        assertFalse(Files.exists(original))
+        assertTrue(Files.isSameFile(archived.resolve("atelier.sqlite"), archived.resolve("atelier.sqlite.owner")))
+        assertTrue(Files.isRegularFile(archivedStore.resolve("ownership/processes/$otherDraft.lock")))
+        assertFalse(Files.exists(archivedStore.resolve("ownership/processes/$secondProcess.lock")))
+        assertEquals("pristinepage-operation-owner-v1\n$firstOperation\n$otherDraft\n",
+            Files.readString(archivedStore.resolve("ownership/operations/$firstOperation.owner")))
+        assertEquals("pristinepage-operation-owner-v1\n$secondOperation\n$otherDraft\n",
+            Files.readString(archivedStore.resolve("ownership/operations/$secondOperation.owner")))
+    }
+
+    @Test fun olderArchiveSealAliasedToItsLockBlocksAnotherSettlement() = inPrivateFiles { files ->
+        namespace(files).use(7, seal("7"), true, ::initialize) { installArchivedPayloadFixture(it) }
+        val archived = archivePayload(files)
+        val next = payloadNamespace(files).use(8, seal("8"), true, ::initialize) { it.database }!!
+        val archiveSeal = archived.resolve("draft-settlement.seal")
+        val sealBytes = Files.readAllBytes(archiveSeal)
+        val processLock = archived.resolve("store/ownership/processes/$otherDraft.lock")
+        Files.delete(processLock)
+        Files.createLink(processLock, archiveSeal)
+        assertTrue(Files.isSameFile(processLock, archiveSeal))
+
+        expectIo { settleFixture(files, 8, payloadNamespace(files)) }
+        assertEquals("retained", Files.readString(next))
+        assertFalse(Files.exists(next.resolveSibling("draft-settlement.seal")))
+        assertTrue(Files.readAllBytes(archiveSeal).contentEquals(sealBytes))
+        assertTrue(Files.isSameFile(processLock, archiveSeal))
+    }
+
+    private suspend fun archivePayload(files: Path): Path =
+        payloadNamespace(files).archive(7, seal("7"), "terminal\n".toByteArray(), requireAdopted = {}) { slot ->
+            requireExactSelectedAtelierSlotFiles(slot, listOf(terminalImport, secondTerminalImport)) {}
+        }
+
+    private fun payloadNamespace(files: Path) = SelectedAtelierDraftNamespace(files, key = { path ->
+        val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        attributes.fileKey() ?: if (attributes.isDirectory) attributes.creationTime() else {
+            // Some Windows JVMs omit fileKey(). Use the host's same-file oracle on this closed fixture.
+            val slotRoot = files.relativize(path).let { files.resolve(it.subpath(0, 2)) }
+            Files.walk(slotRoot).use { entries ->
+                val firstName = entries.filter { Files.isRegularFile(it, NOFOLLOW_LINKS) }
+                    .sorted().filter { Files.isSameFile(path, it) }.findFirst().orElseThrow()
+                slotRoot.relativize(firstName) to attributes.creationTime()
+            }
+        }
+    }) { true }
+
+    private fun installArchivedPayloadFixture(slot: SelectedAtelierDraftNamespace.Slot, sharedProcess: Boolean = false): Path {
         fun write(relative: String, body: String): Path {
             val path = slot.originals.resolve(relative)
             Files.createDirectories(path.parent)
             return Files.writeString(path, body)
         }
         write("staging/$draft/seal.json", "seal")
-        write("ownership/operations/$draft.owner", "pristinepage-operation-owner-v1\n$draft\n$otherDraft\n")
+        write("ownership/operations/$firstOperation.owner", "pristinepage-operation-owner-v1\n$firstOperation\n$otherDraft\n")
         write("ownership/processes/$otherDraft.lock", "pristinepage-process-owner-v1\n$otherDraft\n")
         write("staging/$secondTransaction/seal.json", "seal")
-        write("ownership/operations/$secondTransaction.owner", "pristinepage-operation-owner-v1\n$secondTransaction\n$secondProcess\n")
-        write("ownership/processes/$secondProcess.lock", "pristinepage-process-owner-v1\n$secondProcess\n")
+        val process = if (sharedProcess) otherDraft else secondProcess
+        write("ownership/operations/$secondOperation.owner", "pristinepage-operation-owner-v1\n$secondOperation\n$process\n")
+        if (!sharedProcess) write("ownership/processes/$secondProcess.lock", "pristinepage-process-owner-v1\n$secondProcess\n")
         write("sources/$otherDraft/original.bin", "original")
         return write("sources/$secondBlob/original.bin", "original")
     }
@@ -380,6 +455,8 @@ class SelectedAtelierDraftNamespaceTest {
         const val publishedPage = "00000000-0000-4000-8000-000000000008"
         const val retainedDocument = "00000000-0000-4000-8000-000000000009"
         const val retainedPage = "00000000-0000-4000-8000-000000000010"
+        const val firstOperation = "00000000-0000-4000-8000-000000000011"
+        const val secondOperation = "00000000-0000-4000-8000-000000000012"
         val target = SelectedAtelierAppendTarget(DocumentId("00000000-0000-4000-8000-000000000003"), 13)
         val terminalImport = SelectedAtelierTerminalImport(publishedDocument, publishedPage, draft, otherDraft,
             "f0f668bf610e5cf9f11d2aa50f924ada10797100e8f05de085842ddb6370a867", 8,

@@ -46,9 +46,7 @@ internal class AndroidEmptyLibraryFolder(context: Context, private val scratchDi
         val scratch = canonicalLibraryDirectory(scratchDirectory, files)
         if (scratch.toFile().usableSpace < 3 * MAX_PORTABLE_BYTES) throw IOException("Not enough space for a closed empty library")
         checkpoint()
-        val attempt = LocalEmptyLibraryAttempts(scratch, PlatformDirectorySync) { path ->
-            androidPrivateLibraryNode(path).let { (device, inode) -> "$device:$inode" }
-        }.allocate()
+        val attempt = LocalEmptyLibraryAttempts(scratch, PlatformDirectorySync, ::androidEmptyLibraryAttemptNode).allocate()
         val catalog = attempt.directory.resolve("catalog.sqlite")
         attempt.requireCurrent()
         withNewEmptyLibraryCatalog(catalog) { createdNode, requireCatalog ->
@@ -128,6 +126,9 @@ internal class AndroidEmptyLibraryFolder(context: Context, private val scratchDi
         if (AndroidLibraryDescriptorAncestry.observe(root) != expected) throw IOException("The confirmed empty folder changed")
     }
 }
+
+internal fun androidEmptyLibraryAttemptNode(path: Path): String =
+    androidPrivateLibraryNode(path).let { (device, inode) -> "$device:$inode" }
 
 /** Reserve the actual file before Room opens its name. A pre-existing valid catalog cannot acquire disposal authority. */
 internal suspend fun <T> withNewEmptyLibraryCatalog(path: Path, use: suspend (String, () -> Unit) -> T): T {

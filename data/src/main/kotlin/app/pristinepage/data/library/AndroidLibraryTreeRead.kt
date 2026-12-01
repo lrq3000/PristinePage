@@ -307,13 +307,21 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
 
     /** Produce only a detached plan. Check byte equivalence and missing objects in the final admitted pair after private staging. */
     internal suspend fun planMerge(operationId: String, destination: PairInput, incoming: PairInput,
+        forImport: Boolean = false,
         requireAuthority: () -> Unit,
-    ): MergePlan = withVerifiedPairOriginals(destination, incoming, requireAuthority) { left, right, originals ->
-        val candidate = LibraryCatalogMerge.plan(operationId, left.snapshot, right.snapshot, originals.checkpoint)
-        LibraryBackupRead.admitOriginals(candidate.catalog.originals.map { ObjectId(it.byteSha256, it.byteCount) },
-            MAX_TREE_ORIGINAL_BYTES, originals.checkpoint)
-        MergePlan(PairInput(left.tree, left.generation, originals.destinationIdentity),
-            PairInput(right.tree, right.generation, originals.incomingIdentity), candidate)
+    ): MergePlan {
+        val plan = withVerifiedPairOriginals(destination, incoming, requireAuthority, forImport = forImport) { left, right, originals ->
+            if (forImport && matchesVerifiedPortableBackup(left.snapshot, right.snapshot, MAX_TREE_ORIGINAL_BYTES,
+                    originals.destination::open, originals.incoming::open, originals.checkpoint)
+            ) return@withVerifiedPairOriginals null
+            val candidate = LibraryCatalogMerge.plan(operationId, left.snapshot, right.snapshot, originals.checkpoint)
+            LibraryBackupRead.admitOriginals(candidate.catalog.originals.map { ObjectId(it.byteSha256, it.byteCount) },
+                MAX_TREE_ORIGINAL_BYTES, originals.checkpoint)
+            MergePlan(PairInput(left.tree, left.generation, originals.destinationIdentity),
+                PairInput(right.tree, right.generation, originals.incomingIdentity), candidate)
+        }
+        // Keep the equality result provisional through the final tip, root, descriptor close and issuing activation checks.
+        return plan ?: throw LibraryImportRefusal(LibraryImportRefusal.Reason.IDENTICAL_BACKUP)
     }
 
     /** Compare both current inventories and measure capacity on the held destination. This neither reserves space nor grants a write. */
@@ -1324,8 +1332,8 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         }
     }
 
-    private suspend fun <T : Any> withVerifiedPairOriginals(left: PairInput, right: PairInput, requireAuthority: () -> Unit,
-        appended: LibraryGeneration? = null, confirmedMove: ReopenMoveRoots? = null,
+    private suspend fun <T> withVerifiedPairOriginals(left: PairInput, right: PairInput, requireAuthority: () -> Unit,
+        appended: LibraryGeneration? = null, confirmedMove: ReopenMoveRoots? = null, forImport: Boolean = false,
         project: (PairMember, PairMember, PairedOriginals) -> T,
     ): T = withContext(Dispatchers.IO) {
         LibraryProviderAttempt.runOwned { owner ->
@@ -1338,7 +1346,8 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
             requireIssuingAuthority()
             val a = localTreeDocumentId(left.tree) ?: throw LibraryTreeUnavailable("This folder provider is not supported")
             val b = localTreeDocumentId(right.tree) ?: throw LibraryTreeUnavailable("This folder provider is not supported")
-            val hints = LibraryTreeAncestryHint.parentHops(a, b)
+            // Documents and primary may spell the same location differently. Import needs a physical verdict before asking for a separation hint.
+            val hints = if (forImport) null else LibraryTreeAncestryHint.parentHops(a, b)
             val scratchRoot = canonicalLibraryDirectory(scratchDirectory, app.filesDir.toPath().toRealPath())
             val detached = withLibraryProviderSignal { signal ->
                 LibraryPairScratch.use(scratchRoot, bind = ::bindScratch) { scratch ->
@@ -1351,10 +1360,16 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
                             if (left.root?.let { it != leftIdentity } == true || right.root?.let { it != rightIdentity } == true) {
                                 throw LibraryTreeUnavailable("A confirmed library folder changed")
                             }
+                            if (forImport) requireDistinctLibraryImportSource(leftIdentity.identity, rightIdentity.identity) {
+                                first.rebindRoot(leftIdentity)
+                                second.rebindRoot(rightIdentity)
+                                requireIssuingAuthority()
+                            }
                              if (confirmedMove != null && (selectedMergeRootKey(left.tree, leftIdentity) != confirmedMove.destination ||
                                  selectedMergeRootKey(right.tree, rightIdentity) != confirmedMove.source)
                             ) throw LibraryTreeUnavailable("The confirmed Move roots changed")
-                            AndroidLibraryDescriptorAncestry.withDerivedAnchor(heldLeft, heldRight, hints, checkpoint) { requireAncestry ->
+                            val separationHint = hints ?: LibraryTreeAncestryHint.parentHops(a, b)
+                            AndroidLibraryDescriptorAncestry.withDerivedAnchor(heldLeft, heldRight, separationHint, checkpoint) { requireAncestry ->
                                 fun requireCurrent() {
                                     requireIssuingAuthority()
                                     first.rebindRoot(leftIdentity)

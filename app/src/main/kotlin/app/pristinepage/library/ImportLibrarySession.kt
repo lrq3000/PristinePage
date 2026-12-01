@@ -624,7 +624,7 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
         catch (failure: RepositoryFailure) { onFailure(failure.error) }
         catch (failure: Exception) {
             // The class name identifies the failing boundary without exposing content.
-            android.util.Log.w("PristinePage", "library-op-unmapped ${failure.javaClass.name} ${failure.message}")
+            actions.warn("library-op-unmapped ${failure.javaClass.name} ${failure.message}")
             onFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "library_operation_failed", current.value.request?.batchId ?: current.value.selectedId?.value))
         }
     }
@@ -640,7 +640,7 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
 
     private fun failed(error: OperationError) {
         // Stable identifiers only; this is what the library banner hides from the screen.
-        android.util.Log.w("PristinePage", "library-failed ${error.code} ${error.safeMessageKey} retryable=${error.retryable}")
+        actions.warn("library-failed ${error.code} ${error.safeMessageKey} retryable=${error.retryable}")
         val value = current.value
         if (selectedActivationChanged(value, error) && value.activation != null) {
             reloadAfterLibraryChange(value.activation)

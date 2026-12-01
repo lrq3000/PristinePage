@@ -51,7 +51,7 @@ object LibraryDescriptorAncestryWitness {
 
     suspend fun estimateMerge(context: Context, scratch: File, destination: Catalog, incoming: Catalog, requireAuthority: () -> Unit): MergePreview {
         val preflight = RoomLibraryTreeMergePreflight(context, scratch).verify(UUID.randomUUID().toString(),
-            destination.input, incoming.input, requireAuthority)
+            destination.input, incoming.input, requireAuthority = requireAuthority)
         val estimate = preflight.estimate
         val albums = preflight.plan.candidate.catalog.albums
         return MergePreview(albums.size, albums.flatMap { album -> album.pages.map { it.filename } },

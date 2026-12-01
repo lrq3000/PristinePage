@@ -4,6 +4,7 @@ import app.pristinepage.data.files.DirectorySync
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.file.DirectoryIteratorException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -11,6 +12,24 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
+
+data class EmptyLibraryAttemptCheck(val released: Int, val blocked: Int, val settled: Int = 0)
+
+/** Entry point for the explicit Settings check. Start empty and this check share the same private lease. */
+internal fun checkEarlierEmptyLibraryAttempts(files: Path, scratch: Path, sync: DirectorySync,
+    identity: (Path) -> String, requireSelection: () -> Unit,
+): EmptyLibraryAttemptCheck = withSelectedLibraryWriteLane(files) { lease ->
+    fun requireOwner() {
+        lease.requireCurrent(files)
+        requireSelection()
+    }
+    requireOwner()
+    if (scratch.parent != files || scratch.normalize() != scratch) throw IOException("Invalid private setup scratch")
+    val result = if (Files.notExists(scratch, NOFOLLOW_LINKS)) EmptyLibraryAttemptCheck(0, 0)
+    else LocalEmptyLibraryAttempts(scratch, sync, identity).checkEarlier(::requireOwner)
+    requireOwner()
+    result
+}
 
 /** The selected write lane owns both namespaces. Earlier, unclassified attempts have no settlement authority. */
 internal class LocalEmptyLibraryAttempts(
@@ -30,10 +49,65 @@ internal class LocalEmptyLibraryAttempts(
         }
         force(active, history, scratch)
         if (!Files.notExists(pendingSettlement, NOFOLLOW_LINKS)) reconcileSettlement()
-        if (full(active, 4)) throw IOException("Retained empty library attempts need verification")
-        if (full(history, 128)) throw IOException("The retained empty library history needs attention")
+        if (full(active, ACTIVE_LIMIT)) throw IOException("Retained empty library attempts need verification")
+        if (full(history, HISTORY_LIMIT)) throw IOException("The retained empty library history needs attention")
         return Attempt(Files.createTempDirectory(active, "empty-"), identity(active), identity(history))
     }
+
+    /** Only the v2 active inventory charges slots. The older namespace and every unclassified staged file are left in place. */
+    fun checkEarlier(requireOwner: () -> Unit): EmptyLibraryAttemptCheck {
+        requireOwner()
+        requireDirectory(scratch)
+        if (Files.notExists(active, NOFOLLOW_LINKS)) return EmptyLibraryAttemptCheck(0, 0)
+        requireDirectory(active)
+        requireDirectory(history)
+        val scratchNode = identity(scratch)
+        val activeNode = identity(active)
+        val historyNode = identity(history)
+        fun requireRoots() {
+            requireOwner()
+            if (!isExactDirectory(scratch, scratchNode) || !isExactDirectory(active, activeNode) || !isExactDirectory(history, historyNode)) {
+                throw IOException("The private setup inventory changed")
+            }
+        }
+        fun inventory(): List<Path> {
+            requireRoots()
+            val entries = leaves(active, ACTIVE_LIMIT + 2).filter { it != pendingSettlement }
+            if (entries.size > ACTIVE_LIMIT) throw IOException("The private setup inventory exceeds its limit")
+            requireRoots()
+            return entries
+        }
+
+        var released = 0
+        var settled = 0
+        if (!Files.notExists(pendingSettlement, NOFOLLOW_LINKS)) {
+            if (reconcileSettlement(preserveUnfinishedLegacy = true, requireOwner = ::requireRoots)) {
+                // The active name was already absent. This check confirmed the earlier disposition, rather than freeing another slot.
+                settled++
+            } else if (!Files.notExists(pendingSettlement, NOFOLLOW_LINKS)) {
+                return EmptyLibraryAttemptCheck(0, inventory().size)
+            }
+        }
+        for (directory in inventory().sorted()) {
+            requireRoots()
+            if (full(history, HISTORY_LIMIT)) break
+            if (!ATTEMPT.matches(directory.fileName.toString()) || !Files.notExists(history.resolve(directory.fileName), NOFOLLOW_LINKS)) continue
+            val empty = observeEmptyDirectory(directory) ?: continue
+            val attempt = Attempt(directory, activeNode, historyNode)
+            attempt.archiveEmpty(empty, ::requireRoots)
+            released++
+        }
+        return EmptyLibraryAttemptCheck(released, inventory().size, settled)
+    }
+
+    private fun observeEmptyDirectory(directory: Path): String? = try {
+        if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) null
+        else identity(directory).takeIf { node ->
+            isExactDirectory(directory, node) && leaves(directory, 1).isEmpty() && isExactDirectory(directory, node)
+        }
+    } catch (_: IOException) { null }
+    catch (_: DirectoryIteratorException) { null }
+    catch (_: SecurityException) { null }
 
     internal inner class Attempt(val directory: Path, private val activeNode: String, private val historyNode: String) {
         private val node = identity(directory)
@@ -97,7 +171,7 @@ internal class LocalEmptyLibraryAttempts(
             requireCurrent()
             if (intent != null) throw IOException("The empty library may have started publication")
             requireOnlyCatalog()
-            settle(archive = false) {
+            settle(Disposition.DISCARD) {
                 requireOnlyCatalog()
                 Files.delete(stage)
                 Files.delete(directory)
@@ -108,30 +182,54 @@ internal class LocalEmptyLibraryAttempts(
         /** Called only after the exclusive publisher verified durability and closed every provider descriptor. */
         fun archivePublished(): Path {
             requireCurrent()
-            val target = history.resolve(directory.fileName)
             val proof = publicationInventory(directory)
-            force(directory, active, history, scratch)
+            return archive(Disposition.PUBLICATION) { path ->
+                if (publicationInventory(path) != proof) throw IOException("The published empty library attempt changed")
+            }
+        }
+
+        fun archiveEmpty(observed: String, requireOwner: () -> Unit) =
+            archive(Disposition.EMPTY, requireOwner) { path ->
+                if (observed != node || observeEmptyDirectory(path) != node) {
+                    throw IOException("The unused empty library attempt changed")
+                }
+            }
+
+        private fun archive(disposition: Disposition, requireOwner: () -> Unit = {}, requireContents: (Path) -> Unit): Path {
+            requireOwner()
             requireCurrent()
-            if (!Files.notExists(target, NOFOLLOW_LINKS) || full(history, 128) || publicationInventory(directory) != proof) {
+            val target = history.resolve(directory.fileName)
+            requireContents(directory)
+            force(directory, active, history, scratch)
+            requireOwner()
+            requireCurrent()
+            if (!Files.notExists(target, NOFOLLOW_LINKS) || full(history, HISTORY_LIMIT)) {
                 throw IOException("The empty library attempt changed before archival")
             }
-            settle(archive = true) {
-                if (!Files.notExists(target, NOFOLLOW_LINKS) || publicationInventory(directory) != proof) {
+            requireContents(directory)
+            settle(disposition, requireOwner) {
+                requireOwner()
+                if (!Files.notExists(target, NOFOLLOW_LINKS)) {
                     throw IOException("The empty library attempt changed during archival")
                 }
+                requireContents(directory)
                 Files.move(directory, target, ATOMIC_MOVE)
                 force(active, history)
-                if (!Files.notExists(directory, NOFOLLOW_LINKS) || !isExactDirectory(target, node) || publicationInventory(target) != proof) {
+                requireOwner()
+                if (!Files.notExists(directory, NOFOLLOW_LINKS) || !isExactDirectory(target, node)) {
                     throw IOException("The empty library history could not be verified")
                 }
+                requireContents(target)
             }
             return target
         }
 
-        private fun settle(archive: Boolean, action: () -> Unit) {
+        private fun settle(disposition: Disposition, requireOwner: () -> Unit = {}, action: () -> Unit) {
             // Pin the unresolved status before any operation can remove an active name. A failed rename, unlink, or barrier keeps this fence.
             val name = directory.fileName.toString()
-            val proof = settlementRecord(name, if (archive) directory else null)
+            val proof = settlementRecord(name, disposition, directory.takeIf { disposition.retainsDirectory })
+            requireOwner()
+            requireCurrent()
             FileChannel.open(pendingSettlement, CREATE_NEW, WRITE, NOFOLLOW_LINKS).use { channel ->
                 val bytes = ByteBuffer.wrap(proof)
                 while (bytes.hasRemaining()) if (channel.write(bytes) <= 0) throw IOException("The empty library settlement could not be recorded")
@@ -139,10 +237,11 @@ internal class LocalEmptyLibraryAttempts(
             }
             val fence = identity(pendingSettlement)
             force(active, scratch)
+            requireOwner()
             requireCurrent()
             settled = true
             action()
-            finishSettlement(name, archive, fence, proof)
+            finishSettlement(name, disposition, fence, proof, requireOwner)
         }
 
         private fun requireOnlyCatalog() {
@@ -186,59 +285,74 @@ internal class LocalEmptyLibraryAttempts(
     }
 
     /** Cold settlement observes completed work or leaves its exact unfinished attempt charged. It never moves or removes an attempt. */
-    private fun reconcileSettlement() {
+    private fun reconcileSettlement(preserveUnfinishedLegacy: Boolean = false, requireOwner: () -> Unit = {}): Boolean {
+        requireOwner()
         val fence = identity(pendingSettlement)
         val proof = readBounded(pendingSettlement, 257)
         val fields = proof.toString(Charsets.US_ASCII).split('\n')
-        if (fields.size != 5 || fields[0] != SETTLEMENT || fields[1] !in setOf(ARCHIVE, DISCARD) ||
+        if (fields.size != 5 || fields[0] != SETTLEMENT ||
             !ATTEMPT.matches(fields[2]) || !DIGEST.matches(fields[3]) || fields[4].isNotEmpty()
         ) throw IOException("An empty library settlement needs verification")
         val name = fields[2]
-        val archive = fields[1] == ARCHIVE
+        val disposition = Disposition.entries.singleOrNull { it.wire == fields[1] }
+            ?: throw IOException("An empty library settlement needs verification")
         val original = active.resolve(name)
         if (Files.notExists(original, NOFOLLOW_LINKS)) {
-            finishSettlement(name, archive, fence, proof)
-            return
+            finishSettlement(name, disposition, fence, proof, requireOwner)
+            return true
         }
+        // The new empty-only proof binds the exact unused directory. If its private rename did not run, it can be checked again after the fence clears.
+        if (preserveUnfinishedLegacy && disposition != Disposition.EMPTY) return false
 
         requireDirectory(original)
         val node = identity(original)
         val retained = history.resolve(name)
         fun requireUnfinishedAttempt() {
             if (!isExactDirectory(original, node) || !Files.notExists(retained, NOFOLLOW_LINKS) ||
-                !settlementRecord(name, original.takeIf { archive }).contentEquals(proof)
+                !settlementRecord(name, disposition, original.takeIf { disposition.retainsDirectory }).contentEquals(proof)
             ) throw IOException("The unfinished empty library settlement changed")
-            if (!archive && leaves(original, 2).any { it.fileName.toString() != CATALOG || !Files.isRegularFile(it, NOFOLLOW_LINKS) }) {
+            if (disposition == Disposition.DISCARD &&
+                leaves(original, 2).any { it.fileName.toString() != CATALOG || !Files.isRegularFile(it, NOFOLLOW_LINKS) }
+            ) {
                 throw IOException("The unfinished empty library attempt contains unexplained files")
             }
         }
         requireUnfinishedAttempt()
         force(active, history, scratch)
         requireUnfinishedAttempt()
-        clearSettlement(fence, proof)
+        clearSettlement(fence, proof, requireOwner)
+        return false
     }
 
-    private fun finishSettlement(name: String, archive: Boolean, fence: String, proof: ByteArray) {
+    private fun finishSettlement(name: String, disposition: Disposition, fence: String, proof: ByteArray, requireOwner: () -> Unit) {
+        requireOwner()
         force(active, history, scratch)
         val retained = history.resolve(name)
-        if (!Files.notExists(active.resolve(name), NOFOLLOW_LINKS) ||
-            (!archive && !Files.notExists(retained, NOFOLLOW_LINKS)) ||
-            !settlementRecord(name, retained.takeIf { archive }).contentEquals(proof)
-        ) throw IOException("The empty library settlement fence changed")
-        clearSettlement(fence, proof)
+        fun requireDisposition() {
+            if (!Files.notExists(active.resolve(name), NOFOLLOW_LINKS) ||
+                (!disposition.retainsDirectory && !Files.notExists(retained, NOFOLLOW_LINKS)) ||
+                !settlementRecord(name, disposition, retained.takeIf { disposition.retainsDirectory }).contentEquals(proof)
+            ) throw IOException("The empty library settlement fence changed")
+        }
+        requireDisposition()
+        clearSettlement(fence, proof, requireOwner)
+        if (disposition == Disposition.EMPTY) requireDisposition()
     }
 
-    private fun clearSettlement(fence: String, proof: ByteArray) {
+    private fun clearSettlement(fence: String, proof: ByteArray, requireOwner: () -> Unit) {
         if (!readBounded(pendingSettlement, proof.size + 1).contentEquals(proof) || identity(pendingSettlement) != fence) {
             throw IOException("The empty library settlement fence changed")
         }
+        requireOwner()
         Files.delete(pendingSettlement)
         force(active)
+        requireOwner()
+        if (!Files.notExists(pendingSettlement, NOFOLLOW_LINKS)) throw IOException("The empty library settlement fence still exists")
     }
 
-    private fun settlementRecord(name: String, archived: Path?): ByteArray {
+    private fun settlementRecord(name: String, disposition: Disposition, archived: Path?): ByteArray {
         if (!ATTEMPT.matches(name)) throw IOException("Invalid empty library attempt name")
-        val mode = if (archived != null) ARCHIVE else DISCARD
+        val mode = disposition.wire
         val parents = listOf(scratch, active, history)
         val roots = parents.map {
             requireDirectory(it)
@@ -249,7 +363,10 @@ internal class LocalEmptyLibraryAttempts(
             add(mode)
             add(name)
             addAll(roots)
-            if (archived != null) {
+            if (disposition == Disposition.EMPTY) {
+                val empty = checkNotNull(archived)
+                add(observeEmptyDirectory(empty) ?: throw IOException("The unused empty library attempt is no longer empty"))
+            } else if (archived != null) {
                 val node = identity(archived)
                 requireDirectory(archived)
                 add(node)
@@ -314,12 +431,16 @@ internal class LocalEmptyLibraryAttempts(
         if (!Files.isDirectory(path, NOFOLLOW_LINKS) || path.toRealPath() != path) throw IOException("Invalid private empty library root")
     }
 
+    private enum class Disposition(val wire: String, val retainsDirectory: Boolean) {
+        PUBLICATION("archive", true), DISCARD("discard", false), EMPTY("archive-empty", true),
+    }
+
     private companion object {
+        const val ACTIVE_LIMIT = 4
+        const val HISTORY_LIMIT = 128
         const val CATALOG = "catalog.sqlite"
         const val INTENT = "new-library.intent"
         const val SETTLEMENT = "pristinepage-empty-settlement-v1"
-        const val ARCHIVE = "archive"
-        const val DISCARD = "discard"
         val ATTEMPT = Regex("empty-[0-9]{1,20}")
         val DIGEST = Regex("[a-f0-9]{64}")
         val SPEND = Regex("[a-f0-9]{64}\\.spent")

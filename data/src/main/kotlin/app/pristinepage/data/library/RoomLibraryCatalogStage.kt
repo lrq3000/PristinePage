@@ -407,22 +407,30 @@ internal fun RoomLibraryCatalogReader.verifyStagedProjection(
 internal fun requireExactLibraryAlbums(actual: List<RoomLibrarySavedCatalog.Album>,
     expected: List<RoomLibrarySavedCatalog.Album>, checkpoint: () -> Unit,
 ) {
-    if (actual.map { it.row } != expected.map { it.row }) throw IOException("Staged library metadata changed")
+    val difference = libraryAlbumDifference(actual, expected, checkpoint)
+    if (difference != null) throw IOException(difference)
+}
+
+internal fun libraryAlbumDifference(actual: List<RoomLibrarySavedCatalog.Album>,
+    expected: List<RoomLibrarySavedCatalog.Album>, checkpoint: () -> Unit,
+): String? {
+    if (actual.map { it.row } != expected.map { it.row }) return "Staged library metadata changed"
     for ((album, other) in actual.zip(expected)) {
         if (album.undo.size != other.undo.size || album.undo.zip(other.undo).any { (a, b) ->
                 checkpoint()
                 !a.sameRecord(b)
-            }) throw IOException("Staged library Undo history changed")
-        if (album.pages.size != other.pages.size) throw IOException("Staged library page count changed")
+            }) return "Staged library Undo history changed"
+        if (album.pages.size != other.pages.size) return "Staged library page count changed"
         for ((page, prior) in album.pages.zip(other.pages)) {
             checkpoint()
             if (page.row != prior.row || page.filename != prior.filename || page.revisionCount != prior.revisionCount ||
                 page.revisions.zip(prior.revisions).any { (a, b) ->
                     !sameLibraryRecipe(a, b)
                 } || !sameLibraryOcr(page.savedOcr, prior.savedOcr)
-            ) throw IOException("Staged library page history changed")
+            ) return "Staged library page history changed"
         }
     }
+    return null
 }
 
 internal fun sameLibraryRecipe(a: RecipeRevisionRow, b: RecipeRevisionRow): Boolean =

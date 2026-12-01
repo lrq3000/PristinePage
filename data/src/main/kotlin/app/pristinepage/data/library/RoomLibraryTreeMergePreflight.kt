@@ -22,11 +22,12 @@ internal class RoomLibraryTreeMergePreflight(context: Context, private val scrat
         val estimate: LibraryMergePayloads.Estimate)
 
     suspend fun verify(operationId: String, destination: AndroidLibraryTreeRead.PairInput, incoming: AndroidLibraryTreeRead.PairInput,
+        forImport: Boolean = false,
         requireAuthority: () -> Unit,
     ): Observation = withContext(Dispatchers.IO) {
         val checkpoint = { coroutineContext.ensureActive() }
         val reader = AndroidLibraryTreeRead(app, scratchDirectory)
-        val plan = reader.planMerge(operationId, destination, incoming, requireAuthority)
+        val plan = reader.planMerge(operationId, destination, incoming, forImport = forImport, requireAuthority = requireAuthority)
         val root = canonicalLibraryDirectory(scratchDirectory, app.filesDir.toPath().toRealPath())
         val maximum = RoomLibraryCatalogReader.MAX_PORTABLE_BYTES
         if (root.toFile().usableSpace < 3 * maximum) throw IOException("Not enough private space to stage the merged catalog")

@@ -1,11 +1,15 @@
 package app.pristinepage.data
 
 import app.pristinepage.data.files.DirectorySync
+import app.pristinepage.data.library.EmptyLibraryAttemptCheck
 import app.pristinepage.data.library.LibraryGeneration
 import app.pristinepage.data.library.LibraryNamedPublication.FileProof
 import app.pristinepage.data.library.LocalEmptyLibraryAttempts
 import app.pristinepage.data.library.LocalLibraryMoveAuthorization
+import app.pristinepage.data.library.SelectedLibraryWriteLaneBusy
+import app.pristinepage.data.library.checkEarlierEmptyLibraryAttempts
 import app.pristinepage.data.library.fingerprintClosedLibraryCatalog
+import app.pristinepage.data.library.withSelectedLibraryWriteLane
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -23,6 +27,137 @@ import org.junit.rules.TemporaryFolder
 
 class LocalEmptyLibraryAttemptsTest {
     @get:Rule val temporary = TemporaryFolder.builder().assureDeletion().build()
+
+    @Test fun fourRetainedSetupAttemptsBlockAFifthAllocation() {
+        val scratch = saturatedSetups()
+        val failure = assertThrows(IOException::class.java) { LocalEmptyLibraryAttempts(scratch, sync, ::node).allocate() }
+        assertEquals("Retained empty library attempts need verification", failure.message)
+        assertEquals((1..4).map { "empty-$it" }, activeNames(scratch))
+    }
+
+    @Test fun explicitCheckArchivesOnlyTheEmptyCanonicalAttemptAndReleasesOneSlot() {
+        val scratch = saturatedSetups()
+        val active = scratch.resolve("files-empty-attempts-v2")
+        val empty = active.resolve("empty-1")
+        val originalNode = node(empty)
+        val archive = scratch.resolve("files-empty-history-v2/empty-1")
+        val reserved = retainedEvidence(scratch)
+
+        assertEquals(EmptyLibraryAttemptCheck(1, 3), checkSetups(scratch))
+        assertFalse(Files.exists(empty))
+        assertEquals(originalNode, node(archive))
+        assertTrue(Files.newDirectoryStream(archive).use { !it.iterator().hasNext() })
+        assertEquals(reserved, retainedEvidence(scratch))
+        assertEquals(EmptyLibraryAttemptCheck(0, 3), checkSetups(scratch))
+        val newAttempt = LocalEmptyLibraryAttempts(scratch, sync, ::node).allocate()
+        assertTrue(Files.isDirectory(newAttempt.directory))
+        assertEquals(4, activeNames(scratch).size)
+    }
+
+    @Test fun catalogOnlyAttemptIsStillBlockedAlongWithTheOtherUncertainEntries() {
+        val scratch = saturatedSetups()
+        val catalog = Files.writeString(scratch.resolve("files-empty-attempts-v2/empty-1/catalog.sqlite"), "unclassified catalog")
+        val reserved = retainedEvidence(scratch)
+        assertEquals(EmptyLibraryAttemptCheck(0, 4), checkSetups(scratch))
+        assertEquals("unclassified catalog", Files.readString(catalog))
+        assertEquals(reserved, retainedEvidence(scratch))
+        assertThrows(IOException::class.java) { LocalEmptyLibraryAttempts(scratch, sync, ::node).allocate() }
+    }
+
+    @Test fun inaccessibleAttemptDoesNotBecomeAReportedRelease() {
+        val scratch = saturatedSetups()
+        val inaccessible = scratch.resolve("files-empty-attempts-v2/empty-1")
+        val result = checkEarlierEmptyLibraryAttempts(scratch.parent, scratch, sync, {
+            if (it == inaccessible) throw java.nio.file.AccessDeniedException(it.toString())
+            node(it)
+        }) {}
+        assertEquals(EmptyLibraryAttemptCheck(0, 4), result)
+        assertTrue(Files.isDirectory(inaccessible))
+    }
+
+    @Test fun aFailedHistoryBarrierOnlyReleasesAfterExactDurableReadback() {
+        val scratch = saturatedSetups()
+        val archive = scratch.resolve("files-empty-history-v2/empty-1")
+        val failed = DirectorySync { it.toPath() != archive.parent || !Files.exists(archive) }
+        assertThrows(IOException::class.java) { checkSetups(scratch, failed) }
+        assertTrue(Files.isDirectory(archive))
+        assertTrue(Files.exists(scratch.resolve("files-empty-attempts-v2/settlement-unconfirmed")))
+        assertThrows(IOException::class.java) { checkSetups(scratch, failed) }
+        assertEquals(EmptyLibraryAttemptCheck(0, 3, settled = 1), checkSetups(scratch))
+        assertEquals(EmptyLibraryAttemptCheck(0, 3), checkSetups(scratch))
+    }
+
+    @Test fun repeatCheckCanReleaseAnExactEmptyAttemptAfterTheFenceBarrierRefusedBeforeRename() {
+        val scratch = saturatedSetups()
+        val active = scratch.resolve("files-empty-attempts-v2")
+        val empty = active.resolve("empty-1")
+        val fence = active.resolve("settlement-unconfirmed")
+        val original = node(empty)
+        val failed = DirectorySync { it.toPath() != active || !Files.exists(fence) }
+        assertThrows(IOException::class.java) { checkSetups(scratch, failed) }
+        assertTrue(Files.exists(fence))
+        assertEquals(original, node(empty))
+        assertEquals(EmptyLibraryAttemptCheck(1, 3), checkSetups(scratch))
+        assertEquals(original, node(scratch.resolve("files-empty-history-v2/empty-1")))
+    }
+
+    @Test fun aLaterBarrierFailureDoesNotUndoAnEarlierDurableSlotRelease() {
+        val scratch = temporary.newFolder().canonicalFile.toPath().let { Files.createDirectory(it.resolve("scratch")) }
+        val active = Files.createDirectory(scratch.resolve("files-empty-attempts-v2"))
+        val history = Files.createDirectory(scratch.resolve("files-empty-history-v2"))
+        val first = Files.createDirectory(active.resolve("empty-1"))
+        val second = Files.createDirectory(active.resolve("empty-2"))
+        val firstNode = node(first)
+        val failed = DirectorySync { it.toPath() != second }
+        assertThrows(IOException::class.java) { checkSetups(scratch, failed) }
+        assertFalse(Files.exists(first))
+        assertEquals(firstNode, node(history.resolve(first.fileName)))
+        assertTrue(Files.isDirectory(second))
+        assertTrue(Files.notExists(active.resolve("settlement-unconfirmed")))
+        assertEquals(EmptyLibraryAttemptCheck(1, 0), checkSetups(scratch))
+    }
+
+    @Test fun aSubstitutedEmptyArchiveDoesNotSettleAVisibleDisposition() {
+        val scratch = saturatedSetups()
+        val archive = scratch.resolve("files-empty-history-v2/empty-1")
+        assertThrows(IOException::class.java) {
+            checkSetups(scratch, DirectorySync { it.toPath() != archive.parent || !Files.exists(archive) })
+        }
+        val displaced = Files.move(archive, scratch.resolve("displaced-empty"))
+        Files.createDirectory(archive)
+        Files.setAttribute(archive, "basic:creationTime", FileTime.fromMillis(100_000))
+        assertThrows(IOException::class.java) { checkSetups(scratch) }
+        assertTrue(Files.isDirectory(displaced))
+        assertTrue(Files.isDirectory(archive))
+        assertTrue(Files.exists(scratch.resolve("files-empty-attempts-v2/settlement-unconfirmed")))
+    }
+
+    @Test fun completedExistingPublicationDispositionSettlesOnceWithoutCountingAnAlreadyAbsentSlot() {
+        val files = temporary.newFolder().canonicalFile.toPath()
+        val scratch = Files.createDirectory(files.resolve("scratch"))
+        val archived = interruptArchive(scratch)
+        val records = archived.toFile().listFiles()!!.associate { it.name to it.readBytes().toList() }
+        assertEquals(EmptyLibraryAttemptCheck(0, 0, settled = 1), checkSetups(scratch))
+        assertEquals(EmptyLibraryAttemptCheck(0, 0), checkSetups(scratch))
+        assertEquals(records, archived.toFile().listFiles()!!.associate { it.name to it.readBytes().toList() })
+    }
+
+    @Test fun staleAuthorityAndAContendedSelectedLaneCannotInspectOrChangeAttempts() {
+        val scratch = saturatedSetups()
+        var touched = false
+        val readIdentity: (Path) -> String = { path -> touched = true; node(path) }
+        val before = activeNames(scratch)
+        assertThrows(IOException::class.java) {
+            checkEarlierEmptyLibraryAttempts(scratch.parent, scratch, sync, readIdentity) { throw IOException("Obsolete activation") }
+        }
+        withSelectedLibraryWriteLane(scratch.parent) {
+            assertThrows(SelectedLibraryWriteLaneBusy::class.java) {
+                checkEarlierEmptyLibraryAttempts(scratch.parent, scratch, sync, readIdentity) {}
+            }
+        }
+        assertFalse(touched)
+        assertEquals(before, activeNames(scratch))
+    }
 
     @Test fun fourCompletedInitializationsPreserveTheirSpendsWithoutBlockingTheNext() {
         val attempts = attempts()
@@ -205,6 +340,35 @@ class LocalEmptyLibraryAttemptsTest {
     }
 
     private fun attempts() = LocalEmptyLibraryAttempts(temporary.newFolder().canonicalFile.toPath(), sync, ::node)
+
+    private fun saturatedSetups(): Path {
+        val files = temporary.newFolder().canonicalFile.toPath()
+        val scratch = Files.createDirectory(files.resolve("scratch"))
+        val active = Files.createDirectory(scratch.resolve("files-empty-attempts-v2"))
+        Files.createDirectory(scratch.resolve("files-empty-history-v2"))
+        val entries = (1..4).map { Files.createDirectory(active.resolve("empty-$it")) }
+        Files.writeString(entries[1].resolve("new-library.intent"), "unresolved intent")
+        val journal = LocalLibraryMoveAuthorization(entries[2].toFile(), sync)
+        journal.consume("a".repeat(64), "c".repeat(64), FileProof("1:2", "d".repeat(64), 10))
+        Files.writeString(entries[3].resolve("unexplained.part"), "keep this evidence")
+        val legacy = Files.createDirectory(scratch.resolve("files-empty-attempts"))
+        Files.writeString(Files.createDirectory(legacy.resolve("empty-5")).resolve("legacy.part"), "retained legacy")
+        return scratch
+    }
+
+    private fun activeNames(scratch: Path) = Files.newDirectoryStream(scratch.resolve("files-empty-attempts-v2")).use {
+        it.map { path -> path.fileName.toString() }.sorted()
+    }
+
+    private fun checkSetups(scratch: Path, barrier: DirectorySync = sync) =
+        checkEarlierEmptyLibraryAttempts(scratch.parent, scratch, barrier, ::node) {}
+
+    private fun retainedEvidence(scratch: Path) = listOf(
+        "files-empty-attempts-v2/empty-2/new-library.intent",
+        "files-empty-attempts-v2/empty-3/${"a".repeat(64)}.spent",
+        "files-empty-attempts-v2/empty-4/unexplained.part",
+        "files-empty-attempts/empty-5/legacy.part",
+    ).associateWith { Files.readAllBytes(scratch.resolve(it)).toList() }
 
     private fun node(path: Path): String =
         Files.readAttributes(path, BasicFileAttributes::class.java).let { (it.fileKey() ?: it.creationTime()).toString() }
