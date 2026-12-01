@@ -40,4 +40,4 @@ internal object LibraryProviderAttempt {
     }
 }
 
-internal class LibraryProviderBusy : IOException("Another library folder operation is still in progress")
+class LibraryProviderBusy : IOException("Another library folder operation is still in progress")

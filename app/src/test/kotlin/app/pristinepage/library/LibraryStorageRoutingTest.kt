@@ -8,6 +8,11 @@ import app.pristinepage.data.library.DefaultImportStatus
 import app.pristinepage.data.library.EmptyLibraryAttemptCheck
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryImportRefusal
+import app.pristinepage.data.library.LibraryProviderBusy
+import app.pristinepage.data.model.OperationError
+import app.pristinepage.data.model.OperationErrorCode
+import app.pristinepage.data.model.RepositoryFailure
+import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,7 +51,7 @@ class LibraryStorageRoutingTest {
             val grants = mutableSetOf(tree, "unrelated")
             var review: String? = null
             var writes = 0
-            prepareLibraryImport(location, source, acquire = {
+            prepareLibraryImport(location, source, currentActivation = { active }, acquire = {
                 events += "acquire"
                 assertTrue(grants.add(source))
                 AutoCloseable { events += "cleanup"; assertTrue(grants.remove(source)) }
@@ -69,7 +74,7 @@ class LibraryStorageRoutingTest {
     @Test fun inaccessibleBackupClosesPreviewAndShowsABackupSpecificVerificationNotice() = runTest {
         val location = AndroidLibraryStartup.Location(active, null, false)
         val events = mutableListOf<String>()
-        prepareLibraryImport(location, "backup", acquire = { AutoCloseable { events += "cleanup" } },
+        prepareLibraryImport(location, "backup", currentActivation = { active }, acquire = { AutoCloseable { events += "cleanup" } },
             inspect = { throw java.io.IOException("Backup original is unreadable") },
             showReview = { _: Unit, _ -> error("Unverified backup reached review") },
             showNotice = {
@@ -79,6 +84,111 @@ class LibraryStorageRoutingTest {
                 events += "notice"
             })
         assertEquals(listOf("cleanup", "notice"), events)
+    }
+
+    @Test fun importPreparationReportsTypedFailuresWithoutBlamingTheBackup() = runTest {
+        val location = AndroidLibraryStartup.Location(active, "Scans", false)
+        val failures = listOf(
+            LibraryProviderBusy() to R.string.library_import_busy,
+            RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "library_busy", null)) to
+                R.string.library_import_busy,
+            RepositoryFailure(OperationError(OperationErrorCode.SOURCE_UNAVAILABLE, false, "library_activation_changed", null)) to
+                R.string.library_import_activation_changed,
+            RepositoryFailure(OperationError(OperationErrorCode.PERMISSION_LOST, false, "library_reconnect_required", null)) to
+                R.string.library_import_reconnect_required,
+            RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, false, "library_graph_close_unconfirmed", null)) to
+                R.string.library_import_preparation_unavailable,
+        )
+        for ((failure, message) in failures) {
+            val events = mutableListOf<String>()
+            prepareLibraryImport(location, "backup", currentActivation = { active },
+                acquire = { AutoCloseable { events += "close" } },
+                inspect = { throw failure },
+                showReview = { _: Unit, _ -> error("An import failure reached review") },
+                showNotice = {
+                    assertEquals(listOf("close"), events)
+                    assertEquals(message, it.messageResource())
+                    events += "notice"
+                })
+            assertEquals(listOf("close", "notice"), events)
+        }
+    }
+
+    @Test fun failureToAcquirePreviewGrantDoesNotInspectOrBlameTheBackup() = runTest {
+        val location = AndroidLibraryStartup.Location(active, "Scans", false)
+        val notices = mutableListOf<Int>()
+        prepareLibraryImport<AutoCloseable, Unit>(location, "backup", currentActivation = { active },
+            acquire = { throw IOException("The platform did not persist the offered grant") },
+            inspect = { error("A missing grant reached inspection") },
+            showReview = { _, _ -> error("A missing grant reached review") },
+            showNotice = { notices += it.messageResource() })
+        assertEquals(listOf(R.string.library_import_access_unavailable), notices)
+    }
+
+    @Test fun anExceptionalPreviewReleaseStillDeliversTheRefusalAndFinishesItsClaim() = runTest {
+        val location = AndroidLibraryStartup.Location(active, "Scans", false)
+        val source = "backup"
+        val claims = ProvisionalFolderGrants()
+        val refusal = LibraryImportRefusal.Reason.IDENTICAL_BACKUP
+        val baseline = setOf("active", "unrelated")
+        for (releasedBeforeThrow in listOf(true, false)) {
+            val persisted = baseline.toMutableSet()
+            val events = mutableListOf<String>()
+            prepareLibraryImport(location, source, currentActivation = { active }, acquire = {
+                val claim = claims.claim(source)
+                assertTrue(persisted.add(source))
+                AutoCloseable {
+                    events += "close"
+                    claim.finish {
+                        if (releasedBeforeThrow) assertTrue(persisted.remove(source))
+                        throw IOException("The platform did not acknowledge the release")
+                    }
+                }
+            }, inspect = { throw LibraryImportRefusal(refusal) },
+                showReview = { _: Unit, _ -> error("A refused backup reached review") },
+                showNotice = {
+                    assertEquals(if (releasedBeforeThrow) baseline else baseline + source, persisted)
+                    assertEquals(LibraryStorageViewModel.ImportNotice.Refused(refusal), it)
+                    claims.claim(source).finish {}
+                    events += "notice"
+                })
+            assertEquals(listOf("close", "notice"), events)
+        }
+    }
+
+    @Test fun importDeliveryClosesAnObsoleteGrantWithoutPresentingItsReviewOrNotice() = runTest {
+        val location = AndroidLibraryStartup.Location(active, "Scans", false)
+        val successor = active.copy(number = active.number + 1)
+        for (refused in listOf(false, true)) {
+            var displayed = active
+            var closed = 0
+            prepareLibraryImport(location, "backup", currentActivation = { displayed },
+                acquire = { AutoCloseable { closed++ } },
+                inspect = {
+                    displayed = successor
+                    if (refused) throw LibraryImportRefusal(LibraryImportRefusal.Reason.IDENTICAL_BACKUP)
+                    "verified preview"
+                },
+                showReview = { _, _ -> throw AssertionError("An obsolete import reached review") },
+                showNotice = { throw AssertionError("An obsolete import reached the new location as a notice") })
+            assertEquals(1, closed)
+        }
+    }
+
+    @Test fun aCurrentVerifiedImportTransfersItsGrantToReview() = runTest {
+        val location = AndroidLibraryStartup.Location(active, "Scans", false)
+        var closed = 0
+        val grant = AutoCloseable { closed++ }
+        var reviewed: AutoCloseable? = null
+        prepareLibraryImport(location, "backup", currentActivation = { active }, acquire = { grant },
+            inspect = { "verified preview" }, showReview = { preview, owner ->
+                assertEquals("verified preview", preview)
+                reviewed = owner
+            }, showNotice = { error("Verified backup was refused") })
+        assertEquals(grant, reviewed)
+        assertEquals(0, closed)
+        checkNotNull(reviewed).close()
+        assertEquals(1, closed)
     }
 
     @Test fun replacingTheLocationForCutoverClearsBothNoticesEvenAtTheSameActivation() {

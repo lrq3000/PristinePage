@@ -40,6 +40,9 @@ import app.pristinepage.data.library.DefaultImportStatus
 import app.pristinepage.data.library.EmptyLibraryAttemptCheck
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryImportRefusal
+import app.pristinepage.data.library.LibraryProviderBusy
+import app.pristinepage.data.model.RepositoryFailure
+import app.pristinepage.library.LibraryStorageViewModel.ImportNotice
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
@@ -93,6 +96,7 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
     sealed interface ImportNotice {
         data class Refused(val reason: LibraryImportRefusal.Reason) : ImportNotice
         data object BackupUnverified : ImportNotice
+        enum class Unavailable : ImportNotice { BUSY, ACTIVATION_CHANGED, RECONNECT_REQUIRED, SOURCE_ACCESS, PREPARATION }
     }
 
     data class State(val location: AndroidLibraryStartup.Location? = null, val picker: Picker? = null,
@@ -199,7 +203,7 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
                 val location = services.storageLocation()
                 if (!delivery.consume(location.activation)) return@launch
                 if (picker.action == Action.IMPORT) {
-                    prepareLibraryImport(location, picked.uri.toString(), acquire = {
+                    prepareLibraryImport(location, picked.uri.toString(), currentActivation = { current.value.location?.activation }, acquire = {
                         LibraryFolderGrantHandoff(app).previewGrant(picked, writable = false)
                     }, inspect = { acquired ->
                         val destination = checkNotNull(AndroidLibraryTreeReadLabel.forUri(acquired.tree))
@@ -210,9 +214,7 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
                     }, showReview = { (destination, preview), acquired ->
                         current.value = current.value.copy(review = Review(location.activation, location.folderLabel, destination, preview, acquired))
                     }, showNotice = { notice ->
-                        if (current.value.location?.activation == location.activation) {
-                            current.value = current.value.copy(importNotice = notice)
-                        }
+                        current.value = current.value.copy(importNotice = notice)
                     })
                     return@launch
                 }
@@ -547,8 +549,9 @@ private typealias ReadDefaultImport = suspend (LibraryActivation, String?) -> De
 
 /** A refused Import cannot transfer its grant or expose a confirmation. Publish the notice after the cleanup attempt returns. */
 internal suspend fun <Grant : AutoCloseable, Preview> prepareLibraryImport(
-    location: AndroidLibraryStartup.Location, source: String, acquire: () -> Grant, inspect: suspend (Grant) -> Preview,
-    showReview: (Preview, Grant) -> Unit, showNotice: (LibraryStorageViewModel.ImportNotice) -> Unit,
+    location: AndroidLibraryStartup.Location, source: String, currentActivation: () -> LibraryActivation?,
+    acquire: () -> Grant, inspect: suspend (Grant) -> Preview,
+    showReview: (Preview, Grant) -> Unit, showNotice: (ImportNotice) -> Unit,
 ) {
     var pending: Grant? = null
     val notice = try {
@@ -558,15 +561,26 @@ internal suspend fun <Grant : AutoCloseable, Preview> prepareLibraryImport(
         val grant = checkNotNull(pending)
         val preview = inspect(grant)
         currentCoroutineContext().ensureActive()
+        // Check the presented activation before handing off ownership, with no suspension before publishing the review.
+        if (currentActivation() != location.activation) return
         showReview(preview, grant)
         pending = null
         return
     } catch (canceled: CancellationException) {
         throw canceled
     } catch (refusal: LibraryImportRefusal) {
-        LibraryStorageViewModel.ImportNotice.Refused(refusal.reason)
+        ImportNotice.Refused(refusal.reason)
+    } catch (_: LibraryProviderBusy) {
+        ImportNotice.Unavailable.BUSY
+    } catch (failure: RepositoryFailure) {
+        when (failure.error.safeMessageKey) {
+            "library_busy" -> ImportNotice.Unavailable.BUSY
+            "library_activation_changed" -> ImportNotice.Unavailable.ACTIVATION_CHANGED
+            "library_reconnect_required" -> ImportNotice.Unavailable.RECONNECT_REQUIRED
+            else -> ImportNotice.Unavailable.PREPARATION
+        }
     } catch (_: Exception) {
-        LibraryStorageViewModel.ImportNotice.BackupUnverified
+        if (pending == null) ImportNotice.Unavailable.SOURCE_ACCESS else ImportNotice.BackupUnverified
     } finally {
         withContext(NonCancellable + Dispatchers.IO) {
             try { pending?.close() }
@@ -574,7 +588,7 @@ internal suspend fun <Grant : AutoCloseable, Preview> prepareLibraryImport(
         }
     }
     currentCoroutineContext().ensureActive()
-    showNotice(notice)
+    if (currentActivation() == location.activation) showNotice(notice)
 }
 
 internal suspend fun checkEarlierSetupAttempts(current: MutableStateFlow<LibraryStorageViewModel.State>, issuedAt: LibraryActivation,
@@ -689,9 +703,14 @@ internal fun LibraryImportRefusal.Reason.messageResource(): Int = when (this) {
     LibraryImportRefusal.Reason.IDENTICAL_BACKUP -> R.string.library_import_identical_backup
 }
 
-internal fun LibraryStorageViewModel.ImportNotice.messageResource(): Int = when (this) {
-    is LibraryStorageViewModel.ImportNotice.Refused -> reason.messageResource()
-    LibraryStorageViewModel.ImportNotice.BackupUnverified -> R.string.library_import_backup_unverified
+internal fun ImportNotice.messageResource(): Int = when (this) {
+    is ImportNotice.Refused -> reason.messageResource()
+    ImportNotice.BackupUnverified -> R.string.library_import_backup_unverified
+    ImportNotice.Unavailable.BUSY -> R.string.library_import_busy
+    ImportNotice.Unavailable.ACTIVATION_CHANGED -> R.string.library_import_activation_changed
+    ImportNotice.Unavailable.RECONNECT_REQUIRED -> R.string.library_import_reconnect_required
+    ImportNotice.Unavailable.SOURCE_ACCESS -> R.string.library_import_access_unavailable
+    ImportNotice.Unavailable.PREPARATION -> R.string.library_import_preparation_unavailable
 }
 
 private fun SelectedMoveStatus.defaultMoveToKeep(): String? = when (this) {
