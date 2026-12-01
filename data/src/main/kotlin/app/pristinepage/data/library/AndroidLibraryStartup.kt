@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.Settings
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderCoordinator
+import app.pristinepage.data.files.PlatformDirectorySync
 import app.pristinepage.data.model.DocumentId
 import app.pristinepage.data.model.DocumentMutationResult
 import app.pristinepage.data.model.DocumentOverview
@@ -905,6 +906,18 @@ class AndroidLibraryStartup(context: Context) {
             val reader = AndroidLibraryTreeRead(app, scratchDirectory)
             AndroidEmptyLibraryFolder(app, scratchDirectory).start(preview.tree, preview.root, previous, requireCurrent) { generation ->
                 reader.verifyRecipeEditTarget(preview.tree, generation, requireCurrent).also { reader.requireConfirmedRoot(it, preview.root) }
+            }
+        }
+
+    /** Observe or settle private setup evidence without opening, writing or selecting any library folder. */
+    suspend fun checkEarlierSetupAttempts(scratchDirectory: File, issuedAt: LibraryActivation): EmptyLibraryAttemptCheck =
+        withContext(Dispatchers.IO) {
+            val files = app.filesDir.toPath().toRealPath()
+            val (authority, before) = readSelectionOnIo(allowBootstrap = false) ?: activationChanged()
+            if (before.activation() != issuedAt) activationChanged()
+            checkEarlierEmptyLibraryAttempts(files, scratchDirectory.toPath(), PlatformDirectorySync, ::androidEmptyLibraryAttemptNode) {
+                coroutineContext.ensureActive()
+                if (authority.read() != before) activationChanged()
             }
         }
 

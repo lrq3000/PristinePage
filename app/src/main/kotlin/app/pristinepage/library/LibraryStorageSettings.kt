@@ -34,6 +34,7 @@ import app.pristinepage.data.library.AndroidLibraryStartup.DefaultRetirementRevi
 import app.pristinepage.data.library.AndroidLibraryStartup.SelectedMoveStatus
 import app.pristinepage.data.library.DefaultFolderImportPreview
 import app.pristinepage.data.library.DefaultImportStatus
+import app.pristinepage.data.library.EmptyLibraryAttemptCheck
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryImportRefusal
 import java.io.IOException
@@ -81,6 +82,11 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
     data class Change(val old: LibraryActivation, val current: LibraryActivation?)
     data class PendingDefaultImport(val issuedAt: LibraryActivation, val operation: String)
     class KeepDefaultReview(val issuedAt: LibraryActivation, val operation: String)
+    sealed interface SetupAttemptNotice {
+        data class Checked(val result: EmptyLibraryAttemptCheck) : SetupAttemptNotice
+        data object Unavailable : SetupAttemptNotice
+    }
+
     data class State(val location: AndroidLibraryStartup.Location? = null, val picker: Picker? = null,
         val review: Review? = null, val returnReview: Boolean = false, val busy: Boolean = false, val error: Boolean = false,
         val change: Change? = null, val moveStatus: SelectedMoveStatus = SelectedMoveStatus.Unavailable,
@@ -88,8 +94,15 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
         val locationRefreshFailed: Boolean = false, val keepDefaultReview: KeepDefaultReview? = null,
         val retirementReview: DefaultRetirementReview? = null, val retirementNotice: Int? = null,
         val importRefusal: LibraryImportRefusal.Reason? = null,
+        val setupAttemptNotice: SetupAttemptNotice? = null,
     ) {
         val defaultImportUnconfirmed: Boolean get() = pendingDefaultImport != null
+
+        fun canPickFolder(reconnect: Boolean) = reconnect || moveStatus == SelectedMoveStatus.Clear
+
+        fun canCheckSetupAttempts(issuedAt: LibraryActivation): Boolean =
+            location?.activation == issuedAt && !busy && picker == null && review == null && !returnReview &&
+                keepDefaultReview == null && retirementReview == null && change == null
 
         fun eligibleToKeepDefault(issuedAt: LibraryActivation, operation: String): Boolean =
             location?.activation == issuedAt && location.folderLabel == null && !locationRefreshFailed &&
@@ -125,15 +138,21 @@ internal class LibraryStorageViewModel(context: Context, private val services: A
         viewModelScope.launch { refreshDefaultImportStatus(current, services::defaultImportStatus) }
     }
 
+    fun checkEarlierSetupAttempts(issuedAt: LibraryActivation) {
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            checkEarlierSetupAttempts(current, issuedAt, services::checkEarlierSetupAttempts)
+        }
+    }
+
     fun pick(action: Action) {
         val state = current.value
         val location = state.location ?: return
         if (state.busy || state.review != null || state.picker != null || state.retirementReview != null) return
-        if (action != Action.RECONNECT && state.moveStatus != SelectedMoveStatus.Clear) return
+        if (!state.canPickFolder(reconnect = action == Action.RECONNECT)) return
         val gate = LibraryBackupConfirmation()
         if (action == Action.IMPORT && !state.permitsImport(location)) return
         current.value = state.copy(picker = Picker(gate, checkNotNull(gate.confirm(location.activation)), action), error = false,
-            importRefusal = null)
+            importRefusal = null, setupAttemptNotice = null)
     }
 
     fun pickerUnavailable(picker: Picker) {
@@ -504,6 +523,24 @@ private fun LibraryStorageViewModel.State.permitsImport(location: AndroidLibrary
 
 private typealias ReadDefaultImport = suspend (LibraryActivation, String?) -> DefaultImportStatus
 
+internal suspend fun checkEarlierSetupAttempts(current: MutableStateFlow<LibraryStorageViewModel.State>, issuedAt: LibraryActivation,
+    check: suspend (LibraryActivation) -> EmptyLibraryAttemptCheck,
+) {
+    val before = current.value
+    if (!before.canCheckSetupAttempts(issuedAt)) return
+    val checking = before.copy(busy = true, setupAttemptNotice = null)
+    current.value = checking
+    try {
+        val notice = try { LibraryStorageViewModel.SetupAttemptNotice.Checked(check(issuedAt)) }
+        catch (canceled: CancellationException) { throw canceled }
+        catch (_: Exception) { LibraryStorageViewModel.SetupAttemptNotice.Unavailable }
+        currentCoroutineContext().ensureActive()
+        if (current.value === checking) current.value = checking.copy(busy = false, setupAttemptNotice = notice)
+    } finally {
+        if (current.value === checking) current.value = checking.copy(busy = false)
+    }
+}
+
 private suspend fun readDefaultImportStatus(before: LibraryStorageViewModel.State, location: AndroidLibraryStartup.Location,
     read: ReadDefaultImport,
 ): DefaultImportStatus {
@@ -554,7 +591,8 @@ internal suspend fun refreshStorageLocation(current: MutableStateFlow<LibrarySto
         if (current.value === before) {
             val next = before.withDefaultImportStatus(observed, importStatus)
                 .copy(location = observed, moveStatus = status, locationRefreshFailed = false,
-                    importRefusal = before.importRefusal.takeIf { before.location?.activation == observed.activation })
+                    importRefusal = before.importRefusal.takeIf { before.location?.activation == observed.activation },
+                    setupAttemptNotice = before.setupAttemptNotice.takeIf { before.location?.activation == observed.activation })
             current.value = if (next.keepDefaultReview?.let(next::canConfirmKeepDefault) == false) next.copy(keepDefaultReview = null) else next
         }
     } catch (canceled: CancellationException) { throw canceled }
@@ -640,7 +678,7 @@ private fun SelectedMoveStatus.defaultMoveToKeep(): String? = when (this) {
     Column {
         if (location?.folderLabel != null) Text(label, style = MaterialTheme.typography.titleMedium)
         Button(onClick = { owner.pick(if (reconnect) LibraryStorageViewModel.Action.RECONNECT
-            else LibraryStorageViewModel.Action.CHANGE) }, enabled = selectable && (reconnect || clearForNewAction),
+            else LibraryStorageViewModel.Action.CHANGE) }, enabled = selectable && state.canPickFolder(reconnect),
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("library-storage-folder")) {
             Text(stringResource(if (reconnect) R.string.library_reconnect else R.string.library_change_folder))
         }
@@ -648,6 +686,23 @@ private fun SelectedMoveStatus.defaultMoveToKeep(): String? = when (this) {
             enabled = selectable && !reconnect && clearForNewAction && state.permitsImport(location),
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("library-storage-import")) {
             Text(stringResource(R.string.library_import))
+        }
+        if (location != null) {
+            TextButton(onClick = { owner.checkEarlierSetupAttempts(location.activation) },
+                enabled = selectable && state.canCheckSetupAttempts(location.activation),
+                modifier = Modifier.heightIn(min = 48.dp).testTag("library-storage-check-setup-attempts")) {
+                Text(stringResource(R.string.library_check_setup_attempts))
+            }
+        }
+        when (val notice = state.setupAttemptNotice) {
+            is LibraryStorageViewModel.SetupAttemptNotice.Checked -> {
+                Text(stringResource(R.string.library_setup_attempts_checked, notice.result.released, notice.result.blocked))
+                if (notice.result.released == 0 && notice.result.blocked == 4) {
+                    Text(stringResource(R.string.library_setup_attempts_all_blocked))
+                }
+            }
+            LibraryStorageViewModel.SetupAttemptNotice.Unavailable -> Text(stringResource(R.string.library_setup_attempts_unavailable))
+            null -> Unit
         }
         if (location?.folderLabel != null && location.defaultCopy in setOf(DefaultCopyStatus.Retained, DefaultCopyStatus.Reviewable)) {
             TextButton(onClick = owner::reviewDefault, enabled = selectable && state.canReturnToDefault(),

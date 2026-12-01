@@ -27,6 +27,10 @@
     <string name="library_default_cleanup_unconfirmed">Cleanup of the old Default copy could not be confirmed.</string>
     <string name="library_check_move_status">Check move status again</string>
     <string name="library_empty_start">Start an empty library</string>
+    <string name="library_check_setup_attempts">Check earlier setup attempts</string>
+    <string name="library_setup_attempts_checked">Setup slots released: %1$d. Still blocked: %2$d.</string>
+    <string name="library_setup_attempts_all_blocked">All four setup slots are still blocked. You can still open an existing library if that option is available.</string>
+    <string name="library_setup_attempts_unavailable">PristinePage could not verify the earlier setup attempts. No slot release was confirmed.</string>
     <string name="library_import">Import library</string>
     <string name="library_import_active_folder">This is your active library folder. Choose a different folder to import.</string>
     <string name="library_import_identical_backup">This backup matches your active library. Nothing was imported. Choose a different backup to import.</string>

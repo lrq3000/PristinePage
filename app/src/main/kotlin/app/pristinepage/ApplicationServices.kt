@@ -158,9 +158,10 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
 
     internal suspend fun existingStorageLocation() = libraryStartup.location(allowBootstrap = false)
 
-    private suspend fun selectedLibraryScratch(): File = withContext(Dispatchers.IO) {
+    private suspend fun selectedLibraryScratch(create: Boolean = true): File = withContext(Dispatchers.IO) {
         val files = context.filesDir.canonicalFile
         val requested = File(files, "library-working-scratch")
+        if (!create) return@withContext requested
         if ((!requested.isDirectory && !requested.mkdir()) || requested.canonicalFile != requested || !requested.isDirectory) {
             throw IOException("The selected library scratch directory is unavailable")
         }
@@ -190,6 +191,9 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
 
     internal suspend fun selectedMoveStatus(activation: LibraryActivation): AndroidLibraryStartup.SelectedMoveStatus =
         withSelectedLibraryLane { libraryStartup.selectedMoveStatus(activation) }
+
+    internal suspend fun checkEarlierSetupAttempts(activation: LibraryActivation) =
+        withSelectedLibraryLane { libraryStartup.checkEarlierSetupAttempts(selectedLibraryScratch(create = false), activation) }
 
     internal suspend fun keepDefaultAfterMove(activation: LibraryActivation, operation: String) =
         withSelectedLibraryLane { libraryStartup.keepDefaultAfterMove(activation, operation) }

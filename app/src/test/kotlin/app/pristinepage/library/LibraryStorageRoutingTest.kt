@@ -5,6 +5,7 @@ import app.pristinepage.data.library.AndroidLibraryStartup
 import app.pristinepage.data.library.AndroidLibraryStartup.DefaultCopyStatus
 import app.pristinepage.data.library.AndroidLibraryStartup.SelectedMoveStatus
 import app.pristinepage.data.library.DefaultImportStatus
+import app.pristinepage.data.library.EmptyLibraryAttemptCheck
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryImportRefusal
 import kotlinx.coroutines.CompletableDeferred
@@ -36,6 +37,44 @@ class LibraryStorageRoutingTest {
 
     @Test fun identicalBackupHasItsOwnLibraryStorageImportNotice() {
         assertEquals(R.string.library_import_identical_backup, LibraryImportRefusal.Reason.IDENTICAL_BACKUP.messageResource())
+    }
+
+    @Test fun aSetupCheckReportsAllBlockedSlotsWithoutBlockingOpenExisting() = runTest {
+        val location = AndroidLibraryStartup.Location(active, null, false)
+        val state = MutableStateFlow(LibraryStorageViewModel.State(location = location, moveStatus = SelectedMoveStatus.Clear))
+        checkEarlierSetupAttempts(state, active) {
+            assertEquals(active, it)
+            assertTrue(state.value.busy)
+            EmptyLibraryAttemptCheck(0, 4)
+        }
+        assertEquals(LibraryStorageViewModel.SetupAttemptNotice.Checked(EmptyLibraryAttemptCheck(0, 4)), state.value.setupAttemptNotice)
+        assertFalse(state.value.busy)
+        assertTrue(state.value.canPickFolder(reconnect = false))
+        assertEquals(null, state.value.picker)
+        assertEquals(null, state.value.change)
+    }
+
+    @Test fun aSetupCheckUsesTheIssuingActivationAndWithholdsAStaleResult() = runTest {
+        val original = AndroidLibraryStartup.Location(active, null, false)
+        val successor = original.copy(activation = active.copy(number = active.number + 1))
+        val state = MutableStateFlow(LibraryStorageViewModel.State(location = original))
+        val held = CompletableDeferred<EmptyLibraryAttemptCheck>()
+        checkEarlierSetupAttempts(state, successor.activation) { error("A stale action entered the service") }
+        val check = launch(start = CoroutineStart.UNDISPATCHED) { checkEarlierSetupAttempts(state, active) { held.await() } }
+        state.value = LibraryStorageViewModel.State(location = successor)
+        held.complete(EmptyLibraryAttemptCheck(1, 3))
+        check.join()
+        assertEquals(successor, state.value.location)
+        assertEquals(null, state.value.setupAttemptNotice)
+    }
+
+    @Test fun aFailedSetupCheckDoesNotReportAnEarlierRelease() = runTest {
+        val earlier = LibraryStorageViewModel.SetupAttemptNotice.Checked(EmptyLibraryAttemptCheck(1, 3))
+        val state = MutableStateFlow(LibraryStorageViewModel.State(location = AndroidLibraryStartup.Location(active, null, false),
+            setupAttemptNotice = earlier))
+        checkEarlierSetupAttempts(state, active) { throw java.io.IOException("Private settlement could not be forced") }
+        assertEquals(LibraryStorageViewModel.SetupAttemptNotice.Unavailable, state.value.setupAttemptNotice)
+        assertFalse(state.value.busy)
     }
 
     @Test fun anExactRootOrTipRefusalRequiresReconnectEvenIfTheRecordedModesAreStillRetained() {
