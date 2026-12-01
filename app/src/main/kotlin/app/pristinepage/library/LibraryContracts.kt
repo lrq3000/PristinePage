@@ -19,6 +19,7 @@ data class LibraryStartup(val report: RecoveryReport, val activation: LibraryAct
 
 /** Immediate foreground commands against the existing Application-owned store. These ports carry no Activity, live bitmap, private path or persistable-grant promise. Real adapter delegates to the already tested repositories/controller. */
 interface LibraryActions {
+    fun warn(message: String) = Unit
     suspend fun startup(): RecoveryReport
     suspend fun openLibrary(): LibraryStartup = LibraryStartup(startup())
     suspend fun list(after: DocumentId?, limit: Int): List<DocumentSummary>

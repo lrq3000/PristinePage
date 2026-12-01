@@ -38,6 +38,10 @@ class ApplicationLibraryActions private constructor(
     internal constructor(context: Context?, onPagesSaved: ((LibraryActivation, DocumentId, List<PageId>) -> Unit)?,
         services: ApplicationServices) : this(context, onPagesSaved, services::imports, services)
 
+    override fun warn(message: String) {
+        android.util.Log.w("PristinePage", message)
+    }
+
     override suspend fun startup() = open().startupRecovery
     override suspend fun openLibrary() = scoped?.openLibraryPresentation() ?: open().let { LibraryStartup(it.startupRecovery, it.activation) }
     override val supportsSelectedPageSearch: Boolean get() = scoped != null
