@@ -309,12 +309,19 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
     internal suspend fun planMerge(operationId: String, destination: PairInput, incoming: PairInput,
         forImport: Boolean = false,
         requireAuthority: () -> Unit,
-    ): MergePlan = withVerifiedPairOriginals(destination, incoming, requireAuthority, forImport = forImport) { left, right, originals ->
-        val candidate = LibraryCatalogMerge.plan(operationId, left.snapshot, right.snapshot, originals.checkpoint)
-        LibraryBackupRead.admitOriginals(candidate.catalog.originals.map { ObjectId(it.byteSha256, it.byteCount) },
-            MAX_TREE_ORIGINAL_BYTES, originals.checkpoint)
-        MergePlan(PairInput(left.tree, left.generation, originals.destinationIdentity),
-            PairInput(right.tree, right.generation, originals.incomingIdentity), candidate)
+    ): MergePlan {
+        val plan = withVerifiedPairOriginals(destination, incoming, requireAuthority, forImport = forImport) { left, right, originals ->
+            if (forImport && matchesVerifiedPortableBackup(left.snapshot, right.snapshot, MAX_TREE_ORIGINAL_BYTES,
+                    originals.destination::open, originals.incoming::open, originals.checkpoint)
+            ) return@withVerifiedPairOriginals null
+            val candidate = LibraryCatalogMerge.plan(operationId, left.snapshot, right.snapshot, originals.checkpoint)
+            LibraryBackupRead.admitOriginals(candidate.catalog.originals.map { ObjectId(it.byteSha256, it.byteCount) },
+                MAX_TREE_ORIGINAL_BYTES, originals.checkpoint)
+            MergePlan(PairInput(left.tree, left.generation, originals.destinationIdentity),
+                PairInput(right.tree, right.generation, originals.incomingIdentity), candidate)
+        }
+        // Keep the equality result provisional through the final tip, root, descriptor close and issuing activation checks.
+        return plan ?: throw LibraryImportRefusal(LibraryImportRefusal.Reason.IDENTICAL_BACKUP)
     }
 
     /** Compare both current inventories and measure capacity on the held destination. This neither reserves space nor grants a write. */
@@ -1325,7 +1332,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         }
     }
 
-    private suspend fun <T : Any> withVerifiedPairOriginals(left: PairInput, right: PairInput, requireAuthority: () -> Unit,
+    private suspend fun <T> withVerifiedPairOriginals(left: PairInput, right: PairInput, requireAuthority: () -> Unit,
         appended: LibraryGeneration? = null, confirmedMove: ReopenMoveRoots? = null, forImport: Boolean = false,
         project: (PairMember, PairMember, PairedOriginals) -> T,
     ): T = withContext(Dispatchers.IO) {

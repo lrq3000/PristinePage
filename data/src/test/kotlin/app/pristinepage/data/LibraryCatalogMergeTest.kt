@@ -26,6 +26,7 @@ import app.pristinepage.data.library.LibraryCatalogMerge
 import app.pristinepage.data.library.LibrarySavedOcr
 import app.pristinepage.data.library.PortableUndoEntry
 import app.pristinepage.data.library.RoomLibrarySavedCatalog
+import app.pristinepage.data.library.matchesVerifiedPortableBackup
 import app.pristinepage.data.model.DocumentId
 import app.pristinepage.data.model.DocumentMutationResult
 import app.pristinepage.data.model.JobId
@@ -37,13 +38,54 @@ import app.pristinepage.data.repository.LibraryUndoCodec.RecipePointer
 import app.pristinepage.data.repository.RecipeAdmission
 import app.pristinepage.data.repository.RoomDocumentRepository
 import java.io.IOException
+import java.io.ByteArrayInputStream
+import java.io.InputStream
+import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class LibraryCatalogMergeTest {
+    @get:Rule val backupFolders = TemporaryFolder.builder().assureDeletion().build()
+
+    @Test fun identicalBackupInADisjointFolderMatchesEditsUndoAndSavedOcrBeforePlanning() {
+        val original = byteArrayOf(1, 2, 3, 4, 5)
+        val active = backupFolders.newFolder("active").resolve("original").apply { writeBytes(original) }
+        val backup = backupFolders.newFolder("backup").resolve("original").apply { writeBytes(original) }
+        val snapshot = editedBackup(original)
+        val exactCopy = editedBackup(original)
+        assertTrue(matchesVerifiedPortableBackup(snapshot, exactCopy, 5, { active.inputStream() }, { backup.inputStream() }) {})
+
+        val changedRevision = editedBackup(original, firstRevisionTurns = 2)
+        assertFalse(matchesVerifiedPortableBackup(snapshot, changedRevision, 5,
+            { error("Opened originals after a saved revision already differed") }, { error("Opened backup after metadata differed") }) {})
+    }
+
+    @Test fun corruptOrInaccessibleOriginalIsAVerificationFailureEvenWhenMetadataMatches() {
+        val original = byteArrayOf(1, 2, 3, 4, 5)
+        val snapshot = editedBackup(original)
+        val exactCopy = editedBackup(original)
+        val corrupt = byteArrayOf(1, 2, 3, 4, 6)
+        for (incoming: () -> InputStream? in listOf({ ByteArrayInputStream(corrupt) }, { null })) {
+            val failure = assertThrows(IOException::class.java) {
+                matchesVerifiedPortableBackup(snapshot, exactCopy, 5, { ByteArrayInputStream(original) }, { incoming() }) {}
+            }
+            assertTrue(failure.message.orEmpty().isNotBlank())
+        }
+    }
+
+    private fun editedBackup(original: ByteArray, firstRevisionTurns: Int? = null): RoomLibrarySavedCatalog.Snapshot {
+        val fixture = withRecipeUndo(Fixture(1, "Saved receipts",
+            Scan(1, "one.jpg", 'a', ocrJob = 8, secondRevision = true, day = null, firstRevisionTurns = firstRevisionTurns)))
+        val hash = MessageDigest.getInstance("SHA-256").digest(original).joinToString("") { "%02x".format(it) }
+        return RoomLibrarySavedCatalog.Snapshot(fixture.albums, fixture.sources,
+            fixture.originals.map { it.copy(byteSha256 = hash, byteCount = original.size.toLong()) }, emptyList())
+    }
+
     @Test fun defaultOcrStagesAnIncomingResultAboveTheCurrentRerunRatherThanItsOldResult() {
         val target = Fixture(1, "Cover album", Scan(1, "One.png", 'a', ocrJob = 8))
         val source = Fixture(2, "Cover album", Scan(2, "one.png", 'a', ocrJob = 9, secondRevision = true))
@@ -400,7 +442,7 @@ class LibraryCatalogMergeTest {
 
     private class Scan(val key: Int, val name: String, val hash: Char, val ocrJob: Int? = null,
         val secondRevision: Boolean = false, val removed: Boolean = false, val width: Int = 2, val initialTurns: Int = 0,
-        val day: Long? = 19_001L)
+        val day: Long? = 19_001L, val firstRevisionTurns: Int? = null)
 
     private class Fixture(document: Int, title: String, vararg scans: Scan) {
         val catalog: RoomLibrarySavedCatalog.Snapshot
@@ -421,7 +463,8 @@ class LibraryCatalogMergeTest {
                     if (scan.removed) null else ordinal++, if (scan.removed) 20L else null, 12)
                 val binding = SourceBinding(source.pixelSha256, PixelSize(source.width, source.height), source.conversionFingerprint)
                 val revisions = (1..current).map { revision ->
-                    val recipe = Recipe(geometry = GeometryRecipe.None(binding, outputQuarterTurns = scan.initialTurns + (revision - 1).toInt()))
+                    val turns = scan.firstRevisionTurns.takeIf { revision == 1L } ?: (scan.initialTurns + (revision - 1).toInt())
+                    val recipe = Recipe(geometry = GeometryRecipe.None(binding, outputQuarterTurns = turns))
                     RecipeRevisionRow(page, revision, source.sourceId, 1, RecipeCodec.encode(recipe), RecipeCodec.hash(recipe),
                         (revision - 1).takeIf { it > 0 }, 12 + revision)
                 }

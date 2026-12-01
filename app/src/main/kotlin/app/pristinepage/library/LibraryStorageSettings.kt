@@ -592,6 +592,11 @@ private object AndroidLibraryTreeReadLabel {
 internal fun AndroidLibraryStartup.Location.requiresLibraryReconnect(refusedActivation: LibraryActivation?): Boolean =
     folderLabel != null && (needsReconnect || activation == refusedActivation)
 
+internal fun LibraryImportRefusal.Reason.messageResource(): Int = when (this) {
+    LibraryImportRefusal.Reason.ACTIVE_FOLDER -> R.string.library_import_active_folder
+    LibraryImportRefusal.Reason.IDENTICAL_BACKUP -> R.string.library_import_identical_backup
+}
+
 private fun SelectedMoveStatus.defaultMoveToKeep(): String? = when (this) {
     is SelectedMoveStatus.DefaultRetained -> operation
     is SelectedMoveStatus.Recoverable -> operation.takeIf { canKeepDefault }
@@ -703,9 +708,7 @@ private fun SelectedMoveStatus.defaultMoveToKeep(): String? = when (this) {
             }
         }
         if (state.error || state.locationRefreshFailed) Text(stringResource(R.string.library_folder_unavailable))
-        if (state.importRefusal == LibraryImportRefusal.Reason.ACTIVE_FOLDER) {
-            Text(stringResource(R.string.library_import_active_folder))
-        }
+        state.importRefusal?.let { Text(stringResource(it.messageResource())) }
         LibraryBackupSettings(backup, allowExport = location != null && location.activation == active && backupState.issuedAt == active && !reconnect &&
             clearForNewAction && !state.busy && state.picker == null && state.review == null && !state.returnReview && retirementReview == null,
             selectedSource = location?.folderLabel?.let { label })

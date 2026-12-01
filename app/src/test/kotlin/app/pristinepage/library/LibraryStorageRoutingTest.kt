@@ -1,5 +1,6 @@
 package app.pristinepage.library
 
+import app.pristinepage.R
 import app.pristinepage.data.library.AndroidLibraryStartup
 import app.pristinepage.data.library.AndroidLibraryStartup.DefaultCopyStatus
 import app.pristinepage.data.library.AndroidLibraryStartup.SelectedMoveStatus
@@ -31,6 +32,10 @@ class LibraryStorageRoutingTest {
         assertEquals(LibraryImportRefusal.Reason.ACTIVE_FOLDER, refusal.reason)
         assertEquals(0, previews)
         location.requireDistinctImportSource(tree.replace("%2FScans", "%2FBackup"))
+    }
+
+    @Test fun identicalBackupHasItsOwnLibraryStorageImportNotice() {
+        assertEquals(R.string.library_import_identical_backup, LibraryImportRefusal.Reason.IDENTICAL_BACKUP.messageResource())
     }
 
     @Test fun anExactRootOrTipRefusalRequiresReconnectEvenIfTheRecordedModesAreStillRetained() {
