@@ -20,7 +20,7 @@ Approved identity alignment I-01/U-03 makes the executable namespace/application
 
 ## Source, license, and rebuilding
 
-The public source repository is [lrq3000/PristinePage](https://github.com/lrq3000/PristinePage). PristinePage's own code uses the [GNU Affero General Public License, version 3](LICENSE); see the [third-party notice index](THIRD_PARTY_NOTICES.md) for separate terms and pending rights checks.
+The public source repository is [lrq3000/PristinePage](https://github.com/lrq3000/PristinePage). PristinePage's own code uses the [GNU Affero General Public License, version 3](LICENSE); see the [third-party notice index](THIRD_PARTY_NOTICES.md) for the copyright holder and separate third-party terms.
 
 The local 0.10.0 debug candidate was built from [commit `9b50071329912e9a4aa4d9d44d77a0fbbfaa2297`](https://github.com/lrq3000/PristinePage/tree/9b50071329912e9a4aa4d9d44d77a0fbbfaa2297). To rebuild from that revision, use its Gradle wrapper, pinned toolchain and dependency verification files, and the [pinned OCR staging instructions for that revision](https://github.com/lrq3000/PristinePage/blob/9b50071329912e9a4aa4d9d44d77a0fbbfaa2297/validation/providers/ocr-standard-build.md). With the verified inputs already available and an authorized local development signing configuration, use `gradlew.bat :app:assembleDebug --offline --dependency-verification=strict`. The private development key is not a public build input; independently signed builds use their own key and will differ from the original signed APK.
 

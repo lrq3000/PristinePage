@@ -1,8 +1,8 @@
 # PristinePage third-party notices
 
-Copyright (C) 2026 the PristinePage authors; holder pending operator confirmation.
+Copyright (C) 2026 lrq3000.
 
-The [GNU Affero General Public License, version 3](LICENSE) is the license for PristinePage's own code. Third-party components retain their respective notices and license terms. The copyright placeholder records that the holder and contributor rights still need confirmation before redistribution.
+The [GNU Affero General Public License, version 3](LICENSE) is the license for PristinePage's own code. On 2 December 2026, the copyright holder, identified by the GitHub identity `lrq3000`, confirmed they hold all rights to the PristinePage source code, including its contributions. Tesseract remains third-party software under Apache-2.0. All third-party components retain their respective copyrights, notices, and license terms.
 
 ## Release notice index
 
