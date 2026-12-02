@@ -134,20 +134,23 @@ class LocalOcrImportJourneyTest {
                     .singleOrNull()?.takeIf { it.state == WorkInfo.State.SUCCEEDED }
             }
         }
-        val request = actions.begin(graph.store.catalog.load(document).document)
-        val saved = actions.deliver(request, LibraryPhotoResult.Selected(refs, 0)).map { it as IngestResult.Committed }
-        assertEquals(2, saved.size)
-        // No manual wake, injected recognizer, or direct worker trigger. The genuine post-commit callback is the only stimulus.
-        withTimeout(120_000) {
-            for (page in saved) {
-                val status = waitFor { graph.store.savedOcr.readStatus(document, page.pageId)?.takeIf { it.phase == SavedOcrWork.PagePhase.READY } }
-                assertEquals(1, status.attemptsStarted)
-                assertNull(status.lastError)
-                assertEquals("tesseract-android", status.configuration.engineId)
-                val produced = readOcrJob(context, page.pageId)
-                assertEquals(produced.job.value, produced.resultJob)
-                requireFinishedWake(page.pageId, produced.job)
+        val saved = captureOcrJourneySinks(words.toSet() + reference + nonce) {
+            val request = actions.begin(graph.store.catalog.load(document).document)
+            val imported = actions.deliver(request, LibraryPhotoResult.Selected(refs, 0)).map { it as IngestResult.Committed }
+            assertEquals(2, imported.size)
+            // No manual wake, injected recognizer, or direct worker trigger. The genuine post-commit callback is the only stimulus.
+            withTimeout(120_000) {
+                for (page in imported) {
+                    val status = waitFor { graph.store.savedOcr.readStatus(document, page.pageId)?.takeIf { it.phase == SavedOcrWork.PagePhase.READY } }
+                    assertEquals(1, status.attemptsStarted)
+                    assertNull(status.lastError)
+                    assertEquals("tesseract-android", status.configuration.engineId)
+                    val produced = readOcrJob(context, page.pageId)
+                    assertEquals(produced.job.value, produced.resultJob)
+                    requireFinishedWake(page.pageId, produced.job)
+                }
             }
+            imported
         }
         val hits = graph.store.savedOcr.find(query, null, 20).hits.filter { it.document == document }
         assertEquals(listOf(saved[1].pageId), hits.map { it.page })
@@ -994,7 +997,7 @@ private suspend fun readOcrJob(context: android.content.Context, page: PageId): 
     }
 }
 
-private fun makePage(file: File, word: String, reference: String? = null) {
+internal fun makePage(file: File, word: String, reference: String? = null) {
     check(file.createNewFile())
     val bitmap = Bitmap.createBitmap(1024, 480, Bitmap.Config.ARGB_8888)
     try {

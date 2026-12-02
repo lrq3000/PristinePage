@@ -6,6 +6,7 @@ The [GNU Affero General Public License, version 3](LICENSE) is the license for P
 
 ## Release notice index
 
+- [0.10.2 debug — diagnostic-patched OCR runtime](validation/providers/ocr-diagnostic-runtime-0.10.2.md) records the exact r28c link evidence, bundled `NOTICE.toolchain`, source patch and unresolved CameraX/Graphics Path provenance.
 - [0.10.0 debug — digest-bound third-party notices](licenses/releases/0.10.0-debug/THIRD_PARTY_NOTICES.md), with the [runtime component inventory](licenses/releases/0.10.0-debug/runtime-components.tsv) and [notice bundle entry digests](licenses/releases/0.10.0-debug/notice-bundle-entries.sha256). The index preserves the Java and Kotlin runtime, Tesseract4Android, Tesseract, OCR language data, Leptonica, IJG JPEG, libpng, CameraX/libyuv, Android Bionic, and LLVM attributions for that APK. The complete notice materials must accompany any approved distribution.
 - [Dependency and source notice register](licenses/README.md) records upstream terms and provenance outside the release-specific bundle.
 

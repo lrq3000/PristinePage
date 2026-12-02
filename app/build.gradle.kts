@@ -9,7 +9,7 @@ plugins {
 }
 
 val minimumApi = libs.versions.minSdk.get().toInt()
-val bundledOcr = rootProject.layout.projectDirectory.dir("validation/raw/providers/ocr-app-standard-full")
+val bundledOcr = rootProject.layout.projectDirectory.dir("validation/raw/providers/ocr-app-standard-r28c")
 val coldFilesWitness = providers.gradleProperty("pristinepageColdFilesWitness").map { it == "true" }.orElse(false)
 
 android {

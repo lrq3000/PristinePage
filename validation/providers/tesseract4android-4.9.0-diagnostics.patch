@@ -1,0 +1,56 @@
+diff --git a/tesseract4android/src/main/cpp/tesseract/src/src/ccmain/tessedit.cpp b/tesseract4android/src/main/cpp/tesseract/src/src/ccmain/tessedit.cpp
+--- a/tesseract4android/src/main/cpp/tesseract/src/src/ccmain/tessedit.cpp
++++ b/tesseract4android/src/main/cpp/tesseract/src/src/ccmain/tessedit.cpp
+@@ -17,6 +17,7 @@
+  ** limitations under the License.
+  *
+  **********************************************************************/
++// Modified by PristinePage: omit local paths from native OCR initialization diagnostics.
+ 
+ // Include automatically generated configuration file if running autoconf.
+ #ifdef HAVE_CONFIG_H
+@@ -88,9 +89,6 @@
+   // Initialize TessdataManager.
+   std::string tessdata_path = language_data_path_prefix + kTrainedDataSuffix;
+   if (!mgr->is_loaded() && !mgr->Init(tessdata_path.c_str())) {
+-    tprintf("Error opening data file %s\n", tessdata_path.c_str());
+-    tprintf(
+-        "Please make sure the TESSDATA_PREFIX environment variable is set"
+-        " to your \"tessdata\" directory.\n");
++    tprintf("OCR_PACK_OPEN_FAILED\n");
+     return false;
+   }
+@@ -142,7 +140,7 @@
+       ParamUtils::PrintParams(params_file, this->params());
+       fclose(params_file);
+     } else {
+-      tprintf("Failed to open %s for writing params.\n", tessedit_write_params_to_file.c_str());
++      tprintf("OCR_PARAMS_WRITE_OPEN_FAILED\n");
+     }
+   }
+ 
+@@ -184,10 +182,7 @@
+   }
+ #ifndef DISABLED_LEGACY_ENGINE
+   else if (!mgr->GetComponent(TESSDATA_UNICHARSET, &fp) || !unicharset.load_from_file(&fp, false)) {
+-    tprintf(
+-        "Error: Tesseract (legacy) engine requested, but components are "
+-        "not present in %s!!\n",
+-        tessdata_path.c_str());
++    tprintf("OCR_LEGACY_COMPONENTS_UNAVAILABLE\n");
+     return false;
+   }
+ #endif // ndef DISABLED_LEGACY_ENGINE
+diff --git a/tesseract4android/src/main/cpp/tesseract/src/src/ccutil/ccutil.cpp b/tesseract4android/src/main/cpp/tesseract/src/src/ccutil/ccutil.cpp
+--- a/tesseract4android/src/main/cpp/tesseract/src/src/ccutil/ccutil.cpp
++++ b/tesseract4android/src/main/cpp/tesseract/src/src/ccutil/ccutil.cpp
+@@ -47,7 +47,8 @@
+   const char *tessdata_prefix = getenv("TESSDATA_PREFIX");
+ 
+   // Ignore TESSDATA_PREFIX if there is no matching filesystem entry.
+   if (tessdata_prefix != nullptr && !std::filesystem::exists(tessdata_prefix)) {
+-    tprintf("Warning: TESSDATA_PREFIX %s does not exist, ignore it\n", tessdata_prefix);
++    // Modified by PristinePage: report the invalid override without printing its value.
++    tprintf("OCR_TESSDATA_PREFIX_UNAVAILABLE\n");
+     tessdata_prefix = nullptr;
+   }

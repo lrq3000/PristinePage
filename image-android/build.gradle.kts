@@ -5,7 +5,7 @@ plugins {
     alias(libs.plugins.kotlin.android)
 }
 
-val bundledOcr = rootProject.layout.projectDirectory.dir("validation/raw/providers/ocr-app-standard-full")
+val bundledOcr = rootProject.layout.projectDirectory.dir("validation/raw/providers/ocr-app-standard-r28c")
 
 android {
     namespace = "app.pristinepage.image"

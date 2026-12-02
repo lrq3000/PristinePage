@@ -1,6 +1,6 @@
 # Standard offline OCR build
 
-Both standard app variants use the same offline Tesseract runtime. The current build requires the expanded 124-pack stage below; historical evidence in this file uses the original 20. The app has no OCR-free flavor and does not fetch language packs at runtime. Keep these third-party files out of Git. Assembly is not authorization to distribute the resulting APK.
+Both standard app variants use the same offline Tesseract runtime. Starting with 0.10.2, the build requires the [r28c diagnostic-patched stage](#stage-the-diagnostic-patched-runtime) with 124 packs. The original stage below is a verified input to that step; some historical evidence in this file uses only 20 packs. The app has no OCR-free flavor and does not fetch language packs at runtime. Keep these third-party binaries out of Git. Assembly is not authorization to distribute the resulting APK.
 
 ## Stage already approved inputs
 
@@ -32,6 +32,18 @@ python -B validation/providers/prepare_ocr_local_app.py validation/raw/providers
 ```
 
 The trusted expanded receipt is 9,616 bytes (SHA-256 `7174b1547e187af3671e6e22275b1ee5c8ac41aad4b0e7f8e993c40b37807423`), and the private asset inventory totals 344,846,851 uncompressed language bytes. This is not a heap use estimate; the owner streams bounded buffers and checks the complete immutable directory before lending it to native code, which may load model-declared sublanguages. On upgrade, retain the original 20-pack directory rather than deleting known-good prior files. First-use copy, resident filesystem cost and repeated verification require separate latency and resource evidence.
+
+### Stage the diagnostic-patched runtime
+
+Use the [exact Tesseract4Android source commit](https://github.com/adaptech-cz/Tesseract4Android/tree/15c534717b1cb58261b58d4e4c1200c7f81f668c) in a separate Git checkout, including its vendored sources. The Windows builder uses Python 3.12+, installed Android SDK CMake 3.22.1 and Ninja, and NDK r28c (`28.2.13676358`) from the SDK at `ANDROID_HOME`. It exports the authenticated Git tree to a new private directory, applies the tracked source patch, builds the standard ARM64/API 21 native targets, and records the actual compile/link evidence. It reuses the publisher AAR's byte-identical Java and Android resources, packages only the four stripped replacement libraries, and leaves the original AAR and the 124 recognition blobs intact.
+
+```text
+python -B validation/providers/build_ocr_diagnostic_runtime.py <upstream-git> <new-private-build-directory> --upstream-aar <verified-original-aar>
+python -B validation/providers/prepare_ocr_local_app.py validation/raw/providers/ocr-app-standard-r28c --from-rebuilt <verified-original-124-pack-stage> --rebuilt-aar <new-private-build-directory>/tesseract4android.aar --toolchain-notice <sdk>/ndk/28.2.13676358/NOTICE.toolchain
+python -B validation/providers/prepare_ocr_local_app.py validation/raw/providers/ocr-app-standard-r28c
+```
+
+Reuse an already prepared stage only after the last command passes. The [r28c pins](tesseract4android-4.9.0-r28c-pins.tsv) authenticate the exact successor AAR and Android NDK notice independently of the 124-pack baseline. After the ordinary strict-offline Gradle build, use the same stage with `--apk <apk>` to check the packaged native libraries, pack and notice inventory. Keep the [patch](tesseract4android-4.9.0-diagnostics.patch), Python builder and [CMake link-evidence script](tesseract4android-link-evidence.cmake) with the corresponding-source records. See the [0.10.2 native handoff](ocr-diagnostic-runtime-0.10.2.md) for what the rebuild establishes about linkage and notices.
 
 ## Local qualification and release boundary
 

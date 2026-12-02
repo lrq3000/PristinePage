@@ -13,3 +13,5 @@ licenses/dependencies/notices/** -whitespace
 gradle/verification-metadata.xml -text whitespace=cr-at-eol
 **/gradle.lockfile -text whitespace=cr-at-eol
 settings-gradle.lockfile -text whitespace=cr-at-eol
+# Keep the native source patch byte-stable; empty unified-diff context lines have a required space.
+validation/providers/tesseract4android-4.9.0-diagnostics.patch text eol=lf whitespace=-blank-at-eol

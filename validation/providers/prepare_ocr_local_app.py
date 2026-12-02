@@ -20,6 +20,8 @@ BASE_DEBUG_NATIVE = {
 }
 ASSET_PREFIX = "ocr-local/"
 FULL_STAGE = "ocr-app-standard-full"
+REBUILT_STAGE = "ocr-app-standard-r28c"
+REBUILT_PINS = Path(__file__).with_name("tesseract4android-4.9.0-r28c-pins.tsv")
 FULL_PINS = (9_616, "7174b1547e187af3671e6e22275b1ee5c8ac41aad4b0e7f8e993c40b37807423")
 MAXIMUM_APK_GROWTH = 300_000_000
 CAPTURE_BASELINE = (53_730_672, "a58c553b00d548ebf519d3e15eddf74bfe7f4e38fe951256cb720290f9af02fc")
@@ -115,11 +117,26 @@ def identity(data):
     return len(data), sha256(data).hexdigest()
 
 
-def local_assets(pins=None):
+def rebuilt_pins():
+    paths = (AAR[0], "assets/ocr-local/notices/ndk-r28c-NOTICE.toolchain.txt")
+    result = {}
+    for line in REBUILT_PINS.read_text(encoding="utf-8").splitlines():
+        name, extent, digest = line.split("\t")
+        if name in result or not re.fullmatch(r"[1-9]\d*", extent) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise ValueError("Invalid rebuilt OCR pin")
+        result[name] = (int(extent), digest)
+    if result.keys() != set(paths):
+        raise ValueError("Unexpected rebuilt OCR pin inventory")
+    return result
+
+
+def local_assets(pins=None, rebuilt=False):
     expected = {f"assets/{ASSET_PREFIX}tessdata/{code}.traineddata": pin
                 for code, pin in (pins if pins is not None else pack_pins()).items()}
     expected.update({f"assets/{ASSET_PREFIX}notices/{name}": (size, digest) for size, digest, name in NOTICES.values()})
     expected[f"assets/{ASSET_PREFIX}notices/clang-r522817c-NOTICE.txt"] = CLANG_NOTICE
+    if rebuilt:
+        expected.update({name: pin for name, pin in rebuilt_pins().items() if name.startswith("assets/")})
     return expected
 
 
@@ -130,11 +147,17 @@ def stage_location(stage):
 
 def stage_inventory(stage):
     stage_location(stage)
-    verify_file(stage / AAR[0], *AAR[1:])
+    return read_stage_inventory(stage)
+
+
+def read_stage_inventory(stage):
+    rebuilt = stage.name == REBUILT_STAGE
+    aar_pin = rebuilt_pins()[AAR[0]] if rebuilt else AAR[1:]
+    verify_file(stage / AAR[0], *aar_pin)
     with ZipFile(stage / AAR[0]) as aar:
         classes = aar.read("classes.jar")
-    pins = expanded_pins(stage / "pins.tsv") if stage.name == FULL_STAGE else None
-    return {**local_assets(pins), AAR[0]: AAR[1:], "classes.jar": identity(classes),
+    pins = expanded_pins(stage / "pins.tsv") if stage.name in (FULL_STAGE, REBUILT_STAGE) else None
+    return {**local_assets(pins, rebuilt), AAR[0]: aar_pin, "classes.jar": identity(classes),
             "catalog/LocalOcrCatalog.kt": identity(catalog_bytes(pins)), **({"pins.tsv": FULL_PINS} if pins else {})}
 
 
@@ -200,6 +223,21 @@ def prepare_expanded(stage, baseline, additions):
     stage_files(stage, baseline / AAR[0], files, pins, receipt)
 
 
+def prepare_rebuilt(stage, baseline, aar, toolchain_notice):
+    stage_location(stage)
+    if stage.name != REBUILT_STAGE or baseline.name != FULL_STAGE:
+        raise ValueError("Require the rebuilt stage and a separate verified 124-pack baseline")
+    require_exact_tree(baseline, read_stage_inventory(baseline))
+    pins = expanded_pins(baseline / "pins.tsv")
+    files = {name: baseline / name for name in local_assets(pins)}
+    for name, pin in rebuilt_pins().items():
+        source = aar if name == AAR[0] else toolchain_notice
+        verify_file(source, *pin)
+        if name != AAR[0]:
+            files[name] = source
+    stage_files(stage, aar, files, pins, baseline / "pins.tsv")
+
+
 def verify_expansion_size(baseline, expanded):
     growth = expanded.stat().st_size - baseline.stat().st_size
     if growth < 0 or growth >= MAXIMUM_APK_GROWTH:
@@ -209,8 +247,8 @@ def verify_expansion_size(baseline, expanded):
 
 def verify_candidate(stage, apk):
     require_exact_tree(stage, stage_inventory(stage))
-    pins = expanded_pins(stage / "pins.tsv") if stage.name == FULL_STAGE else None
-    expected = {**local_assets(pins), **BASE_DEBUG_NATIVE}
+    pins = expanded_pins(stage / "pins.tsv") if stage.name in (FULL_STAGE, REBUILT_STAGE) else None
+    expected = {**local_assets(pins, stage.name == REBUILT_STAGE), **BASE_DEBUG_NATIVE}
     with ZipFile(stage / AAR[0]) as aar:
         for name in NATIVE:
             expected[f"lib/arm64-v8a/{name}"] = identity(aar.read(f"jni/arm64-v8a/{name}"))
@@ -225,11 +263,14 @@ def main():
     mode.add_argument("--from-probe", type=lambda p: Path(p).absolute())
     mode.add_argument("--from-publisher", type=lambda p: Path(p).absolute())
     mode.add_argument("--expand-from-verified-stage", type=lambda p: Path(p).absolute())
+    mode.add_argument("--from-rebuilt", type=lambda p: Path(p).absolute(), help="verified original 124-pack stage")
     mode.add_argument("--apk", type=Path)
     mode.add_argument("--without-ocr", type=Path)
     mode.add_argument("--default-debug", type=Path)
     parser.add_argument("--probe-receipt")
     parser.add_argument("--clang-notice", type=lambda p: Path(p).absolute())
+    parser.add_argument("--rebuilt-aar", type=lambda p: Path(p).absolute())
+    parser.add_argument("--toolchain-notice", type=lambda p: Path(p).absolute())
     parser.add_argument("--language-inputs", type=lambda p: Path(p).absolute())
     parser.add_argument("--baseline-apk", type=Path)
     args = parser.parse_args()
@@ -245,13 +286,17 @@ def main():
         if not args.language_inputs:
             parser.error("Expansion needs the authenticated additional recognition languages")
         prepare_expanded(args.stage, args.expand_from_verified_stage, args.language_inputs)
+    elif args.from_rebuilt:
+        if not args.rebuilt_aar or not args.toolchain_notice:
+            parser.error("Preparation needs the exact rebuilt AAR and NDK NOTICE.toolchain")
+        prepare_rebuilt(args.stage, args.from_rebuilt, args.rebuilt_aar, args.toolchain_notice)
     elif args.apk:
         verify_candidate(args.stage, args.apk)
         if args.baseline_apk:
-            if args.stage.name == FULL_STAGE:
+            if args.stage.name in (FULL_STAGE, REBUILT_STAGE):
                 verify_file(args.baseline_apk.absolute(), *CAPTURE_BASELINE)
             print(f"APK growth: {verify_expansion_size(args.baseline_apk, args.apk):,} bytes")
-        elif args.stage.name == FULL_STAGE:
+        elif args.stage.name in (FULL_STAGE, REBUILT_STAGE):
             print("Inventory only: supply the exact retained baseline APK to verify the growth condition")
     elif args.without_ocr:
         with ZipFile(args.without_ocr) as packaged:
