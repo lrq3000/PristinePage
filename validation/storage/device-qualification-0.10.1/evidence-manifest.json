@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "hashAlgorithm": "SHA-256",
+  "rawEvidenceLocation": "validation/raw/storage/device-qualification-0101/",
+  "rawEvidenceIncluded": false,
+  "trackedFiles": {
+    "../device-qualification-0.10.1.md": "f8a66e4aed1cb8bf5f30c57085a273775351726167c68dfdae2dec8f82fa34ee",
+    "acquisition.json": "3c0151172059aeb88e5c02c4350b57b1eb04358c4760e7228397f02a6af0508f",
+    "files-and-permissions.json": "0b21ae4eb3b43ff239bbc3ee0b434a496683b9a9b2546de894f651bd6510f5eb",
+    "lifecycle.json": "0af073add7827cb508a19d2fd8597aac8bc7f124a77574be7e3781b648c40826"
+  },
+  "rawArtifactDigests": {
+    "Dedicated Reconnect verdict": "bd7c2c1f20181f91c4bca84d7fe87fecc421c2a3ca968ceca3eb5f2c13f2f317",
+    "Exact self-import verdict": "7bd0f9c16cb16f313f6a499c8ed94fcbc0301c3f6594cc62e3c5dcaac368dd98",
+    "Exact self-import Files callback": "500cf2697e6fae2dc624d930a5275a2f45689f16cb4d18f40b89eab61af9a6c0",
+    "Physical alias setup refusal": "75c2182e599d8b420b2cff72e2f5e7ead2878ab05ad222e7f48c3acb8d1bc002",
+    "Physical alias chooser state": "9c1dd81cccd9053d7fd7f7489450290ad86138b21fcd06ac3a1f6cde6f3566bb",
+    "Physical alias Files callback": "a138102c337db9006920321204ffbf4750854b8d38a746d1ce1482f1f2b71249",
+    "Initial revocation attempt transcript": "917cd49db880ffc45ef7c3164c9861c0eee188cb5136634eadc39a42ad1085b6",
+    "Passing revocation transcript": "639e3eebc62d665b8605fb83f7c92ae5085a6026903a95c35c5f5fa99259a103",
+    "Passing revocation verdict": "3de1e34f2dc99275ab6b9c3311ab97f0e91e85eac393a8ef09b22257d9765ac4",
+    "Selected cold reopen": "8d06549bb8ce82e61782e70ed41a6cbac72454fe5cc82f2c32b8af694ac99608",
+    "Start-empty Files callback": "979fed210e827ba616bbce0d03ef83373366cef7d5b3dfcfab959f74ece0e984",
+    "Start-empty storage snapshot": "3e0e15fd4000ea7ee8e2fab0db8fbee028fb17beda892a2a3e3b14d23c67ebad",
+    "Downloads PNG observation": "938312f3aa2588df3040e4cf53fa82b2c7973b86d794e7eabe1ce4bd4dfbbed8",
+    "One-page save hierarchy": "e51a32f01bcb6f7a3564d7144808a5e82c96fff6327d1d27a579dedecffec0fa",
+    "One-page save timing transcript": "3b05a2cacc9a0d4652a4c0255837706ed292f5891802ddeca9547f42e1587aaa",
+    "One-page save terminal storage snapshot": "25fa6eecfdb6a55e1bbf59f22c8cf3b5808158dd9b522f068076b36b951cc940",
+    "Draft archive readback": "39cc7c978e008cad9671b502274a7c65b55fe148adf838f1bdebeda5f1db4166",
+    "Append failure hierarchy": "48ee5cc7158fa9ad29fe7705d385207c506131e076387665dcc44495d9302bdb",
+    "Return to Default verdict": "839c523090eba3256bb436c4f0c372b93214019c8c1e29b1da557f5e8b6e336d",
+    "Final installed APK identity": "59ee11c7f78e7f873764701674b8b41d8c3ad29c8d2d4536f756ec8da8c5bafc",
+    "Final guest shutdown and release": "1f8c5979c22187e18cdda1573d4e61905685eb5b2a4ff39bb59a90d6ad785d4d",
+    "Final storage growth check": "fe44d54a6b5a5a29528ca4489bf6bf082744290039d6469c9b718f5f84ccb3ab"
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "reconnect": {
+    "outcome": "passed",
+    "resultCode": -1,
+    "flagsHex": "0x000000C3",
+    "persistedModeAfter": 3,
+    "sameCatalogTip": true,
+    "providerHashesUnchanged": true,
+    "pickerResultUiMs": 9135
+  },
+  "exactSelfImport": {
+    "outcome": "passed",
+    "resultCode": -1,
+    "flagsHex": "0x000000C3",
+    "returnedUriTemplate": "content://com.android.externalstorage.documents/tree/home%3A{active-fixture}",
+    "alternateUriTemplate": "content://com.android.externalstorage.documents/tree/primary%3ADocuments%2F{active-fixture}",
+    "returnedUriMatchedActive": true,
+    "provisionalGrantTaken": false,
+    "persistedModeAfter": 3,
+    "providerHashesUnchanged": true,
+    "pickerResultUiMs": 5259
+  },
+  "physicalAlias": {
+    "outcome": "inconclusive",
+    "distinctFixtureSetup": "External storage refused symbolic-link creation",
+    "chooserObserved": ["Synthetic folder", "catalogs", "generations", "objects", "staging", "Folder confirmation"],
+    "returnedActiveUriAgain": true,
+    "grantModesAfter": [3, 3],
+    "providerHashesUnchanged": true
+  },
+  "revocation": {
+    "outcome": "passed",
+    "test": "LibraryFolderFilesJourneyTest#actualFilesGrantReopensAfterActivityRecreationAndRevocationFailsClosed",
+    "firstAttempt": "LibraryProviderBusy",
+    "passingSetup": "Ordinary Default library active; independent Files fixture",
+    "passed": 1,
+    "failed": 0,
+    "hostElapsedMs": 6483,
+    "fixturePersistedModeAfter": 0,
+    "otherPersistedModesAfter": [3, 3],
+    "providerHashesUnchanged": true
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "input": {
+    "format": "PNG",
+    "bytes": 25934,
+    "sha256": "a8e46a99dad8736979d515d10ab5e52fa7988f440ef3300cc80ab4a5d0353708"
+  },
+  "startEmpty": {
+    "outcome": "passed",
+    "flagsHex": "0x000000C3",
+    "activationBefore": 2,
+    "activationAfter": 3,
+    "persistedModesAfter": [3, 3]
+  },
+  "downloads": {
+    "outcome": "passed",
+    "pngVisibleInExactSubfolder": true,
+    "pngVisibilityUiMs": 14861,
+    "emptyPickerCancellation": "passed",
+    "directUriUsed": false
+  },
+  "abandonedDraftAndSave": {
+    "outcome": "saved and archived",
+    "activationBefore": 3,
+    "activationAfter": 4,
+    "savedPageCount": 1,
+    "archivedOriginalCount": 2,
+    "sourceSealCount": 2,
+    "settlementSealSha256": "4d7b511c50f5c5ab770331528473f2998e4844e408b10858afaf3f424cd904db",
+    "closedCatalogSha256": "bed7691ede14c16f2b97789bfb57aa89167a84a0d5bf3670b969f19eddaa2302",
+    "savedAlbumObservationWindowMs": [15427, 18817],
+    "previousProviderBytesPreserved": true
+  },
+  "subsequentAppend": {
+    "outcome": "failed before provider publication",
+    "message": "Storage work failed. Saved pages are retained. Check free space and retry or refresh.",
+    "activationBefore": 4,
+    "activationAfter": 4,
+    "persistedModesAfter": [3, 3],
+    "providerHashesUnchanged": true,
+    "exceptionCaptured": false
+  }
+}

@@ -6,6 +6,7 @@
 /.android-user-home/
 /.android-sdk-home/
 /validation/raw/
+/validation/raw/storage/device-qualification-0101/
 **/build/
 /local.properties
 /.local-signing/

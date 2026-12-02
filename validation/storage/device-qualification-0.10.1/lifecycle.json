@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "build": {
+    "source": "e71a7b640efb14c3967a8e20912f63d392dca3ff",
+    "versionName": "0.10.1-debug",
+    "versionCode": 26,
+    "androidApi": 28,
+    "backend": "LDPlayer",
+    "appSha256": "e2a6e3ba9d23921cffad00c51320bc76fb07ec7f8e05dd5dee203b610de299b1",
+    "instrumentationSha256": "e96910aeb70627442395a17a2ad219a2988aa6e96e81b365c2fc280fa0dfeb3a"
+  },
+  "selectedColdReopen": {
+    "outcome": "passed",
+    "activityTotalMs": 1336,
+    "pointerGrantsAndProviderFilesUnchanged": true
+  },
+  "returnToDefault": {
+    "outcome": "passed",
+    "activationBefore": 4,
+    "activationAfter": 5,
+    "persistedModesAfter": [3, 3],
+    "providerHashesUnchanged": true
+  },
+  "isolatedMoveWriterDeath": {
+    "outcome": "not run",
+    "reason": "Required app-and-test-process absence was not established"
+  },
+  "finalGuestRelease": {
+    "underLockThresholdBytes": 16106127360,
+    "underLockFreeBytes": 36278112256,
+    "postRunFreeBytes": 36275638272,
+    "growthViolations": 0,
+    "ownedProcessExitCodes": [0, 0],
+    "stopped": true,
+    "released": true,
+    "installedApksPreserved": true
+  },
+  "unverified": ["True remount", "Interrupted writer recovery", "Repeated Move/Return/Import", "Partial-copy refusal", "Physical-device acceptance", "Production performance", "Release acceptance"]
+}
