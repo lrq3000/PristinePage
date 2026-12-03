@@ -6,6 +6,7 @@ import app.pristinepage.data.db.DefaultInventoryQueries.Journal
 import app.pristinepage.data.files.InventoryLeaf
 import app.pristinepage.data.files.InventoryNamespace
 import app.pristinepage.data.files.InventoryObject
+import app.pristinepage.data.files.SourceFiles
 import app.pristinepage.data.files.inventoryId
 import app.pristinepage.data.journal.IngestJournalCodec
 import app.pristinepage.data.model.FileTransactionState
@@ -23,6 +24,8 @@ internal data class InventoryJournalBinding(
     val sha256: String?,
     val protected: Boolean,
     val committedIngest: Boolean = false,
+    /** SHA-256 of the canonical ingest receipt seal metadata; null when no committed ingest receipt is being bound. */
+    val canonicalSealSha256: String? = null,
 )
 
 /** Re-derive locators independently of the journal strings. These are positive catalog bindings, without an execution/reader/lease audit. */
@@ -46,19 +49,27 @@ internal class InventoryJournalBindings(private val rows: DefaultInventoryQuerie
         if (sealed) require(row.count != null && row.hash != null && row.seal != null)
         row.count?.let { require(it > 0 || (it == 0L && row.kind == "OCR_TEXT")) }
 
-        val target = when (row.kind) {
-            "INGEST" -> ingest(row, tx, owner, attempt, payload, committed)
-            "RENDER" -> render(tx, owner, attempt, payload)
-            "EXPORT" -> export(row, tx, owner, attempt, payload)
-            "OCR_TEXT" -> ocr(row, tx, owner, attempt, payload)
+        var target: InventoryObject
+        var canonicalSealSha256: String? = null
+        when (row.kind) {
+            "INGEST" -> ingest(row, tx, owner, attempt, payload, committed).let {
+                target = it.target
+                canonicalSealSha256 = it.canonicalSealSha256
+            }
+            "RENDER" -> target = render(tx, owner, attempt, payload)
+            "EXPORT" -> target = export(row, tx, owner, attempt, payload)
+            "OCR_TEXT" -> target = ocr(row, tx, owner, attempt, payload)
             else -> throw IllegalArgumentException()
         }
         require(row.target == target.relative)
         return InventoryJournalBinding(state, target, stage, seal, row.seal, row.count, row.hash,
-            protected = row.role != null || state == FileTransactionState.QUARANTINED, committedIngest = committed && ingest)
+            protected = row.role != null || state == FileTransactionState.QUARANTINED, committedIngest = committed && ingest,
+            canonicalSealSha256 = canonicalSealSha256)
     }
 
-    private fun ingest(row: Journal, tx: String, owner: String, attempt: Long, payload: ByteArray, committed: Boolean): InventoryObject {
+    private data class IngestBinding(val target: InventoryObject, val canonicalSealSha256: String?)
+
+    private fun ingest(row: Journal, tx: String, owner: String, attempt: Long, payload: ByteArray, committed: Boolean): IngestBinding {
         require(inventoryId(owner) != null)
         val job = requireNotNull(rows.ingestProducer(owner, attempt))
         val input = requireNotNull(job.input)
@@ -67,17 +78,21 @@ internal class InventoryJournalBindings(private val rows: DefaultInventoryQuerie
             job.digest == IngestJobIdentity.hash(input))
         require(intent.transactionId.value == tx && intent.sessionId.value == owner && intent.attempt == attempt)
         require(rows.ingestOwner(owner, intent.documentId.value, intent.pageId.value, tx, row.state!!))
-        if (committed) {
+        val target = InventoryObject(InventoryNamespace.SOURCES, intent.sourceBlobId.value, InventoryLeaf.ORIGINAL)
+        val canonicalSealSha256 = if (committed) {
             val receipt = IngestJournalCodec.decodeCommit(payload, intent)
             require(job.state == "SUCCEEDED" && job.unleased && receipt.seal.sourceByteHash == row.hash &&
                 receipt.seal.byteCount == row.count)
-            require(rows.committedIngest(intent.sourceBlobId.value, tx, receipt.seal.sourceByteHash,
-                receipt.seal.byteCount, intent.sourceId.value, intent.pageId.value, intent.documentId.value))
+            require(rows.committedIngest(receipt, target.relative))
+            // The stored journal seal is the SourceFiles outer seal digest. Binding its inner canonical metadata to this
+            // receipt is a separate file read performed by the inventory before it trusts the seal.
+            SourceFiles.sealMetadataHash(IngestJournalCodec.encodeSeal(receipt.seal))
         } else {
             require(payload.contentEquals(input))
+            null
         }
         require(row.count == null || row.count <= 100L * 1024 * 1024)
-        return InventoryObject(InventoryNamespace.SOURCES, intent.sourceBlobId.value, InventoryLeaf.ORIGINAL)
+        return IngestBinding(target, canonicalSealSha256)
     }
 
     private fun render(tx: String, owner: String, attempt: Long, payload: ByteArray): InventoryObject {
@@ -86,7 +101,9 @@ internal class InventoryJournalBindings(private val rows: DefaultInventoryQuerie
         val render = input.id()
         require(input.id() == owner)
         input.id() // Historical lease owner: its presence does not assert liveness.
-        require(input.long > 0 && input.long == attempt)
+        val generation = input.long
+        val recordedAttempt = input.long
+        require(generation > 0 && recordedAttempt == attempt)
         val digest = input.hash()
         repeat(4) { input.id() } // Page, source, blob, canonical job pin source.
         repeat(2) { input.hash() }
@@ -119,7 +136,9 @@ internal class InventoryJournalBindings(private val rows: DefaultInventoryQuerie
         val job = input.id()
         val digest = input.hash()
         input.id()
-        require(input.long > 0 && input.long == attempt)
+        val generation = input.long
+        val recordedAttempt = input.long
+        require(generation > 0 && recordedAttempt == attempt)
         val ordinal = input.int
         require(ordinal in 0 until PngExportItemIntent.MAX_ITEMS && input.int > 0 && input.int > 0)
         repeat(3) { input.id() }

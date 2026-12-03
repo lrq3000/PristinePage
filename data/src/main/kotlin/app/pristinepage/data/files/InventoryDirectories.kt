@@ -69,6 +69,7 @@ internal class InventoryDirectories(
     private val volume: (Path) -> Any = { Files.getFileStore(it) },
     private val node: ((Path) -> Any)? = null,
     private val requireSecureStreams: Boolean = false,
+    private val androidTopology: InventoryTopology? = null,
 ) : AutoCloseable {
     private val lanes = InventoryNamespace.entries.associateWith(::Lane)
     private var rootStamp: Stamp? = null
@@ -89,7 +90,14 @@ internal class InventoryDirectories(
     fun distinct(first: InventoryObject, second: InventoryObject): Boolean = checked(orElse = { false }) {
         val a = memberKey(first) ?: return@checked false
         val b = memberKey(second) ?: return@checked false
-        a != b
+        if (a == b) return@checked false
+        // The default host provider may not expose a file key. Confirm identity with isSameFile so a hard link is not
+        // reported as a distinct duplicate; Android always supplies the app-private device/inode key.
+        if (a is Path || b is Path) {
+            val firstPath = memberPath(first) ?: return@checked false
+            val secondPath = memberPath(second) ?: return@checked false
+            !Files.isSameFile(firstPath, secondPath)
+        } else true
     }
 
     private fun memberKey(member: InventoryObject): Any? {
@@ -101,7 +109,19 @@ internal class InventoryDirectories(
         val path = parent.resolve(member.file)
         val attrs = attributes(path) ?: return null
         if (!attrs.isRegularFile || volume(path) != anchor.volume) return null
-        return node?.invoke(path) ?: attrs.fileKey()
+        return node?.invoke(path) ?: attrs.fileKey() ?: path.toRealPath()
+    }
+
+    private fun memberPath(member: InventoryObject): Path? {
+        val anchor = currentRoot() ?: return null
+        val namespace = root.resolve(member.namespace.directory)
+        directory(namespace, anchor.volume) ?: return null
+        val parent = namespace.resolve(member.parent)
+        directory(parent, anchor.volume) ?: return null
+        val path = parent.resolve(member.file)
+        val attrs = attributes(path) ?: return null
+        if (!attrs.isRegularFile || volume(path) != anchor.volume) return null
+        return path
     }
 
     /** Hash only an admitted, exact member; this does not authenticate formats, decode source pixels, or lend a read handle. */
@@ -119,7 +139,7 @@ internal class InventoryDirectories(
                 count != null && before.size() != count -> Probe.MISMATCH
                 hash == null -> Probe.MATCH
                 before.size() > hashLimit(objectPath.leaf) -> Probe.OVER_BUDGET
-                else -> hash(path, before, hash, checkpoint)
+                else -> hash(path, parent, before, hash, checkpoint)
             }
             val after = attributes(path)
             if (after == null || !after.isRegularFile || fingerprint(before) != fingerprint(after) ||
@@ -128,19 +148,46 @@ internal class InventoryDirectories(
             ) Probe.BLOCKED else result
         }
 
-    private fun hash(path: Path, before: BasicFileAttributes, expected: String, checkpoint: () -> Unit): Probe {
+    /** Read one admitted seal through the same no-follow path used for hashing. The outer seal digest and the bounded extent are verified here; callers interpret the returned canonical bytes. */
+    fun readSeal(objectPath: InventoryObject, expectedHash: String, checkpoint: () -> Unit): ByteArray? =
+        checked(orElse = { null }) {
+            if (objectPath.leaf != InventoryLeaf.SOURCE_SEAL && objectPath.leaf != InventoryLeaf.DERIVED_SEAL) return@checked null
+            val base = currentRoot() ?: return@checked null
+            val namespace = root.resolve(objectPath.namespace.directory)
+            val scope = directory(namespace, base.volume) ?: return@checked null
+            val parentPath = namespace.resolve(objectPath.parent)
+            val parent = directory(parentPath, base.volume) ?: return@checked null
+            val path = parentPath.resolve(objectPath.file)
+            val before = attributes(path) ?: return@checked null
+            if (!before.isRegularFile || before.size() < 1 || before.size() > hashLimit(objectPath.leaf) ||
+                volume(path) != base.volume
+            ) return@checked null
+            val bytes = openExact(path, parent, before, checkpoint).use { input ->
+                val result = ByteArray(before.size().toInt())
+                var offset = 0
+                while (offset < result.size) {
+                    checkpoint()
+                    val read = input.read(result, offset, result.size - offset)
+                    if (read <= 0) throw IOException()
+                    offset += read
+                }
+                if (input.read() != -1) throw IOException()
+                result
+            }
+            if (actualHash(bytes) != expectedHash) return@checked null
+            val after = attributes(path)
+            if (after == null || !after.isRegularFile || fingerprint(before) != fingerprint(after) ||
+                directory(parentPath, base.volume) != parent || directory(namespace, base.volume) != scope ||
+                currentRoot() != base
+            ) return@checked null
+            bytes
+        }
+
+    private fun hash(path: Path, parent: Stamp, before: BasicFileAttributes, expected: String, checkpoint: () -> Unit): Probe {
         val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(64 * 1024)
         var remaining = before.size()
-        checkpoint()
-        val exact = openParent(path.parent).use { directory ->
-            if (directory == null) return@use Files.newInputStream(path, READ, NOFOLLOW_LINKS)
-            val leaf = path.fileName
-            val pinned = directory.getFileAttributeView(leaf, BasicFileAttributeView::class.java, NOFOLLOW_LINKS).readAttributes()
-            if (!pinned.isRegularFile || fingerprint(pinned) != fingerprint(before)) throw IOException()
-            Channels.newInputStream(directory.newByteChannel(leaf, setOf<OpenOption>(READ, NOFOLLOW_LINKS)))
-        }
-        exact.use { stream ->
+        openExact(path, parent, before, checkpoint).use { stream ->
             while (remaining > 0) {
                 checkpoint()
                 val read = stream.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
@@ -156,13 +203,35 @@ internal class InventoryDirectories(
     }
 
     private data class Fingerprint(val key: Any?, val created: Any, val modified: Any, val bytes: Long)
-    private data class Stamp(val key: Any?, val created: Any, val volume: Any)
+    private data class Stamp(val key: Any?, val streamKey: Any?, val created: Any, val volume: Any,
+        val mount: InventoryTopologyToken?,
+    )
+
+    private fun openExact(path: Path, parent: Stamp, before: BasicFileAttributes, checkpoint: () -> Unit): java.io.InputStream {
+        val fileKey = node?.invoke(path)
+        checkpoint()
+        return if (androidTopology != null) {
+            androidTopology.openFile(path, parent.mount ?: throw IOException(), fileKey, before.size())
+        } else openParent(path.parent, parent).use { directory ->
+            if (directory == null) {
+                if (directory(path.parent, parent.volume) != parent) throw IOException()
+                return@use Files.newInputStream(path, READ, NOFOLLOW_LINKS)
+            }
+            val leaf = path.fileName
+            val pinned = directory.getFileAttributeView(leaf, BasicFileAttributeView::class.java, NOFOLLOW_LINKS).readAttributes()
+            if (!pinned.isRegularFile || fingerprint(pinned) != fingerprint(before)) throw IOException()
+            Channels.newInputStream(directory.newByteChannel(leaf, setOf<OpenOption>(READ, NOFOLLOW_LINKS)))
+        }
+    }
+
+    private fun actualHash(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
 
     /**
      * On Android descend from the admitted app-files anchor through directory descriptors, with NOFOLLOW on every child open. The plain NIO fallback is for stable host fixtures only.
      * The relative walk below has exactly the store, namespace and UUID depths, never an externally supplied or recursively discovered path.
      */
-    private fun openParent(directory: Path): SecureDirectoryStream<Path>? {
+    private fun openParent(directory: Path, expected: Stamp? = null): SecureDirectoryStream<Path>? {
         val anchor = checkNotNull(root.parent)
         val relative = anchor.relativize(directory)
         check(relative.nameCount in 1..3 && relative.getName(0) == root.fileName)
@@ -179,11 +248,19 @@ internal class InventoryDirectories(
                 try { current.close() } catch (failure: IOException) { next.close(); throw failure }
                 current = next
             }
+            if (expected != null) requireStreamStamp(current, expected)
             return current
         } catch (failure: Throwable) {
             current.close()
             throw failure
         }
+    }
+
+    private fun requireStreamStamp(stream: SecureDirectoryStream<Path>, expected: Stamp) {
+        val pinned = stream.getFileAttributeView(BasicFileAttributeView::class.java).readAttributes()
+        if (!pinned.isDirectory || pinned.creationTime() != expected.created ||
+            expected.streamKey == null || pinned.fileKey() != expected.streamKey
+        ) throw IOException()
     }
 
     private fun fingerprint(attrs: BasicFileAttributes) =
@@ -194,7 +271,10 @@ internal class InventoryDirectories(
         if (!attrs.isDirectory || attrs.isSymbolicLink || attrs.isOther || path.toRealPath(NOFOLLOW_LINKS) != path) throw IOException()
         val observedVolume = volume(path)
         if (expectedVolume != null && observedVolume != expectedVolume) throw IOException()
-        return Stamp(node?.invoke(path) ?: attrs.fileKey(), attrs.creationTime(), observedVolume)
+        val mount = androidTopology?.observe(path)
+        val key = node?.invoke(path) ?: attrs.fileKey() ?: path.toRealPath()
+        if (mount != null && mount.key != key) throw IOException()
+        return Stamp(key, attrs.fileKey(), attrs.creationTime(), observedVolume, mount)
     }
 
     private fun currentRoot(): Stamp? {
@@ -227,8 +307,15 @@ internal class InventoryDirectories(
 
     private inner class Listing(val path: Path, val stamp: Stamp) : AutoCloseable {
         private val before = fingerprint(attributes(path) ?: throw IOException())
-        private val stream: DirectoryStream<Path> = openParent(path.parent).use { parent ->
-            parent?.newDirectoryStream(path.fileName, NOFOLLOW_LINKS) ?: Files.newDirectoryStream(path)
+        private val stream: DirectoryStream<Path> = if (androidTopology != null) {
+            androidTopology.openListing(path, stamp.mount ?: throw IOException())
+        } else {
+            openParent(path, stamp) ?: Files.newDirectoryStream(path).also {
+                if (directory(path, stamp.volume) != stamp) {
+                    it.close()
+                    throw IOException()
+                }
+            }
         }
         private val iterator = stream.iterator()
 
@@ -236,7 +323,7 @@ internal class InventoryDirectories(
             requireUnchanged()
             val entry = if (iterator.hasNext()) iterator.next() else null
             requireUnchanged()
-            return entry
+            return entry?.let { path.resolve(it.fileName) }
         }
 
         private fun requireUnchanged() {

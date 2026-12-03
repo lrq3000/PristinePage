@@ -6,8 +6,7 @@ import android.database.sqlite.SQLiteException
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.sqlite.db.SupportSQLiteDatabase
-import androidx.sqlite.db.SupportSQLiteOpenHelper
-import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
+import app.pristinepage.data.db.RetainingRoomOpenHelper
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderCoordinator
 import app.pristinepage.core.recipe.RecipeCodec
@@ -512,7 +511,7 @@ class SelectedAtelierDraftStore(
         }
         return Room.databaseBuilder(isolated, PristineDatabase::class.java, file.name)
             .setJournalMode(RoomDatabase.JournalMode.TRUNCATE)
-            .openHelperFactory(retainingDraftDatabase(create)).build()
+            .openHelperFactory(RetainingRoomOpenHelper(create)).build()
     }
 
     private fun requireDatabase(room: PristineDatabase, path: Path) {
@@ -526,30 +525,6 @@ class SelectedAtelierDraftStore(
         val cap = RoomLibraryCatalogReader.MAX_PORTABLE_BYTES / pageSize
         sql.query("PRAGMA max_page_count=$cap").use {
             if (!it.moveToFirst() || it.getLong(0) !in 1..cap) throw IOException("The Selected Atelier catalog exceeds its capacity")
-        }
-    }
-
-    private fun retainingDraftDatabase(create: Boolean) = object : SupportSQLiteOpenHelper.Factory {
-        override fun create(configuration: SupportSQLiteOpenHelper.Configuration): SupportSQLiteOpenHelper {
-            val original = configuration.callback
-            val callback = object : SupportSQLiteOpenHelper.Callback(original.version) {
-                override fun onConfigure(db: SupportSQLiteDatabase) = original.onConfigure(db)
-                override fun onCreate(db: SupportSQLiteDatabase) {
-                    if (!create) throw SQLiteException("An admitted Selected Atelier database cannot be replaced")
-                    original.onCreate(db)
-                }
-                override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) =
-                    original.onUpgrade(db, oldVersion, newVersion)
-                override fun onDowngrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) =
-                    original.onDowngrade(db, oldVersion, newVersion)
-                override fun onOpen(db: SupportSQLiteDatabase) = original.onOpen(db)
-                override fun onCorruption(db: SupportSQLiteDatabase) {
-                    // SQLiteOpenHelper's default corruption path may unlink the database. Retain this private owner for inspection.
-                    throw SQLiteException("The Selected Atelier database is corrupt")
-                }
-            }
-            return FrameworkSQLiteOpenHelperFactory().create(SupportSQLiteOpenHelper.Configuration.builder(configuration.context)
-                .name(configuration.name).callback(callback).noBackupDirectory(false).allowDataLossOnRecovery(false).build())
         }
     }
 

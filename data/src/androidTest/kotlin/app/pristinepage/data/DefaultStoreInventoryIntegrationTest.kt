@@ -1,31 +1,48 @@
 package app.pristinepage.data
 
+import android.content.Context
+import android.content.ContextWrapper
 import android.database.Cursor
-import androidx.room.Room
+import android.database.sqlite.SQLiteDatabase
+import android.system.Os
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.pristinepage.core.pipeline.PixelSize
-import app.pristinepage.data.db.DefaultInventoryQueries
-import app.pristinepage.data.db.PristineDatabase
 import app.pristinepage.data.files.DirectorySync
-import app.pristinepage.data.files.InventoryDirectories
 import app.pristinepage.data.files.InventoryNamespace
 import app.pristinepage.data.files.SourceFiles
 import app.pristinepage.data.journal.IngestJournalCodec
-import app.pristinepage.data.library.androidPrivateLibraryNode
+import app.pristinepage.data.library.LibraryActivation
+import app.pristinepage.data.library.ActiveLibraryFence
+import app.pristinepage.data.library.LocalActiveLibrarySelection
+import app.pristinepage.data.library.LocalLibraryDirectory
+import app.pristinepage.data.library.LocalLibrarySettingsBootstrap
+import app.pristinepage.data.library.withSelectedLibraryWriteLane
 import app.pristinepage.data.model.*
-import app.pristinepage.data.repository.DefaultStoreInventory
 import app.pristinepage.data.repository.IngestJobIdentity
 import app.pristinepage.data.repository.InventoryClassification
+import app.pristinepage.data.repository.InventoryOwnerCoverage
+import app.pristinepage.data.repository.InventoryOwnerFamily
 import app.pristinepage.data.repository.InventoryReason
 import app.pristinepage.data.repository.OcrTextExportIntent
+import app.pristinepage.data.repository.PrivateImportStore
+import app.pristinepage.data.repository.InventoryContinuation
+import java.io.File
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.security.MessageDigest
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.CoroutineContext
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -33,81 +50,217 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class DefaultStoreInventoryIntegrationTest {
     @Test fun populatedV8InventoryIsBoundedAndLeavesEveryRowAndByteUnchanged() = runBlocking(Dispatchers.IO) {
+        withFixture { fixture, store, sql, activation ->
+            val root = Files.createDirectories(fixture.resolve("files/store"))
+            assertEquals(8, sql.version)
+            populate(sql, root)
+            val excluded = listOf("files/shared-exports/share", "cache/capture-staging/capture",
+                "cache/preview/preview", "cache/album-export-scratch/export", "files/store/ownership/lock",
+                "files/store/model-packs/model", "files/library-working-scratch/catalog", "files/backups/backup")
+            for (name in excluded) write(fixture.resolve(name), byteArrayOf(91, 87))
+            val link = root.resolve("sources/${id(45)}/original.bin")
+            Files.createDirectories(link.parent)
+            Files.createSymbolicLink(link, fixture.resolve(excluded.first()))
+            write(root.resolve("sources/private-name/never-inspected"), byteArrayOf(17))
+
+            val beforeRows = rows(sql)
+            val beforeFiles = files(fixture)
+            val seen = mutableSetOf<Triple<InventoryNamespace, InventoryClassification, String?>>()
+            val reasons = mutableSetOf<InventoryReason>()
+            store.withDefaultInventory(activation) { inventory ->
+                var continuation: InventoryContinuation? = inventory.start
+                var turns = 0
+                while (turns++ < 250 && continuation != null) {
+                    inventory.read(checkNotNull(continuation), 1) { page ->
+                        assertEquals(1, page.workUnits)
+                        for (observation in page.observations) {
+                            seen += Triple(observation.namespace, observation.classification, observation.id)
+                            reasons += observation.reason
+                            assertFalse(observation.toString().contains("private-name"))
+                        }
+                        assertFalse(page.complete)
+                        continuation = page.continuation
+                        if (continuation == null) {
+                            assertEquals(InventoryOwnerCoverage.PARTIAL, page.ownerCoverage[InventoryOwnerFamily.OCR_PRODUCERS])
+                            assertEquals(InventoryOwnerCoverage.UNEXAMINED, page.ownerCoverage[InventoryOwnerFamily.OCR_CONSENT])
+                            assertEquals(InventoryOwnerCoverage.UNEXAMINED, page.ownerCoverage[InventoryOwnerFamily.MASK_REFERENCES])
+                        }
+                    }
+                }
+                assertTrue("A one-unit token must reach every fixed-depth lane", turns < 250)
+            }
+            fun observed(namespace: InventoryNamespace, classification: InventoryClassification, id: Int? = null) =
+                assertTrue("$namespace $classification $id absent from $seen", Triple(namespace, classification, id?.let(::id)) in seen)
+            observed(InventoryNamespace.SOURCES, InventoryClassification.RETAINED, 1)
+            observed(InventoryNamespace.SOURCES, InventoryClassification.MISSING_OR_MISMATCH, 2)
+            observed(InventoryNamespace.SOURCES, InventoryClassification.INTERRUPTED, 3)
+            observed(InventoryNamespace.SOURCES, InventoryClassification.UNEXPLAINED, 4)
+            observed(InventoryNamespace.SOURCES, InventoryClassification.BLOCKED)
+            observed(InventoryNamespace.STAGING, InventoryClassification.KNOWN_RESIDUE, 11)
+            observed(InventoryNamespace.STAGING, InventoryClassification.RETAINED, 11)
+            observed(InventoryNamespace.RENDERS, InventoryClassification.RETAINED, 21)
+            observed(InventoryNamespace.EXPORTS, InventoryClassification.RETAINED, 22)
+            observed(InventoryNamespace.OCR_TEXT, InventoryClassification.RETAINED, 23)
+            observed(InventoryNamespace.MASKS, InventoryClassification.RETAINED, 24)
+            observed(InventoryNamespace.QUARANTINE, InventoryClassification.RETAINED)
+            assertTrue(InventoryReason.ENTRY_UNAVAILABLE in reasons)
+            assertEquals(beforeRows, rows(sql))
+            assertEquals(beforeFiles, files(fixture))
+            sql.query("PRAGMA foreign_key_check").use { assertFalse(it.moveToFirst()) }
+        }
+    }
+
+    @Test fun facadeRejectsForeignAndReusedTicketsAndCancellationDoesNotLeaveTheMoveLaneHeld() = runBlocking {
+        withFixture { fixture, store, _, activation ->
+            store.withDefaultInventory(activation) { first ->
+                store.withDefaultInventory(activation) { second ->
+                    expect<IllegalStateException> { second.read(first.start, 1) { fail("Foreign ticket was delivered") } }
+                }
+                first.read(first.start, 1) {}
+                expect<IllegalStateException> { first.read(first.start, 1) { fail("A reused ticket was delivered") } }
+            }
+            coroutineScope {
+                val canceled = async {
+                    store.withDefaultInventory(activation) { inventory ->
+                        coroutineContext.cancel()
+                        inventory.read(inventory.start, 1) { fail("The canceled caller received a diagnostic") }
+                    }
+                }
+                expect<CancellationException> { canceled.await() }
+            }
+            val files = fixture.resolve("files").toRealPath()
+            withSelectedLibraryWriteLane(files) { it.requireCurrent(files) }
+        }
+    }
+
+    @Test fun persistedMoveEvidenceWithholdsTheFacadeResultWithoutChangingTheEvidence() = runBlocking {
+        withFixture { fixture, store, _, activation ->
+            val move = fixture.resolve("files/library-default-populated-move-v1/${id(94)}")
+            write(move.resolve(LocalLibraryDirectory.DefaultPopulatedMoveLeaf.INTENT.nameOnDisk), byteArrayOf(91, 87))
+            val before = files(fixture)
+            store.withDefaultInventory(activation) { inventory ->
+                expect<RepositoryFailure> { inventory.read(inventory.start, 1) { fail("An unresolved Move allowed delivery") } }
+            }
+            assertEquals(before, files(fixture))
+        }
+    }
+
+    @Test fun activationChangesBetweenScanAndRecipientResumption() = runBlocking {
+        withFixture { fixture, store, _, activation ->
+            val files = fixture.resolve("files").toRealPath()
+            val pointer = LocalActiveLibrarySelection(files.resolve("library-settings").toFile())
+            var dispatches = 0
+            val recipient = object : CoroutineDispatcher() {
+                override fun dispatch(context: CoroutineContext, block: Runnable) {
+                    Dispatchers.IO.dispatch(context) {
+                        if (++dispatches == 2) {
+                            withSelectedLibraryWriteLane(files) {
+                                val previous = checkNotNull(pointer.observe())
+                                assertTrue(pointer.replace(previous, ActiveLibraryFence.Selection(
+                                    ActiveLibraryFence.Location.Default, previous.identity.copy(activation = activation.number + 1))))
+                            }
+                        }
+                        block.run()
+                    }
+                }
+            }
+            store.withDefaultInventory(activation) { inventory ->
+                withContext(recipient) {
+                    expect<RepositoryFailure> { inventory.read(inventory.start, 1) { fail("Obsolete activation was delivered") } }
+                }
+            }
+            assertEquals(2, dispatches)
+        }
+    }
+
+    @Test fun anUnreadableOwnedMemberIsBlockedThroughTheFacade() = runBlocking {
+        withFixture { fixture, store, sql, activation ->
+            val root = Files.createDirectories(fixture.resolve("files/store"))
+            populate(sql, root)
+            val source = root.resolve("sources/${id(1)}/original.bin")
+            Os.chmod(source.toString(), 0)
+            try {
+                assertFalse(Files.isReadable(source))
+                store.withDefaultInventory(activation) { inventory ->
+                    inventory.read(inventory.start, 1) { result ->
+                        assertTrue(result.observations.any {
+                            it.id == id(1) && it.reason == InventoryReason.ENTRY_UNAVAILABLE
+                        })
+                    }
+                }
+            } finally {
+                Os.chmod(source.toString(), 0x180)
+            }
+        }
+    }
+
+    private suspend inline fun <reified T : Throwable> expect(crossinline call: suspend () -> Unit) {
+        try {
+            call()
+        } catch (failure: Throwable) {
+            if (failure is T) return
+            throw failure
+        }
+        fail("Expected ${T::class.java.simpleName}")
+    }
+
+    @Test fun aCorruptCatalogPageCannotDeleteTheSyntheticOpenDefaultDatabase() = runBlocking(Dispatchers.IO) {
+        withFixture { fixture, store, sql, activation ->
+            val root = Files.createDirectories(fixture.resolve("files/store"))
+            populate(sql, root)
+            val database = fixture.resolve("pristinepage.db")
+            val page = sql.query("SELECT rootpage FROM sqlite_master WHERE name='Mask'").use {
+                assertTrue(it.moveToFirst())
+                it.getLong(0)
+            }
+            assertTrue(page > 1)
+            val offset = (page - 1) * sql.pageSize
+            sql.query("PRAGMA wal_checkpoint(TRUNCATE)").use {
+                assertTrue(it.moveToFirst())
+                assertEquals(0, it.getInt(0))
+            }
+            sql.query("PRAGMA shrink_memory").use { it.moveToFirst() }
+            SQLiteDatabase.releaseMemory()
+            RandomAccessFile(database.toFile(), "rw").use { file ->
+                assertTrue(offset < file.length())
+                file.seek(offset)
+                file.write(0) // Invalid SQLite b-tree page type; leave header, schema and other tables intact.
+                file.fd.sync()
+            }
+            val corrupt = Files.readAllBytes(database)
+            store.withDefaultInventory(activation) { inventory ->
+                inventory.read(inventory.start, 4) { pageResult ->
+                    assertTrue(pageResult.observations.any {
+                        it.namespace == InventoryNamespace.MASKS && it.reason == InventoryReason.CATALOG_UNAVAILABLE
+                    })
+                }
+            }
+            assertTrue("SQLite corruption must not unlink the retained catalog", Files.exists(database, NOFOLLOW_LINKS))
+            assertArrayEquals(corrupt, Files.readAllBytes(database))
+        }
+    }
+
+    private suspend fun withFixture(block: suspend (Path, PrivateImportStore, SupportSQLiteDatabase, LibraryActivation) -> Unit) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val fixture = Files.createTempDirectory(context.cacheDir.toPath(), "default-inventory-")
         try {
-            val root = Files.createDirectories(fixture.resolve("files/store"))
-            val dbFile = fixture.resolve("pristinepage.db")
-            val database = Room.databaseBuilder(context, PristineDatabase::class.java, dbFile.toString())
-                .setJournalMode(androidx.room.RoomDatabase.JournalMode.TRUNCATE).build()
-            try {
-                    val sql = database.openHelper.writableDatabase
-                    assertEquals(8, sql.version)
-                    populate(sql, root)
-                    val excluded = listOf("files/shared-exports/share", "cache/capture-staging/capture",
-                        "cache/preview/preview", "cache/album-export-scratch/export", "files/store/ownership/lock",
-                        "files/store/model-packs/model", "files/library-working-scratch/catalog", "files/backups/backup")
-                    for (name in excluded) write(fixture.resolve(name), byteArrayOf(91, 87))
-                    val outside = fixture.resolve(excluded.first())
-                    val link = root.resolve("sources/${id(45)}/original.bin")
-                    Files.createDirectories(link.parent)
-                    Files.createSymbolicLink(link, outside)
-                    write(root.resolve("sources/private-name/never-inspected"), byteArrayOf(17))
-
-                    val beforeRows = rows(sql)
-                    val beforeFiles = files(fixture)
-                    // This is a read-attempt oracle in addition to the nonmutation snapshot: the symlink and its target must never reach volume admission.
-                    val volume: (Path) -> Any = {
-                        assertNotEquals(link, it)
-                        assertNotEquals(outside, it)
-                        androidPrivateLibraryNode(it).first
-                    }
-                    DefaultStoreInventory(DefaultInventoryQueries(sql),
-                        InventoryDirectories(root.toRealPath(), volume, ::androidPrivateLibraryNode, requireSecureStreams = true)).use { inventory ->
-                        val seen = mutableSetOf<Triple<InventoryNamespace, InventoryClassification, String?>>()
-                        val reasons = mutableSetOf<InventoryReason>()
-                        var continuation = inventory.start
-                        var turns = 0
-                        var finished = false
-                        while (turns++ < 250) {
-                            val page = inventory.read(continuation, 1) {}
-                            assertTrue(page.workUnits <= 1)
-                            page.observations.forEach {
-                                seen += Triple(it.namespace, it.classification, it.id)
-                                reasons += it.reason
-                                assertFalse(it.toString().contains("private-name"))
-                            }
-                            val next = page.continuation
-                            if (next == null) {
-                                assertFalse(page.complete)
-                                finished = true
-                                break
-                            }
-                            assertFalse(page.complete)
-                            continuation = next
-                        }
-                        assertTrue("A one-unit token must reach every fixed-depth lane", finished)
-                        fun observed(namespace: InventoryNamespace, classification: InventoryClassification, id: Int? = null) =
-                            assertTrue("$namespace $classification $id absent from $seen", Triple(namespace, classification, id?.let(::id)) in seen)
-                        observed(InventoryNamespace.SOURCES, InventoryClassification.RETAINED, 1)
-                        observed(InventoryNamespace.SOURCES, InventoryClassification.MISSING_OR_MISMATCH, 2)
-                        observed(InventoryNamespace.SOURCES, InventoryClassification.INTERRUPTED, 3)
-                        observed(InventoryNamespace.SOURCES, InventoryClassification.UNEXPLAINED, 4)
-                        observed(InventoryNamespace.SOURCES, InventoryClassification.BLOCKED)
-                        observed(InventoryNamespace.STAGING, InventoryClassification.KNOWN_RESIDUE, 11)
-                        observed(InventoryNamespace.STAGING, InventoryClassification.RETAINED, 11)
-                        observed(InventoryNamespace.RENDERS, InventoryClassification.RETAINED, 21)
-                        observed(InventoryNamespace.EXPORTS, InventoryClassification.RETAINED, 22)
-                        observed(InventoryNamespace.OCR_TEXT, InventoryClassification.RETAINED, 23)
-                        observed(InventoryNamespace.MASKS, InventoryClassification.RETAINED, 24)
-                        observed(InventoryNamespace.QUARANTINE, InventoryClassification.RETAINED)
-                        assertTrue(InventoryReason.ENTRY_UNAVAILABLE in reasons)
-                    }
-                    assertEquals(beforeRows, rows(sql))
-                    assertEquals(beforeFiles, files(fixture))
-                    sql.query("PRAGMA foreign_key_check").use { assertFalse(it.moveToFirst()) }
-            } finally {
-                database.close()
+            val privateFiles = Files.createDirectory(fixture.resolve("files")).toRealPath()
+            val isolated = object : ContextWrapper(context) {
+                override fun getApplicationContext(): Context = this
+                override fun getFilesDir(): File = privateFiles.toFile()
+                override fun getDatabasePath(name: String): File {
+                    check(name == "pristinepage.db")
+                    return fixture.resolve(name).toFile()
+                }
+            }
+            val settings = LocalLibrarySettingsBootstrap(isolated.filesDir)
+            settings.open()
+            val identity = checkNotNull(settings.observeExistingDefault())
+            withSelectedLibraryWriteLane(privateFiles) { it.requireCurrent(privateFiles) }
+            PrivateImportStore.open(isolated, { error("No provider reads") }, { _, _ -> error("No inspection") }).use { store ->
+                val sql = PrivateImportStore.OcrComposition.from(store).database.openHelper.writableDatabase
+                assertEquals(isolated.getDatabasePath("pristinepage.db").canonicalPath, sql.path)
+                block(fixture, store, sql, LibraryActivation(identity.libraryId, identity.activation))
             }
         } finally {
             Files.walk(fixture).use { paths ->

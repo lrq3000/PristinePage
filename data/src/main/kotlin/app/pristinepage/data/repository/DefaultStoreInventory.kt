@@ -9,6 +9,7 @@ import app.pristinepage.data.files.InventoryDirectoryEntry
 import app.pristinepage.data.files.InventoryLeaf
 import app.pristinepage.data.files.InventoryNamespace
 import app.pristinepage.data.files.InventoryObject
+import app.pristinepage.data.files.SourceFiles
 import app.pristinepage.data.files.inventoryId
 import app.pristinepage.data.model.FileTransactionState
 import java.util.Collections
@@ -16,14 +17,25 @@ import kotlinx.coroutines.CancellationException
 
 internal enum class InventoryClassification { RETAINED, INTERRUPTED, MISSING_OR_MISMATCH, KNOWN_RESIDUE, UNEXPLAINED, BLOCKED }
 internal enum class InventoryReason {
-    CATALOG_BYTES, DIRECTORY_BINDING, JOURNAL_BINDING, DISCLOSED_OWNER, PROTECTED, COMMITTED_DUPLICATE,
+    CATALOG_BYTES, DIRECTORY_BINDING, JOURNAL_BINDING, PROTECTED, COMMITTED_DUPLICATE,
     MISSING, BYTE_MISMATCH, CONFLICTING_METADATA, NO_EXACT_BINDING, UNEXPECTED_ENTRY,
     ENTRY_UNAVAILABLE, CATALOG_UNAVAILABLE, BYTE_BUDGET,
 }
 
+internal enum class InventoryLeafRole { PAYLOAD, SEAL }
+
 internal data class InventoryObservation(
     val namespace: InventoryNamespace, val classification: InventoryClassification, val reason: InventoryReason, val id: String? = null,
+    val leafRole: InventoryLeafRole? = null,
 )
+
+internal enum class InventoryOwnerFamily {
+    INGEST_SESSIONS, COMMITTED_SOURCE_BINDINGS, DRAFT_PINS, PAGE_AND_RECIPE_HISTORY_PINS, SOURCE_PINS,
+    RENDER_PRODUCERS, RENDER_REFERENCES, ACCEPTED_RENDERS, EXPORT_PRODUCERS_AND_SNAPSHOTS,
+    PUBLICATIONS, SHARE_LEASES, MASK_REFERENCES, OCR_PRODUCERS, OCR_OBSERVATION, OCR_CONSENT, ACTIVE_BORROWERS,
+}
+
+internal enum class InventoryOwnerCoverage { PARTIAL, UNEXAMINED }
 
 internal enum class InventoryDirection { EXPECTED_CATALOG, EXPECTED_JOURNALS, DIRECTORY }
 internal data class InventoryCoverage(
@@ -36,13 +48,17 @@ internal class InventoryContinuation internal constructor()
 
 internal class DefaultInventorySession(
     val start: InventoryContinuation,
-    val read: suspend (InventoryContinuation, Int) -> InventoryDiagnostic,
+    /** Consumption is synchronous under a fresh activation and Move fence. Retained values are historical observations. */
+    val read: suspend (InventoryContinuation, Int, (InventoryDiagnostic) -> Unit) -> Unit,
 )
 
 internal data class InventoryDiagnostic(
     val observations: List<InventoryObservation>, val coverage: List<InventoryCoverage>, val workUnits: Int,
     val continuation: InventoryContinuation?,
+    /** Per-family observation status. No family is reported fully checked; absent work is UNEXAMINED, not absent ownership. */
+    val ownerCoverage: Map<InventoryOwnerFamily, InventoryOwnerCoverage>,
 ) {
+    /** Scan traversal completeness only. This is never a global ownership or cleanup-eligibility result; see [ownerCoverage]. */
     val complete: Boolean get() = continuation == null && coverage.all { it.exhausted && !it.obstructed }
     val requiresNewPass: Boolean get() = continuation == null && !complete
 }
@@ -53,6 +69,7 @@ internal class DefaultStoreInventory(
     private val files: InventoryDirectories,
 ) : AutoCloseable {
     private val bindings = InventoryJournalBindings(rows)
+    private val observedOwners = mutableSetOf<InventoryOwnerFamily>()
     private val lanes = buildList {
         Catalog.entries.forEach { add(CatalogLane(it)) }
         add(JournalLane())
@@ -89,7 +106,10 @@ internal class DefaultStoreInventory(
             checkpoint()
             expected = if (lanes.any { !it.exhausted }) InventoryContinuation() else null
             return InventoryDiagnostic(Collections.unmodifiableList(observations),
-                Collections.unmodifiableList(lanes.map { it.coverage() }), units, expected)
+                Collections.unmodifiableList(lanes.map { it.coverage() }), units, expected,
+                Collections.unmodifiableMap(InventoryOwnerFamily.entries.associateWith {
+                    if (it in observedOwners) InventoryOwnerCoverage.PARTIAL else InventoryOwnerCoverage.UNEXAMINED
+                }))
         } catch (failure: Throwable) {
             close()
             throw failure
@@ -128,8 +148,7 @@ internal class DefaultStoreInventory(
             val count = row.count?.takeIf { it > 0 && (kind != Catalog.SOURCE || it <= 100L * 1024 * 1024) }
                 ?: return listOf(badMetadata(namespace, target.id))
             val hash = admittedHash(row.hash) ?: return listOf(badMetadata(namespace, target.id))
-            val evidence = if (row.retained) InventoryReason.DISCLOSED_OWNER else InventoryReason.CATALOG_BYTES
-            return listOf(probe(target, count, hash, evidence, checkpoint))
+            return listOf(probe(target, count, hash, InventoryReason.CATALOG_BYTES, checkpoint))
         }
     }
 
@@ -176,7 +195,7 @@ internal class DefaultStoreInventory(
             when (namespace) {
                 InventoryNamespace.STAGING -> {
                     val journal = rows.journal(file.parent) ?: return listOf(unexplained(file))
-                    val bound = bind(journal) ?: return listOf(badMetadata(namespace, file.id))
+                    val bound = bind(journal) ?: return listOf(badMetadata(namespace, file.id, leafRole(file)))
                     if (file != bound.stage && file != bound.seal) return listOf(unexplained(file))
                     // Catalog direction supplies the byte observation for this exact journal member.
                     return emptyList()
@@ -231,13 +250,15 @@ internal class DefaultStoreInventory(
         val requiresSeal = bound.state in SEALED_STATES
         val retained = settled || bound.state in RETAINED_STATES
         val seal = files.probe(bound.seal, null, bound.sealHash, checkpoint)
-        val sealTrusted = seal == Probe.MATCH && bound.sealHash != null
+        val sealTrusted = seal == Probe.MATCH && bound.sealHash != null && sealMatchesReceipt(bound, checkpoint)
         if (seal != Probe.MISSING || requiresSeal) {
             add(result(bound.seal, seal, if (retained) InventoryClassification.RETAINED else InventoryClassification.INTERRUPTED,
                 if (retained) InventoryReason.PROTECTED else InventoryReason.JOURNAL_BINDING))
         }
 
-        val byteHash = bound.sha256.takeIf { sealTrusted || bound.target.namespace == InventoryNamespace.OCR_TEXT }
+        val byteHash = bound.sha256.takeIf {
+            sealTrusted || (requiresSeal && bound.target.namespace == InventoryNamespace.OCR_TEXT)
+        }
         val byteCount = bound.extent.takeIf { byteHash != null }
         val stage = files.probe(bound.stage, byteCount, byteHash, checkpoint)
         val target = if (requiresSeal || !settled) files.probe(bound.target, byteCount, byteHash, checkpoint) else Probe.MISSING
@@ -267,7 +288,7 @@ internal class DefaultStoreInventory(
         }
         if (isEmpty()) {
             add(observation(bound.stage.namespace, if (retained) InventoryClassification.RETAINED else InventoryClassification.INTERRUPTED,
-                InventoryReason.JOURNAL_BINDING, bound.stage.id))
+                InventoryReason.JOURNAL_BINDING, bound.stage.id, leafRole(bound.stage)))
         }
     }
 
@@ -284,9 +305,35 @@ internal class DefaultStoreInventory(
     }
 
     private fun bind(row: DefaultInventoryQueries.Journal): InventoryJournalBinding? = try {
+        // Record that this family was examined even when the binding later fails; a failed check is partial coverage,
+        // never a claim that the family is absent or fully checked.
+        when (row.kind) {
+            "INGEST" -> {
+                observedOwners += InventoryOwnerFamily.INGEST_SESSIONS
+                observedOwners += InventoryOwnerFamily.DRAFT_PINS
+                if (row.state == "COMMITTED") observedOwners += InventoryOwnerFamily.COMMITTED_SOURCE_BINDINGS
+            }
+            "RENDER" -> observedOwners += InventoryOwnerFamily.RENDER_PRODUCERS
+            "EXPORT" -> observedOwners += InventoryOwnerFamily.EXPORT_PRODUCERS_AND_SNAPSHOTS
+            "OCR_TEXT" -> observedOwners += InventoryOwnerFamily.OCR_PRODUCERS
+        }
         bindings.bind(row)
     } catch (_: IllegalArgumentException) {
         null
+    }
+
+    /** For a committed ingest, the seal file's inner canonical metadata must hash to the receipt seal captured during binding. */
+    private fun sealMatchesReceipt(bound: InventoryJournalBinding, checkpoint: () -> Unit): Boolean {
+        val expected = bound.canonicalSealSha256 ?: return true
+        val sealHash = bound.sealHash ?: return false
+        val bytes = files.readSeal(bound.seal, sealHash, checkpoint) ?: return false
+        return try {
+            SourceFiles.sealMetadataHash(SourceFiles.verifySealBytes(bytes, bound.stage.parent, sealHash)) == expected
+        } catch (_: IllegalArgumentException) {
+            false
+        } catch (_: java.io.IOException) {
+            false
+        }
     }
 
     private fun admittedHash(value: String?): String? = value?.takeIf { runCatching { requireSha256(it) }.isSuccess }
@@ -296,21 +343,28 @@ internal class DefaultStoreInventory(
 
     private fun result(file: InventoryObject, probe: Probe, classification: InventoryClassification, reason: InventoryReason) =
         when (probe) {
-            Probe.MATCH -> observation(file.namespace, classification, reason, file.id)
-            Probe.MISSING -> observation(file.namespace, InventoryClassification.MISSING_OR_MISMATCH, InventoryReason.MISSING, file.id)
-            Probe.MISMATCH -> observation(file.namespace, InventoryClassification.MISSING_OR_MISMATCH, InventoryReason.BYTE_MISMATCH, file.id)
-            Probe.BLOCKED -> observation(file.namespace, InventoryClassification.BLOCKED, InventoryReason.ENTRY_UNAVAILABLE, file.id)
-            Probe.OVER_BUDGET -> observation(file.namespace, InventoryClassification.BLOCKED, InventoryReason.BYTE_BUDGET, file.id)
+            Probe.MATCH -> observation(file.namespace, classification, reason, file.id, leafRole(file))
+            Probe.MISSING -> observation(file.namespace, InventoryClassification.MISSING_OR_MISMATCH, InventoryReason.MISSING, file.id, leafRole(file))
+            Probe.MISMATCH -> observation(file.namespace, InventoryClassification.MISSING_OR_MISMATCH, InventoryReason.BYTE_MISMATCH, file.id, leafRole(file))
+            Probe.BLOCKED -> observation(file.namespace, InventoryClassification.BLOCKED, InventoryReason.ENTRY_UNAVAILABLE, file.id, leafRole(file))
+            Probe.OVER_BUDGET -> observation(file.namespace, InventoryClassification.BLOCKED, InventoryReason.BYTE_BUDGET, file.id, leafRole(file))
         }
 
+    private fun leafRole(file: InventoryObject): InventoryLeafRole? = when (file.leaf) {
+        InventoryLeaf.ORIGINAL_PART, InventoryLeaf.DERIVED_PART -> InventoryLeafRole.PAYLOAD
+        InventoryLeaf.SOURCE_SEAL, InventoryLeaf.DERIVED_SEAL -> InventoryLeafRole.SEAL
+        else -> null
+    }
+
     private fun unexplained(file: InventoryObject) =
-        observation(file.namespace, InventoryClassification.UNEXPLAINED, InventoryReason.NO_EXACT_BINDING, file.id)
+        observation(file.namespace, InventoryClassification.UNEXPLAINED, InventoryReason.NO_EXACT_BINDING, file.id, leafRole(file))
 
-    private fun badMetadata(namespace: InventoryNamespace, id: String?) =
-        observation(namespace, InventoryClassification.BLOCKED, InventoryReason.CONFLICTING_METADATA, id)
+    private fun badMetadata(namespace: InventoryNamespace, id: String?, role: InventoryLeafRole? = null) =
+        observation(namespace, InventoryClassification.BLOCKED, InventoryReason.CONFLICTING_METADATA, id, role)
 
-    private fun observation(namespace: InventoryNamespace, classification: InventoryClassification, reason: InventoryReason, id: String? = null) =
-        InventoryObservation(namespace, classification, reason, id)
+    private fun observation(namespace: InventoryNamespace, classification: InventoryClassification, reason: InventoryReason,
+        id: String? = null, role: InventoryLeafRole? = null,
+    ) = InventoryObservation(namespace, classification, reason, id, role)
 
     private companion object {
         val EXCLUDED_JOURNALS = setOf("SHARE_COPY")

@@ -31,6 +31,25 @@ class DefaultInventoryReadLaneTest {
         assertArrayEquals(byteArrayOf(21, 54), Files.readAllBytes(lock))
     }
 
+    @Test fun `activation changed during inspection cannot be delivered`() {
+        val files = scratch.root.toPath().toRealPath()
+        val settings = LocalLibrarySettingsBootstrap(files.toFile()) { true }
+        settings.open()
+        val issued = checkNotNull(settings.observeExistingDefault())
+        val identity: (java.nio.file.Path) -> Any = {
+            Files.readAttributes(it, BasicFileAttributes::class.java, NOFOLLOW_LINKS).creationTime()
+        }
+        val pointer = LocalActiveLibrarySelection(files.resolve("library-settings").toFile())
+        assertThrows(java.io.IOException::class.java) {
+            withDefaultInventoryAdmission(files, LibraryActivation(issued.libraryId, issued.activation), identity, {}) {
+                val previous = checkNotNull(pointer.observe())
+                assertTrue(pointer.replace(previous, ActiveLibraryFence.Selection(
+                    ActiveLibraryFence.Location.Default, previous.identity.copy(activation = issued.activation + 1))))
+                42
+            }
+        }
+    }
+
     @Test fun `a different activation cannot deliver inventory despite sharing the same root`() {
         val files = scratch.root.toPath().toRealPath()
         val lock = Files.write(files.resolve("library-selected-merge-v1.lock"), byteArrayOf(21, 54))

@@ -1,7 +1,12 @@
 package app.pristinepage.data.files
 
+import java.io.IOException
+import java.io.InputStream
+import java.nio.file.DirectoryStream
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption.READ
+import java.nio.file.attribute.BasicFileAttributes
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -78,6 +83,67 @@ class InventoryDirectoriesTest {
             assertEquals(InventoryDirectories.Probe.MATCH, scan.probe(member, 1, ONE_HASH) {})
             Files.write(source, byteArrayOf(2))
             assertEquals(InventoryDirectories.Probe.MISMATCH, scan.probe(member, 1, ONE_HASH) {})
+        }
+    }
+
+    @Test fun `parent replaced after pathname admission is blocked before hashing`() {
+        val root = scratch.root.toPath().resolve("store")
+        val parent = Files.createDirectories(root.resolve("sources/$ID"))
+        val parked = parent.resolveSibling("parked")
+        val original = Files.write(parent.resolve("original.bin"), byteArrayOf(1))
+        val member = InventoryObject(InventoryNamespace.SOURCES, ID, InventoryLeaf.ORIGINAL)
+        var checkpoints = 0
+        InventoryDirectories(root).use { scan ->
+            val result = try {
+                scan.probe(member, 1, ONE_HASH) {
+                    if (++checkpoints == 1) {
+                        Files.move(parent, parked)
+                        Files.createDirectory(parent)
+                        Files.createLink(original, parked.resolve("original.bin"))
+                    } else if (checkpoints == 2) {
+                        Files.delete(original)
+                        Files.delete(parent)
+                        Files.move(parked, parent)
+                    }
+                }
+            } finally {
+                if (Files.exists(parked)) {
+                    Files.deleteIfExists(original)
+                    Files.delete(parent)
+                    Files.move(parked, parent)
+                }
+            }
+            assertEquals(InventoryDirectories.Probe.BLOCKED, result)
+            assertEquals("The substituted parent must not reach the hash loop", 1, checkpoints)
+        }
+    }
+
+    @Test fun `a same-device mount change is blocked before the payload is opened`() {
+        val root = scratch.root.toPath().resolve("store")
+        val source = Files.createDirectories(root.resolve("sources/$ID")).resolve("original.bin")
+        Files.write(source, byteArrayOf(1))
+        val member = InventoryObject(InventoryNamespace.SOURCES, ID, InventoryLeaf.ORIGINAL)
+        val topology = object : InventoryTopology {
+            var mount = "mount-a"
+            var opened = 0
+            override fun observe(path: Path): InventoryTopologyToken {
+                val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                return InventoryTopologyToken(attrs.fileKey() ?: path.toRealPath().toString(), mount)
+            }
+            override fun openListing(path: Path, token: InventoryTopologyToken): DirectoryStream<Path> {
+                if (token.mount != mount) throw IOException("The mounted directory changed")
+                return Files.newDirectoryStream(path)
+            }
+            override fun openFile(path: Path, token: InventoryTopologyToken, key: Any?, extent: Long): InputStream {
+                if (token.mount != mount) throw IOException("The mounted directory changed")
+                opened++
+                return Files.newInputStream(path, READ, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+            }
+        }
+        InventoryDirectories(root, androidTopology = topology).use { scan ->
+            val result = scan.probe(member, 1, ONE_HASH) { topology.mount = "mount-b" }
+            assertEquals(InventoryDirectories.Probe.BLOCKED, result)
+            assertEquals("A replaced mount must not reach the payload read", 0, topology.opened)
         }
     }
 

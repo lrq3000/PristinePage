@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.room.Room
 import app.pristinepage.data.db.DefaultInventoryQueries
 import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.db.RetainingRoomOpenHelper
 import app.pristinepage.data.db.AtelierDraftMigration
 import app.pristinepage.data.db.OcrIndexMigration
 import app.pristinepage.data.db.OcrWorkMigration
@@ -13,6 +14,7 @@ import app.pristinepage.data.db.OcrTextPublicationMigration
 import app.pristinepage.data.db.OcrTextPublicationRetryMigration
 import app.pristinepage.data.db.LibraryScanNameMigration
 import app.pristinepage.data.files.DerivedFiles
+import app.pristinepage.data.files.AndroidInventoryTopology
 import app.pristinepage.data.files.InventoryDirectories
 import app.pristinepage.data.files.SourceFiles
 import app.pristinepage.data.files.SourceInspector
@@ -80,22 +82,30 @@ class PrivateImportStore private constructor(
             if (!database.isOpen || root.toPath() != privateFiles.resolve("store")) inventoryUnavailable()
             val scanner = DefaultStoreInventory(DefaultInventoryQueries(database.openHelper.readableDatabase),
                 InventoryDirectories(root.toPath(), { androidPrivateLibraryNode(it).first }, ::androidPrivateLibraryNode,
-                    requireSecureStreams = true))
+                    requireSecureStreams = true, androidTopology = AndroidInventoryTopology(privateFiles)))
             scanner.use { inventory ->
-                val session = DefaultInventorySession(inventory.start) { ticket, budget ->
-                    withContext(Dispatchers.IO) {
-                        val active = { coroutineContext.ensureActive() }
-                        try {
+                val session = DefaultInventorySession(inventory.start) { ticket, budget, consume ->
+                    try {
+                        val page = withContext(Dispatchers.IO) {
+                            val active = { coroutineContext.ensureActive() }
                             withDefaultInventoryAdmission(privateFiles, activation, ::androidPrivateLibraryNode, active) {
                                 inventory.read(ticket, budget, active)
                             }
-                        } catch (canceled: CancellationException) {
-                            throw canceled
-                        } catch (_: IOException) {
-                            inventoryUnavailable()
-                        } catch (_: SecurityException) {
-                            inventoryUnavailable()
                         }
+                        val active = { coroutineContext.ensureActive() }
+                        // Reacquire on the resumed recipient context; no dispatcher handoff or suspension may occur before consumption.
+                        withDefaultInventoryAdmission(privateFiles, activation, ::androidPrivateLibraryNode, active) {
+                            consume(page)
+                        }
+                    } catch (canceled: CancellationException) {
+                        inventory.close()
+                        throw canceled
+                    } catch (_: IOException) {
+                        inventory.close()
+                        inventoryUnavailable()
+                    } catch (_: SecurityException) {
+                        inventory.close()
+                        inventoryUnavailable()
                     }
                 }
                 inspect(session)
@@ -288,6 +298,7 @@ class PrivateImportStore private constructor(
                     val privateFiles = context.applicationContext.filesDir.canonicalFile.toPath()
                     requireDefaultNotRetired(privateFiles)
                     val database = Room.databaseBuilder(context.applicationContext, PristineDatabase::class.java, "pristinepage.db")
+                        .openHelperFactory(RetainingRoomOpenHelper())
                         .addMigrations(AtelierDraftMigration, OcrIndexMigration, OcrWorkMigration, SourceCaptureDayMigration,
                             OcrTextPublicationMigration, OcrTextPublicationRetryMigration, LibraryScanNameMigration).build()
                     opened = database

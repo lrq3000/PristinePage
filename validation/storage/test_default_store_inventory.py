@@ -89,6 +89,77 @@ class DefaultInventorySqlTest(unittest.TestCase):
         self.assertTrue(any("INTEGER PRIMARY KEY (rowid>?)" in step[3] for step in plan), plan)
         self.assertFalse(any("TEMP B-TREE" in step[3] for step in plan), plan)
 
+    def test_journal_projection_does_not_scan_an_ocr_consent_bucket(self):
+        tx = "t" * 36
+        self.db.execute(
+            """INSERT INTO FileTransaction VALUES(?, 'OCR_TEXT', ?, 'COPYING', NULL, NULL, NULL,
+                        ?, 12, X'01', 1, NULL, 0)""",
+            (tx, "a" * 36, "0" * 64),
+        )
+        query = load_projection("JOURNAL_PROJECTION") + " WHERE transactionId = ?"
+
+        def steps():
+            count = 0
+
+            def progress():
+                nonlocal count
+                count += 1
+                return 0
+
+            self.db.set_progress_handler(progress, 1)
+            try:
+                self.assertIsNotNone(self.db.execute(query, (tx,)).fetchone())
+            finally:
+                self.db.set_progress_handler(None, 0)
+            return count
+
+        empty = steps()
+        self.db.executemany(
+            "INSERT INTO OcrTextPublication VALUES(?, ?, 'different-owner', ?, 12, 'EXPIRED', NULL, 0)",
+            ((str(i), tx, "0" * 64) for i in range(1024)),
+        )
+        self.assertLessEqual(steps(), empty + 32)
+
+    def test_committed_ingest_requires_source_capture_day_and_v3_filename(self):
+        source_hash = "1" * 64
+        pixel_hash = "2" * 64
+        path = "sources/blob/original.bin"
+        self.db.execute("INSERT INTO Document VALUES('album', 'Synthetic', 2, 'ACTIVE', 1, 1, NULL)")
+        self.db.execute(
+            "INSERT INTO SourceBlob VALUES('blob', ?, 3, 'image/png', 2, 1, ?, 'READY', 1, 'tx', 1)",
+            (source_hash, path),
+        )
+        self.db.execute(
+            "INSERT INTO Source VALUES('source', 'blob', ?, 1, 2, 6, 'fixture', NULL, 1, 'READY', 1)",
+            (pixel_hash,),
+        )
+        self.db.execute("INSERT INTO Page VALUES('page', 'album', 'source', 1, 'REMOVED', NULL, 1, 1)")
+        self.db.execute("INSERT INTO SourceCaptureDay VALUES('blob', ?, 123)", (source_hash,))
+        self.db.execute("INSERT INTO LibraryScanName VALUES('page', 'album', 'Scan.png', 'scan.png')")
+        projection = load_projection("COMMITTED_INGEST_PROJECTION")
+        core = ("blob", "tx", source_hash, 3, "source", "page", "album")
+        bindings = (*core, "image/png", 2, 1, 1, 2, 6, "fixture", None, pixel_hash, path, 123, "Scan.png", "scan.png", 1)
+        # Execute the old seven-argument query too, so the baseline fails on the ownership assertion itself.
+        def verify():
+            return self.db.execute(projection, bindings if "LibraryScanName" in projection else core).fetchone()
+
+        self.assertIsNotNone(verify())
+        for update in (
+            "UPDATE Source SET exifOrientation = 1",
+            "UPDATE SourceBlob SET relativePath = 'other'",
+            "UPDATE SourceCaptureDay SET epochDay = 999",
+            "UPDATE SourceCaptureDay SET byteSha256 = 'different'",
+            "UPDATE LibraryScanName SET comparisonKey = 'wrong.png'",
+        ):
+            with self.subTest(update=update):
+                self.db.execute("SAVEPOINT edit")
+                try:
+                    self.db.execute(update)
+                    self.assertIsNone(verify())
+                finally:
+                    self.db.execute("ROLLBACK TO edit")
+                    self.db.execute("RELEASE edit")
+
     def test_populated_v8_owner_joins_do_not_change_rows_or_database_bytes(self):
         self.db.execute("INSERT INTO Document VALUES('album', 'Synthetic', 2, 'ACTIVE', 1, 1, NULL)")
         self.db.execute("INSERT INTO AtelierDraft(draftId, stagingDocumentId, state, generation, step, createdAt) "

@@ -3,9 +3,11 @@ package app.pristinepage.data.db
 import android.database.Cursor
 import androidx.sqlite.db.SimpleSQLiteQuery
 import androidx.sqlite.db.SupportSQLiteDatabase
+import app.pristinepage.core.library.LibraryScanName
 import app.pristinepage.data.files.InventoryNamespace
+import app.pristinepage.data.model.IngestJournalCommit
 
-/** Project only addressed ownership evidence. No URI, OCR text, recipe, execution or Undo payload is selected. */
+/** Project only addressed locators and bounded metadata. No URI, OCR text, recipe, execution or Undo payload is selected. */
 internal class DefaultInventoryQueries(private val db: SupportSQLiteDatabase) {
     enum class Catalog(val namespace: InventoryNamespace, val projection: String, val pk: String) {
         SOURCE(InventoryNamespace.SOURCES, SOURCE_PROJECTION, "sourceBlobId"),
@@ -16,7 +18,7 @@ internal class DefaultInventoryQueries(private val db: SupportSQLiteDatabase) {
 
     data class Member(
         val key: Long, val id: String?, val parent: String?, val state: String?, val path: String?,
-        val hash: String?, val count: Long?, val retained: Boolean,
+        val hash: String?, val count: Long?,
     )
 
     data class Journal(
@@ -65,16 +67,27 @@ internal class DefaultInventoryQueries(private val db: SupportSQLiteDatabase) {
     fun ingestOwner(session: String, document: String, page: String, transaction: String, state: String): Boolean =
         one(INGEST_OWNER_PROJECTION, arrayOf(session, document, page, transaction, state)) { true } ?: false
 
-    fun committedIngest(
-        blob: String, transaction: String, hash: String, count: Long, source: String, page: String, document: String,
-    ): Boolean = one(COMMITTED_INGEST_PROJECTION, arrayOf<Any>(blob, transaction, hash, count, source, page, document)) { true } ?: false
+    fun committedIngest(receipt: IngestJournalCommit, path: String): Boolean {
+        val seal = receipt.seal
+        val intent = seal.intent
+        val inspection = seal.inspection
+        return one(COMMITTED_INGEST_PROJECTION, arrayOf<Any?>(
+            intent.sourceBlobId.value, intent.transactionId.value, seal.sourceByteHash, seal.byteCount,
+            intent.sourceId.value, intent.pageId.value, intent.documentId.value, inspection.mime,
+            inspection.encodedSize.width, inspection.encodedSize.height, inspection.normalizedSize.width,
+            inspection.normalizedSize.height, inspection.exifOrientation, inspection.conversionFingerprint,
+            inspection.profileSha256, inspection.sourcePixelHash, path, seal.captureDate?.epochDay,
+            receipt.libraryFilename, receipt.libraryFilename?.let(LibraryScanName::comparisonKey),
+            if (seal.captureDate != null) 1 else 0,
+        )) { true } ?: false
+    }
 
     fun namedSnapshot(id: String, hash: String): Boolean =
         one("SELECT 1 FROM ExportSnapshot WHERE snapshotId = ? AND snapshotSha256 = ?", arrayOf(id, hash)) { true } ?: false
 
     private fun member(c: Cursor) =
         Member(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4),
-            c.getString(5), c.nullableLong(6), c.getLong(7) == 1L)
+            c.getString(5), c.nullableLong(6))
 
     private fun journal(c: Cursor) =
         Journal(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4), c.getString(5),
@@ -87,7 +100,7 @@ internal class DefaultInventoryQueries(private val db: SupportSQLiteDatabase) {
         if (after == null) one("$projection ORDER BY rowid LIMIT 1", args, decode)
         else one("$projection WHERE rowid > ? ORDER BY rowid LIMIT 1", arrayOf(*args, after), decode)
 
-    private fun <T> one(sql: String, args: Array<out Any>, decode: (Cursor) -> T): T? =
+    private fun <T> one(sql: String, args: Array<out Any?>, decode: (Cursor) -> T): T? =
         db.query(SimpleSQLiteQuery(sql, args)).use { if (it.moveToFirst()) decode(it) else null }
 }
 
@@ -99,10 +112,7 @@ private const val SOURCE_PROJECTION = """
            CASE WHEN state IN ('READY', 'QUARANTINED', 'DELETING') THEN state END,
            CASE WHEN typeof(relativePath) = 'text' AND length(CAST(relativePath AS BLOB)) <= 100 THEN relativePath END,
            CASE WHEN typeof(byteSha256) = 'text' AND length(CAST(byteSha256 AS BLOB)) = 64 THEN byteSha256 END,
-           CASE WHEN typeof(byteCount) = 'integer' THEN byteCount END AS byteCount,
-           EXISTS(SELECT 1 FROM Source WHERE Source.sourceBlobId = SourceBlob.sourceBlobId) OR
-           EXISTS(SELECT 1 FROM SourceCaptureDay WHERE SourceCaptureDay.sourceBlobId = SourceBlob.sourceBlobId) OR
-           EXISTS(SELECT 1 FROM ExportPage WHERE ExportPage.sourceBlobId = SourceBlob.sourceBlobId)
+           CASE WHEN typeof(byteCount) = 'integer' THEN byteCount END AS byteCount
       FROM SourceBlob
 """
 
@@ -112,10 +122,7 @@ private const val RENDER_PROJECTION = """
            CASE WHEN state IN ('READY', 'QUARANTINED', 'DELETING') THEN state END,
            CASE WHEN typeof(relativePath) = 'text' AND length(CAST(relativePath AS BLOB)) <= 100 THEN relativePath END,
            CASE WHEN typeof(byteSha256) = 'text' AND length(CAST(byteSha256 AS BLOB)) = 64 THEN byteSha256 END,
-           CASE WHEN typeof(byteCount) = 'integer' THEN byteCount END,
-           EXISTS(SELECT 1 FROM RenderReference WHERE RenderReference.renderId = RenderedPage.renderId) OR
-           EXISTS(SELECT 1 FROM ExportPage WHERE ExportPage.acceptedRenderId = RenderedPage.renderId) OR
-           EXISTS(SELECT 1 FROM Job WHERE Job.jobId = RenderedPage.jobId)
+           CASE WHEN typeof(byteCount) = 'integer' THEN byteCount END
       FROM RenderedPage
 """
 
@@ -125,10 +132,7 @@ private const val EXPORT_PROJECTION = """
            CASE WHEN state IN ('READY', 'QUARANTINED', 'DELETING') THEN state END,
            CASE WHEN typeof(relativePath) = 'text' AND length(CAST(relativePath AS BLOB)) <= 100 THEN relativePath END,
            CASE WHEN typeof(byteSha256) = 'text' AND length(CAST(byteSha256 AS BLOB)) = 64 THEN byteSha256 END,
-           CASE WHEN typeof(byteCount) = 'integer' THEN byteCount END,
-           EXISTS(SELECT 1 FROM ExportSnapshot WHERE ExportSnapshot.snapshotId = ExportArtifact.snapshotId) OR
-           EXISTS(SELECT 1 FROM Publication WHERE Publication.artifactId = ExportArtifact.artifactId) OR
-           EXISTS(SELECT 1 FROM ShareLease WHERE ShareLease.artifactId = ExportArtifact.artifactId)
+           CASE WHEN typeof(byteCount) = 'integer' THEN byteCount END
       FROM ExportArtifact
 """
 
@@ -136,9 +140,7 @@ private const val MASK_PROJECTION = """
     SELECT rowid, CASE WHEN typeof(maskId) = 'text' AND length(CAST(maskId AS BLOB)) = 36 THEN maskId END,
            NULL, CASE WHEN state IN ('READY', 'QUARANTINED', 'DELETING') THEN state END,
            CASE WHEN typeof(relativePath) = 'text' AND length(CAST(relativePath AS BLOB)) <= 100 THEN relativePath END,
-           NULL, NULL,
-           EXISTS(SELECT 1 FROM RecipeMask WHERE RecipeMask.maskId = Mask.maskId) OR
-           EXISTS(SELECT 1 FROM MaskReference WHERE MaskReference.maskId = Mask.maskId)
+           NULL, NULL
       FROM Mask
 """
 
@@ -155,12 +157,7 @@ private const val JOURNAL_PROJECTION = """
            CASE WHEN kind IN ('INGEST', 'RENDER', 'EXPORT', 'OCR_TEXT') AND
                      typeof(payload) = 'blob' AND length(payload) BETWEEN 1 AND 524288 THEN payload END AS payload,
            CASE WHEN typeof(attempt) = 'integer' AND attempt > 0 THEN attempt END,
-           CASE WHEN kind = 'OCR_TEXT' AND EXISTS(
-                    SELECT 1 FROM OcrTextPublication p WHERE p.transactionId = FileTransaction.transactionId
-                        AND p.ownerId = FileTransaction.ownerId AND p.byteSha256 = FileTransaction.expectedByteSha256
-                        AND p.byteCount = FileTransaction.expectedByteCount)
-                THEN 'OCR_CONSENT'
-                WHEN kind = 'INGEST' AND EXISTS(SELECT 1 FROM ImportSession i JOIN AtelierDraft d ON d.stagingDocumentId = i.documentId WHERE i.sessionId = FileTransaction.ownerId)
+           CASE WHEN kind = 'INGEST' AND EXISTS(SELECT 1 FROM ImportSession i JOIN AtelierDraft d ON d.stagingDocumentId = i.documentId WHERE i.sessionId = FileTransaction.ownerId)
                 THEN 'DRAFT' END,
            (sealSha256 IS NULL OR (typeof(sealSha256) = 'text' AND length(CAST(sealSha256 AS BLOB)) = 64)) AND
            (expectedByteSha256 IS NULL OR (typeof(expectedByteSha256) = 'text' AND length(CAST(expectedByteSha256 AS BLOB)) = 64)) AND
@@ -204,4 +201,14 @@ private const val COMMITTED_INGEST_PROJECTION = """
      JOIN Page p ON p.sourceId = s.sourceId
      WHERE b.sourceBlobId = ? AND b.ingestTransactionId = ? AND b.byteSha256 = ? AND b.byteCount = ?
        AND b.state = 'READY' AND s.sourceId = ? AND p.pageId = ? AND p.documentId = ?
+       AND b.mime = ? AND b.encodedWidth = ? AND b.encodedHeight = ?
+       AND s.width = ? AND s.height = ? AND s.exifOrientation = ? AND s.conversionFingerprint = ?
+       AND s.profileSha256 IS ? AND s.pixelSha256 = ? AND s.state = 'READY' AND b.relativePath = ?
+       AND (?21 = 0 OR EXISTS(SELECT 1 FROM SourceCaptureDay day
+           WHERE day.sourceBlobId = b.sourceBlobId AND typeof(day.byteSha256) = 'text' AND day.byteSha256 = b.byteSha256
+             AND day.epochDay IS ?18 AND (day.epochDay IS NULL OR typeof(day.epochDay) = 'integer')))
+       AND (?19 IS NULL OR EXISTS(SELECT 1 FROM LibraryScanName n
+           WHERE n.pageId = p.pageId AND n.documentId = p.documentId
+             AND typeof(n.filename) = 'text' AND typeof(n.comparisonKey) = 'text'
+             AND n.filename = ?19 AND n.comparisonKey = ?20))
 """
