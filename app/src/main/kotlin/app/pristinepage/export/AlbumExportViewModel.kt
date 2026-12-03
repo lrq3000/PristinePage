@@ -33,48 +33,6 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-internal enum class ExportSize(val edge: Int?) { NORMAL(null), COMPACT(1024), SMALL(640) }
-internal enum class ExportNotice { SAVED, SENT_WITHOUT_READBACK, NEEDS_VERIFICATION, PARTIAL_OUTPUT, CHOOSER_OPEN_FAILED, STOPPED_SHARING }
-internal data class ExportPagePlan(val page: EditablePage, val position: Int)
-
-internal data class AlbumExportState(
-    val review: AlbumExportReview? = null,
-    val visible: Boolean = false,
-    val pages: List<ExportPagePlan> = emptyList(),
-    val format: ExportFormat? = null,
-    val size: ExportSize = ExportSize.COMPACT,
-    val quality: AlbumJpegQuality = AlbumJpegQuality.BALANCED,
-    val filename: String? = null,
-    val busy: Boolean = false,
-    val waitingForTarget: Boolean = false,
-    val publicationId: String? = null,
-    val error: OperationErrorCode? = null,
-    val notice: ExportNotice? = null,
-    val disposition: NamedExportDisposition? = null,
-    val retainedTicket: NamedExportTicket? = null,
-    val reenteredFromAnotherAlbum: Boolean = false,
-    val shared: Boolean = false,
-    val launch: Intent? = null,
-) {
-    val canEdit: Boolean get() = visible && review != null && !busy && !waitingForTarget &&
-        filename == null && retainedTicket == null && !reenteredFromAnotherAlbum
-
-    val canCancel: Boolean get() = visible && !waitingForTarget && filename == null &&
-        (busy || retainedTicket != null) && disposition != NamedExportDisposition.READY
-
-    val earlierAlbumTitle: String? get() = review?.albumTitle.takeIf { retainedTicket != null || reenteredFromAnotherAlbum }
-
-    fun dismiss(): AlbumExportState = when {
-        busy || waitingForTarget -> this
-        retainedTicket != null -> copy(visible = false)
-        else -> AlbumExportState()
-    }
-
-    fun resumeRetained(fromAlbum: DocumentId): AlbumExportState = if (retainedTicket == null) this else copy(
-        visible = true, reenteredFromAnotherAlbum = review?.documentId != fromAlbum,
-    )
-}
-
 internal class AlbumExportViewModel(application: Application, private val services: ApplicationServices) : AndroidViewModel(application) {
     private val context get() = getApplication<Application>()
     private val current = MutableStateFlow(AlbumExportState())
@@ -232,7 +190,9 @@ internal class AlbumExportViewModel(application: Application, private val servic
                     }
                 }
             }
-            if (activation == result.issuedAt) current.value = current.value.copy(notice = notice.notice ?: current.value.notice, error = notice.error)
+            if (activation == result.issuedAt) current.value = current.value.copy(
+                notice = notice.notice ?: current.value.notice, error = notice.error?.let { AlbumExportFailure(it) },
+            )
         }
     }
 
@@ -439,12 +399,9 @@ internal class AlbumExportViewModel(application: Application, private val servic
             try { work() }
             catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) {
-                if (activation == issuedAt && reportFailure() && current.value.disposition != NamedExportDisposition.CANCELED) current.value = current.value.copy(error = when (failure) {
-                    is RepositoryFailure -> failure.error.code
-                    is SecurityException -> OperationErrorCode.PERMISSION_LOST
-                    is IllegalArgumentException -> OperationErrorCode.INVALID_INPUT
-                    else -> OperationErrorCode.STORAGE_FAILED
-                })
+                if (activation == issuedAt && reportFailure() && current.value.disposition != NamedExportDisposition.CANCELED) {
+                    current.value = current.value.withFailure(failure)
+                }
             }
             finally { current.value = current.value.copy(busy = false) }
         }

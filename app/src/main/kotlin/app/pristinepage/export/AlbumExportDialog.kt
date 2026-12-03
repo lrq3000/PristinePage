@@ -119,9 +119,8 @@ import java.util.Locale
                      }))
                  }
                 state.error?.let {
-                    val message = if (state.filename == null && it == OperationErrorCode.INTEGRITY_FAILED) {
-                        stringResource(R.string.album_export_verify_failed)
-                    } else errorText(it)
+                    val resource = state.errorMessageResource
+                    val message = if (resource != null) stringResource(resource) else errorText(it.code)
                     Text(message, color = MaterialTheme.colorScheme.error)
                 }
                 state.notice?.let { notice -> Text(stringResource(when (notice) {
