@@ -3,7 +3,7 @@ package app.pristinepage.data.repository
 import app.pristinepage.core.ocr.OcrConfiguration
 import app.pristinepage.core.ocr.OcrError
 import app.pristinepage.core.ocr.OcrText
-import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.db.CatalogRoomDatabase
 import app.pristinepage.data.db.JobRow
 import app.pristinepage.data.library.LibrarySavedOcr
 import app.pristinepage.data.model.DocumentId
@@ -24,7 +24,7 @@ import kotlinx.coroutines.withContext
 
 /** ID-only result port. FTS rows are candidates; opening a displayed hit requires a fresh check of the same saved input and producer. */
 internal class RoomOcrSearch(
-    private val database: PristineDatabase,
+    private val database: CatalogRoomDatabase,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val metadata = RoomMetadataAccess(database)

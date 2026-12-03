@@ -5,7 +5,7 @@ import app.pristinepage.core.pipeline.requireWellFormedUnicode
 import app.pristinepage.data.db.ImportSessionRow
 import app.pristinepage.data.db.AtelierDraftDao
 import app.pristinepage.data.db.PageRow
-import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.db.CatalogRoomDatabase
 import app.pristinepage.data.model.*
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
@@ -22,7 +22,7 @@ import kotlinx.coroutines.withContext
 /** Reserves identities/order before external activity IO. A batch is not a Page and cannot expose an uncommitted source. Import sessions and catalog queries must share the injected metadata transaction. */
 class RoomImportSessions @JvmOverloads constructor(private val metadata: MetadataAccess, private val sessions: ImportSessionQueries, private val clock: () -> Long = System::currentTimeMillis, private val dispatcher: CoroutineDispatcher = Dispatchers.IO, private val drafts: AtelierDraftDao? = null) : ImportSessionCommands, ImportItemBindings, ImportSelections, ImportSessionLifecycle {
     /** Native construction binds both DAOs to the same writer transaction; host tests inject only the unavailable Android database boundary. */
-    constructor(database: PristineDatabase) : this(RoomMetadataAccess(database), database.importSessions(), drafts = database.atelierDrafts())
+    constructor(database: CatalogRoomDatabase) : this(RoomMetadataAccess(database), database.importSessions(), drafts = database.atelierDrafts())
 
     override suspend fun beginImport(documentId: DocumentId, expectedDocumentRevision: Long, anchorPageId: PageId?): ImportBatch = withContext(dispatcher) {
         guarded {

@@ -1,7 +1,7 @@
 package app.pristinepage.data.repository
 
 import app.pristinepage.data.db.JobRow
-import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.db.CatalogRoomDatabase
 import app.pristinepage.data.model.JobId
 import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
@@ -9,7 +9,7 @@ import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.RepositoryFailure
 
 /** Resolves durable intent only. No lease or source-byte access is granted by this metadata read. */
-internal class RoomOcrCurrentWork(private val database: PristineDatabase) {
+internal class RoomOcrCurrentWork(private val database: CatalogRoomDatabase) {
     private val metadata = RoomMetadataAccess(database)
     private val jobs = RoomOcrJobReader(database)
 

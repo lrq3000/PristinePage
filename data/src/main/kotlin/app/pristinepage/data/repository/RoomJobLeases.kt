@@ -3,6 +3,7 @@ package app.pristinepage.data.repository
 import android.os.SystemClock
 import app.pristinepage.data.db.JobRow
 import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.db.CatalogRoomDatabase
 import app.pristinepage.data.model.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -13,7 +14,7 @@ import kotlinx.coroutines.withContext
 
 /** Metadata fencing only, after separate resource admission. leaseUntil is boot-scoped monotonic elapsed milliseconds; audit fields use Unix time independently. A local liveness registry must positively confirm an old owner ended before expiry can authorize takeover; unknown/restarted owners need separate recovery proof, never comparison of a previous boot's deadline or a timeout-derived ENDED. */
 class RoomJobLeases @JvmOverloads constructor(private val metadata: MetadataAccess, private val jobs: JobLeaseQueries, private val liveness: LeaseOwnerLiveness, private val auditClock: () -> Long = System::currentTimeMillis, private val leaseClock: () -> Long = SystemClock::elapsedRealtime, private val dispatcher: CoroutineDispatcher = Dispatchers.IO) : JobLeaseCommands {
-    constructor(database: PristineDatabase, liveness: LeaseOwnerLiveness) : this(RoomMetadataAccess(database), database.jobLeases(), liveness)
+    constructor(database: CatalogRoomDatabase, liveness: LeaseOwnerLiveness) : this(RoomMetadataAccess(database), database.jobLeases(), liveness)
     private val completion = JobLeaseTransactions(metadata, jobs, auditClock, leaseClock)
 
     override suspend fun acquireAdmitted(jobId: JobId, owner: String, durationMillis: Long): AcquireLeaseResult =

@@ -4,6 +4,7 @@ import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.pristinepage.core.recipe.RecipeCodec
+import app.pristinepage.data.db.PortableV8Database
 import app.pristinepage.data.db.PristineDatabase
 import app.pristinepage.data.library.RoomLibrarySavedCatalog
 import app.pristinepage.data.model.DocumentMutationResult
@@ -99,11 +100,12 @@ class RoomLibrarySavedCatalogTest {
 
             val context = InstrumentationRegistry.getInstrumentation().context
             val name = "library-saved-catalog-${UUID.randomUUID()}.db"
-            val staged = Room.databaseBuilder(context, PristineDatabase::class.java, name).build()
+            val staged = Room.databaseBuilder(context, PortableV8Database::class.java, name).build()
             try { RoomLibrarySavedCatalog(staged).writeFresh(snapshot) } finally { staged.close() }
-            val reopened = Room.databaseBuilder(context, PristineDatabase::class.java, name).build()
+            val reopened = Room.databaseBuilder(context, PortableV8Database::class.java, name).build()
             try {
                 val sql = reopened.openHelper.readableDatabase
+                assertEquals(8, sql.version)
                 sql.query("""SELECT Page.pageId,LibraryScanName.filename FROM Page JOIN LibraryScanName USING(pageId,documentId) ORDER BY ordinal""").use {
                     val order = buildList { while (it.moveToNext()) add(it.getString(0) to it.getString(1)) }
                     assertEquals(listOf(back.pageId.value to "Back.png", front.pageId.value to "Front.png"), order)

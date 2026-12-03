@@ -1,13 +1,13 @@
 package app.pristinepage.data.repository
 
-import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.db.CatalogRoomDatabase
 import app.pristinepage.data.journal.IngestJournalCodec
 import app.pristinepage.data.model.*
 import kotlinx.coroutines.CancellationException
 
 /** Resolves only the original immutable input. No provider/file IO, new ID, admission, lease or page write occurs. The caller must still verify the completed receipt/file through IngestReplay or execute admitted work through SourceStore. */
 class RoomIngestLookup(private val metadata: MetadataAccess, private val sessions: ImportSessionQueries, private val journal: IngestPreparationQueries, private val jobs: IngestLookupQueries) : IngestOperationLookup {
-    constructor(database: PristineDatabase) : this(RoomMetadataAccess(database), database.importSessions(), database.ingestPreparation(), database.ingestPreparation())
+    constructor(database: CatalogRoomDatabase) : this(RoomMetadataAccess(database), database.importSessions(), database.ingestPreparation(), database.ingestPreparation())
 
     override fun find(sessionId: ImportSessionId): IngestJournalIntent? {
         try {

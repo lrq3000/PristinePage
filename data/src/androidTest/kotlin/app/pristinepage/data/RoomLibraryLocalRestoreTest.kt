@@ -11,7 +11,7 @@ import app.pristinepage.core.ocr.OcrLanguagePacks
 import app.pristinepage.core.ocr.OcrLayout
 import app.pristinepage.core.ocr.OcrText
 import app.pristinepage.core.recipe.RecipeCodec
-import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.db.PortableV8Database
 import app.pristinepage.data.library.LibrarySavedOcr
 import app.pristinepage.data.library.RoomLibraryLocalExport
 import app.pristinepage.data.library.RoomLibraryLocalRestore
@@ -66,6 +66,7 @@ class RoomLibraryLocalRestoreTest {
 
             val backup = File(root, "backup")
             val generation = RoomLibraryLocalExport(context, source.database, source.root.canonicalFile, scratch).writeNewFolder(backup)
+            assertEquals(8, generation.catalogSchema)
             val backupFiles = backup.walkTopDown().filter(File::isFile).associate { it.relativeTo(backup).path to it.readBytes().toList() }
             val destination = File(root, "restored")
             val restore = RoomLibraryLocalRestore(context, scratch)
@@ -85,9 +86,10 @@ class RoomLibraryLocalRestoreTest {
                     return File(destination, name)
                 }
             }
-            val database = Room.databaseBuilder(restoredContext, PristineDatabase::class.java, "catalog.sqlite").build()
+            val database = Room.databaseBuilder(restoredContext, PortableV8Database::class.java, "catalog.sqlite").build()
             try {
                 val sql = database.openHelper.readableDatabase
+                assertEquals(8, sql.version)
                 sql.query("""SELECT n.filename,s.pixelSha256,b.sourceBlobId,day.epochDay,b.relativePath
                     FROM Page p JOIN LibraryScanName n USING(pageId,documentId) JOIN Source s USING(sourceId)
                     JOIN SourceBlob b USING(sourceBlobId) JOIN SourceCaptureDay day USING(sourceBlobId) ORDER BY p.ordinal""").use { rows ->
@@ -160,7 +162,7 @@ class RoomLibraryLocalRestoreTest {
             val target = object : ContextWrapper(context) {
                 override fun getDatabasePath(name: String) = File(destination, name)
             }
-            val database = Room.databaseBuilder(target, PristineDatabase::class.java, "catalog.sqlite").build()
+            val database = Room.databaseBuilder(target, PortableV8Database::class.java, "catalog.sqlite").build()
             try {
                 val reopened = database.catalog()
                 val expected = checkNotNull(reopened.document(source.document.value)).documentRevision

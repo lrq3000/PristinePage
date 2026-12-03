@@ -10,7 +10,7 @@ import app.pristinepage.data.db.RetainingRoomOpenHelper
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderCoordinator
 import app.pristinepage.core.recipe.RecipeCodec
-import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.db.PortableV8Database
 import app.pristinepage.data.files.PlatformDirectorySync
 import app.pristinepage.data.files.SourceFiles
 import app.pristinepage.data.files.SourceInspector
@@ -224,7 +224,7 @@ class SelectedAtelierDraftStore(
     }
 
     class Scope internal constructor(
-        private val files: Path, private val binding: Folder, private val room: PristineDatabase, private val sourceFiles: SourceFiles,
+        private val files: Path, private val binding: Folder, private val room: PortableV8Database, private val sourceFiles: SourceFiles,
         private val ports: PrivateImportStore.AtelierPorts, private val bindings: SelectedAtelierDraftBindings,
         private val otherAttempts: () -> Int, private val requireOwner: () -> Unit,
     ) {
@@ -483,7 +483,7 @@ class SelectedAtelierDraftStore(
         internal fun retire() { active.set(false) }
     }
 
-    private inline fun <T> useOpenRoom(path: Path, create: Boolean, block: (PristineDatabase) -> T): T {
+    private inline fun <T> useOpenRoom(path: Path, create: Boolean, block: (PortableV8Database) -> T): T {
         if (path in unacknowledgedRoomClosures) throw IOException("A Selected Atelier database close is still unconfirmed")
         val room = openRoom(path, create)
         val close = AutoCloseable {
@@ -499,7 +499,7 @@ class SelectedAtelierDraftStore(
     }
 
     /** Internal catalog smoke seam; the public draft operation still owns slot admission, bindings and writer fencing. */
-    internal fun openRoom(path: Path, create: Boolean): PristineDatabase {
+    internal fun openRoom(path: Path, create: Boolean): PortableV8Database {
         val file = path.toFile()
         if (!create && Files.size(path) !in 1..RoomLibraryCatalogReader.MAX_PORTABLE_BYTES) {
             throw IOException("The Selected Atelier catalog exceeds its capacity")
@@ -510,14 +510,15 @@ class SelectedAtelierDraftStore(
                 return file
             }
         }
-        return Room.databaseBuilder(isolated, PristineDatabase::class.java, file.name)
+        return Room.databaseBuilder(isolated, PortableV8Database::class.java, file.name)
             .setJournalMode(RoomDatabase.JournalMode.TRUNCATE)
             .openHelperFactory(RetainingRoomOpenHelper(create)).build()
     }
 
-    private fun requireDatabase(room: PristineDatabase, path: Path) {
+    private fun requireDatabase(room: PortableV8Database, path: Path) {
         val sql = room.openHelper.writableDatabase
         if (sql.path != path.toString()) throw IOException("The Selected Atelier database escaped its private slot")
+        closedCatalogs.requireV8Structure(sql)
         sql.query("PRAGMA journal_mode=DELETE").use {
             if (!it.moveToFirst() || it.getString(0) != "delete") throw IOException("The Selected Atelier database cannot close without a journal")
         }

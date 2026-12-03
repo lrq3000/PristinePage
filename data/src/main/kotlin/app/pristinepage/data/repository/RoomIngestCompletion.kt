@@ -18,7 +18,7 @@ import kotlinx.coroutines.withContext
 
 /** Only consumes an already MOVED, inspected source. Hash/readback is outside Room; visibility, ownership and journal/job completion share the subsequent short transaction. SourceStore still owns provider copy/admission/inspection/phase transitions; this helper neither performs nor claims them. */
 class RoomIngestCompletion @JvmOverloads constructor(private val metadata: MetadataAccess, private val sessions: ImportSessionQueries, private val journal: IngestPreparationQueries, private val sources: IngestCompletionQueries, private val jobs: JobLeaseQueries, private val files: SourceFiles, private val auditClock: () -> Long = System::currentTimeMillis, private val leaseClock: () -> Long = SystemClock::elapsedRealtime, private val dispatcher: CoroutineDispatcher = Dispatchers.IO, private val drafts: AtelierDraftDao? = null, private val scanNames: IngestScanNames? = (metadata as? RoomMetadataAccess)?.libraryScanNames) : IngestCompletion, IngestReplay {
-    constructor(database: PristineDatabase, files: SourceFiles) : this(RoomMetadataAccess(database), database.importSessions(), database.ingestPreparation(), database.ingestCompletion(), database.jobLeases(), files, drafts = database.atelierDrafts())
+    constructor(database: CatalogRoomDatabase, files: SourceFiles) : this(RoomMetadataAccess(database), database.importSessions(), database.ingestPreparation(), database.ingestCompletion(), database.jobLeases(), files, drafts = database.atelierDrafts())
     private val completion = JobLeaseTransactions(metadata, jobs, auditClock, leaseClock)
     private data class Publication(val result: IngestResult.Committed, val journal: FileTransactionRow, val filename: String?)
 

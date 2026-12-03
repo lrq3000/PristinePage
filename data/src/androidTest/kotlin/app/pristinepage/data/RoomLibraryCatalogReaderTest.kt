@@ -3,7 +3,7 @@ package app.pristinepage.data
 import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.db.PortableV8Database
 import app.pristinepage.data.library.RoomLibraryCatalogReader
 import java.io.File
 import java.io.IOException
@@ -30,6 +30,15 @@ class RoomLibraryCatalogReaderTest {
         seed = { it.execSQL("CREATE TRIGGER unexpected_portable_trigger AFTER UPDATE ON Document BEGIN SELECT 1; END") },
     ) { reader, file ->
         assertThrows(IOException::class.java) { reader.read(file) { fail("Wrong schema reached the reader") } }
+    }
+
+    @Test fun portableV8RejectsAnInjectedEmptyPrivateTableBeforeReadingRows() = withFixture(
+        seed = { it.execSQL("CREATE TABLE IngestStageReclaim (reclaimId TEXT NOT NULL PRIMARY KEY)") },
+    ) { reader, file ->
+        val original = file.readBytes()
+        assertEquals(8, reader.schemaVersion)
+        assertThrows(IOException::class.java) { reader.read(file) { fail("Unexpected table reached the reader") } }
+        assertArrayEquals(original, file.readBytes())
     }
 
     @Test fun aFutureCatalogIsRejectedWithoutRunningMigrationOrDroppingContent() = withFixture(
@@ -63,7 +72,7 @@ class RoomLibraryCatalogReaderTest {
     ) {
         val context = InstrumentationRegistry.getInstrumentation().context
         val name = "library-catalog-${UUID.randomUUID()}.db"
-        val owned = Room.databaseBuilder(context, PristineDatabase::class.java, name).setJournalMode(androidx.room.RoomDatabase.JournalMode.TRUNCATE).build()
+        val owned = Room.databaseBuilder(context, PortableV8Database::class.java, name).setJournalMode(androidx.room.RoomDatabase.JournalMode.TRUNCATE).build()
         try {
             val disk = owned.openHelper.writableDatabase
             disk.query("PRAGMA journal_mode=DELETE").use { cursor ->
