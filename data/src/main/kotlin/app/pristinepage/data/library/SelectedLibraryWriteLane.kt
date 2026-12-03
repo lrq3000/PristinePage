@@ -7,7 +7,9 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption.CREATE
+import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
+import java.nio.file.attribute.BasicFileAttributes
 import kotlinx.coroutines.sync.Mutex
 
 private const val SELECTED_LIBRARY_WRITE_LOCK = "library-selected-merge-v1.lock"
@@ -35,6 +37,37 @@ internal inline fun <T> withSelectedLibraryWriteLane(files: Path, block: (Select
                     requireSelectedPrivateWriteRoot(files)
                     if (!lock.isValid) throw IOException("The selected library lost its write lane")
                 })
+            }
+        }
+    } finally {
+        selectedLibraryProcessLane.unlock()
+    }
+}
+
+/** Inventory may borrow the already-established interlock; it must never bootstrap it or bypass a writer. */
+internal fun <T> withExistingSelectedLibraryReadLane(files: Path, block: (SelectedLibraryWriteLease) -> T): T {
+    if (!selectedLibraryProcessLane.tryLock()) throw SelectedLibraryWriteLaneBusy("Another selected library publication owns the write lane")
+    try {
+        requireSelectedPrivateWriteRoot(files)
+        val path = files.resolve(SELECTED_LIBRARY_WRITE_LOCK)
+        fun lockIdentity(): BasicFileAttributes =
+            Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS).also {
+                if (!it.isRegularFile || it.isSymbolicLink) throw IOException("The private selected library lock is unavailable")
+            }
+        val before = lockIdentity()
+        FileChannel.open(path, READ, NOFOLLOW_LINKS).use { channel ->
+            val lock = try { channel.tryLock(0, Long.MAX_VALUE, true) } catch (_: OverlappingFileLockException) { null }
+                ?: throw SelectedLibraryWriteLaneBusy("Another process owns the selected library write lane")
+            return lock.use {
+                val lease = SelectedLibraryWriteLease(files) {
+                    requireSelectedPrivateWriteRoot(files)
+                    val current = lockIdentity()
+                    if (!lock.isValid || current.fileKey() != before.fileKey() || current.creationTime() != before.creationTime()) {
+                        throw IOException("The selected library lost its read lane")
+                    }
+                }
+                lease.requireCurrent(files)
+                block(lease).also { lease.requireCurrent(files) }
             }
         }
     } finally {

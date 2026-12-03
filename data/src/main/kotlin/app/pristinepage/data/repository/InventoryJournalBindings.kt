@@ -1,0 +1,160 @@
+package app.pristinepage.data.repository
+
+import app.pristinepage.core.pipeline.requireSha256
+import app.pristinepage.data.db.DefaultInventoryQueries
+import app.pristinepage.data.db.DefaultInventoryQueries.Journal
+import app.pristinepage.data.files.InventoryLeaf
+import app.pristinepage.data.files.InventoryNamespace
+import app.pristinepage.data.files.InventoryObject
+import app.pristinepage.data.files.inventoryId
+import app.pristinepage.data.journal.IngestJournalCodec
+import app.pristinepage.data.model.FileTransactionState
+import app.pristinepage.data.model.PngExportItemIntent
+import app.pristinepage.data.model.RenderFileIntent
+import java.nio.ByteBuffer
+
+internal data class InventoryJournalBinding(
+    val state: FileTransactionState,
+    val target: InventoryObject,
+    val stage: InventoryObject,
+    val seal: InventoryObject,
+    val sealHash: String?,
+    val extent: Long?,
+    val sha256: String?,
+    val protected: Boolean,
+    val committedIngest: Boolean = false,
+)
+
+/** Re-derive locators independently of the journal strings. These are positive catalog bindings, without an execution/reader/lease audit. */
+internal class InventoryJournalBindings(private val rows: DefaultInventoryQueries) {
+    fun bind(row: Journal): InventoryJournalBinding {
+        require(row.validNullableFields)
+        val tx = requireNotNull(inventoryId(row.id))
+        val payload = requireNotNull(row.payload)
+        val attempt = requireNotNull(row.attempt)
+        val state = FileTransactionState.valueOf(requireNotNull(row.state))
+        val committed = state == FileTransactionState.COMMITTED
+        val owner = requireNotNull(row.owner)
+        val ingest = row.kind == "INGEST"
+        val stage = InventoryObject(InventoryNamespace.STAGING, tx,
+            if (ingest) InventoryLeaf.ORIGINAL_PART else InventoryLeaf.DERIVED_PART)
+        val seal = stage.copy(leaf = if (ingest) InventoryLeaf.SOURCE_SEAL else InventoryLeaf.DERIVED_SEAL)
+        require(row.stage == stage.relative)
+        row.hash?.let(::requireSha256)
+        row.seal?.let(::requireSha256)
+        val sealed = state in setOf(FileTransactionState.SEALED, FileTransactionState.MOVED, FileTransactionState.COMMITTED)
+        if (sealed) require(row.count != null && row.hash != null && row.seal != null)
+        row.count?.let { require(it > 0 || (it == 0L && row.kind == "OCR_TEXT")) }
+
+        val target = when (row.kind) {
+            "INGEST" -> ingest(row, tx, owner, attempt, payload, committed)
+            "RENDER" -> render(tx, owner, attempt, payload)
+            "EXPORT" -> export(row, tx, owner, attempt, payload)
+            "OCR_TEXT" -> ocr(row, tx, owner, attempt, payload)
+            else -> throw IllegalArgumentException()
+        }
+        require(row.target == target.relative)
+        return InventoryJournalBinding(state, target, stage, seal, row.seal, row.count, row.hash,
+            protected = row.role != null || state == FileTransactionState.QUARANTINED, committedIngest = committed && ingest)
+    }
+
+    private fun ingest(row: Journal, tx: String, owner: String, attempt: Long, payload: ByteArray, committed: Boolean): InventoryObject {
+        require(inventoryId(owner) != null)
+        val job = requireNotNull(rows.ingestProducer(owner, attempt))
+        val input = requireNotNull(job.input)
+        val intent = IngestJournalCodec.decodeIntent(input)
+        require(job.id == intent.jobId.value && job.kind == "RECONCILE" && job.detached &&
+            job.digest == IngestJobIdentity.hash(input))
+        require(intent.transactionId.value == tx && intent.sessionId.value == owner && intent.attempt == attempt)
+        require(rows.ingestOwner(owner, intent.documentId.value, intent.pageId.value, tx, row.state!!))
+        if (committed) {
+            val receipt = IngestJournalCodec.decodeCommit(payload, intent)
+            require(job.state == "SUCCEEDED" && job.unleased && receipt.seal.sourceByteHash == row.hash &&
+                receipt.seal.byteCount == row.count)
+            require(rows.committedIngest(intent.sourceBlobId.value, tx, receipt.seal.sourceByteHash,
+                receipt.seal.byteCount, intent.sourceId.value, intent.pageId.value, intent.documentId.value))
+        } else {
+            require(payload.contentEquals(input))
+        }
+        require(row.count == null || row.count <= 100L * 1024 * 1024)
+        return InventoryObject(InventoryNamespace.SOURCES, intent.sourceBlobId.value, InventoryLeaf.ORIGINAL)
+    }
+
+    private fun render(tx: String, owner: String, attempt: Long, payload: ByteArray): InventoryObject {
+        val input = fixed(payload, RenderFileIntent.payloadBytes, "pristinepage-ordinary-render-intent-v1")
+        require(input.id() == tx)
+        val render = input.id()
+        require(input.id() == owner)
+        input.id() // Historical lease owner: its presence does not assert liveness.
+        require(input.long > 0 && input.long == attempt)
+        val digest = input.hash()
+        repeat(4) { input.id() } // Page, source, blob, canonical job pin source.
+        repeat(2) { input.hash() }
+        require(input.long > 0)
+        input.hash()
+        require(input.int > 0 && input.int > 0 && !input.hasRemaining())
+        val job = requireNotNull(rows.producerById(owner))
+        require(job.kind == "PAGE_RENDER" && job.digest == digest && (job.attempt ?: 0L) >= attempt)
+        return InventoryObject(InventoryNamespace.RENDERS, render, InventoryLeaf.RENDER)
+    }
+
+    private fun export(row: Journal, tx: String, owner: String, attempt: Long, payload: ByteArray): InventoryObject {
+        if (owner.startsWith("named-album-v1:")) {
+            val jobId = requireNotNull(inventoryId(owner.removePrefix("named-album-v1:")))
+            val fields = payload.decodeToString().split('\u0000', limit = 5)
+            require(fields.size == 4 && fields[0] == "pristinepage-named-album-v1")
+            val hash = fields[1].also(::requireSha256)
+            val snapshot = requireNotNull(inventoryId(fields[2]))
+            val artifact = requireNotNull(inventoryId(fields[3]))
+            val job = requireNotNull(rows.producerById(jobId))
+            val expected = "pristinepage-named-album-out-v1\u0000$snapshot\u0000$hash".encodeToByteArray()
+            require(job.kind == NamedAlbumJobInput.KIND && job.snapshot == snapshot &&
+                job.input?.contentEquals(expected) == true && job.digest == ExportAssemblyInput.digest(expected) &&
+                (job.attempt ?: 0L) >= attempt && rows.namedSnapshot(snapshot, hash))
+            return InventoryObject(InventoryNamespace.EXPORTS, snapshot, InventoryLeaf.ARTIFACT, artifact)
+        }
+        val input = fixed(payload, PngExportItemIntent.payloadBytes, "pristinepage-ordinary-png-export-item-v1")
+        val snapshot = input.id()
+        val snapshotHash = input.hash()
+        val job = input.id()
+        val digest = input.hash()
+        input.id()
+        require(input.long > 0 && input.long == attempt)
+        val ordinal = input.int
+        require(ordinal in 0 until PngExportItemIntent.MAX_ITEMS && input.int > 0 && input.int > 0)
+        repeat(3) { input.id() }
+        input.hash()
+        val byteHash = input.hash()
+        val byteCount = input.long
+        require(byteCount > 0 && (row.hash == null || row.hash == byteHash) && (row.count == null || row.count == byteCount))
+        input.hash()
+        val artifact = input.id()
+        require(input.id() == tx && !input.hasRemaining() && owner == "export-item-v1:$job:$ordinal")
+        val producer = requireNotNull(rows.producerById(job))
+        require(producer.kind == "EXPORT_ASSEMBLY" && producer.snapshot == snapshot && producer.digest == digest &&
+            (producer.attempt ?: 0L) >= attempt && rows.namedSnapshot(snapshot, snapshotHash))
+        return InventoryObject(InventoryNamespace.EXPORTS, snapshot, InventoryLeaf.ARTIFACT, artifact)
+    }
+
+    private fun ocr(row: Journal, tx: String, owner: String, attempt: Long, payload: ByteArray): InventoryObject {
+        val intent = OcrTextExportIntent.decode(payload)
+        require(intent.transaction.value == tx && intent.artifact.value == owner && attempt == 1L &&
+            intent.byteCount == row.count && intent.textSha256 == row.hash)
+        val producer = requireNotNull(rows.producerById(intent.producer.value))
+        require(producer.kind == OcrJobInput.KIND && producer.state == "SUCCEEDED" && producer.detached &&
+            producer.digest == intent.producerInputSha256 &&
+            producer.input?.let(ExportAssemblyInput::digest) == intent.producerInputSha256)
+        return InventoryObject(InventoryNamespace.OCR_TEXT, owner, InventoryLeaf.OCR_TEXT)
+    }
+
+    private fun fixed(bytes: ByteArray, size: Int, tag: String): ByteBuffer {
+        require(bytes.size == size)
+        val buffer = ByteBuffer.wrap(bytes)
+        require("$tag\u0000".encodeToByteArray().all { buffer.get() == it })
+        return buffer
+    }
+
+    private fun ByteBuffer.id(): String = requireNotNull(inventoryId(text(36)))
+    private fun ByteBuffer.hash(): String = text(64).also(::requireSha256)
+    private fun ByteBuffer.text(size: Int): String = ByteArray(size).also { get(it) }.decodeToString()
+}

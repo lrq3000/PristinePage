@@ -119,12 +119,18 @@ internal class LocalDefaultPopulatedMoveJournal(
     }
 
     /** Receipt discovery cannot recover a provider scope or reconsider an operation bound to any other selection. */
-    fun pending(current: Selected, requireCurrent: () -> Unit): Receipt? {
+    fun pending(current: Selected, requireCurrent: () -> Unit): Receipt? = pending(current, requireCurrent, observeOnly = false)
+
+    fun requireInventoryClear(current: Selected, requireCurrent: () -> Unit) {
+        if (pending(current, requireCurrent, observeOnly = true) != null) unavailable()
+    }
+
+    private fun pending(current: Selected, requireCurrent: () -> Unit, observeOnly: Boolean): Receipt? {
         requireCurrent()
         val before = inventory()
         var pending: Receipt? = null
         for (operation in before.keys) {
-            val entry = read(attempt(operation), requireCurrent) ?: continue
+            val entry = read(attempt(operation), requireCurrent, observeOnly = observeOnly) ?: continue
             if (entry.acknowledged) {
                 if (current == entry.intent.issuer) unavailable()
                 continue
@@ -230,7 +236,7 @@ internal class LocalDefaultPopulatedMoveJournal(
         }
     }
 
-    private fun read(path: Path, requireCurrent: () -> Unit, part: Path? = null): Receipt? {
+    private fun read(path: Path, requireCurrent: () -> Unit, part: Path? = null, observeOnly: Boolean = false): Receipt? {
         requireCurrent()
         val before = evidence(path, part)
         if (INTENT.nameOnDisk !in before) {
@@ -245,7 +251,7 @@ internal class LocalDefaultPopulatedMoveJournal(
         val intent = readIntent(path)
         val store = directory(path)
         fun verify() {
-            verifyCatalogs(store, intent, requireCurrent)
+            if (!observeOnly) verifyCatalogs(store, intent, requireCurrent)
             if (readIntent(path) != intent) unavailable()
             if (completed) {
                 (store.openDefaultPopulatedMoveLeaf(COMPLETION) ?: unavailable()).use(intent::requireCompletion)
@@ -256,9 +262,11 @@ internal class LocalDefaultPopulatedMoveJournal(
             if (evidence(path, part) != before) unavailable()
         }
         verify()
-        force(path)
-        force(namespace)
-        force(files)
+        if (!observeOnly) {
+            force(path)
+            force(namespace)
+            force(files)
+        }
         verify()
         return Receipt(intent, completed, acknowledged, keptDefault, before)
     }

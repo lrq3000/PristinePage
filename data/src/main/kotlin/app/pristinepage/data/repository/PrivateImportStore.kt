@@ -3,6 +3,7 @@ package app.pristinepage.data.repository
 import android.content.Context
 import android.net.Uri
 import androidx.room.Room
+import app.pristinepage.data.db.DefaultInventoryQueries
 import app.pristinepage.data.db.PristineDatabase
 import app.pristinepage.data.db.AtelierDraftMigration
 import app.pristinepage.data.db.OcrIndexMigration
@@ -12,6 +13,7 @@ import app.pristinepage.data.db.OcrTextPublicationMigration
 import app.pristinepage.data.db.OcrTextPublicationRetryMigration
 import app.pristinepage.data.db.LibraryScanNameMigration
 import app.pristinepage.data.files.DerivedFiles
+import app.pristinepage.data.files.InventoryDirectories
 import app.pristinepage.data.files.SourceFiles
 import app.pristinepage.data.files.SourceInspector
 import app.pristinepage.data.library.AndroidLibraryBackupHistory
@@ -24,7 +26,9 @@ import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryFolderExportRequest
 import app.pristinepage.data.library.LibraryFolderExportState
 import app.pristinepage.data.library.LibrarySnapshotAdmission
+import app.pristinepage.data.library.androidPrivateLibraryNode
 import app.pristinepage.data.library.requireDefaultNotRetired
+import app.pristinepage.data.library.withDefaultInventoryAdmission
 import app.pristinepage.data.model.ExportSnapshot
 import app.pristinepage.data.model.JobId
 import app.pristinepage.data.model.OperationError
@@ -67,6 +71,40 @@ class PrivateImportStore private constructor(
     val sourceMetadata: RoomSourceMetadataSearch by lazy { SourceMetadataComposition.bind(this) }
 
     override fun close() = exportLifetime.close()
+
+    /** Caller holds the exact issuing Default graph through this scope. The session owns only bounded in-process cursors and cannot reopen or recover the store. */
+    internal suspend fun withDefaultInventory(
+        activation: LibraryActivation, inspect: suspend (DefaultInventorySession) -> Unit,
+    ) = exportLifetime.retainLibraryBackup {
+        withContext(Dispatchers.IO) {
+            if (!database.isOpen || root.toPath() != privateFiles.resolve("store")) inventoryUnavailable()
+            val scanner = DefaultStoreInventory(DefaultInventoryQueries(database.openHelper.readableDatabase),
+                InventoryDirectories(root.toPath(), { androidPrivateLibraryNode(it).first }, ::androidPrivateLibraryNode,
+                    requireSecureStreams = true))
+            scanner.use { inventory ->
+                val session = DefaultInventorySession(inventory.start) { ticket, budget ->
+                    withContext(Dispatchers.IO) {
+                        val active = { coroutineContext.ensureActive() }
+                        try {
+                            withDefaultInventoryAdmission(privateFiles, activation, ::androidPrivateLibraryNode, active) {
+                                inventory.read(ticket, budget, active)
+                            }
+                        } catch (canceled: CancellationException) {
+                            throw canceled
+                        } catch (_: IOException) {
+                            inventoryUnavailable()
+                        } catch (_: SecurityException) {
+                            inventoryUnavailable()
+                        }
+                    }
+                }
+                inspect(session)
+            }
+        }
+    }
+
+    private fun inventoryUnavailable(): Nothing =
+        throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "default_inventory_unavailable", null))
 
     /** Observe the existing owner only, without reopening Room or obtaining a file or provider write lane. */
     suspend fun defaultFolderImportStatus(activation: LibraryActivation, operation: String?): DefaultImportStatus =
