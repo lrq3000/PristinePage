@@ -80,42 +80,49 @@ class AlbumExportJourneyTest {
             val library = compose.runOnUiThread { ViewModelProvider(compose.activity)[ImportLibraryViewModel::class.java].session }
             compose.waitUntil(10_000) { !library.state.value.loading }
             compose.runOnUiThread { library.accept(LibraryEvent.Open(document)) }
-            compose.waitUntil(10_000) { library.state.value.document?.pages?.size == 3 && !library.state.value.loading }
+            compose.waitUntil(10_000) {
+                val state = library.state.value
+                state.activation == graph.activation && state.document == overview && !state.loading && state.request == null
+            }
             compose.onNodeWithTag("original-page-${input[1].pageId.value}").performTouchInput { longClick() }
-            compose.waitUntil(10_000) { compose.onAllNodesWithTag("album-export-selected").fetchSemanticsNodes().isNotEmpty() }
+            // The button is composed before the retained batch draft has loaded its saved recipes and initial selection.
+            awaitEnabled("album-export-selected")
+            compose.onNodeWithText(context.getString(R.string.atelier_batch_selected, 1)).assertIsDisplayed()
             compose.onNodeWithTag("album-export-selected").assertIsEnabled().performClick()
             compose.onNodeWithText("${title}_2.jpg").assertExists()
             compose.onNodeWithTag("album-export-format-jpeg").assertExists()
             compose.onNodeWithTag("album-export-format-pdf").assertExists()
             compose.onNodeWithTag("album-export-format-image_zip").assertDoesNotExist()
-            compose.waitUntil(10_000) {
-                compose.onAllNodesWithTag("album-export-generate").filter(isEnabled()).fetchSemanticsNodes().isNotEmpty()
-            }
+            awaitEnabled("album-export-generate")
             compose.onNodeWithTag("album-export-quality-balanced").assertIsSelected()
             compose.onNodeWithTag("album-export-quality-maximum").performClick().assertIsSelected()
             compose.onNodeWithTag("album-export-format-pdf").performClick()
             compose.onNodeWithTag("album-export-quality-maximum").assertDoesNotExist()
             compose.onNodeWithTag("album-export-format-jpeg").performClick()
             compose.onNodeWithTag("album-export-quality-maximum").assertIsSelected()
+            awaitEnabled("album-export-generate")
             compose.onNodeWithTag("album-export-generate").performClick()
-            compose.waitUntil(30_000) { compose.onAllNodesWithTag("album-export-share").fetchSemanticsNodes().isNotEmpty() }
-            compose.onNodeWithTag("album-export-save-as").assertIsEnabled()
-            compose.onNodeWithText(context.getString(R.string.atelier_close)).performClick()
+            awaitReady(context)
+            val jpeg = uiAlbumArtifact(context, document, "image/jpeg", 100, listOf(2))
+            val decodedJpeg = checkNotNull(BitmapFactory.decodeFile(jpeg.path))
+            try {
+                assertEquals(90 to 70, decodedJpeg.width to decodedJpeg.height)
+                val pixel = decodedJpeg.getPixel(45, 35)
+                assertTrue(Color.blue(pixel) > 240 && Color.red(pixel) < 15 && Color.green(pixel) < 15)
+            } finally { decodedJpeg.recycle() }
+            compose.onNodeWithTag("album-export-close").performClick()
 
             compose.onNodeWithText(context.getString(R.string.atelier_batch_cancel)).performClick()
-            compose.waitUntil(10_000) {
-                compose.onAllNodesWithTag("album-export-all").filter(isEnabled()).fetchSemanticsNodes().isNotEmpty()
-            }
+            awaitEnabled("album-export-all")
             compose.onNodeWithTag("album-export-all").assertIsEnabled().performClick()
             compose.onNodeWithTag("album-export-format-image_zip").assertIsSelected()
+            awaitEnabled("album-export-quality-smaller_file")
             compose.onNodeWithTag("album-export-quality-smaller_file").performClick().assertIsSelected()
-            compose.waitUntil(10_000) {
-                compose.onAllNodesWithTag("album-export-generate").filter(isEnabled()).fetchSemanticsNodes().isNotEmpty()
-            }
+            awaitEnabled("album-export-generate")
             compose.onNodeWithTag("album-export-generate").performClick()
-            compose.waitUntil(30_000) { compose.onAllNodesWithTag("album-export-save-as").filter(isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+            awaitReady(context)
             val fromUi = uiAlbumZipQuantizers(context, document, title)
-            compose.onNodeWithText(context.getString(R.string.atelier_close)).performClick()
+            compose.onNodeWithTag("album-export-close").performClick()
 
             val selected = listOf(overview.pages[0], overview.pages[2])
             val plans = selected.map { ExportPagePlan(graph.store.editablePages.load(document, it.pageId), it.ordinal + 1) }
@@ -384,21 +391,33 @@ class AlbumExportJourneyTest {
         }
     }
 
+    private fun awaitEnabled(tag: String, timeoutMillis: Long = 10_000) {
+        compose.waitUntil(timeoutMillis) {
+            compose.onAllNodes(hasTestTag(tag) and isEnabled()).fetchSemanticsNodes().size == 1
+        }
+    }
+
+    private fun awaitReady(context: Context) {
+        awaitEnabled("album-export-save-as", 30_000)
+        compose.onNodeWithTag("album-export-share").assertIsEnabled()
+        compose.onNodeWithText(context.getString(R.string.album_export_verified)).assertExists()
+    }
+
     /** Read only the one just-created private UI artifact of this synthetic album; no provider or share target is involved. */
-    private fun uiAlbumZipQuantizers(context: Context, document: DocumentId, title: String): List<Int> {
+    private fun uiAlbumArtifact(context: Context, document: DocumentId, mime: String, quality: Int, positions: List<Int>): File {
         val (snapshotId, artifactId) = SQLiteDatabase.openDatabase(
             context.getDatabasePath("pristinepage.db").path, null, SQLiteDatabase.OPEN_READONLY,
         ).use { db ->
             db.rawQuery(
                 """SELECT s.snapshotId, a.artifactId, s.settings FROM ExportSnapshot s JOIN ExportArtifact a ON a.snapshotId = s.snapshotId
-                    WHERE s.documentId = ? AND s.state = 'PRIVATE_READY' AND a.state = 'READY' AND a.mime = 'application/zip' LIMIT 2""",
-                arrayOf(document.value),
+                    WHERE s.documentId = ? AND s.state = 'PRIVATE_READY' AND a.state = 'READY' AND a.mime = ? LIMIT 2""",
+                arrayOf(document.value, mime),
             ).use { rows ->
                 assertTrue(rows.moveToFirst())
                 val ids = rows.getString(0) to rows.getString(1)
                 val frozen = ExportSettingsCodec.decode(rows.getBlob(2))
-                assertEquals(80, frozen.jpeg?.quality)
-                assertEquals(listOf(1, 2, 3), frozen.albumScope?.positions)
+                assertEquals(quality, frozen.jpeg?.quality)
+                assertEquals(positions, frozen.albumScope?.positions)
                 assertFalse(rows.moveToNext())
                 ids
             }
@@ -406,6 +425,11 @@ class AlbumExportJourneyTest {
         check(UUID.fromString(snapshotId).toString() == snapshotId && UUID.fromString(artifactId).toString() == artifactId)
         val file = File(context.filesDir, "store/exports/$snapshotId/$artifactId.bin")
         check(file.length() in 1..1_048_576)
+        return file
+    }
+
+    private fun uiAlbumZipQuantizers(context: Context, document: DocumentId, title: String): List<Int> {
+        val file = uiAlbumArtifact(context, document, "application/zip", 80, listOf(1, 2, 3))
         return ZipInputStream(file.inputStream().buffered()).use { zip ->
             (1..3).map { position ->
                 assertEquals("${title}_$position.jpg", zip.nextEntry.name)
