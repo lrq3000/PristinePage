@@ -1,0 +1,71 @@
+package app.pristinepage.data.library
+
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.attribute.BasicFileAttributes
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class DefaultInventoryReadLaneTest {
+    @get:Rule val scratch: TemporaryFolder = TemporaryFolder.builder().assureDeletion().build()
+
+    @Test fun `missing guard refuses without creating a lock or running inspection`() {
+        val files = scratch.root.toPath().toRealPath()
+        assertThrows(java.nio.file.NoSuchFileException::class.java) {
+            withExistingSelectedLibraryReadLane(files) { fail("Without a guard there is no delivery") }
+        }
+        assertArrayEquals(emptyArray<String>(), scratch.root.list()!!)
+    }
+
+    @Test fun `a contended Move lane prevents delivery without writing the existing lock`() {
+        val files = scratch.root.toPath().toRealPath()
+        val lock = Files.write(files.resolve("library-selected-merge-v1.lock"), byteArrayOf(21, 54))
+        withSelectedLibraryWriteLane(files) {
+            assertThrows(SelectedLibraryWriteLaneBusy::class.java) {
+                withExistingSelectedLibraryReadLane(files) { fail("A contended guard must withhold delivery") }
+            }
+        }
+        assertEquals(42, withExistingSelectedLibraryReadLane(files) { lease -> lease.requireCurrent(files); 42 })
+        assertArrayEquals(byteArrayOf(21, 54), Files.readAllBytes(lock))
+    }
+
+    @Test fun `activation changed during inspection cannot be delivered`() {
+        val files = scratch.root.toPath().toRealPath()
+        val settings = LocalLibrarySettingsBootstrap(files.toFile()) { true }
+        settings.open()
+        val issued = checkNotNull(settings.observeExistingDefault())
+        val identity: (java.nio.file.Path) -> Any = {
+            Files.readAttributes(it, BasicFileAttributes::class.java, NOFOLLOW_LINKS).creationTime()
+        }
+        val pointer = LocalActiveLibrarySelection(files.resolve("library-settings").toFile())
+        assertThrows(java.io.IOException::class.java) {
+            withDefaultInventoryAdmission(files, LibraryActivation(issued.libraryId, issued.activation), identity, {}) {
+                val previous = checkNotNull(pointer.observe())
+                assertTrue(pointer.replace(previous, ActiveLibraryFence.Selection(
+                    ActiveLibraryFence.Location.Default, previous.identity.copy(activation = issued.activation + 1))))
+                42
+            }
+        }
+    }
+
+    @Test fun `a different activation cannot deliver inventory despite sharing the same root`() {
+        val files = scratch.root.toPath().toRealPath()
+        val lock = Files.write(files.resolve("library-selected-merge-v1.lock"), byteArrayOf(21, 54))
+        val settings = LocalLibrarySettingsBootstrap(files.toFile()) { true }
+        settings.open()
+        val issued = checkNotNull(settings.observeExistingDefault())
+        val identity: (java.nio.file.Path) -> Any = {
+            Files.readAttributes(it, BasicFileAttributes::class.java, NOFOLLOW_LINKS).creationTime()
+        }
+        assertThrows(java.io.IOException::class.java) {
+            withDefaultInventoryAdmission(files, LibraryActivation(issued.libraryId, issued.activation + 1), identity, {}) {
+                fail("A stale activation must not receive inventory")
+            }
+        }
+        assertEquals(42,
+            withDefaultInventoryAdmission(files, LibraryActivation(issued.libraryId, issued.activation), identity, {}) { 42 })
+        assertArrayEquals(byteArrayOf(21, 54), Files.readAllBytes(lock))
+    }
+}

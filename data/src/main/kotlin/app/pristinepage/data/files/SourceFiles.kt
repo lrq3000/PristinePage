@@ -22,11 +22,11 @@ class SealedSource internal constructor(val staged: StagedSource, metadata: Byte
 }
 
 @Serializable private data class SourceSeal(val version: Int = 1, val transactionId: String, val sourceBlobId: String, val byteSha256: String, val byteCount: Long, val metadataBase64: String)
+private val sourceSealJson = Json { encodeDefaults = true; ignoreUnknownKeys = false }
 
 /** Only private store bytes live here. The repository must persist intent and hold its fenced journal lease before calling this protocol. Filesystem completion never makes a page visible; the subsequent Room transaction does that. Failed/partial files are retained for explicit recovery, never auto-deleted. */
 class SourceFiles @JvmOverloads constructor(root: File, private val directorySync: DirectorySync = PlatformDirectorySync) {
     private val paths = PrivateStorePaths(root)
-    private val json = Json { encodeDefaults = true; ignoreUnknownKeys = false }
     private val inputLimit = 100L * 1024 * 1024
     private val metadataLimit = 524288
 
@@ -70,7 +70,7 @@ class SourceFiles @JvmOverloads constructor(root: File, private val directorySyn
         validateStaged(staged)
         verify(staged.stagingFile, staged.byteCount, staged.byteSha256)
         val seal = SourceSeal(transactionId = staged.transactionId, sourceBlobId = staged.sourceBlobId, byteSha256 = staged.byteSha256, byteCount = staged.byteCount, metadataBase64 = Base64.getEncoder().encodeToString(metadata))
-        val bytes = json.encodeToString(SourceSeal.serializer(), seal).toByteArray(Charsets.UTF_8)
+        val bytes = sourceSealJson.encodeToString(SourceSeal.serializer(), seal).toByteArray(Charsets.UTF_8)
         val file = sealFile(staged.transactionId)
         FileChannel.open(file.toPath(), CREATE_NEW, WRITE).use { output ->
             val buffer = java.nio.ByteBuffer.wrap(bytes)
@@ -112,7 +112,7 @@ class SourceFiles @JvmOverloads constructor(root: File, private val directorySyn
         val bytes = file.readBytes()
         val hash = sha256(bytes)
         require(expectedSealSha256 == null || hash == expectedSealSha256) { "Seal integrity mismatch" }
-        val seal = json.decodeFromString(SourceSeal.serializer(), bytes.toString(Charsets.UTF_8))
+        val seal = sourceSealJson.decodeFromString(SourceSeal.serializer(), bytes.toString(Charsets.UTF_8))
         require(seal.version == 1 && seal.transactionId == transactionId) { "Unknown or mismatched source seal" }
         validateId(seal.sourceBlobId); requireSha256(seal.byteSha256)
         require(seal.byteCount in 1..inputLimit)
@@ -168,4 +168,27 @@ class SourceFiles @JvmOverloads constructor(root: File, private val directorySyn
     private fun validateId(value: String) = requireOpaqueId(value)
     private fun sha256(bytes: ByteArray): String = hex(MessageDigest.getInstance("SHA-256").digest(bytes))
     private fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }
+
+    internal companion object {
+        /**
+         * Verify a SourceFiles seal byte string read through the inventory's held-descriptor path and return the
+         * canonical inner ingest receipt metadata. This binds the stored outer seal digest to its committed receipt.
+         */
+        internal fun verifySealBytes(bytes: ByteArray, transactionId: String, expectedSealSha256: String): ByteArray {
+            requireSha256(expectedSealSha256)
+            require(sha256(bytes) == expectedSealSha256) { "Seal integrity mismatch" }
+            val seal = sourceSealJson.decodeFromString(SourceSeal.serializer(), bytes.toString(Charsets.UTF_8))
+            require(seal.version == 1 && seal.transactionId == transactionId) { "Unknown or mismatched source seal" }
+            requireOpaqueId(seal.sourceBlobId); requireSha256(seal.byteSha256)
+            require(seal.byteCount in 1..100L * 1024 * 1024)
+            val metadata = Base64.getDecoder().decode(seal.metadataBase64)
+            require(metadata.isNotEmpty() && metadata.size <= 524288)
+            return metadata
+        }
+
+        internal fun sealMetadataHash(metadata: ByteArray): String = sha256(metadata)
+
+        private fun sha256(bytes: ByteArray): String =
+            MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
+    }
 }

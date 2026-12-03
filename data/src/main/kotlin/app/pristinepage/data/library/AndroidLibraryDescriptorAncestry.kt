@@ -160,6 +160,17 @@ internal object AndroidLibraryDescriptorAncestry {
     fun observe(descriptor: ParcelFileDescriptor): Observation = descriptorIo {
         val stat = Os.fstat(descriptor.fileDescriptor)
         if (!OsConstants.S_ISDIR(stat.st_mode) || stat.st_ino <= 0L || stat.st_nlink <= 0L) unavailable()
+        Observation(mountId(descriptor), Identity(stat.st_dev, stat.st_ino))
+    }
+
+    fun requireRegularFileOnMount(descriptor: ParcelFileDescriptor, directory: Observation, key: Any?, extent: Long) = descriptorIo {
+        val stat = Os.fstat(descriptor.fileDescriptor)
+        if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_nlink <= 0L || stat.st_ino <= 0L || stat.st_size != extent ||
+            key != (stat.st_dev to stat.st_ino) || stat.st_dev != directory.identity.device || mountId(descriptor) != directory.mount
+        ) unavailable()
+    }
+
+    private fun mountId(descriptor: ParcelFileDescriptor): Long {
         // Device/inode alone cannot reject an intervening same-device bind mount. Require the kernel's mount ID for each held descriptor.
         val bytes = ByteArray(MAX_FD_INFO_BYTES + 1)
         val size = File("/proc/self/fdinfo/${descriptor.fd}").inputStream().use { input ->
@@ -176,7 +187,7 @@ internal object AndroidLibraryDescriptorAncestry {
         val mount = String(bytes, 0, size, Charsets.US_ASCII).lineSequence()
             .filter { it.startsWith("mnt_id:") }.singleOrNull()?.substringAfter(':')?.trim()
         if (mount.isNullOrEmpty() || mount.any { it !in '0'..'9' }) unavailable()
-        Observation(mount.toLongOrNull()?.takeIf { it > 0L } ?: unavailable(), Identity(stat.st_dev, stat.st_ino))
+        return mount.toLongOrNull()?.takeIf { it > 0L } ?: unavailable()
     }
 
     private inline fun <T> descriptorIo(block: () -> T): T = try {

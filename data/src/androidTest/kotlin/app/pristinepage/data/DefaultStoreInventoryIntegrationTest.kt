@@ -1,0 +1,403 @@
+package app.pristinepage.data
+
+import android.content.Context
+import android.content.ContextWrapper
+import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
+import android.system.Os
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import app.pristinepage.core.pipeline.PixelSize
+import app.pristinepage.data.files.DirectorySync
+import app.pristinepage.data.files.InventoryNamespace
+import app.pristinepage.data.files.SourceFiles
+import app.pristinepage.data.journal.IngestJournalCodec
+import app.pristinepage.data.library.LibraryActivation
+import app.pristinepage.data.library.ActiveLibraryFence
+import app.pristinepage.data.library.LocalActiveLibrarySelection
+import app.pristinepage.data.library.LocalLibraryDirectory
+import app.pristinepage.data.library.LocalLibrarySettingsBootstrap
+import app.pristinepage.data.library.withSelectedLibraryWriteLane
+import app.pristinepage.data.model.*
+import app.pristinepage.data.repository.IngestJobIdentity
+import app.pristinepage.data.repository.InventoryClassification
+import app.pristinepage.data.repository.InventoryOwnerCoverage
+import app.pristinepage.data.repository.InventoryOwnerFamily
+import app.pristinepage.data.repository.InventoryReason
+import app.pristinepage.data.repository.OcrTextExportIntent
+import app.pristinepage.data.repository.PrivateImportStore
+import app.pristinepage.data.repository.InventoryContinuation
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
+import java.security.MessageDigest
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.CoroutineContext
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class DefaultStoreInventoryIntegrationTest {
+    @Test fun populatedV8InventoryIsBoundedAndLeavesEveryRowAndByteUnchanged() = runBlocking(Dispatchers.IO) {
+        withFixture { fixture, store, sql, activation ->
+            val root = Files.createDirectories(fixture.resolve("files/store"))
+            assertEquals(8, sql.version)
+            populate(sql, root)
+            val excluded = listOf("files/shared-exports/share", "cache/capture-staging/capture",
+                "cache/preview/preview", "cache/album-export-scratch/export", "files/store/ownership/lock",
+                "files/store/model-packs/model", "files/library-working-scratch/catalog", "files/backups/backup")
+            for (name in excluded) write(fixture.resolve(name), byteArrayOf(91, 87))
+            val link = root.resolve("sources/${id(45)}/original.bin")
+            Files.createDirectories(link.parent)
+            Files.createSymbolicLink(link, fixture.resolve(excluded.first()))
+            write(root.resolve("sources/private-name/never-inspected"), byteArrayOf(17))
+
+            val beforeRows = rows(sql)
+            val beforeFiles = files(fixture)
+            val seen = mutableSetOf<Triple<InventoryNamespace, InventoryClassification, String?>>()
+            val reasons = mutableSetOf<InventoryReason>()
+            store.withDefaultInventory(activation) { inventory ->
+                var continuation: InventoryContinuation? = inventory.start
+                var turns = 0
+                while (turns++ < 250 && continuation != null) {
+                    inventory.read(checkNotNull(continuation), 1) { page ->
+                        assertEquals(1, page.workUnits)
+                        for (observation in page.observations) {
+                            seen += Triple(observation.namespace, observation.classification, observation.id)
+                            reasons += observation.reason
+                            assertFalse(observation.toString().contains("private-name"))
+                        }
+                        assertFalse(page.complete)
+                        continuation = page.continuation
+                        if (continuation == null) {
+                            assertEquals(InventoryOwnerCoverage.PARTIAL, page.ownerCoverage[InventoryOwnerFamily.OCR_PRODUCERS])
+                            assertEquals(InventoryOwnerCoverage.UNEXAMINED, page.ownerCoverage[InventoryOwnerFamily.OCR_CONSENT])
+                            assertEquals(InventoryOwnerCoverage.UNEXAMINED, page.ownerCoverage[InventoryOwnerFamily.MASK_REFERENCES])
+                        }
+                    }
+                }
+                assertTrue("A one-unit token must reach every fixed-depth lane", turns < 250)
+            }
+            fun observed(namespace: InventoryNamespace, classification: InventoryClassification, id: Int? = null) =
+                assertTrue("$namespace $classification $id absent from $seen", Triple(namespace, classification, id?.let(::id)) in seen)
+            observed(InventoryNamespace.SOURCES, InventoryClassification.RETAINED, 1)
+            observed(InventoryNamespace.SOURCES, InventoryClassification.MISSING_OR_MISMATCH, 2)
+            observed(InventoryNamespace.SOURCES, InventoryClassification.INTERRUPTED, 3)
+            observed(InventoryNamespace.SOURCES, InventoryClassification.UNEXPLAINED, 4)
+            observed(InventoryNamespace.SOURCES, InventoryClassification.BLOCKED)
+            observed(InventoryNamespace.STAGING, InventoryClassification.KNOWN_RESIDUE, 11)
+            observed(InventoryNamespace.STAGING, InventoryClassification.RETAINED, 11)
+            observed(InventoryNamespace.RENDERS, InventoryClassification.RETAINED, 21)
+            observed(InventoryNamespace.EXPORTS, InventoryClassification.RETAINED, 22)
+            observed(InventoryNamespace.OCR_TEXT, InventoryClassification.RETAINED, 23)
+            observed(InventoryNamespace.MASKS, InventoryClassification.RETAINED, 24)
+            observed(InventoryNamespace.QUARANTINE, InventoryClassification.RETAINED)
+            assertTrue(InventoryReason.ENTRY_UNAVAILABLE in reasons)
+            assertEquals(beforeRows, rows(sql))
+            assertEquals(beforeFiles, files(fixture))
+            sql.query("PRAGMA foreign_key_check").use { assertFalse(it.moveToFirst()) }
+        }
+    }
+
+    @Test fun facadeRejectsForeignAndReusedTicketsAndCancellationDoesNotLeaveTheMoveLaneHeld() = runBlocking {
+        withFixture { fixture, store, _, activation ->
+            store.withDefaultInventory(activation) { first ->
+                store.withDefaultInventory(activation) { second ->
+                    expect<IllegalStateException> { second.read(first.start, 1) { fail("Foreign ticket was delivered") } }
+                }
+                first.read(first.start, 1) {}
+                expect<IllegalStateException> { first.read(first.start, 1) { fail("A reused ticket was delivered") } }
+            }
+            coroutineScope {
+                val canceled = async {
+                    store.withDefaultInventory(activation) { inventory ->
+                        coroutineContext.cancel()
+                        inventory.read(inventory.start, 1) { fail("The canceled caller received a diagnostic") }
+                    }
+                }
+                expect<CancellationException> { canceled.await() }
+            }
+            val files = fixture.resolve("files").toRealPath()
+            withSelectedLibraryWriteLane(files) { it.requireCurrent(files) }
+        }
+    }
+
+    @Test fun persistedMoveEvidenceWithholdsTheFacadeResultWithoutChangingTheEvidence() = runBlocking {
+        withFixture { fixture, store, _, activation ->
+            val move = fixture.resolve("files/library-default-populated-move-v1/${id(94)}")
+            write(move.resolve(LocalLibraryDirectory.DefaultPopulatedMoveLeaf.INTENT.nameOnDisk), byteArrayOf(91, 87))
+            val before = files(fixture)
+            store.withDefaultInventory(activation) { inventory ->
+                expect<RepositoryFailure> { inventory.read(inventory.start, 1) { fail("An unresolved Move allowed delivery") } }
+            }
+            assertEquals(before, files(fixture))
+        }
+    }
+
+    @Test fun activationChangesBetweenScanAndRecipientResumption() = runBlocking {
+        withFixture { fixture, store, _, activation ->
+            val files = fixture.resolve("files").toRealPath()
+            val pointer = LocalActiveLibrarySelection(files.resolve("library-settings").toFile())
+            var dispatches = 0
+            val recipient = object : CoroutineDispatcher() {
+                override fun dispatch(context: CoroutineContext, block: Runnable) {
+                    Dispatchers.IO.dispatch(context) {
+                        if (++dispatches == 2) {
+                            withSelectedLibraryWriteLane(files) {
+                                val previous = checkNotNull(pointer.observe())
+                                assertTrue(pointer.replace(previous, ActiveLibraryFence.Selection(
+                                    ActiveLibraryFence.Location.Default, previous.identity.copy(activation = activation.number + 1))))
+                            }
+                        }
+                        block.run()
+                    }
+                }
+            }
+            store.withDefaultInventory(activation) { inventory ->
+                withContext(recipient) {
+                    expect<RepositoryFailure> { inventory.read(inventory.start, 1) { fail("Obsolete activation was delivered") } }
+                }
+            }
+            assertEquals(2, dispatches)
+        }
+    }
+
+    @Test fun anUnreadableOwnedMemberIsBlockedThroughTheFacade() = runBlocking {
+        withFixture { fixture, store, sql, activation ->
+            val root = Files.createDirectories(fixture.resolve("files/store"))
+            populate(sql, root)
+            val source = root.resolve("sources/${id(1)}/original.bin")
+            Os.chmod(source.toString(), 0)
+            try {
+                assertFalse(Files.isReadable(source))
+                store.withDefaultInventory(activation) { inventory ->
+                    inventory.read(inventory.start, 1) { result ->
+                        assertTrue(result.observations.any {
+                            it.id == id(1) && it.reason == InventoryReason.ENTRY_UNAVAILABLE
+                        })
+                    }
+                }
+            } finally {
+                Os.chmod(source.toString(), 0x180)
+            }
+        }
+    }
+
+    private suspend inline fun <reified T : Throwable> expect(crossinline call: suspend () -> Unit) {
+        try {
+            call()
+        } catch (failure: Throwable) {
+            if (failure is T) return
+            throw failure
+        }
+        fail("Expected ${T::class.java.simpleName}")
+    }
+
+    @Test fun aCorruptCatalogPageCannotDeleteTheSyntheticOpenDefaultDatabase() = runBlocking(Dispatchers.IO) {
+        withFixture { fixture, store, sql, activation ->
+            val root = Files.createDirectories(fixture.resolve("files/store"))
+            populate(sql, root)
+            val database = fixture.resolve("pristinepage.db")
+            val page = sql.query("SELECT rootpage FROM sqlite_master WHERE name='Mask'").use {
+                assertTrue(it.moveToFirst())
+                it.getLong(0)
+            }
+            assertTrue(page > 1)
+            val offset = (page - 1) * sql.pageSize
+            sql.query("PRAGMA wal_checkpoint(TRUNCATE)").use {
+                assertTrue(it.moveToFirst())
+                assertEquals(0, it.getInt(0))
+            }
+            sql.query("PRAGMA shrink_memory").use { it.moveToFirst() }
+            SQLiteDatabase.releaseMemory()
+            RandomAccessFile(database.toFile(), "rw").use { file ->
+                assertTrue(offset < file.length())
+                file.seek(offset)
+                file.write(0) // Invalid SQLite b-tree page type; leave header, schema and other tables intact.
+                file.fd.sync()
+            }
+            val corrupt = Files.readAllBytes(database)
+            store.withDefaultInventory(activation) { inventory ->
+                inventory.read(inventory.start, 4) { pageResult ->
+                    assertTrue(pageResult.observations.any {
+                        it.namespace == InventoryNamespace.MASKS && it.reason == InventoryReason.CATALOG_UNAVAILABLE
+                    })
+                }
+            }
+            assertTrue("SQLite corruption must not unlink the retained catalog", Files.exists(database, NOFOLLOW_LINKS))
+            assertArrayEquals(corrupt, Files.readAllBytes(database))
+        }
+    }
+
+    private suspend fun withFixture(block: suspend (Path, PrivateImportStore, SupportSQLiteDatabase, LibraryActivation) -> Unit) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val fixture = Files.createTempDirectory(context.cacheDir.toPath(), "default-inventory-")
+        try {
+            val privateFiles = Files.createDirectory(fixture.resolve("files")).toRealPath()
+            val isolated = object : ContextWrapper(context) {
+                override fun getApplicationContext(): Context = this
+                override fun getFilesDir(): File = privateFiles.toFile()
+                override fun getDatabasePath(name: String): File {
+                    check(name == "pristinepage.db")
+                    return fixture.resolve(name).toFile()
+                }
+            }
+            val settings = LocalLibrarySettingsBootstrap(isolated.filesDir)
+            settings.open()
+            val identity = checkNotNull(settings.observeExistingDefault())
+            withSelectedLibraryWriteLane(privateFiles) { it.requireCurrent(privateFiles) }
+            PrivateImportStore.open(isolated, { error("No provider reads") }, { _, _ -> error("No inspection") }).use { store ->
+                val sql = PrivateImportStore.OcrComposition.from(store).database.openHelper.writableDatabase
+                assertEquals(isolated.getDatabasePath("pristinepage.db").canonicalPath, sql.path)
+                block(fixture, store, sql, LibraryActivation(identity.libraryId, identity.activation))
+            }
+        } finally {
+            Files.walk(fixture).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) }
+            }
+            assertFalse(Files.exists(fixture, NOFOLLOW_LINKS))
+        }
+    }
+
+    private fun populate(sql: SupportSQLiteDatabase, root: Path) {
+        val source = byteArrayOf(12, 34, 56)
+        val originalHash = digest(source)
+        val writer = SourceFiles(root.toFile(), DirectorySync { true })
+        val committed = intent(1, 11, 51, 61, 71, 81, 89)
+        val pending = intent(3, 13, 53, 63, 73, 83, 90)
+        val seal = IngestJournalSeal(committed, SourceInspection(
+            "image/png", PixelSize(1, 1), PixelSize(1, 1), 1, null, "fixture", "7".repeat(64),
+        ), originalHash, 3)
+        val staged = writer.stage(id(11), id(1), source.inputStream(), 3)
+        val sealed = writer.seal(staged, IngestJournalCodec.encodeSeal(seal))
+        write(root.resolve("sources/${id(1)}/original.bin"), source)
+        write(root.resolve("sources/${id(3)}/original.bin"), source)
+        write(root.resolve("sources/${id(4)}/original.bin"), byteArrayOf(66))
+        val pendingStage = writer.stage(id(13), id(3), source.inputStream(), 3)
+        val pendingSeal = writer.seal(pendingStage, IngestJournalCodec.encodeSeal(seal.copy(intent = pending)))
+        write(root.resolve("staging/${id(13)}/capture.part"), byteArrayOf(9))
+        write(root.resolve("renders/${id(21)}/page.bin"), source)
+        write(root.resolve("exports/${id(25)}/${id(22)}.bin"), source)
+        write(root.resolve("masks/${id(24)}/mask.bin"), source)
+        write(root.resolve("quarantine/${id(27)}/unrecognized"), source)
+        val ocrInput = "synthetic producer input".encodeToByteArray()
+        val ocr = OcrTextExportIntent(TransactionId(id(33)), ArtifactId(id(23)), JobId(id(86)),
+            digest(ocrInput), digest(byteArrayOf()), 0)
+        val derived = app.pristinepage.data.files.DerivedFiles(root.toFile(), DirectorySync { true })
+        val ocrTarget = app.pristinepage.data.files.DerivedFileTarget(app.pristinepage.data.files.DerivedKind.OCR_TEXT, id(23))
+        val ocrSeal = derived.seal(derived.stage(id(33), ocrTarget, 0, {}), ocr.encode())
+        derived.move(ocrSeal)
+
+        fun exec(statement: String, vararg args: Any) = sql.execSQL(statement, arrayOf(*args))
+        fun producer(record: IngestJournalIntent, state: String) {
+            val bytes = IngestJournalCodec.encodeIntent(record)
+            exec("INSERT INTO Job VALUES(?, 'RECONCILE', ?, ?, NULL, NULL, ?, ?, 1, NULL, NULL, 1, NULL, NULL, 1, 1)",
+                record.jobId.value, IngestJobIdentity.key(record), IngestJobIdentity.hash(bytes), bytes, state)
+        }
+        fun journal(record: IngestJournalIntent, state: String, sealHash: String, payload: ByteArray) {
+            exec("INSERT INTO FileTransaction VALUES(?, 'INGEST', ?, ?, ?, ?, ?, ?, 3, ?, 1, NULL, 1)",
+                record.transactionId.value, record.sessionId.value, state, "staging/${record.transactionId.value}/original.part",
+                "sources/${record.sourceBlobId.value}/original.bin", sealHash, originalHash, payload)
+        }
+        sql.beginTransaction()
+        try {
+            exec("INSERT INTO Document VALUES(?, 'synthetic retained album', 2, 'ACTIVE', 1, 1, NULL)", id(89))
+            exec("INSERT INTO Document VALUES(?, 'synthetic hidden draft', 2, 'ACTIVE', 1, 1, NULL)", id(90))
+            exec("""INSERT INTO AtelierDraft(draftId, stagingDocumentId, state, generation, step, createdAt)
+                VALUES(?, ?, 'ACQUIRING', 1, 0, 1)""", id(91), id(90))
+            for ((record, state, parent) in listOf(Triple(committed, "COMMITTED", id(84)), Triple(pending, "INGESTING", id(85)))) {
+                exec("INSERT INTO ImportSession VALUES(?, NULL, 'BATCH', ?, NULL, NULL, NULL, NULL, 'RESERVED', ?, NULL, 1, 2, NULL)",
+                    parent, record.documentId.value, "0".repeat(64))
+                exec("INSERT INTO ImportSession VALUES(?, ?, 'ITEM', ?, NULL, 0, ?, NULL, ?, ?, ?, 1, 2, NULL)",
+                    record.sessionId.value, parent, record.documentId.value, record.pageId.value, state, "0".repeat(64), record.transactionId.value)
+            }
+            producer(committed, "SUCCEEDED")
+            producer(pending, "RUNNING")
+            exec("INSERT INTO Job VALUES(?, 'PAGE_OCR', 'ocr-fixture', ?, NULL, NULL, ?, 'SUCCEEDED', 1, NULL, NULL, 1, NULL, NULL, 1, 1)",
+                id(86), ocr.producerInputSha256, ocrInput)
+            journal(committed, "COMMITTED", sealed.sealSha256, IngestJournalCodec.encodeCommit(IngestJournalCommit(seal, 2)))
+            journal(pending, "MOVED", pendingSeal.sealSha256, IngestJournalCodec.encodeIntent(pending))
+            for (blob in listOf(1, 2, 45)) exec("INSERT INTO SourceBlob VALUES(?, ?, 3, 'image/png', 1, 1, ?, 'READY', ?, ?, 1)",
+                id(blob), originalHash, "sources/${id(blob)}/original.bin", if (blob == 1) 1 else 0, id(10 + blob))
+            exec("INSERT INTO Source VALUES(?, ?, ?, 1, 1, 1, 'fixture', NULL, 1, 'READY', 1)", id(61), id(1), "7".repeat(64))
+            exec("INSERT INTO Page VALUES(?, ?, ?, 1, 'REMOVED', NULL, 1, 1)", id(71), id(89), id(61))
+            exec("INSERT INTO RecipeRevision VALUES(?, 1, ?, 1, X'01', ?, NULL, 1)", id(71), id(61), "4".repeat(64))
+            exec("INSERT INTO UndoEntry VALUES(?, ?, X'01', X'02', 'PAGE_REMOVE', 2, 1, 'EXPIRED')", id(93), id(89))
+            exec("INSERT INTO SourceReference VALUES('UNDO', ?, ?, 1)", id(93), id(61))
+            exec("INSERT INTO Mask VALUES(?, ?, 'PROTECTION', ?, 1, 1, ?, 1, 1, 'READY')",
+                id(24), id(61), originalHash, "masks/${id(24)}/mask.bin")
+            exec("INSERT INTO MaskReference VALUES('UNDO', ?, ?, 1)", id(93), id(24))
+            exec("INSERT INTO RenderedPage VALUES(?, ?, ?, ?, 1, 'cache-key', X'01', ?, ?, ?, ?, 3, 1, 1, 'OK', 'READY')",
+                id(21), id(81), id(61), id(71), originalHash, "renders/${id(21)}/page.bin", originalHash, originalHash)
+            exec("INSERT INTO RenderReference VALUES('REVIEW', ?, ?, 1, 1)", id(95), id(21))
+            exec("INSERT INTO ExportSnapshot VALUES(?, ?, 1, ?, X'01', 'PRIVATE_READY', 1, 1)", id(25), id(89), originalHash)
+            exec("INSERT INTO ExportArtifact VALUES(?, ?, 0, 'image/png', ?, ?, 3, 1, 'VERIFIED', 'READY', 1)",
+                id(22), id(25), "exports/${id(25)}/${id(22)}.bin", originalHash)
+            exec("INSERT INTO FileTransaction VALUES(?, 'OCR_TEXT', ?, 'COMMITTED', ?, ?, ?, ?, 0, ?, 1, NULL, 1)",
+                id(33), id(23), "staging/${id(33)}/derived.part", "ocr-text-exports/${id(23)}/text.bin",
+                ocrSeal.sealSha256, ocr.textSha256, ocr.encode())
+            exec("INSERT INTO OcrTextPublication VALUES(?, ?, ?, ?, 0, 'EXPIRED', NULL, 1)",
+                id(87), id(33), id(23), ocr.textSha256)
+            sql.setTransactionSuccessful()
+        } finally {
+            sql.endTransaction()
+        }
+    }
+
+    private fun intent(blob: Int, transaction: Int, session: Int, source: Int, page: Int, job: Int, document: Int) =
+        IngestJournalIntent(TransactionId(id(transaction)), ImportSessionId(id(session)), DocumentId(id(document)),
+            PageId(id(page)), SourceBlobId(id(blob)), SourceId(id(source)), JobId(id(job)), 1)
+
+    private fun rows(sql: SupportSQLiteDatabase): Map<String, List<List<Any?>>> {
+        val tables = sql.query("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").use { c ->
+            buildList { while (c.moveToNext()) add(c.getString(0)) }
+        }
+        return tables.associateWith { table ->
+            check(table.all { it.isLetterOrDigit() || it == '_' })
+            sql.query("SELECT * FROM \"$table\" ORDER BY rowid").use { c ->
+                buildList {
+                    while (c.moveToNext()) add(List(c.columnCount) {
+                        when (c.getType(it)) {
+                            Cursor.FIELD_TYPE_NULL -> null
+                            Cursor.FIELD_TYPE_INTEGER -> c.getLong(it)
+                            Cursor.FIELD_TYPE_FLOAT -> c.getDouble(it)
+                            Cursor.FIELD_TYPE_STRING -> c.getString(it)
+                            else -> c.getBlob(it).toList()
+                        }
+                    })
+                }
+            }
+        }
+    }
+
+    private fun files(root: Path): Map<String, String> = Files.walk(root).use { paths ->
+        paths.iterator().asSequence().associate { path ->
+            root.relativize(path).toString() to when {
+                Files.isSymbolicLink(path) -> "link:" + Files.readSymbolicLink(path)
+                Files.isDirectory(path, NOFOLLOW_LINKS) -> "directory"
+                else -> digest(Files.readAllBytes(path))
+            }
+        }
+    }
+
+    private fun write(path: Path, bytes: ByteArray) {
+        Files.createDirectories(path.parent)
+        Files.write(path, bytes)
+    }
+
+    private fun id(number: Int) = "00000000-0000-0000-0000-${number.toString().padStart(12, '0')}"
+
+    private fun digest(bytes: ByteArray) =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
+}

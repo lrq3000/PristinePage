@@ -117,7 +117,13 @@ internal class LocalMoveToEmptyAttempts(
         }
     }
 
-    fun pending(current: Selected, requireCurrent: () -> Unit): Receipt? {
+    fun pending(current: Selected, requireCurrent: () -> Unit): Receipt? = pending(current, requireCurrent, observeOnly = false)
+
+    fun requireInventoryClear(current: Selected, requireCurrent: () -> Unit) {
+        if (pending(current, requireCurrent, observeOnly = true) != null) unavailable()
+    }
+
+    private fun pending(current: Selected, requireCurrent: () -> Unit, observeOnly: Boolean): Receipt? {
         val before = inventory()
         var pending: Receipt? = null
         for ((operation, _) in before) {
@@ -126,7 +132,7 @@ internal class LocalMoveToEmptyAttempts(
             // No code reaches a provider create before the final intent is linked and forced. A plain abandoned private projection is not an unresolved provider write.
             val leaves = names(path, MAX_SPENDS + 8)
             if (leaves.isEmpty() || leaves == listOf("catalog.sqlite") && node(path.resolve("catalog.sqlite")) != null) continue
-            val receipt = inspect(path, requireCurrent, verifyCatalog = false)
+            val receipt = inspect(path, requireCurrent, verifyCatalog = false, acknowledge = !observeOnly)
             val intent = receipt.intent
             if (receipt.acknowledged) {
                 if (current == intent.issuer) unavailable()
@@ -138,7 +144,7 @@ internal class LocalMoveToEmptyAttempts(
             }
             if ((current != intent.issuer && current != intent.adopted) ||
                 (current == intent.adopted && !receipt.completed) || pending != null) unavailable()
-            pending = inspect(path, requireCurrent).also { if (it != receipt) unavailable() }
+            pending = if (observeOnly) receipt else inspect(path, requireCurrent).also { if (it != receipt) unavailable() }
         }
         requireCurrent()
         if (inventory() != before) unavailable()
@@ -241,7 +247,7 @@ internal class LocalMoveToEmptyAttempts(
     private fun existingEvidence(receipt: Receipt, record: EmptyMoveRecord, linked: Any): Map<String, Node> =
         receipt.evidence.filterNot { (name, node) -> name == record.leaf || isPart(name) && node.identity == linked }
 
-    private fun inspect(path: Path, requireCurrent: () -> Unit, staged: Path? = null, verifyCatalog: Boolean = true): Receipt {
+    private fun inspect(path: Path, requireCurrent: () -> Unit, staged: Path? = null, verifyCatalog: Boolean = true, acknowledge: Boolean = true): Receipt {
         requireCurrent()
         parents(path)
         val journal = directory(path)
@@ -252,8 +258,10 @@ internal class LocalMoveToEmptyAttempts(
         val acknowledged = journal.openEmptyMoveRecord(EmptyMoveRecord.ACKNOWLEDGED)?.use(intent::requireAcknowledgment) != null
         val keptDefault = journal.openEmptyMoveRecord(EmptyMoveRecord.KEPT_DEFAULT)?.use(intent::requireKeepDefault) != null
         if ((acknowledged || keptDefault) && !completed || acknowledged && keptDefault) unavailable()
-        journal.forceExportJournal()
-        force(files)
+        if (acknowledge) {
+            journal.forceExportJournal()
+            force(files)
+        }
         requireCurrent()
         if (evidence(path, staged, intent) != before || readIntent(path) != intent) unavailable()
         if (verifyCatalog) journal.verifyExportStage(intent.generation, requireCurrent)
