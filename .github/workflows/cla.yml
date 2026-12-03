@@ -1,0 +1,186 @@
+# PristinePage Contributor License Agreement gate.
+#
+# Signature store: the pull request's issue-comment thread. The workflow reads
+# comments through the REST API and matches one exact line from each required
+# contributor. It does not write comments or repository contents. The commit
+# status is a derived gate, not the signature itself.
+#
+# Permissions: contents: read, issues: read, pull-requests: read, and
+# statuses: write. The status write is used only to publish the required
+# "CLA / contributor agreement" commit status on the pull request head SHA.
+# No repository secret or personal access token is used; the automatic
+# GITHUB_TOKEN is sufficient.
+#
+# Safety: pull_request_target and issue_comment run in the base-repository
+# context. This workflow never checks out, builds, or executes pull request
+# code. Do not add a checkout of the pull request head or run PR-controlled
+# scripts in this workflow.
+#
+# Action pin: actions/github-script v9.0.0.
+# Verified 2026-12-02 against the GitHub API: the annotated tag v9.0.0
+# (d746ffe35508b1917358783b479e04febd2b8f71) dereferences to commit
+# 3a2844b7e9c422d3c10d287c895573f7108da1b3; that commit has a valid GitHub
+# signature. The tag object itself is unsigned. Do not replace the SHA with a
+# tag or a different commit without re-verifying it. The ubuntu-24.04 runner
+# label is a GitHub-hosted image label, not a digest pin.
+#
+# Enforcement: the repository must require the "CLA / contributor agreement"
+# status in branch protection or a repository ruleset. The workflow alone
+# cannot prevent a merge and takes effect only after this file is on the
+# default branch. Administrators can bypass required checks and must not do so
+# without a recorded legal acceptance.
+name: Contributor License Agreement
+
+"on":
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+  issue_comment:
+    types: [created, edited, deleted]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+  statuses: write
+
+concurrency:
+  group: cla-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: CLA acceptance
+    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request != null
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check for the exact acceptance phrase
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const acceptance = 'I have read and agree to the PristinePage Contributor License Agreement (CLA.md, version 1.0) and I assign my copyright and related rights in my contributions to Stephen Karl Larroque (GitHub: LRQ3000) as described in that agreement.';
+            const maintainer = 'lrq3000';
+            const botLogins = new Set(['web-flow', 'github-actions[bot]', 'dependabot[bot]']);
+            const botEmails = new Set(['noreply', 'github-actions', 'actions'].map((name) => name + '@' + 'github.com'));
+
+            const prNumber = context.payload.pull_request?.number ?? context.payload.issue?.number;
+            if (!prNumber) {
+              core.info('No pull request number in this event; nothing to check.');
+              return;
+            }
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: prNumber
+            });
+
+            const headSha = pr.head.sha;
+            const baseRef = pr.base.ref;
+            const prAuthor = pr.user?.login ?? null;
+            const required = new Map();
+            const unlinked = new Set();
+
+            const isBot = (login) => {
+              if (!login) return true;
+              const lower = login.toLowerCase();
+              return lower.endsWith('[bot]') || botLogins.has(lower);
+            };
+
+            const consider = (login, reason, type) => {
+              if (!login || type === 'Bot' || isBot(login)) return;
+              const key = login.toLowerCase();
+              if (key === maintainer) return;
+              if (!required.has(key)) required.set(key, { login, reason });
+            };
+
+            consider(prAuthor, 'pull request author', pr.user?.type);
+
+            const commits = await github.paginate(github.rest.pulls.listCommits, {
+              owner,
+              repo,
+              pull_number: prNumber,
+              per_page: 100
+            });
+
+            for (const commit of commits) {
+              if (commit.author?.login) {
+                consider(commit.author.login, `commit ${commit.sha.slice(0, 12)} author`, commit.author.type);
+                continue;
+              }
+              const email = commit.commit?.author?.email;
+              if (email && !botEmails.has(email.toLowerCase())) {
+                unlinked.add(commit.sha.slice(0, 12));
+              }
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: prNumber,
+              per_page: 100
+            });
+
+            const signed = new Map();
+            for (const comment of comments) {
+              if (!comment.user || comment.user.type === 'Bot') continue;
+              const loginKey = comment.user.login.toLowerCase();
+              if (!required.has(loginKey)) continue;
+              const lines = (comment.body || '')
+                .replace(/\r\n/g, '\n')
+                .split('\n')
+                .map((line) => line.trim());
+              if (lines.includes(acceptance) && !signed.has(loginKey)) {
+                signed.set(loginKey, comment);
+                core.info(`Found acceptance for @${required.get(loginKey).login}: ${comment.html_url}`);
+              }
+            }
+
+            const missing = [...required.keys()].filter((key) => !signed.has(key));
+            const unlinkedCommits = [...unlinked];
+            const ok = missing.length === 0 && unlinkedCommits.length === 0;
+
+            const requiredList = [...required.values()].map(({ login, reason }) => `@${login} (${reason})`).join(', ') || '(none)';
+            core.info(`Required contributors: ${requiredList}`);
+            if (missing.length > 0) {
+              core.warning(`Missing acceptance from: ${missing.map((key) => `@${required.get(key).login}`).join(', ')}`);
+            }
+            if (unlinkedCommits.length > 0) {
+              core.warning(`Commits with unlinked author emails (commit SHAs): ${unlinkedCommits.join(', ')}`);
+            }
+
+            let description;
+            if (ok) {
+              description = required.size === 0
+                ? 'No CLA-required contributors found.'
+                : `All ${required.size} required contributor(s) accepted CLA version 1.0.`;
+            } else {
+              const reasons = [];
+              if (missing.length > 0) {
+                reasons.push(`missing acceptance from ${missing.map((key) => `@${required.get(key).login}`).join(', ')}`);
+              }
+              if (unlinkedCommits.length > 0) {
+                reasons.push(`${unlinkedCommits.length} unlinked commit author(s)`);
+              }
+              description = `CLA check failed: ${reasons.join('; ')}. See CONTRIBUTING.md.`;
+            }
+            if (description.length > 140) description = `${description.slice(0, 137)}...`;
+
+            const encodedBaseRef = baseRef.split('/').map(encodeURIComponent).join('/');
+            const targetUrl = `${context.serverUrl}/${owner}/${repo}/blob/${encodedBaseRef}/CLA.md`;
+
+            await github.rest.repos.createCommitStatus({
+              owner,
+              repo,
+              sha: headSha,
+              state: ok ? 'success' : 'failure',
+              context: 'CLA / contributor agreement',
+              description,
+              target_url: targetUrl
+            });
+
+            if (!ok) {
+              core.setFailed(description);
+            }
