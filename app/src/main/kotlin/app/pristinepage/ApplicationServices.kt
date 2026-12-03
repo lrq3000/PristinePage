@@ -176,19 +176,20 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
 
     internal suspend fun openLibraryPresentation(): LibraryStartup {
         val location = storageLocation()
-        if (location.folderLabel == null) return imports().let { LibraryStartup(it.startupRecovery, it.activation) }
+        val folderLabel = location.folderLabel ?: return imports().let { LibraryStartup(it.startupRecovery, it.activation) }
         val activation = location.activation
         val report = RecoveryReport(0, 0, 0, 0, 0, emptyList())
-        if (location.needsReconnect) return LibraryStartup(report, activation, selectedFolder = true, reconnect = true)
+        val unavailable = LibraryStartup(report, activation, selectedFolder = true, reconnect = true, selectedFolderLabel = folderLabel)
+        if (location.needsReconnect) return unavailable
         return try {
             withSelectedLibraryLane {
                 libraryStartup.useIssuedSelectedCatalog(selectedLibraryScratch(), activation) { _, _ ->
-                     LibraryStartup(report, activation, selectedFolder = true, selectedRecipeWritable = location.selectedRecipeWritable)
+                    unavailable.copy(reconnect = false, selectedRecipeWritable = location.selectedRecipeWritable)
                 }
             }
         } catch (failure: RepositoryFailure) {
             if (failure.error.safeMessageKey != "library_reconnect_required") throw failure
-            LibraryStartup(report, activation, selectedFolder = true, reconnect = true)
+            unavailable
         }
     }
 

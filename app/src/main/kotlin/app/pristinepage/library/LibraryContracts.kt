@@ -15,7 +15,8 @@ import java.time.ZoneId
 import java.util.Locale
 
 data class LibraryStartup(val report: RecoveryReport, val activation: LibraryActivation? = null,
-    val selectedFolder: Boolean = false, val reconnect: Boolean = false, val selectedRecipeWritable: Boolean = false)
+    val selectedFolder: Boolean = false, val reconnect: Boolean = false, val selectedRecipeWritable: Boolean = false,
+    val selectedFolderLabel: String? = null)
 
 /** Immediate foreground commands against the existing Application-owned store. These ports carry no Activity, live bitmap, private path or persistable-grant promise. Real adapter delegates to the already tested repositories/controller. */
 interface LibraryActions {
@@ -176,6 +177,7 @@ data class LibraryState(
     val deletionReview: DocumentDeletionReview? = null,
     val deletionError: OperationError? = null,
     val deletedAlbum: DocumentDeletionFootprint? = null,
+    val selectedFolderLabel: String? = null,
 ) {
     /** Presentation eligibility only: the selected writer checks the grant, physical root and pointer again at use. */
     internal fun canApplyRecipe(issuedAt: LibraryActivation): Boolean =

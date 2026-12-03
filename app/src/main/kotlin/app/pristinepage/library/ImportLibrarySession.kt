@@ -701,7 +701,8 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
                     currentCoroutineContext().ensureActive()
                     val search = actions as? SearchablePageActions
                     var value = current.value.copy(recovery = opened.report, activation = opened.activation, restoringSelection = false,
-                         selectedFolder = opened.selectedFolder, reconnect = opened.reconnect, loading = !opened.reconnect,
+                          selectedFolder = opened.selectedFolder, selectedFolderLabel = opened.selectedFolderLabel,
+                          reconnect = opened.reconnect, loading = !opened.reconnect,
                          deletionAvailable = opened.activation != null && !opened.selectedFolder && !opened.reconnect &&
                              (actions as? DefaultAlbumDeletionActions)?.supportsAlbumDeletion == true,
                          selectedRecipeWritable = opened.selectedRecipeWritable,
@@ -754,7 +755,7 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
             pageCursor = null
             pageWindows = 0
             current.value = LibraryState(loading = false, activation = value.activation, recovery = value.recovery,
-                selectedFolder = true, reconnect = true, albumOrder = value.albumOrder)
+                selectedFolder = true, selectedFolderLabel = value.selectedFolderLabel, reconnect = true, albumOrder = value.albumOrder)
         } else current.value = value.copy(loading = false, error = error)
     }
     private fun <T> owned(values: List<T>): List<T> = Collections.unmodifiableList(ArrayList(values))
