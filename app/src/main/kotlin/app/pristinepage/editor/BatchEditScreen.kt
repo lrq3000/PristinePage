@@ -7,7 +7,10 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -15,20 +18,27 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import app.pristinepage.ApplicationServices
 import app.pristinepage.R
-import app.pristinepage.core.geometry.GeometrySizing
-import app.pristinepage.core.pipeline.*
+import app.pristinepage.core.pipeline.Recipe
+import app.pristinepage.core.pipeline.RenderRequest
 import app.pristinepage.data.library.LibraryActivation
-import app.pristinepage.data.model.EditablePage
 import app.pristinepage.data.model.DocumentOverview
+import app.pristinepage.data.model.EditablePage
 import app.pristinepage.data.model.PageId
 import app.pristinepage.image.preview.RenderedPreviewBitmap
 import app.pristinepage.library.errorText
@@ -40,145 +50,295 @@ import kotlinx.coroutines.sync.withPermit
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
-@Composable internal fun BatchEditScreen(host: BatchHost, owner: BatchEditViewModel, services: ApplicationServices,
+@Composable internal fun BatchEditScreen(
+    host: BatchHost,
+    owner: BatchEditViewModel,
+    services: ApplicationServices,
     onReconcile: (LibraryActivation, DocumentOverview) -> Unit,
-    onExport: (LibraryActivation, DocumentOverview, Set<PageId>) -> Unit = { _, _, _ -> }) {
-    val draft = owner.draft
+    onExport: (LibraryActivation, DocumentOverview, Set<PageId>) -> Unit = { _, _, _ -> },
+) {
+    val draft = host.draft
+    val album = checkNotNull(host.album)
+    val activation = checkNotNull(host.issuingActivation)
     val selected = draft?.selection.orEmpty()
     val recipes = draft?.recipes.orEmpty()
-    val enabled = draft != null && !host.saving && !host.uncertain
+    val uncertain = host.saveBlock == BatchSaveBlock.UNCONFIRMED
+    val canEdit = draft != null && !host.saving && !uncertain
+    val canDone = draft?.canDone == true && !host.saving
+    val canCheck = !host.saving && (host.saveBlock != null || draft == null && (host.error != null || host.rejection != null))
+    val canSetStrength = draft?.canSetAppearanceStrength == true
+    val strength = draft?.appearanceStrength()
     val permit = remember { Semaphore(1) }
+    val ordinals = remember(album.pages) { album.pages.associate { it.pageId to it.ordinal + 1 } }
     var discard by rememberSaveable { mutableStateOf(false) }
+    var correction by rememberSaveable { mutableStateOf(false) }
     var look by rememberSaveable { mutableStateOf<BatchLook?>(null) }
     var showStrength by rememberSaveable { mutableStateOf(false) }
-    val rotation = draft?.rotation()
-    val strength = draft?.appearanceStrength()
-    val canSetStrength = draft?.canSetAppearanceStrength == true
+
+    fun close() {
+        if (host.saving) return
+        if (uncertain || host.saveBlock != null || draft == null) onReconcile(activation, album)
+        if (uncertain) owner.closeUnconfirmed() else owner.cancel()
+    }
+
     fun exit() {
         if (host.saving) return
-        if (host.uncertain) {
-            onReconcile(checkNotNull(host.issuingActivation), checkNotNull(host.album))
-            owner.cancel()
-        } else if (draft?.dirty == true) discard = true else owner.cancel()
+        if (draft?.dirty == true) discard = true else close()
     }
+
     BackHandler { exit() }
-    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(stringResource(R.string.atelier_batch_heading), style = MaterialTheme.typography.headlineSmall)
-        Text(stringResource(R.string.atelier_batch_selected, selected.size), style = MaterialTheme.typography.bodyMedium)
-        if (host.saving || draft == null && host.error == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-        host.error?.let { Text(errorText(it), color = MaterialTheme.colorScheme.error) }
-        if (host.uncertain) Text(stringResource(R.string.atelier_batch_uncertain), color = MaterialTheme.colorScheme.error)
-        LazyVerticalGrid(GridCells.Adaptive(140.dp), Modifier.weight(1f).testTag("atelier-batch-pages"),
+    Column(
+        Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(stringResource(R.string.atelier_batch_heading), Modifier.semantics { heading() },
+            style = MaterialTheme.typography.headlineSmall)
+        val columns = if (LocalDensity.current.fontScale >= 1.5f) GridCells.Fixed(1) else GridCells.Adaptive(140.dp)
+        LazyVerticalGrid(columns, Modifier.weight(1f).testTag("atelier-batch-pages"),
             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             item(span = { GridItemSpan(maxLineSpan) }) {
-                Column {
-                FlowRow {
-                    TextButton({ owner.edit { selectAll(); null } }, enabled = enabled) { Text(stringResource(R.string.atelier_batch_all)) }
-                    TextButton({ owner.edit { clearSelection(); null } }, enabled = enabled && selected.isNotEmpty()) { Text(stringResource(R.string.atelier_batch_clear)) }
-                    TextButton({ owner.edit { rotateClockwise() } }, enabled = enabled && selected.isNotEmpty()) { Text(stringResource(R.string.atelier_batch_rotate)) }
-                }
-                when (rotation) {
-                    is BatchValue.Shared -> Text(stringResource(R.string.atelier_batch_angle, rotation.value * 90))
-                    BatchValue.Mixed -> Text(stringResource(R.string.atelier_batch_rotation_mixed))
-                    else -> Unit
-                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (host.saving || draft == null && host.error == null && host.rejection == null && host.readback == null) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                    BatchFeedback(host, ordinals)
+                    if (canCheck) {
+                        TextButton(owner::checkAlbum, modifier = Modifier.batchControl("check-album")) {
+                            Text(stringResource(R.string.atelier_batch_check_album))
+                        }
+                    }
+                    Text(stringResource(R.string.atelier_batch_selected, selected.size), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    if (draft != null) {
+                        val count = draft.editedCount
+                        Text(pluralStringResource(R.plurals.atelier_batch_edited_count, count, count))
+                    }
+                    FlowRow {
+                        TextButton({ owner.edit { selectAll(); null } }, enabled = canEdit,
+                            modifier = Modifier.batchControl("all")) { Text(stringResource(R.string.atelier_batch_all)) }
+                        TextButton({ owner.edit { clearSelection(); null } }, enabled = canEdit && selected.isNotEmpty(),
+                            modifier = Modifier.batchControl("clear")) { Text(stringResource(R.string.atelier_batch_clear)) }
+                        TextButton({ owner.edit { rotateClockwise() } }, enabled = canEdit && selected.isNotEmpty(),
+                            modifier = Modifier.batchControl("rotate")) { Text(stringResource(R.string.atelier_batch_rotate)) }
+                        TextButton({ correction = true }, enabled = canEdit && selected.isNotEmpty(),
+                            modifier = Modifier.batchControl("correction")) { Text(stringResource(R.string.atelier_batch_correction)) }
+                        OutlinedButton(onClick = { onExport(activation, album, selected) },
+                            enabled = canDone && selected.isNotEmpty() && draft?.dirty == false,
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("album-export-selected")) {
+                            Text(stringResource(R.string.album_export_selected))
+                        }
+                    }
+                    when (val rotation = draft?.rotation()) {
+                        is BatchValue.Shared -> Text(stringResource(R.string.atelier_batch_angle, rotation.value * 90))
+                        BatchValue.Mixed -> Text(stringResource(R.string.atelier_batch_rotation_mixed))
+                        else -> Unit
+                    }
+                    when (val method = draft?.correction()) {
+                        is BatchValue.Shared -> Text(stringResource(R.string.atelier_batch_correction_value, method.value.label()))
+                        BatchValue.Mixed -> Text(stringResource(R.string.atelier_batch_correction_mixed))
+                        else -> Unit
+                    }
+                    StrengthSummary(strength)
                 }
             }
             itemsIndexed(host.pages, key = { _, page -> page.pageId.value }) { index, page ->
-                val recipe = recipes[page.pageId] ?: page.recipe
-                Surface(shape = MaterialTheme.shapes.medium, tonalElevation = if (page.pageId in selected) 6.dp else 1.dp) {
-                    Column(Modifier.toggleable(page.pageId in selected, enabled = enabled, role = Role.Checkbox,
-                        onValueChange = { owner.edit { toggle(page.pageId); null } }).padding(6.dp)) {
-                        BatchPreview(checkNotNull(host.issuingActivation), page, recipe, draft?.previewGeneration(page.pageId) ?: 1L, services, permit)
+                val session = checkNotNull(draft)
+                val recipe = recipes.getValue(page.pageId)
+                val isSelected = page.pageId in selected
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface,
+                ) {
+                    Column(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("atelier-batch-page-${page.pageId.value}")
+                            .toggleable(isSelected, enabled = canEdit, role = Role.Checkbox,
+                                onValueChange = { owner.edit { toggle(page.pageId); null } }).padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(page.pageId in selected, onCheckedChange = null)
+                            Checkbox(isSelected, onCheckedChange = null)
                             Text(stringResource(R.string.page_number, index + 1))
+                        }
+                        BatchPreview(activation, page, recipe, session.previewGeneration(page.pageId), services, permit) { request ->
+                            owner.state.value.draft === session && session.acceptsPreview(page, request)
                         }
                         Text(stringResource(R.string.atelier_batch_angle, recipe.geometry.outputQuarterTurns * 90),
                             style = MaterialTheme.typography.labelMedium)
-                        recipe.appearance.classicalStrength()?.let { value ->
+                        Text(recipe.batchCorrection().label(), style = MaterialTheme.typography.labelMedium)
+                        recipe.batchStrength()?.let { value ->
                             Text(stringResource(R.string.atelier_batch_strength_value, (value * 100).roundToInt()),
                                 style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 }
             }
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                Column {
-                FlowRow {
-                    for (preset in BatchLook.entries) {
-                        TextButton(onClick = { look = preset }, enabled = enabled && selected.isNotEmpty()) {
-                            Text(stringResource(preset.label()))
-                        }
-                    }
-                }
-                if (selected.isNotEmpty()) {
-                    val shared = (strength as? BatchValue.Shared)?.value
-                    when {
-                        strength == BatchValue.Mixed -> Text(stringResource(R.string.atelier_batch_strength_mixed))
-                        shared != null -> Text(stringResource(R.string.atelier_batch_strength_value, (shared * 100).roundToInt()))
-                    }
-                    if (!canSetStrength) Text(stringResource(R.string.atelier_batch_strength_incompatible), style = MaterialTheme.typography.bodySmall)
-                    TextButton(onClick = { showStrength = true }, enabled = enabled && canSetStrength) {
-                        Text(stringResource(R.string.atelier_batch_change_strength))
-                    }
-                }
-                }
-            }
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            OutlinedButton(onClick = { host.album?.let { album -> host.issuingActivation?.let { onExport(it, album, selected) } } },
-                enabled = enabled && selected.isNotEmpty() && draft?.dirty == false,
-                modifier = Modifier.heightIn(min = 48.dp).testTag("album-export-selected")) {
-                Text(stringResource(R.string.album_export_selected))
+            TextButton({ owner.edit { undo(); null } }, enabled = canEdit && draft?.canUndo == true,
+                modifier = Modifier.batchControl("undo")) { Text(stringResource(R.string.atelier_batch_undo)) }
+            TextButton({ owner.edit { redo(); null } }, enabled = canEdit && draft?.canRedo == true,
+                modifier = Modifier.batchControl("redo")) { Text(stringResource(R.string.atelier_batch_redo)) }
+            TextButton(::exit, enabled = !host.saving, modifier = Modifier.batchControl("cancel")) {
+                Text(stringResource(if (uncertain) R.string.atelier_batch_close else R.string.atelier_batch_cancel))
             }
-            TextButton({ owner.edit { undo(); null } }, enabled = enabled && draft?.canUndo == true) { Text(stringResource(R.string.atelier_batch_undo)) }
-            TextButton({ owner.edit { redo(); null } }, enabled = enabled && draft?.canRedo == true) { Text(stringResource(R.string.atelier_batch_redo)) }
-            TextButton(::exit, enabled = !host.saving) { Text(stringResource(if (host.uncertain) R.string.atelier_batch_close else R.string.atelier_batch_cancel)) }
-            Button(owner::done, enabled = enabled, modifier = Modifier.testTag("atelier-batch-done")) { Text(stringResource(R.string.atelier_batch_done)) }
+            Button(owner::done, enabled = canDone, modifier = Modifier.batchControl("done")) {
+                Text(stringResource(R.string.atelier_batch_done))
+            }
         }
-        if (draft?.dirty == true) Text(stringResource(R.string.album_export_batch_unsaved), style = MaterialTheme.typography.bodySmall)
     }
-    if (discard) AlertDialog(
-        onDismissRequest = { discard = false },
-        title = { Text(stringResource(R.string.atelier_batch_discard_title)) },
-        text = { Text(stringResource(R.string.atelier_batch_discard_body)) },
-        confirmButton = { TextButton(onClick = { discard = false; owner.cancel() }) { Text(stringResource(R.string.atelier_batch_discard)) } },
-        dismissButton = { TextButton(onClick = { discard = false }) { Text(stringResource(R.string.atelier_batch_keep)) } },
-    )
-    look?.let { preset -> AlertDialog(
-        onDismissRequest = { look = null },
-        title = { Text(stringResource(preset.label())) },
-        text = { Text(stringResource(R.string.atelier_batch_confirm_look, selected.size, stringResource(preset.effects()))) },
-        confirmButton = { TextButton(onClick = { look = null; owner.edit { chooseLook(preset) } }, enabled = enabled) { Text(stringResource(R.string.atelier_batch_apply)) } },
-        dismissButton = { TextButton(onClick = { look = null }) { Text(stringResource(R.string.atelier_batch_cancel)) } },
-    ) }
+    if (discard) {
+        AlertDialog(
+            onDismissRequest = { discard = false },
+            title = { Text(stringResource(if (uncertain) R.string.atelier_batch_close else R.string.atelier_batch_discard_title)) },
+            text = { Text(stringResource(if (uncertain) R.string.atelier_batch_close_unconfirmed else R.string.atelier_batch_discard_body)) },
+            confirmButton = {
+                if (!uncertain) TextButton(onClick = { discard = false; owner.done() },
+                    enabled = canDone, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(stringResource(R.string.atelier_batch_done))
+                }
+            },
+            dismissButton = {
+                FlowRow {
+                    TextButton(onClick = { discard = false }, modifier = Modifier.batchControl("keep")) {
+                        Text(stringResource(if (uncertain) R.string.atelier_batch_keep_open else R.string.atelier_batch_keep))
+                    }
+                    TextButton(onClick = { discard = false; close() }, enabled = !host.saving,
+                        modifier = Modifier.batchControl("discard")) {
+                        Text(stringResource(if (uncertain) R.string.atelier_batch_close else R.string.atelier_batch_discard))
+                    }
+                }
+            },
+        )
+    }
+    if (correction) {
+        AlertDialog(
+            onDismissRequest = { correction = false },
+            title = { Text(stringResource(R.string.atelier_batch_correction)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    for (preset in BatchLook.entries) {
+                        TextButton(onClick = { correction = false; look = preset }, enabled = canEdit && selected.isNotEmpty(),
+                            modifier = Modifier.fillMaxWidth().batchControl("look-${preset.recipeId}")) {
+                            Text(stringResource(preset.card.label))
+                        }
+                    }
+                    StrengthSummary(strength)
+                    if (!canSetStrength) Text(stringResource(R.string.atelier_batch_strength_incompatible))
+                    TextButton(onClick = { correction = false; showStrength = true }, enabled = canEdit && canSetStrength,
+                        modifier = Modifier.batchControl("strength")) { Text(stringResource(R.string.atelier_batch_change_strength)) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { correction = false }, modifier = Modifier.batchControl("close-correction")) {
+                    Text(stringResource(R.string.atelier_batch_keep))
+                }
+            },
+        )
+    }
+    look?.let { preset ->
+        val changes = draft?.lookChanges(preset).orEmpty().entries.groupBy { it.value }
+        AlertDialog(
+            onDismissRequest = { look = null },
+            title = { Text(stringResource(preset.card.label)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    preset.card.description?.let { Text(stringResource(it)) }
+                    if (changes.isEmpty()) Text(stringResource(R.string.atelier_batch_look_unchanged))
+                    for ((fields, pages) in changes) {
+                        val pageNumbers = pages.map { ordinals.getValue(it.key) }.sorted().joinToString(", ")
+                        val names = fields.map { stringResource(it.label) }.joinToString(", ")
+                        Text(stringResource(R.string.atelier_batch_look_effect, pageNumbers, names))
+                    }
+                    Text(stringResource(R.string.atelier_batch_look_preserved))
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { look = null; owner.edit { chooseLook(preset) } },
+                    enabled = canEdit && changes.isNotEmpty(), modifier = Modifier.batchControl("apply-look")) {
+                    Text(stringResource(R.string.atelier_batch_apply))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { look = null }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(stringResource(R.string.atelier_batch_cancel))
+                }
+            },
+        )
+    }
     if (showStrength) {
-        var percent by rememberSaveable { mutableStateOf((strength as? BatchValue.Shared)?.value?.let { (it * 100).roundToInt() }) }
+        val shared = (strength as? BatchValue.Shared)?.value
+        var text by rememberSaveable { mutableStateOf(shared?.let { (it * 100).roundToInt().toString() }.orEmpty()) }
+        val percent = text.toIntOrNull()?.takeIf { it in 0..100 }
         AlertDialog(
             onDismissRequest = { showStrength = false },
             title = { Text(stringResource(R.string.atelier_batch_change_strength)) },
             text = {
-                Column {
-                    val value = percent
-                    Text(if (value == null) stringResource(R.string.atelier_batch_strength_mixed)
-                        else stringResource(R.string.atelier_batch_strength_value, value))
-                    Slider(value = (value ?: 50).toFloat(), onValueChange = { percent = it.roundToInt() },
-                        valueRange = 0f..100f, steps = 99)
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    StrengthSummary(strength)
+                    OutlinedTextField(text, { if (it.length <= 3 && it.all { digit -> digit in '0'..'9' }) text = it },
+                        modifier = Modifier.testTag("atelier-batch-strength-input"),
+                        label = { Text(stringResource(R.string.atelier_batch_strength_percent)) },
+                        singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                 }
             },
-            confirmButton = { TextButton(onClick = {
-                percent?.let { owner.edit { setAppearanceStrength(it) } }
-                showStrength = false
-            }, enabled = enabled && canSetStrength && percent != null) { Text(stringResource(R.string.atelier_batch_apply)) } },
-            dismissButton = { TextButton(onClick = { showStrength = false }) { Text(stringResource(R.string.atelier_batch_cancel)) } },
+            confirmButton = {
+                TextButton(onClick = {
+                    percent?.let { owner.edit { setAppearanceStrength(it) } }
+                    showStrength = false
+                }, enabled = canEdit && canSetStrength && percent != null, modifier = Modifier.batchControl("apply-strength")) {
+                    Text(stringResource(R.string.atelier_batch_apply))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showStrength = false }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(stringResource(R.string.atelier_batch_cancel))
+                }
+            },
         )
     }
 }
 
-@Composable private fun BatchPreview(issuedAt: LibraryActivation, page: EditablePage, recipe: Recipe, generation: Long,
-     services: ApplicationServices, permit: Semaphore) {
-    val lifecycle = LocalLifecycleOwner.current
+@Composable private fun BatchFeedback(host: BatchHost, ordinals: Map<PageId, Int>) {
+    val message = when (host.readback) {
+        BatchReadback.CAN_RETRY -> R.string.atelier_batch_retry_ready
+        BatchReadback.ALBUM_CHANGED -> R.string.atelier_batch_changed
+        BatchReadback.MATCHES_DRAFT -> R.string.atelier_batch_matches
+        null -> when (host.saveBlock) {
+            BatchSaveBlock.CONFLICT -> R.string.atelier_batch_conflict
+            BatchSaveBlock.UNCONFIRMED -> R.string.atelier_batch_uncertain
+            null -> null
+        }
+    }
+    Column(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+        message?.let { Text(stringResource(it)) }
+        host.error?.let { Text(errorText(it), color = MaterialTheme.colorScheme.error) }
+        val issues = host.rejection?.issues.orEmpty()
+        if (issues.isNotEmpty()) {
+            Text(stringResource(R.string.atelier_batch_refused), color = MaterialTheme.colorScheme.error)
+            for ((code, pages) in issues.entries.groupBy { it.value.code }) {
+                val numbers = pages.mapNotNull { ordinals[it.key] }.sorted().joinToString(", ")
+                Text(stringResource(R.string.atelier_batch_page_error, numbers, errorText(code)),
+                    color = MaterialTheme.colorScheme.error)
+            }
+        }
+    }
+}
+
+@Composable private fun StrengthSummary(strength: BatchValue<Double?>?) {
+    when (strength) {
+        BatchValue.Mixed -> Text(stringResource(R.string.atelier_batch_strength_mixed))
+        is BatchValue.Shared -> strength.value?.let {
+            Text(stringResource(R.string.atelier_batch_strength_value, (it * 100).roundToInt()))
+        }
+        else -> Unit
+    }
+}
+
+@Composable private fun BatchPreview(
+    issuedAt: LibraryActivation, page: EditablePage, recipe: Recipe, generation: Long,
+    services: ApplicationServices, permit: Semaphore, accepts: (RenderRequest) -> Boolean,
+) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val currentAccepts by rememberUpdatedState(accepts)
     var image by remember(issuedAt, page, recipe, generation) { mutableStateOf<RenderedPreviewBitmap?>(null) }
     var failed by remember(issuedAt, page, recipe, generation) { mutableStateOf(false) }
     LaunchedEffect(issuedAt, page, recipe, generation, lifecycle) {
@@ -187,12 +347,14 @@ import kotlin.math.roundToInt
             try {
                 failed = false
                 permit.withPermit {
-                    val output = GeometrySizing.output(recipe.geometry, RenderPurpose.PREVIEW, 192)
-                    val request = RenderRequest(page.sourceId.value, recipe.geometry.source.sourcePixelHash, page.pageId.value,
-                        page.recipeRevision, recipe, output, generation, null, FallbackPolicy.FAIL)
-                    owned = services.renderDefaultBatchPreview(issuedAt, page, request)
+                    val request = batchPreviewRequest(page, recipe, generation)
+                    if (!currentAccepts(request)) return@repeatOnLifecycle
+                    val rendered = services.renderDefaultBatchPreview(issuedAt, page, request)
+                    owned = rendered
                     coroutineContext.ensureActive()
-                    image = owned
+                    if (!currentAccepts(request)) return@repeatOnLifecycle
+                    check(rendered.request == request)
+                    image = rendered
                 }
                 awaitCancellation()
             } catch (canceled: CancellationException) { throw canceled }
@@ -200,27 +362,28 @@ import kotlin.math.roundToInt
             finally { image = null; owned?.close() }
         }
     }
-    Box(Modifier.fillMaxWidth().aspectRatio(1.18f), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxWidth().heightIn(max = 180.dp).aspectRatio(1.18f), contentAlignment = Alignment.Center) {
         val bitmap = image
-        if (bitmap != null) Image(bitmap.bitmap.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-        else if (failed) Text(stringResource(R.string.atelier_batch_preview_failed), style = MaterialTheme.typography.labelMedium)
-        else CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+        if (bitmap != null) {
+            Image(bitmap.bitmap.asImageBitmap(), stringResource(R.string.atelier_batch_preview_ready),
+                Modifier.fillMaxSize().testTag("atelier-batch-preview-ready-${page.pageId.value}"), contentScale = ContentScale.Fit)
+        } else {
+            Text(stringResource(if (failed) R.string.atelier_batch_preview_failed else R.string.atelier_batch_preview_pending),
+                Modifier.padding(4.dp), style = MaterialTheme.typography.labelMedium)
+        }
     }
 }
 
-private fun BatchLook.label(): Int = when (this) {
-    BatchLook.NONE -> R.string.atelier_batch_none
-    BatchLook.PAPER -> R.string.atelier_batch_paper
-    BatchLook.NATURAL -> R.string.atelier_batch_natural
-    BatchLook.GRAY -> R.string.atelier_batch_gray
-    BatchLook.BINARY -> R.string.atelier_batch_binary
-    BatchLook.DOCUMENT_COLOR -> R.string.editor_look_document_color
-    BatchLook.PAPER_SHADOW -> R.string.editor_look_paper_shadow
+@Composable private fun BatchCorrection.label(): String = stringResource(when {
+    finishingOnly -> R.string.atelier_batch_finishing_only
+    else -> look?.card?.label ?: R.string.atelier_batch_other_correction
+})
+
+private val BatchLookField.label: Int get() = when (this) {
+    BatchLookField.APPEARANCE -> R.string.atelier_batch_field_appearance
+    BatchLookField.DENOISE -> R.string.atelier_batch_field_denoise
+    BatchLookField.DETAIL -> R.string.atelier_batch_field_detail
+    BatchLookField.CONVERSION -> R.string.atelier_batch_field_conversion
 }
 
-private fun BatchLook.effects(): Int = when (this) {
-    BatchLook.NONE -> R.string.atelier_batch_none_effect
-    BatchLook.PAPER, BatchLook.NATURAL, BatchLook.DOCUMENT_COLOR, BatchLook.PAPER_SHADOW -> R.string.atelier_batch_color_effect
-    BatchLook.GRAY -> R.string.atelier_batch_gray_effect
-    BatchLook.BINARY -> R.string.atelier_batch_binary_effect
-}
+private fun Modifier.batchControl(action: String): Modifier = heightIn(min = 48.dp).testTag("atelier-batch-$action")

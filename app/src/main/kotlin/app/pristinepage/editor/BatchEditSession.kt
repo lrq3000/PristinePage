@@ -1,16 +1,31 @@
 package app.pristinepage.editor
 
+import app.pristinepage.core.geometry.GeometrySizing
+import app.pristinepage.core.pipeline.FallbackPolicy
 import app.pristinepage.core.pipeline.Recipe
+import app.pristinepage.core.pipeline.RenderPurpose
+import app.pristinepage.core.pipeline.RenderRequest
 import app.pristinepage.core.recipe.AppearanceRecipe
+import app.pristinepage.core.recipe.BinaryRecipe
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.data.model.*
 import kotlinx.coroutines.CancellationException
 
-internal enum class BatchLook(val recipeId: String) {
-    NONE("none"), PAPER("paper"), NATURAL("natural"), GRAY("gray"), BINARY("binary"), DOCUMENT_COLOR("document-color"), PAPER_SHADOW("paper-shadow")
+internal enum class BatchLook(val card: EditorLookCard) {
+    NONE(EditorLookCard.NONE), PAPER(EditorLookCard.PAPER), NATURAL(EditorLookCard.NATURAL),
+    GRAY(EditorLookCard.GRAY), BINARY(EditorLookCard.BINARY), DOCUMENT_COLOR(EditorLookCard.DOCUMENT_COLOR),
+    PAPER_SHADOW(EditorLookCard.PAPER_SHADOW), COLOR_BOOST(EditorLookCard.COLOR_BOOST);
+
+    val recipeId: String get() = card.id
 }
 
-internal data class BatchEditRejection(val page: PageId, val error: OperationError)
+internal data class BatchCorrection(val look: BatchLook?, val finishingOnly: Boolean = false)
+internal enum class BatchLookField { APPEARANCE, DENOISE, DETAIL, CONVERSION }
+
+internal data class BatchEditRejection(val issues: Map<PageId, OperationError>)
+
+internal enum class BatchSaveBlock { CONFLICT, UNCONFIRMED }
+internal enum class BatchReadback { CAN_RETRY, ALBUM_CHANGED, MATCHES_DRAFT }
 
 internal sealed interface BatchValue<out T> {
     data object Empty : BatchValue<Nothing>
@@ -24,6 +39,7 @@ internal sealed interface BatchEditOutcome {
     data object NeedsRefresh : BatchEditOutcome
     data class Saved(val undo: UndoId, val pageIds: List<PageId>) : BatchEditOutcome
     data class Conflict(val revision: Long) : BatchEditOutcome
+    data class Refused(val rejection: BatchEditRejection) : BatchEditOutcome
     data class Failed(val error: OperationError) : BatchEditOutcome
 }
 
@@ -34,49 +50,69 @@ internal class BatchEditSession(pages: List<EditablePage>,
     initialSelection: Set<PageId> = emptySet(),
 ) {
     private data class Change(val before: Map<PageId, Recipe>, val after: Map<PageId, Recipe>)
-    private val entries = pages.toList()
-    private val document = entries.first().documentId
-    private val revision = entries.first().documentRevision
-    private val accepted = entries.associate { it.pageId to it.recipe }
+    private var entries = pages.associateBy { it.pageId }
+    private val document = pages.first().documentId
+    private var revision = pages.first().documentRevision
+    private val accepted = entries.mapValues { it.value.recipe }
     private val selected = LinkedHashSet(initialSelection)
     private val history = ArrayDeque<Change>()
     private val future = ArrayDeque<Change>()
     private val current = LinkedHashMap(accepted)
     private val generations = HashMap<PageId, Long>()
     private var closed = false
-    private var uncertain = false
+    var saveBlock: BatchSaveBlock? = null
+        private set
     var saving = false
         private set
     val selection: Set<PageId> get() = selected.toSet()
     val recipes: Map<PageId, Recipe> get() = current.toMap()
-    val canUndo: Boolean get() = !saving && !closed && history.isNotEmpty()
-    val canRedo: Boolean get() = !saving && !closed && future.isNotEmpty()
+    private val canEdit get() = !saving && !closed && saveBlock != BatchSaveBlock.UNCONFIRMED
+    val canUndo: Boolean get() = canEdit && history.isNotEmpty()
+    val canRedo: Boolean get() = canEdit && future.isNotEmpty()
+    val canDone: Boolean get() = canEdit && saveBlock == null
     val dirty: Boolean get() = current != accepted
+    val editedCount: Int get() = current.count { (page, recipe) -> recipe != accepted.getValue(page) }
     fun previewGeneration(page: PageId): Long = generations[page] ?: 1L
 
     init {
-        require(entries.size in 1..100 && accepted.size == entries.size)
-        require(entries.all { it.documentId == document && it.documentRevision == revision && RecipeCodec.hash(it.recipe) == it.recipeHash })
+        require(pages.size in 1..100 && entries.size == pages.size)
+        require(pages.all { it.documentId == document && it.documentRevision == revision && RecipeCodec.hash(it.recipe) == it.recipeHash })
         require(selected.all { it in accepted })
     }
 
     fun toggle(page: PageId) {
-        if (saving || closed || page !in accepted) return
+        if (!canEdit || page !in accepted) return
         if (!selected.remove(page)) selected.add(page)
     }
-    fun selectAll() { if (!saving && !closed) selected.addAll(accepted.keys) }
-    fun clearSelection() { if (!saving && !closed) selected.clear() }
+    fun selectAll() { if (canEdit) selected.addAll(accepted.keys) }
+    fun clearSelection() { if (canEdit) selected.clear() }
 
     fun rotateClockwise(): BatchEditRejection? = change { recipe ->
         recipe.copy(geometry = recipe.geometry.withOutputQuarterTurns((recipe.geometry.outputQuarterTurns + 1) % 4))
     }
     fun chooseLook(look: BatchLook): BatchEditRejection? = change { EditorLooks.select(it, look.recipeId) }
 
+    fun lookChanges(look: BatchLook): Map<PageId, List<BatchLookField>> =
+        selected.associateWith { id ->
+            val before = current.getValue(id)
+            val after = EditorLooks.select(before, look.recipeId)
+            buildList {
+                if (before.appearance != after.appearance) add(BatchLookField.APPEARANCE)
+                if (before.denoise != after.denoise) add(BatchLookField.DENOISE)
+                if (before.detail != after.detail) add(BatchLookField.DETAIL)
+                if (before.binary != after.binary) add(BatchLookField.CONVERSION)
+            }
+        }.filterValues { it.isNotEmpty() }
+
     fun rotation(): BatchValue<Int> = selectedValue { it.geometry.outputQuarterTurns }
-    fun appearanceStrength(): BatchValue<Double?> = selectedValue { it.appearance.classicalStrength() }
+    fun correction(): BatchValue<BatchCorrection> = selectedValue(Recipe::batchCorrection)
+    fun appearanceStrength(): BatchValue<Double?> = selectedValue(Recipe::batchStrength)
     val canSetAppearanceStrength: Boolean get() {
-        val first = selected.firstOrNull()?.let { current.getValue(it).appearance } ?: return false
-        return first.classicalStrength() != null && selected.all { current.getValue(it).appearance::class == first::class }
+        val first = selected.firstOrNull()?.let(current::getValue) ?: return false
+        return selected.all {
+            val recipe = current.getValue(it)
+            recipe.batchStrength() != null && recipe.appearance::class == first.appearance::class
+        }
     }
 
     private inline fun <T> selectedValue(read: (Recipe) -> T): BatchValue<T> {
@@ -86,16 +122,11 @@ internal class BatchEditSession(pages: List<EditablePage>,
     }
 
     fun setAppearanceStrength(percent: Int): BatchEditRejection? {
-        if (saving || closed || uncertain) return null
-        val first = selected.firstOrNull() ?: return null
-        val method = current.getValue(first).appearance
-        val incompatible = selected.firstOrNull {
-            val appearance = current.getValue(it).appearance
-            appearance.classicalStrength() == null || appearance::class != method::class
-        }
-        if (incompatible != null || percent !in 0..100) {
-            val id = incompatible ?: first
-            return BatchEditRejection(id, OperationError(OperationErrorCode.INVALID_INPUT, false, "batch_strength_unavailable", id.value))
+        if (!canEdit || selected.isEmpty()) return null
+        if (!canSetAppearanceStrength || percent !in 0..100) {
+            return BatchEditRejection(selected.associateWith {
+                OperationError(OperationErrorCode.INVALID_INPUT, false, "batch_strength_unavailable", it.value)
+            })
         }
         return change { recipe ->
             val strength = percent / 100.0
@@ -112,22 +143,30 @@ internal class BatchEditSession(pages: List<EditablePage>,
     }
 
     private fun change(build: (Recipe) -> Recipe): BatchEditRejection? {
-        if (saving || closed || selected.isEmpty()) return null
+        if (!canEdit || selected.isEmpty()) return null
         val before = LinkedHashMap<PageId, Recipe>()
         val after = LinkedHashMap<PageId, Recipe>()
         for (id in selected) {
             val previous = current.getValue(id)
             val next = build(previous)
-            admit(id, next)?.let { return BatchEditRejection(id, it) }
-            if (next != previous) { before[id] = previous; after[id] = next }
+            before[id] = previous
+            after[id] = next
         }
+        validate(after)?.let { return it }
+        after.entries.removeAll { (id, recipe) -> recipe == before.getValue(id) }
         if (after.isNotEmpty()) {
+            before.keys.retainAll(after.keys)
             replace(after)
             history.addLast(Change(before, after))
             if (history.size > 32) history.removeFirst()
             future.clear()
         }
         return null
+    }
+
+    private fun validate(candidates: Map<PageId, Recipe>): BatchEditRejection? {
+        val issues = candidates.mapNotNull { (id, recipe) -> admit(id, recipe)?.let { id to it } }.toMap()
+        return if (issues.isEmpty()) null else BatchEditRejection(issues)
     }
 
     private fun replace(changes: Map<PageId, Recipe>) {
@@ -139,7 +178,7 @@ internal class BatchEditSession(pages: List<EditablePage>,
     fun redo() { if (canRedo) future.removeLast().let { replace(it.after); history.addLast(it) } }
 
     fun cancel(): Boolean {
-        if (saving || closed || uncertain) return false
+        if (!canEdit) return false
         current.clear()
         current.putAll(accepted)
         closed = true
@@ -148,13 +187,13 @@ internal class BatchEditSession(pages: List<EditablePage>,
 
     suspend fun done(): BatchEditOutcome {
         if (saving || closed) return BatchEditOutcome.Busy
-        if (uncertain) return BatchEditOutcome.NeedsRefresh
-        val changes = entries.mapNotNull { entry ->
+        if (!canDone) return BatchEditOutcome.NeedsRefresh
+        val changes = entries.values.mapNotNull { entry ->
             val recipe = current.getValue(entry.pageId)
             if (RecipeCodec.hash(recipe) == entry.recipeHash) null else BatchRecipeChange(entry.pageId, entry.recipeRevision, recipe)
         }
         if (changes.isEmpty()) { closed = true; return BatchEditOutcome.Unchanged }
-        for (change in changes) admit(change.pageId, change.recipe)?.let { return BatchEditOutcome.Failed(it) }
+        validate(changes.associate { it.pageId to it.recipe })?.let { return BatchEditOutcome.Refused(it) }
         saving = true
         try {
             return when (val result = save(document, revision, changes)) {
@@ -162,28 +201,79 @@ internal class BatchEditSession(pages: List<EditablePage>,
                     val undo = result.undoId
                     if (undo == null || result.documentRevision <= revision || result.documentRevision - revision != 1L ||
                         result.affectedPageIds != changes.map { it.pageId }) {
-                        uncertain = true
+                        saveBlock = BatchSaveBlock.UNCONFIRMED
                         BatchEditOutcome.NeedsRefresh
                     } else { closed = true; BatchEditOutcome.Saved(undo, result.affectedPageIds.toList()) }
                 }
-                is DocumentMutationResult.Conflict -> BatchEditOutcome.Conflict(result.actualRevision)
-                is DocumentMutationResult.Rejected -> BatchEditOutcome.Failed(result.error)
+                is DocumentMutationResult.Conflict -> {
+                    saveBlock = BatchSaveBlock.CONFLICT
+                    BatchEditOutcome.Conflict(result.actualRevision)
+                }
+                is DocumentMutationResult.Rejected -> {
+                    if (result.error.code == OperationErrorCode.REVISION_CONFLICT) saveBlock = BatchSaveBlock.CONFLICT
+                    BatchEditOutcome.Failed(result.error)
+                }
             }
         } catch (canceled: CancellationException) {
-            uncertain = true
+            saveBlock = BatchSaveBlock.UNCONFIRMED
             throw canceled
         } catch (_: Exception) {
-            uncertain = true
+            saveBlock = BatchSaveBlock.UNCONFIRMED
             return BatchEditOutcome.NeedsRefresh
         } finally { saving = false }
     }
+
+    /** A readback may authorize a new explicit Done. It never writes, relabels another writer's result, or replays an unconfirmed save. */
+    fun reconcile(live: List<EditablePage>): BatchReadback {
+        val block = saveBlock ?: return BatchReadback.ALBUM_CHANGED
+        val liveRevision = live.firstOrNull()?.documentRevision ?: return BatchReadback.ALBUM_CHANGED
+        if (saving || closed || liveRevision < revision || live.map { it.pageId } != entries.keys.toList() ||
+            live.any { it.documentRevision != liveRevision || it.documentId != document || it.sourceId != entries.getValue(it.pageId).sourceId }) {
+            return BatchReadback.ALBUM_CHANGED
+        }
+        val unchanged = live.all { it == entries.getValue(it.pageId).copy(documentRevision = liveRevision) }
+        // A known conflict may be only a metadata change (for example a rename). An uncertain write is retryable only against its exact unchanged baseline.
+        if (unchanged && (block == BatchSaveBlock.CONFLICT || liveRevision == revision)) {
+            entries = live.associateBy { it.pageId }
+            revision = liveRevision
+            saveBlock = null
+            return BatchReadback.CAN_RETRY
+        }
+        if (block == BatchSaveBlock.UNCONFIRMED && liveRevision > revision &&
+            live.all { it.recipe == current.getValue(it.pageId) && it.recipeHash == RecipeCodec.hash(it.recipe) }) {
+            return BatchReadback.MATCHES_DRAFT
+        }
+        return BatchReadback.ALBUM_CHANGED
+    }
+
+    fun acceptsPreview(page: EditablePage, request: RenderRequest): Boolean =
+        !closed && entries[page.pageId] == page &&
+            request == batchPreviewRequest(page, current.getValue(page.pageId), previewGeneration(page.pageId))
 }
 
-internal fun AppearanceRecipe.classicalStrength(): Double? = when (this) {
-    is AppearanceRecipe.PaperGainV1 -> strength
-    is AppearanceRecipe.NaturalLV1 -> strength
-    is AppearanceRecipe.DocumentColorV1 -> strength
-    is AppearanceRecipe.PaperShadowV1 -> strength
-    is AppearanceRecipe.ColorBoostV1 -> strength
+internal fun batchPreviewRequest(page: EditablePage, recipe: Recipe, generation: Long): RenderRequest =
+    RenderRequest(page.sourceId.value, recipe.geometry.source.sourcePixelHash, page.pageId.value, page.recipeRevision,
+        recipe, GeometrySizing.output(recipe.geometry, RenderPurpose.PREVIEW, 192), generation, null, FallbackPolicy.FAIL)
+
+internal fun Recipe.batchCorrection(): BatchCorrection = when (binary) {
+    BinaryRecipe.GrayscaleV1 -> BatchCorrection(BatchLook.GRAY)
+    is BinaryRecipe.SauvolaV1 -> BatchCorrection(BatchLook.BINARY)
+    null -> when (appearance) {
+        AppearanceRecipe.NoneV1 -> BatchCorrection(BatchLook.NONE, denoise != null || detail != null)
+        is AppearanceRecipe.PaperGainV1 -> BatchCorrection(BatchLook.PAPER)
+        is AppearanceRecipe.NaturalLV1 -> BatchCorrection(BatchLook.NATURAL)
+        is AppearanceRecipe.DocumentColorV1 -> BatchCorrection(BatchLook.DOCUMENT_COLOR)
+        is AppearanceRecipe.PaperShadowV1 -> BatchCorrection(BatchLook.PAPER_SHADOW)
+        is AppearanceRecipe.ColorBoostV1 -> BatchCorrection(BatchLook.COLOR_BOOST)
+        else -> BatchCorrection(null)
+    }
+}
+
+internal fun Recipe.batchStrength(): Double? = if (binary is BinaryRecipe.SauvolaV1) null else when (val method = appearance) {
+    is AppearanceRecipe.PaperGainV1 -> method.strength
+    is AppearanceRecipe.NaturalLV1 -> method.strength
+    is AppearanceRecipe.DocumentColorV1 -> method.strength
+    is AppearanceRecipe.PaperShadowV1 -> method.strength
+    is AppearanceRecipe.ColorBoostV1 -> method.strength
     else -> null
 }
