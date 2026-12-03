@@ -21,6 +21,33 @@ def workflow(name):
 
 
 class Workflows(unittest.TestCase):
+    def test_sdkmanager_install_steps_use_a_checked_path_under_android_home(self):
+        expected = {("ci", "host-jvm"), ("ci", "android"), ("ci", "native-ocr"), ("release", "apk")}
+        observed = set()
+        for workflow_name in ("ci", "release"):
+            for job_name, job in workflow(workflow_name)["jobs"].items():
+                for step in job["steps"]:
+                    script = step.get("run", "")
+                    with self.subTest(workflow=workflow_name, job=job_name, check="no bare sdkmanager"):
+                        self.assertNotRegex(script, r'(?im)^\s*(?:&\s*)?["\']?sdkmanager(?:\.bat)?(?=["\'\s]|$)')
+                    package_commands = [line.strip() for line in script.splitlines()
+                                        if re.search(r"'(?:platforms|build-tools|ndk|cmake);[^']+'", line)]
+                    if not package_commands:
+                        continue
+                    observed.add((workflow_name, job_name))
+                    with self.subTest(workflow=workflow_name, job=job_name):
+                        if job["runs-on"] == "windows-latest":
+                            self.assertIn(r'$env:ANDROID_HOME\cmdline-tools\latest\bin\sdkmanager.bat', script)
+                            self.assertIn("Test-Path -LiteralPath $sdk_manager -PathType Leaf", script)
+                            command_prefix = '& $sdk_manager --sdk_root="$env:ANDROID_HOME" --install '
+                        else:
+                            self.assertIn('$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager', script)
+                            self.assertIn('[ ! -x "$sdk_manager" ]', script)
+                            command_prefix = '"$sdk_manager" --sdk_root="$ANDROID_HOME" --install '
+                        for command in package_commands:
+                            self.assertTrue(command.startswith(command_prefix), command)
+        self.assertEqual(observed, expected)
+
     def test_android_jobs_use_the_published_api_37_sdk_package(self):
         ci = workflow("ci")["jobs"]
         release = workflow("release")["jobs"]
