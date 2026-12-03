@@ -120,8 +120,9 @@ class DefaultStoreInventoryIntegrationTest {
             }
             val (committed, transaction) = commit
             openWithoutProvider(isolated).use { reopened ->
-                repeat(2) {
-                    reopened.documents.reconcile()
+                repeat(2) { pass ->
+                    if (pass == 0) reopened.documents.reconcile()
+                    else reopened.withDefaultRecovery { reconcile -> reconcile() }
                     assertEquals(CommittedIngestStageInspection.DUPLICATE_REQUIRES_RECLAIM_AUTHORITY,
                         reopened.inspectCommittedIngestStage(activation, transaction))
                 }

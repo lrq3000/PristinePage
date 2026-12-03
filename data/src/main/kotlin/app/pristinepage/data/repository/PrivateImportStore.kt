@@ -40,6 +40,7 @@ import app.pristinepage.data.model.JobId
 import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.OrdinaryExportProfile
+import app.pristinepage.data.model.RecoveryReport
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.model.SourceId
 import app.pristinepage.data.model.TransactionId
@@ -60,6 +61,7 @@ class PrivateImportStore private constructor(
     private val root: File,
     private val privateFiles: Path,
     private val sourceScope: DefaultSourceScope,
+    private val sourceRecovery: DefaultSourceRecovery,
     private val defaultImportHistory: RoomDefaultImportHistory,
     private val owners: FileOperationOwners,
     private val terminalPngVerification: RoomTerminalPngReads.AcquiredSetVerification?,
@@ -117,6 +119,15 @@ class PrivateImportStore private constructor(
         withDefaultSourceRead { loan ->
             val source = if (expected == null) loan.load(id) else loan.loadForProducer(id, expected)
             read(source.binding(), source.file)
+        }
+    }
+
+    /** Enter the source scope before the app serializes deferred startup bookkeeping. */
+    suspend fun withDefaultRecovery(recover: suspend (suspend () -> RecoveryReport) -> Unit) {
+        try {
+            sourceScope.read { lease -> recover { sourceRecovery.reconcile(lease) } }
+        } catch (_: IOException) {
+            DefaultSourceRecovery.unavailable()
         }
     }
 
@@ -351,19 +362,14 @@ class PrivateImportStore private constructor(
                     }
             }
             val coordinator = if (recoverDefault) RoomStoreRecovery(database, RoomRecoveryCoordinator(database, files, owners)) else null
-            val recovery = if (coordinator == null || sourceScope == null) coordinator else object : RecoveryCoordinator {
-                override suspend fun reconcile() = try {
-                    sourceScope.read { coordinator.reconcile() }
-                } catch (_: IOException) {
-                    throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "store_recovery_failed", null))
-                }
-            }
-            val documents = RoomDocumentRepository(metadata, admission, recovery = recovery)
+            val scopedRecovery = if (coordinator == null || sourceScope == null) null else DefaultSourceRecovery(sourceScope, coordinator)
+            val documents = RoomDocumentRepository(metadata, admission, recovery = scopedRecovery ?: coordinator)
             val draftRows = database.atelierDrafts()
             val drafts = RoomAtelierDrafts(metadata, draftRows, sessions)
             val editable = RoomEditablePages(metadata, database.catalog())
             val originals = RoomCommittedSources(metadata, database.catalog(), files)
-            return AtelierPorts(metadata, sessions, sources, originals, editable, documents, drafts, AtelierAcquisition(drafts, draftRows, editable, documents))
+            return AtelierPorts(metadata, sessions, sources, originals, editable, documents, drafts,
+                AtelierAcquisition(drafts, draftRows, editable, documents), scopedRecovery)
         }
 
         /** No destructive migration fallback, provider resumption or optimistic renderer admission. Opening verifies Room on IO; cancellation during result dispatch closes the database even if the caller never receives the constructed owner. */
@@ -403,7 +409,8 @@ class PrivateImportStore private constructor(
                     // Direct/test callers remain fail-closed by default. Application supplies the image-owned structural policy explicitly; data never imports rendering or infers capability from a stored recipe name.
                     val atelier = bindAtelier(database, files, owners, provider, inspector, admission, recoverDefault = true, sourceScope = sourceScope)
                     coroutineContext.ensureActive()
-                    PrivateImportStore(context.applicationContext, database, root, privateFiles, sourceScope, RoomDefaultImportHistory(sql, privateFiles, root),
+                    PrivateImportStore(context.applicationContext, database, root, privateFiles, sourceScope, checkNotNull(atelier.sourceRecovery),
+                        RoomDefaultImportHistory(sql, privateFiles, root),
                         owners, verification, atelier.documents, atelier.sessions, atelier.sessions, atelier.sessions, atelier.sources,
                         atelier.originals, RoomDocumentCatalog(atelier.metadata, database.catalog()),
                         atelier.editable, atelier.drafts, atelier.acquisition)
@@ -421,8 +428,24 @@ class PrivateImportStore private constructor(
         }
     }
 
+    internal class DefaultSourceRecovery(private val scope: DefaultSourceScope, private val coordinator: RoomStoreRecovery) : RecoveryCoordinator {
+        override suspend fun reconcile() = reconcile(null)
+
+        suspend fun reconcile(lease: DefaultSourceScope.Lease?): RecoveryReport = try {
+            scope.read(lease) { coordinator.reconcile() }
+        } catch (_: IOException) {
+            unavailable()
+        }
+
+        companion object {
+            fun unavailable(): Nothing =
+                throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "store_recovery_failed", null))
+        }
+    }
+
     internal class AtelierPorts(
         val metadata: RoomMetadataAccess, val sessions: RoomImportSessions, val sources: BoundSourceIngest, val originals: RoomCommittedSources,
         val editable: EditablePages, val documents: DocumentRepository, val drafts: RoomAtelierDrafts, val acquisition: AtelierAcquisition,
+        val sourceRecovery: DefaultSourceRecovery?,
     )
 }

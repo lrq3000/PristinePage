@@ -1278,10 +1278,12 @@ class ApplicationImports internal constructor(val store: PrivateImportStore, val
 
     internal suspend fun reconcileStartupIfDeferred(admit: suspend () -> Boolean) {
         if (!startupDeferred || !admit()) return
-        startupRecoveryLane.withLock {
-            if (startupDeferred) {
-                startupRecovery = store.documents.reconcile()
-                startupDeferred = false
+        store.withDefaultRecovery { reconcile ->
+            startupRecoveryLane.withLock {
+                if (startupDeferred) {
+                    startupRecovery = reconcile()
+                    startupDeferred = false
+                }
             }
         }
     }
