@@ -12,15 +12,19 @@ import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.data.files.DirectorySync
 import app.pristinepage.data.files.InventoryNamespace
 import app.pristinepage.data.files.SourceFiles
+import app.pristinepage.data.files.SourceInspector
 import app.pristinepage.data.journal.IngestJournalCodec
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.ActiveLibraryFence
 import app.pristinepage.data.library.LocalActiveLibrarySelection
 import app.pristinepage.data.library.LocalLibraryDirectory
 import app.pristinepage.data.library.LocalLibrarySettingsBootstrap
+import app.pristinepage.data.library.SelectedAtelierDraftStore
 import app.pristinepage.data.library.withSelectedLibraryWriteLane
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.IngestJobIdentity
+import app.pristinepage.data.repository.RecipeAdmission
+import app.pristinepage.data.repository.SourceInput
 import app.pristinepage.data.repository.InventoryClassification
 import app.pristinepage.data.repository.InventoryOwnerCoverage
 import app.pristinepage.data.repository.InventoryOwnerFamily
@@ -240,7 +244,94 @@ class DefaultStoreInventoryIntegrationTest {
         }
     }
 
+    @Test fun coldCorruptOpenPreservesTheCatalog() = runBlocking(Dispatchers.IO) {
+        withIsolatedFixture { fixture, isolated, _, _ ->
+            val database = fixture.resolve("pristinepage.db")
+            PrivateImportStore.open(isolated, { error("No provider reads") }, { _, _ -> error("No inspection") }).use { store ->
+                assertEquals(8, PrivateImportStore.OcrComposition.from(store).database.openHelper.writableDatabase.version)
+            }
+            assertTrue(Files.exists(database, NOFOLLOW_LINKS))
+            RandomAccessFile(database.toFile(), "rw").use { file ->
+                file.seek(0)
+                file.write(0) // Destroy the SQLite header so the next open sees a corrupt catalog.
+                file.fd.sync()
+            }
+            val corrupt = Files.readAllBytes(database)
+            expect<RepositoryFailure> {
+                PrivateImportStore.open(isolated, { error("No provider reads") }, { _, _ -> error("No inspection") })
+            }
+            assertTrue("A cold corrupt open must retain the catalog", Files.exists(database, NOFOLLOW_LINKS))
+            assertArrayEquals(corrupt, Files.readAllBytes(database))
+        }
+    }
+
+    @Test fun defaultPopulatedV8StoreReopensWithInventory() = runBlocking(Dispatchers.IO) {
+        withIsolatedFixture { fixture, isolated, _, activation ->
+            val root = Files.createDirectories(fixture.resolve("files/store"))
+            var blobs = 0L
+            PrivateImportStore.open(isolated, { error("No provider reads") }, { _, _ -> error("No inspection") }).use { store ->
+                val sql = PrivateImportStore.OcrComposition.from(store).database.openHelper.writableDatabase
+                assertEquals(8, sql.version)
+                populate(sql, root)
+                blobs = sql.query("SELECT count(*) FROM SourceBlob").use { it.moveToFirst(); it.getLong(0) }
+                assertTrue(blobs > 0)
+                store.withDefaultInventory(activation) { inventory ->
+                    inventory.read(inventory.start, 4) { page -> assertTrue(page.observations.isNotEmpty()) }
+                }
+            }
+            PrivateImportStore.open(isolated, { error("No provider reads") }, { _, _ -> error("No inspection") }).use { store ->
+                val sql = PrivateImportStore.OcrComposition.from(store).database.openHelper.writableDatabase
+                assertEquals(8, sql.version)
+                assertEquals(blobs, sql.query("SELECT count(*) FROM SourceBlob").use { it.moveToFirst(); it.getLong(0) })
+                store.withDefaultInventory(activation) { inventory ->
+                    inventory.read(inventory.start, 4) { page -> assertTrue(page.observations.isNotEmpty()) }
+                }
+            }
+        }
+    }
+
+    @Test fun selectedAtelierCatalogCreatesReopensAndRefusesMissing() = runBlocking(Dispatchers.IO) {
+        withIsolatedFixture { fixture, _, _, _ ->
+            val selected = Files.createDirectories(fixture.resolve("selected"))
+            val selectedContext = object : ContextWrapper(InstrumentationRegistry.getInstrumentation().targetContext) {
+                override fun getApplicationContext(): Context = this
+                override fun getFilesDir(): File = selected.toFile()
+                override fun getDatabasePath(name: String): File = selected.resolve(name).toFile()
+            }
+            val store = SelectedAtelierDraftStore(selectedContext, SourceInput { error("No provider reads") },
+                SourceInspector { _, _ -> error("No inspection") }, RecipeAdmission { _, _ -> null })
+            val path = selected.resolve("draft.db")
+            val created = store.openRoom(path, create = true)
+            try {
+                assertEquals(8, created.openHelper.writableDatabase.version)
+            } finally {
+                created.close()
+            }
+            val reopened = store.openRoom(path, create = false)
+            try {
+                assertEquals(8, reopened.openHelper.writableDatabase.version)
+            } finally {
+                reopened.close()
+            }
+            Files.delete(path)
+            assertThrows(java.io.IOException::class.java) { store.openRoom(path, create = false) }
+            assertFalse("A missing existing catalog must not be replaced", Files.exists(path))
+        }
+    }
+
     private suspend fun withFixture(block: suspend (Path, PrivateImportStore, SupportSQLiteDatabase, LibraryActivation) -> Unit) {
+        withIsolatedFixture { fixture, isolated, _, activation ->
+            PrivateImportStore.open(isolated, { error("No provider reads") }, { _, _ -> error("No inspection") }).use { store ->
+                val sql = PrivateImportStore.OcrComposition.from(store).database.openHelper.writableDatabase
+                assertEquals(isolated.getDatabasePath("pristinepage.db").canonicalPath, sql.path)
+                block(fixture, store, sql, activation)
+            }
+        }
+    }
+
+    private suspend fun withIsolatedFixture(
+        block: suspend (Path, Context, Path, LibraryActivation) -> Unit,
+    ) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val fixture = Files.createTempDirectory(context.cacheDir.toPath(), "default-inventory-")
         try {
@@ -257,11 +348,7 @@ class DefaultStoreInventoryIntegrationTest {
             settings.open()
             val identity = checkNotNull(settings.observeExistingDefault())
             withSelectedLibraryWriteLane(privateFiles) { it.requireCurrent(privateFiles) }
-            PrivateImportStore.open(isolated, { error("No provider reads") }, { _, _ -> error("No inspection") }).use { store ->
-                val sql = PrivateImportStore.OcrComposition.from(store).database.openHelper.writableDatabase
-                assertEquals(isolated.getDatabasePath("pristinepage.db").canonicalPath, sql.path)
-                block(fixture, store, sql, LibraryActivation(identity.libraryId, identity.activation))
-            }
+            block(fixture, isolated, privateFiles, LibraryActivation(identity.libraryId, identity.activation))
         } finally {
             Files.walk(fixture).use { paths ->
                 paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) }

@@ -498,7 +498,8 @@ class SelectedAtelierDraftStore(
         }
     }
 
-    private fun openRoom(path: Path, create: Boolean): PristineDatabase {
+    /** Internal catalog smoke seam; the public draft operation still owns slot admission, bindings and writer fencing. */
+    internal fun openRoom(path: Path, create: Boolean): PristineDatabase {
         val file = path.toFile()
         if (!create && Files.size(path) !in 1..RoomLibraryCatalogReader.MAX_PORTABLE_BYTES) {
             throw IOException("The Selected Atelier catalog exceeds its capacity")

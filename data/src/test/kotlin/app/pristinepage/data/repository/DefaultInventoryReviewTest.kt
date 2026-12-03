@@ -72,12 +72,12 @@ class DefaultInventoryReviewTest {
         val target = "sources/${id(5)}/original.bin"
         val input = IngestJournalCodec.encodeIntent(intent)
 
-        fun evidence(name: String, metadata: ByteArray): List<InventoryObservation> {
+        fun evidence(name: String, metadata: ByteArray, outerBlobId: Int = 5): List<InventoryObservation> {
             // The production sealSha256 column is the digest of the SourceFiles outer seal record, whose metadata is
             // the canonical IngestJournalCodec seal. A raw in-memory digest is not a faithful writer vector.
             val root = scratch.root.toPath().resolve(name).resolve("store")
             val writer = SourceFiles(root.toFile(), DirectorySync { true })
-            val staged = writer.stage(id(1), id(5), source.inputStream(), source.size.toLong())
+            val staged = writer.stage(id(1), id(outerBlobId), source.inputStream(), source.size.toLong())
             val sealed = writer.seal(staged, metadata)
             val transaction = row(1, "INGEST", id(2), "COMMITTED", target,
                 IngestJournalCodec.encodeCommit(IngestJournalCommit(seal, 2)), sealed.sealSha256, sourceHash, 1)
@@ -103,6 +103,44 @@ class DefaultInventoryReviewTest {
         assertFalse(unrelated.any { it.classification == InventoryClassification.KNOWN_RESIDUE })
         assertTrue(unrelated.any { it.id == id(1) && it.classification == InventoryClassification.RETAINED })
         assertTrue(unrelated.any { it.id == id(5) && it.classification == InventoryClassification.BLOCKED })
+
+        // Inverse contradiction: the outer envelope is valid and the inner metadata is the correct receipt, but the
+        // outer Blob ID names a different valid Blob. The scanner must bind the outer fields, not discard them.
+        val inverse = evidence("inverse", IngestJournalCodec.encodeSeal(seal), outerBlobId = 9)
+        assertFalse(inverse.toString(), inverse.any { it.classification == InventoryClassification.KNOWN_RESIDUE })
+        assertTrue(inverse.any { it.id == id(1) && it.classification == InventoryClassification.RETAINED })
+        assertTrue(inverse.any { it.id == id(5) && it.classification == InventoryClassification.BLOCKED })
+    }
+
+    @Test fun `a malformed render payload does not mark producer coverage`() {
+        val transaction = row(1, "RENDER", id(3), "COPYING", "renders/${id(2)}/page.bin", byteArrayOf(1))
+        val result = diagnostic(queries { sql -> if (sql.journalRead()) transaction.fields() else null })
+        assertEquals(InventoryOwnerCoverage.UNEXAMINED, result.ownerCoverage[InventoryOwnerFamily.RENDER_PRODUCERS])
+        assertEquals(InventoryOwnerCoverage.UNEXAMINED, result.ownerCoverage[InventoryOwnerFamily.DRAFT_ASSOCIATION])
+    }
+
+    @Test fun `producer coverage is recorded after the job lookup runs`() {
+        val intent = RenderFileIntent(TransactionId(id(1)), RenderId(id(2)), JobId(id(3)), id(4), 7, 2, hash,
+            PageId(id(5)), SourceId(id(6)), SourceBlobId(id(7)), SourceId(id(6)), hash, hash, 3, hash,
+            OutputSpec(PixelSize(11, 13), RenderPurpose.EXPORT))
+        val transaction = row(1, "RENDER", id(3), "COPYING", intent.finalPath, intent.journalPayload(), attempt = 2)
+        val result = diagnostic(queries { sql ->
+            when {
+                sql.journalRead() -> transaction.fields()
+                sql.producerRead() -> producer(id(3), "PAGE_RENDER", null, hash, null)
+                else -> null
+            }
+        })
+        assertEquals(InventoryOwnerCoverage.PARTIAL, result.ownerCoverage[InventoryOwnerFamily.RENDER_PRODUCERS])
+        assertEquals(InventoryOwnerCoverage.UNEXAMINED, result.ownerCoverage[InventoryOwnerFamily.DRAFT_ASSOCIATION])
+    }
+
+    @Test fun `draft association coverage is recorded for an ingest projection`() {
+        val transaction = row(1, "INGEST", id(2), "COPYING", "sources/${id(5)}/original.bin", byteArrayOf(1))
+            .copy(stage = "staging/${id(1)}/original.part")
+        val result = diagnostic(queries { sql -> if (sql.journalRead()) transaction.fields() else null })
+        assertEquals(InventoryOwnerCoverage.PARTIAL, result.ownerCoverage[InventoryOwnerFamily.DRAFT_ASSOCIATION])
+        assertEquals(InventoryOwnerCoverage.PARTIAL, result.ownerCoverage[InventoryOwnerFamily.INGEST_PRODUCER])
     }
 
     @Test fun `a short OCR copy is interrupted before verification requires complete bytes`() {
@@ -159,18 +197,23 @@ class DefaultInventoryReviewTest {
 
     private fun scan(rows: DefaultInventoryQueries,
         root: Path = scratch.root.toPath().resolve("store"),
-    ): List<InventoryObservation> =
-        DefaultStoreInventory(rows, InventoryDirectories(root)).use { scan ->
-            val evidence = mutableListOf<InventoryObservation>()
-            var ticket: InventoryContinuation? = scan.start
-            repeat(60) {
-                val next = ticket ?: return@use evidence
-                val page = scan.read(next, 1) {}
-                evidence += page.observations
-                ticket = page.continuation
-            }
-            error("One-unit scan did not terminate")
+    ): List<InventoryObservation> = diagnostic(rows, root).observations
+
+    private fun diagnostic(rows: DefaultInventoryQueries,
+        root: Path = scratch.root.toPath().resolve("store"),
+    ): InventoryDiagnostic = DefaultStoreInventory(rows, InventoryDirectories(root)).use { scan ->
+        val observations = mutableListOf<InventoryObservation>()
+        var ticket: InventoryContinuation? = scan.start
+        var last: InventoryDiagnostic? = null
+        repeat(60) {
+            val next = ticket ?: return@use checkNotNull(last).copy(observations = observations)
+            val page = scan.read(next, 1) {}
+            observations += page.observations
+            last = page
+            ticket = page.continuation
         }
+        error("One-unit scan did not terminate")
+    }
 
     private fun row(tx: Int, kind: String, owner: String, state: String, target: String, payload: ByteArray,
         seal: String? = null, hash: String? = null, count: Long? = null, attempt: Long = 1,

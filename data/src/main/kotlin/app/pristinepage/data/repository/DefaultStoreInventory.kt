@@ -30,8 +30,9 @@ internal data class InventoryObservation(
 )
 
 internal enum class InventoryOwnerFamily {
-    INGEST_SESSIONS, COMMITTED_SOURCE_BINDINGS, DRAFT_PINS, PAGE_AND_RECIPE_HISTORY_PINS, SOURCE_PINS,
-    RENDER_PRODUCERS, RENDER_REFERENCES, ACCEPTED_RENDERS, EXPORT_PRODUCERS_AND_SNAPSHOTS,
+    INGEST_PRODUCER, INGEST_ITEM_BATCH, COMMITTED_SOURCE_BINDINGS, DRAFT_ASSOCIATION,
+    PAGE_AND_RECIPE_HISTORY_PINS, SOURCE_PINS,
+    RENDER_PRODUCERS, RENDER_REFERENCES, ACCEPTED_RENDERS, EXPORT_PRODUCERS, EXPORT_SNAPSHOTS,
     PUBLICATIONS, SHARE_LEASES, MASK_REFERENCES, OCR_PRODUCERS, OCR_OBSERVATION, OCR_CONSENT, ACTIVE_BORROWERS,
 }
 
@@ -68,8 +69,8 @@ internal class DefaultStoreInventory(
     private val rows: DefaultInventoryQueries,
     private val files: InventoryDirectories,
 ) : AutoCloseable {
-    private val bindings = InventoryJournalBindings(rows)
     private val observedOwners = mutableSetOf<InventoryOwnerFamily>()
+    private val bindings = InventoryJournalBindings(rows) { observedOwners += it }
     private val lanes = buildList {
         Catalog.entries.forEach { add(CatalogLane(it)) }
         add(JournalLane())
@@ -156,7 +157,7 @@ internal class DefaultStoreInventory(
         private var after: Long? = null
 
         override fun step(checkpoint: () -> Unit): List<InventoryObservation> {
-            val row = rows.journalAfter(after) ?: return end()
+            val row = noteJournal(rows.journalAfter(after) ?: return end())
             entries++
             after = row.key
             if (row.kind in EXCLUDED_JOURNALS) {
@@ -194,7 +195,7 @@ internal class DefaultStoreInventory(
         private fun inspectMember(file: InventoryObject): List<InventoryObservation> {
             when (namespace) {
                 InventoryNamespace.STAGING -> {
-                    val journal = rows.journal(file.parent) ?: return listOf(unexplained(file))
+                    val journal = rows.journal(file.parent)?.let(::noteJournal) ?: return listOf(unexplained(file))
                     val bound = bind(journal) ?: return listOf(badMetadata(namespace, file.id, leafRole(file)))
                     if (file != bound.stage && file != bound.seal) return listOf(unexplained(file))
                     // Catalog direction supplies the byte observation for this exact journal member.
@@ -234,7 +235,7 @@ internal class DefaultStoreInventory(
             }
             journalAfter = item.first
             if (!item.second) return emptyList()
-            val row = rows.journalByKey(item.first)
+            val row = rows.journalByKey(item.first)?.let(::noteJournal)
             val bound = row?.let(::bind)
             if (bound?.target != file) {
                 // A contradictory locator does not authorize opening the payload or hiding later candidates.
@@ -305,21 +306,15 @@ internal class DefaultStoreInventory(
     }
 
     private fun bind(row: DefaultInventoryQueries.Journal): InventoryJournalBinding? = try {
-        // Record that this family was examined even when the binding later fails; a failed check is partial coverage,
-        // never a claim that the family is absent or fully checked.
-        when (row.kind) {
-            "INGEST" -> {
-                observedOwners += InventoryOwnerFamily.INGEST_SESSIONS
-                observedOwners += InventoryOwnerFamily.DRAFT_PINS
-                if (row.state == "COMMITTED") observedOwners += InventoryOwnerFamily.COMMITTED_SOURCE_BINDINGS
-            }
-            "RENDER" -> observedOwners += InventoryOwnerFamily.RENDER_PRODUCERS
-            "EXPORT" -> observedOwners += InventoryOwnerFamily.EXPORT_PRODUCERS_AND_SNAPSHOTS
-            "OCR_TEXT" -> observedOwners += InventoryOwnerFamily.OCR_PRODUCERS
-        }
         bindings.bind(row)
     } catch (_: IllegalArgumentException) {
         null
+    }
+
+    /** The projection evaluates the draft association for every INGEST row; record that bounded query where it runs. */
+    private fun noteJournal(row: DefaultInventoryQueries.Journal): DefaultInventoryQueries.Journal {
+        if (row.kind == "INGEST") observedOwners += InventoryOwnerFamily.DRAFT_ASSOCIATION
+        return row
     }
 
     /** For a committed ingest, the seal file's inner canonical metadata must hash to the receipt seal captured during binding. */
@@ -328,7 +323,13 @@ internal class DefaultStoreInventory(
         val sealHash = bound.sealHash ?: return false
         val bytes = files.readSeal(bound.seal, sealHash, checkpoint) ?: return false
         return try {
-            SourceFiles.sealMetadataHash(SourceFiles.verifySealBytes(bytes, bound.stage.parent, sealHash)) == expected
+            val verified = SourceFiles.verifySealBytes(bytes, bound.stage.parent, sealHash)
+            // The outer envelope is part of the writer's claim: a valid-looking seal around the right receipt must not
+            // name a different Blob, digest or extent than the intent and journal row.
+            verified.sourceBlobId == bound.target.parent &&
+                verified.byteSha256 == bound.sha256 &&
+                verified.byteCount == bound.extent &&
+                SourceFiles.sealMetadataHash(verified.metadata) == expected
         } catch (_: IllegalArgumentException) {
             false
         } catch (_: java.io.IOException) {
