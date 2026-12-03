@@ -304,6 +304,9 @@ import kotlinx.coroutines.launch
                         Text(stringResource(R.string.album_export_title))
                     }
                 }
+                if (state.selectedFolder && overview?.pages?.isNotEmpty() == true) {
+                    Text(stringResource(R.string.atelier_batch_selected_library_unavailable), style = MaterialTheme.typography.bodySmall)
+                }
                 Button(onClick = {
                     val album = overview?.document
                      if (openAtelier != null && album != null) openAtelier(album.title, album) else sheet = "sources"

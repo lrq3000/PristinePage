@@ -57,7 +57,7 @@ class BatchEditSessionTest {
         session.toggle(second)
         val before = session.recipes
         assertEquals(BatchValue.Mixed, session.appearanceStrength())
-        assertEquals(second, session.setAppearanceStrength(50)?.page)
+        assertEquals(setOf(first, second), session.setAppearanceStrength(50)?.issues?.keys)
         assertEquals(before, session.recipes)
 
         session.toggle(first)
@@ -197,7 +197,7 @@ class BatchEditSessionTest {
         session.rotateClockwise()
         session.selectAll()
         val before = session.recipes
-        assertEquals(f.ids.last(), session.chooseLook(BatchLook.PAPER)?.page)
+        assertEquals(setOf(f.ids.last()), session.chooseLook(BatchLook.PAPER)?.issues?.keys)
         assertEquals(before, session.recipes)
         session.toggle(f.ids.last())
         assertNull(session.chooseLook(BatchLook.PAPER))
@@ -206,9 +206,147 @@ class BatchEditSessionTest {
         assertEquals(f.original, session.recipes.getValue(f.ids.last()))
     }
 
+    @Test fun colorBoostAndStrengthPreserveTheSelectedPagesGeometryAndFinishing() = runTest {
+        val f = Fixture()
+        val first = f.original.copy(
+            geometry = f.original.geometry.withOutputQuarterTurns(3),
+            detail = DetailRecipe.LumaDetail7V1(),
+            binary = BinaryRecipe.GrayscaleV1,
+        )
+        val session = f.session(initialRecipes = listOf(first), initialSelection = setOf(f.ids[0]))
+        val boost = BatchLook.entries.find { it.recipeId == "color-boost" }
+        assertNotNull("Color Boost must be available as a batch Look", boost)
+        assertNull(session.chooseLook(checkNotNull(boost)))
+        assertNull(session.setAppearanceStrength(40))
+        assertEquals(first.copy(appearance = AppearanceRecipe.ColorBoostV1(.4), binary = null), session.recipes[f.ids[0]])
+        assertEquals(f.original, session.recipes[f.ids[1]])
+    }
+
+    @Test fun conflictRequiresAReadbackBeforeAnotherDone() = runTest {
+        val f = Fixture()
+        var calls = 0
+        val session = f.session(initialSelection = setOf(f.ids[0])) { _, _, _ ->
+            calls++
+            DocumentMutationResult.Conflict(8)
+        }
+        session.rotateClockwise()
+        assertEquals(BatchEditOutcome.Conflict(8), session.done())
+        assertEquals(BatchEditOutcome.NeedsRefresh, session.done())
+        assertEquals(1, calls)
+        assertEquals(1, session.recipes.getValue(f.ids[0]).geometry.outputQuarterTurns)
+    }
+
+    @Test fun anUnconfirmedSaveProtectsItsExactDraftFromFurtherCommands() = runTest {
+        val f = Fixture()
+        val session = f.session(initialSelection = setOf(f.ids[0])) { _, _, _ ->
+            throw IllegalStateException("Commit delivery interrupted")
+        }
+        session.rotateClockwise()
+        assertEquals(BatchEditOutcome.NeedsRefresh, session.done())
+        val before = session.recipes
+        session.undo()
+        session.clearSelection()
+        session.rotateClockwise()
+        assertEquals(before, session.recipes)
+        assertEquals(setOf(f.ids[0]), session.selection)
+        assertFalse(session.cancel())
+        assertEquals(BatchEditOutcome.NeedsRefresh, session.done())
+    }
+
+    @Test fun readbackOfUnchangedPagesPreservesTheDraftAndRequiresAnExplicitDoneAtTheNewRevision() = runTest {
+        val f = Fixture()
+        val revisions = mutableListOf<Long>()
+        val session = f.session(initialSelection = setOf(f.ids[0])) { _, revision, changes ->
+            revisions += revision
+            if (revision == 7L) DocumentMutationResult.Conflict(8)
+            else DocumentMutationResult.Applied(9, changes.map { it.pageId }, UndoId(UUID.randomUUID().toString()))
+        }
+        session.rotateClockwise()
+        session.clearSelection()
+        assertEquals(BatchEditOutcome.Conflict(8), session.done())
+        val latest = f.pages().map { it.copy(documentRevision = 8) }
+        assertEquals(BatchReadback.ALBUM_CHANGED, session.reconcile(latest.reversed()))
+        assertEquals(BatchReadback.CAN_RETRY, session.reconcile(latest))
+        assertEquals(listOf(7L), revisions)
+        assertEquals(1, session.recipes.getValue(f.ids[0]).geometry.outputQuarterTurns)
+        assertTrue(session.canUndo)
+        assertTrue(session.selection.isEmpty())
+        assertEquals(f.ids.take(1), (session.done() as BatchEditOutcome.Saved).pageIds)
+        assertEquals(BatchEditOutcome.Busy, session.done())
+        assertEquals(listOf(7L, 8L), revisions)
+    }
+
+    @Test fun readbackAfterUncertainCommitRecognizesTheDraftWithoutReplayingIt() = runTest {
+        val f = Fixture()
+        val session = f.session(initialSelection = setOf(f.ids[0])) { _, _, _ ->
+            throw IllegalStateException("Commit delivery interrupted")
+        }
+        session.rotateClockwise()
+        assertEquals(BatchEditOutcome.NeedsRefresh, session.done())
+        val latest = f.pages().map { page ->
+            if (page.pageId == f.ids.first()) {
+                val rotated = page.recipe.copy(geometry = page.recipe.geometry.withOutputQuarterTurns(1))
+                page.copy(documentRevision = 8, recipeRevision = 2, recipe = rotated, recipeHash = RecipeCodec.hash(rotated))
+            } else page.copy(documentRevision = 8)
+        }
+        assertEquals(BatchReadback.ALBUM_CHANGED, session.reconcile(latest.dropLast(1)))
+        assertEquals(BatchReadback.MATCHES_DRAFT, session.reconcile(latest))
+        assertEquals(BatchEditOutcome.NeedsRefresh, session.done())
+    }
+
+    @Test fun latePreviewCannotPublishEvenWhenUndoReturnsToItsRecipe() {
+        val f = Fixture()
+        val page = f.pages().first()
+        val session = f.session(initialSelection = setOf(page.pageId))
+        val first = batchPreviewRequest(page, page.recipe, 1)
+        assertTrue(session.acceptsPreview(page, first))
+        session.rotateClockwise()
+        session.undo()
+        assertEquals(page.recipe, session.recipes.getValue(page.pageId))
+        assertFalse(session.acceptsPreview(page, first))
+        val current = batchPreviewRequest(page, page.recipe, session.previewGeneration(page.pageId))
+        assertFalse(session.acceptsPreview(page, current.copy(recipeRevision = 2)))
+        assertTrue(session.acceptsPreview(page, current))
+        session.cancel()
+        assertFalse(session.acceptsPreview(page, current))
+    }
+
+    @Test fun lookConfirmationReportsOnlyChangedStagesOnTheirOwnPages() {
+        val f = Fixture()
+        val first = f.original.copy(appearance = AppearanceRecipe.PaperGainV1(), detail = DetailRecipe.LumaDetail7V1())
+        val second = f.original.copy(binary = BinaryRecipe.GrayscaleV1)
+        val session = f.session(initialRecipes = listOf(first, second), initialSelection = f.ids.toSet())
+        assertEquals(BatchValue.Mixed, session.correction())
+        assertEquals(mapOf(
+            f.ids[0] to listOf(BatchLookField.APPEARANCE, BatchLookField.DETAIL),
+            f.ids[1] to listOf(BatchLookField.CONVERSION),
+        ), session.lookChanges(BatchLook.NONE))
+        assertEquals(first, session.recipes.getValue(f.ids[0]))
+        assertEquals(second, session.recipes.getValue(f.ids[1]))
+    }
+
+    @Test fun newEditAfterUndoDropsRedoAndCancelDiscardsDeselectedDrafts() {
+        val f = Fixture()
+        val session = f.session()
+        session.toggle(f.ids[0])
+        session.rotateClockwise()
+        session.toggle(f.ids[1])
+        session.rotateClockwise()
+        session.undo()
+        session.toggle(f.ids[0])
+        session.chooseLook(BatchLook.GRAY)
+        assertFalse(session.canRedo)
+        session.clearSelection()
+        assertEquals(2, session.editedCount)
+        assertTrue(session.cancel())
+        assertTrue(session.recipes.values.all { it == f.original })
+        assertEquals(0, f.saves)
+    }
+
     private class Fixture {
         private val document = DocumentId(UUID.randomUUID().toString())
         val ids = List(4) { PageId(UUID.randomUUID().toString()) }
+        private val sources = List(ids.size) { SourceId(UUID.randomUUID().toString()) }
         val original = Recipe(geometry = GeometryRecipe.None(SourceBinding("a".repeat(64), PixelSize(3, 2), "synthetic-v1")))
         var saves = 0
         var saved = emptyList<BatchRecipeChange>()
@@ -221,12 +359,11 @@ class BatchEditSessionTest {
                 saves++
                 saved = changes
                 DocumentMutationResult.Applied(8, changes.map { it.pageId }, UndoId(UUID.randomUUID().toString()))
-            }): BatchEditSession {
-            val pages = ids.mapIndexed { index, id ->
-                val recipe = initialRecipes.getOrElse(index) { original }
-                EditablePage(document, 7, id, SourceId(UUID.randomUUID().toString()), 1, RecipeCodec.hash(recipe), recipe)
-            }
-            return BatchEditSession(pages, admit, save, initialSelection)
+            }): BatchEditSession = BatchEditSession(pages(initialRecipes), admit, save, initialSelection)
+
+        fun pages(initialRecipes: List<Recipe> = emptyList()): List<EditablePage> = ids.mapIndexed { index, id ->
+            val recipe = initialRecipes.getOrElse(index) { original }
+            EditablePage(document, 7, id, sources[index], 1, RecipeCodec.hash(recipe), recipe)
         }
     }
 }
