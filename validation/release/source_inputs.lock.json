@@ -30,6 +30,11 @@
       "size": 4106
     }
   },
+  "current": {
+    "dependency_inputs": {
+      "gradle/verification-metadata.xml": "db5732776061fb9637423d374d72b257ab8ee3a4ff039e54be3207e97d98784c"
+    }
+  },
   "dependency_inputs": {
     "app/build.gradle.kts": "df2ac48dcfeda28716081ba62a7c35d6b529d60b9a75d771071aef764417ad47",
     "app/gradle.lockfile": "9aaf43cb4645c79e4585e2a3af003fa57e38a154dedce9387a0b2ca8cc491f92",

@@ -3,6 +3,7 @@ import re
 import shutil
 import subprocess
 import unittest
+import xml.etree.ElementTree as ET
 
 from test_build_source_release import REPO
 
@@ -20,6 +21,15 @@ def workflow(name):
 
 
 class Workflows(unittest.TestCase):
+    def test_strict_verification_admits_linux_and_windows_aapt2_for_the_existing_agp(self):
+        metadata = ET.parse(REPO / "gradle/verification-metadata.xml")
+        query = ".//{*}component[@group='com.android.tools.build'][@name='aapt2'][@version='9.1.1-14792394']"
+        component = metadata.find(query)
+        first_party = "e7ae17af6e4093c771243e82d66462353de87befaac206bfb43e557ac1c34440"
+        pins = {artifact.attrib["name"]: artifact.find("{*}sha256").attrib["value"] for artifact in component}
+        self.assertEqual(pins.get("aapt2-9.1.1-14792394-linux.jar"), first_party)
+        self.assertIn("aapt2-9.1.1-14792394-windows.jar", pins)
+
     def test_ci_is_read_only_scoped_and_cross_host(self):
         ci = workflow("ci")
         self.assertEqual(set(ci["on"]), {"pull_request", "workflow_dispatch"})

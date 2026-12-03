@@ -107,7 +107,9 @@ def read_lock(path, golden=False):
     lock = json.loads(raw)
     require(lock["schema"] == 1, "Unsupported input lock schema")
     active = {} if golden else lock.get("current", {})
-    return {**lock, **active, "lock_sha256": digest_bytes(raw)}
+    dependency_pins = lock["dependency_inputs"] | active.get("dependency_inputs", {})
+    return {**lock, **active, "lock_sha256": digest_bytes(raw),
+            "dependency_inputs": {name: pin for name, pin in dependency_pins.items() if pin is not None}}
 
 
 def git(repo, *args):

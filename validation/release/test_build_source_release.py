@@ -160,6 +160,20 @@ class Fixture(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.output.exists())
 
+    def test_current_reviewed_pin_overrides_one_input_without_changing_the_golden_profile(self):
+        from build_source_release import read_lock
+
+        before = json.loads(self.lock.read_bytes())
+        reviewed = b"fixture:library:1=debugRuntimeClasspath,releaseRuntimeClasspath\n"
+        before["current"] = {"dependency_inputs": {"gradle.lockfile": sha(reviewed)}}
+        self.lock.write_text(json.dumps(before), encoding="utf-8")
+        (self.repo / "gradle.lockfile").write_bytes(reviewed)
+        self.git("add", "gradle.lockfile")
+        self.git("commit", "-qm", "reviewed metadata update")
+        result = self.build("--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(read_lock(self.lock, golden=True)["dependency_inputs"], before["dependency_inputs"])
+
     def test_existing_directory_is_untouched(self):
         self.output.mkdir()
         existing = self.output / "keep"
