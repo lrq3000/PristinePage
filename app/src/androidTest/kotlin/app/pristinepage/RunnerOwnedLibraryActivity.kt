@@ -47,7 +47,8 @@ internal class RunnerOwnedLibraryActivity<A : ComponentActivity>(
                     }
                 }
             }
-            check(destroyed.await(8, TimeUnit.SECONDS)) { "The exact runner-owned Activity did not report destruction" }
+            // On API 28 the task transition can take about 10 seconds before the exact Activity is destroyed.
+            check(destroyed.await(15, TimeUnit.SECONDS)) { "The exact runner-owned Activity did not report destruction" }
             // Lifecycle dispatch can precede the return from onDestroy. Observe the platform flag on the next main-loop turn.
             instrumentation.runOnMainSync {
                 check(owned.isDestroyed && owned.lifecycle.currentState == Lifecycle.State.DESTROYED) {

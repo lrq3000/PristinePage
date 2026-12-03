@@ -82,7 +82,10 @@ class AlbumExportJourneyTest {
             compose.runOnUiThread { library.accept(LibraryEvent.Open(document)) }
             compose.waitUntil(10_000) { library.state.value.document?.pages?.size == 3 && !library.state.value.loading }
             compose.onNodeWithTag("original-page-${input[1].pageId.value}").performTouchInput { longClick() }
-            compose.waitUntil(10_000) { compose.onAllNodesWithTag("album-export-selected").fetchSemanticsNodes().isNotEmpty() }
+            // Batch mode composes before Room has loaded the draft and applied the long-pressed page as its initial selection.
+            compose.waitUntil(10_000) {
+                compose.onAllNodesWithTag("album-export-selected").filter(isEnabled()).fetchSemanticsNodes().isNotEmpty()
+            }
             compose.onNodeWithTag("album-export-selected").assertIsEnabled().performClick()
             compose.onNodeWithText("${title}_2.jpg").assertExists()
             compose.onNodeWithTag("album-export-format-jpeg").assertExists()
