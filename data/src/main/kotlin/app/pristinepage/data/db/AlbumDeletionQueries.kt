@@ -23,7 +23,7 @@ internal class AlbumDeletionQueries(private val db: SupportSQLiteDatabase) {
     fun facts(album: String): List<AlbumDeletionFact> = db.query(ALBUM_FACTS, arrayOf<Any>(album)).use { rows ->
         buildList {
             while (rows.moveToNext()) {
-                if (size == 2048 || rows.getString(0) == "SCAN_LIMIT") {
+                if (size == 2048) {
                     throw RepositoryFailure(OperationError(OperationErrorCode.RESOURCE_LIMIT, false, "album_delete_review_limit", album))
                 }
                 require(!rows.isNull(1) && !rows.isNull(2))
@@ -212,21 +212,32 @@ internal const val ALBUM_FACTS = """
          assetOwners(ownerId,locator) AS (SELECT id,id FROM owners WHERE length(id)=36
              UNION SELECT 'recipe-v1/' || r.pageId || '/' || r.recipeRevision,r.pageId FROM RecipeRevision r JOIN pages p ON p.pageId=r.pageId
              UNION SELECT 'export-page-v1/' || e.snapshotId || '/' || e.ordinal,e.snapshotId FROM ExportPage e JOIN snapshots s ON s.snapshotId=e.snapshotId),
-         journalScan AS (SELECT rowid FROM FileTransaction ORDER BY rowid LIMIT 2049),
-         assetScan AS (SELECT rowid FROM AssetPin ORDER BY rowid LIMIT 2049),
-         textExports AS (SELECT t.transactionId,t.state FROM journalScan scan
-             JOIN FileTransaction t ON t.rowid=scan.rowid
-             JOIN Job textProducer ON textProducer.jobId=CAST(substr(t.payload,107,36) AS TEXT)
-             CROSS JOIN album a
-             WHERE t.kind='OCR_TEXT' AND textProducer.kind='PAGE_OCR'
-                  AND typeof(t.payload)='blob' AND length(t.payload) BETWEEN 274 AND 279
-                  AND substr(t.payload,1,32)=CAST('pristinepage-ocr-text-export-v1' || char(0) AS BLOB)
-                  AND (substr(textProducer.input,1,62)=CAST('pristinepage-ocr-page-v1' || char(0) || a.id || char(0) AS BLOB)
-                    OR substr(textProducer.input,1,62)=CAST('pristinepage-ocr-page-v2' || char(0) || a.id || char(0) AS BLOB))),
+         textExports AS (
+             SELECT modern.transactionId,modern.state,
+                    COALESCE(typeof(modern.payload)='blob' AND length(modern.payload) BETWEEN 274 AND 279
+                    AND substr(modern.payload,1,32)=CAST('pristinepage-ocr-text-export-v1' || char(0) AS BLOB)
+                    AND substr(modern.payload,33,36)=CAST(modern.transactionId AS BLOB)
+                    AND modern.ownerId='ocr:' || producer.jobId || '/' || CAST(substr(modern.payload,70,36) AS TEXT)
+                    AND substr(modern.payload,107,36)=CAST(producer.jobId AS BLOB)
+                    AND substr(modern.payload,144,64)=CAST(producer.canonicalInputSha256 AS BLOB),0) AS verified
+               FROM ocrJobs producer CROSS JOIN FileTransaction modern
+               WHERE modern.kind='OCR_TEXT' AND modern.ownerId>=('ocr:' || producer.jobId || '/')
+                   AND modern.ownerId<('ocr:' || producer.jobId || '0')
+             UNION ALL
+             SELECT legacy.transactionId,legacy.state,
+                    COALESCE(substr(legacy.payload,33,36)=CAST(legacy.transactionId AS BLOB)
+                    AND substr(legacy.payload,70,36)=CAST(legacy.ownerId AS BLOB)
+                    AND substr(legacy.payload,144,64)=CAST(textProducer.canonicalInputSha256 AS BLOB),0)
+               FROM FileTransaction legacy
+               JOIN Job textProducer ON textProducer.jobId=CAST(substr(legacy.payload,107,36) AS TEXT)
+              CROSS JOIN album a
+              WHERE legacy.kind='OCR_TEXT' AND legacy.ownerId>='0' AND legacy.ownerId<'g' AND textProducer.kind='PAGE_OCR'
+                   AND typeof(legacy.payload)='blob' AND length(legacy.payload) BETWEEN 274 AND 279
+                   AND substr(legacy.payload,1,32)=CAST('pristinepage-ocr-text-export-v1' || char(0) AS BLOB)
+                   AND (substr(textProducer.input,1,62)=CAST('pristinepage-ocr-page-v1' || char(0) || a.id || char(0) AS BLOB)
+                     OR substr(textProducer.input,1,62)=CAST('pristinepage-ocr-page-v2' || char(0) || a.id || char(0) AS BLOB))),
          facts(kind,id,binding) AS (
-            SELECT 'SCAN_LIMIT',a.id,'ownership' FROM album a
-                WHERE (SELECT COUNT(*) FROM journalScan)=2049 OR (SELECT COUNT(*) FROM assetScan)=2049
-            UNION ALL SELECT 'PAGE',p.pageId,p.sourceId || '/' || p.currentRecipeRevision || '/' || p.state FROM pages p
+            SELECT 'PAGE',p.pageId,p.sourceId || '/' || p.currentRecipeRevision || '/' || p.state FROM pages p
            UNION ALL SELECT 'BLOB',s.sourceBlobId,s.sourceId FROM sources s
            UNION ALL SELECT 'RECIPE',r.pageId,r.recipeRevision || '/' || COALESCE(r.parentRevision,0) FROM RecipeRevision r JOIN pages p ON p.pageId=r.pageId
            UNION ALL SELECT 'UNDO',u.undoId,u.state FROM UndoEntry u, album a WHERE u.documentId=a.id
@@ -235,7 +246,7 @@ internal const val ALBUM_FACTS = """
            UNION ALL SELECT 'ARTIFACT',x.artifactId,x.state FROM artifacts x
            UNION ALL SELECT 'SHARE',l.shareId,l.state || '/' || l.expiresAt FROM ShareLease l JOIN artifacts x ON x.artifactId=l.artifactId
            UNION ALL SELECT 'PUBLICATION',v.publicationId,v.state FROM Publication v JOIN artifacts x ON x.artifactId=v.artifactId
-           UNION ALL SELECT 'TEXT_EXPORT',t.transactionId,t.state FROM textExports t
+            UNION ALL SELECT 'TEXT_EXPORT',t.transactionId,CASE WHEN t.verified=1 THEN t.state ELSE 'UNVERIFIED' END FROM textExports t
            UNION ALL SELECT 'PUBLICATION',v.consentId,v.state FROM OcrTextPublication v JOIN textExports t ON t.transactionId=v.transactionId
            UNION ALL SELECT 'EXPORT_JOB',j.jobId,j.kind || '/' || j.state FROM Job j JOIN snapshots e ON e.snapshotId=j.snapshotId
            UNION ALL SELECT 'IMPORT',i.sessionId,i.state FROM imports i
@@ -243,8 +254,8 @@ internal const val ALBUM_FACTS = """
             UNION ALL SELECT 'DRAFT',d.draftId,d.state FROM drafts d
             UNION ALL SELECT 'OCR_JOB',j.jobId,j.pageId || '/' || j.sourceId || '/' || j.state || '/' ||
                 j.canonicalInputSha256 || '/' || j.generation || '/' || j.extent FROM ocrJobs j
-            UNION ALL SELECT 'OCR',p.pageId,COALESCE(j.jobId,'') || '/' || COALESCE(j.state,'') || '/' || w.generation
-                FROM OcrPageWork w JOIN pages p ON p.pageId=w.pageId LEFT JOIN Job j ON j.jobId=w.jobId AND j.kind='PAGE_OCR'
+             UNION ALL SELECT 'OCR',p.pageId,w.jobId || '/' || w.generation || '/' || w.inputSha256 || '/' || w.inputBytes
+                 FROM OcrPageWork w JOIN pages p ON p.pageId=w.pageId
             UNION ALL SELECT 'OCR_PRODUCER',p.pageId,w.resultJobId || '/' || COALESCE(w.projectionVersion,0)
                 FROM OcrPageWork w JOIN pages p ON p.pageId=w.pageId WHERE w.resultJobId IS NOT NULL
            UNION ALL SELECT 'OCR_RESULT',p.pageId, r.recipeRevision || '/' || r.sourcePixelSha256
@@ -256,13 +267,13 @@ internal const val ALBUM_FACTS = """
                     WHERE j.jobId=t.ownerId AND j.kind='PAGE_RENDER' AND j.jobId IN (SELECT id FROM jobIds)))
                   OR (t.kind='EXPORT' AND EXISTS(SELECT 1 FROM Job j WHERE j.jobId=substr(t.ownerId,16)
                     AND t.ownerId='named-album-v1:' || j.jobId AND j.kind='ALBUM_ARTIFACT' AND j.jobId IN (SELECT id FROM jobIds)))
-                  OR t.transactionId IN (SELECT transactionId FROM textExports)
+                   OR t.transactionId IN (SELECT transactionId FROM textExports WHERE verified=1)
                 THEN 'JOURNAL' ELSE 'UNKNOWN_JOURNAL' END,
                 t.transactionId,t.ownerId || '/' || t.kind || '/' || t.state || '/' || t.attempt || '/' || t.updatedAt
-                FROM journalScan scan JOIN FileTransaction t ON t.rowid=scan.rowid
-                WHERE t.ownerId IN (SELECT id FROM owners) OR t.transactionId IN (SELECT transactionId FROM textExports)
+                 FROM FileTransaction t
+                 WHERE t.ownerId IN (SELECT id FROM owners) OR t.transactionId IN (SELECT transactionId FROM textExports)
             UNION ALL SELECT 'ASSET_PIN',o.locator,p.ownerType || '/' || p.assetSha256
-                FROM assetScan scan JOIN AssetPin p ON p.rowid=scan.rowid JOIN assetOwners o ON o.ownerId=p.ownerId
+                 FROM AssetPin p JOIN assetOwners o ON o.ownerId=p.ownerId
            UNION ALL SELECT 'JOB_PIN',x.ownerId,x.sourceId || '/' || COALESCE(j.state,'')
                FROM SourceReference x JOIN sources s ON s.sourceId=x.sourceId LEFT JOIN Job j ON j.jobId=x.ownerId WHERE x.ownerType='JOB'
            UNION ALL SELECT 'PIN',s.sourceId,x.ownerType || '/' || x.ownerId

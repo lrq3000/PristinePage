@@ -1,5 +1,8 @@
 package app.pristinepage
 
+import android.os.Bundle
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
@@ -10,6 +13,10 @@ import app.pristinepage.editor.EditorViewModel
 import app.pristinepage.library.*
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule
@@ -32,7 +39,8 @@ class AlbumDeletionJourneyTest {
         try {
             val png = OriginalPreviewIntegrationTest.asymmetricPng()
             input.writeBytes(png)
-            val graph = (context.applicationContext as PristinePageApplication).services.imports()
+            val services = (context.applicationContext as PristinePageApplication).services
+            val graph = services.imports()
             val repo = graph.store.documents
             val album = repo.createDocument(title)
             val other = repo.createDocument("Unrelated $nonce")
@@ -63,12 +71,31 @@ class AlbumDeletionJourneyTest {
 
             openConfirmation()
             compose.onNodeWithText("Delete “Changed $title”?").assertExists()
+            val savedSelection = compose.runOnUiThread {
+                Bundle().also { MainActivity.saveLibraryIdentity(it, library.identity(), allowPendingResult = false) }
+            }
             compose.onNodeWithTag("album-delete-confirm").performClick()
             compose.waitUntil(10_000) { compose.onAllNodesWithTag("album-delete-retained").fetchSemanticsNodes().isNotEmpty() }
-            compose.activityRule.scenario.recreate()
-            compose.waitUntil(10_000) { !library.state.value.loading }
             assertNull(library.state.value.selectedId)
             assertFalse(library.state.value.documents.any { it.documentId == album })
+            compose.onNodeWithText("Album removed from My scans").assert(SemanticsMatcher.expectValue(
+                SemanticsProperties.LiveRegion, LiveRegionMode.Polite,
+            ))
+            // A new session, with the pre-delete Bundle rather than the live Activity's post-delete selection.
+            val restoreScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+            try {
+                val restored = MainActivity.restoreLibraryIdentity(savedSelection)
+                assertEquals(album, restored.selected)
+                val cold = compose.runOnUiThread {
+                    ImportLibrarySession(ApplicationLibraryActions(context, null, services), restored, restoreScope)
+                }
+                compose.waitUntil(10_000) {
+                    cold.state.value.let { !it.loading && !it.restoringSelection && it.deletedAlbum != null }
+                }
+                assertNull(cold.state.value.selectedId)
+                assertFalse(cold.state.value.documents.any { it.documentId == album })
+                assertNull(cold.state.value.deletionReview)
+            } finally { restoreScope.cancel() }
             assertTrue(runCatching { graph.store.catalog.load(album) }.exceptionOrNull() is RepositoryFailure)
             assertEquals(other, graph.store.catalog.load(other).document.documentId)
             assertArrayEquals(png, graph.store.committedSources.load(imported.sourceId).file.readBytes())

@@ -179,7 +179,7 @@ internal class InventoryJournalBindings(
 
     private fun ocr(row: Journal, tx: String, owner: String, attempt: Long, payload: ByteArray): InventoryObject {
         val intent = OcrTextExportIntent.decode(payload)
-        require(intent.transaction.value == tx && intent.artifact.value == owner && attempt == 1L &&
+        require(intent.transaction.value == tx && (intent.artifact.value == owner || intent.journalOwner == owner) && attempt == 1L &&
             intent.byteCount == row.count && intent.textSha256 == row.hash)
         val producerRow = rows.producerById(intent.producer.value)
         checked(InventoryOwnerFamily.OCR_PRODUCERS)
@@ -187,7 +187,7 @@ internal class InventoryJournalBindings(
         require(producer.kind == OcrJobInput.KIND && producer.state == "SUCCEEDED" && producer.detached &&
             producer.digest == intent.producerInputSha256 &&
             producer.input?.let(ExportAssemblyInput::digest) == intent.producerInputSha256)
-        return InventoryObject(InventoryNamespace.OCR_TEXT, owner, InventoryLeaf.OCR_TEXT)
+        return InventoryObject(InventoryNamespace.OCR_TEXT, intent.artifact.value, InventoryLeaf.OCR_TEXT)
     }
 
     private fun fixed(bytes: ByteArray, size: Int, tag: String): ByteBuffer {

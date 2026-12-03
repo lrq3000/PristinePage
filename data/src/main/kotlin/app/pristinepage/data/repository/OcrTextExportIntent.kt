@@ -22,6 +22,9 @@ internal class OcrTextExportIntent(
         require(byteCount != 0L || textSha256 == EMPTY_SHA)
     }
 
+    // Keep artifact-only owners readable. New intents can be found by producer with the existing kind/ownerId/attempt index.
+    val journalOwner: String get() = "ocr:${producer.value}/${artifact.value}"
+
     fun encode(): ByteArray =
         listOf(TAG, transaction.value, artifact.value, producer.value, producerInputSha256, textSha256, byteCount.toString())
             .joinToString("\u0000").encodeToByteArray()

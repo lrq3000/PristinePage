@@ -53,7 +53,7 @@ internal class RoomOcrTextExport(
                     binding.producer.producingJob, binding.inputDigest, ExportAssemblyInput.digest(bytes), bytes.size.toLong(),
                 ))
                 active()
-                dao.insertRenderIntent(FileTransactionRow(attempt.tx, "OCR_TEXT", attempt.artifact, Phase.INTENT.name,
+                dao.insertRenderIntent(FileTransactionRow(attempt.tx, "OCR_TEXT", attempt.intent.journalOwner, Phase.INTENT.name,
                     attempt.stage, attempt.final, null, attempt.intent.textSha256, attempt.intent.byteCount, attempt.payload,
                     1, null, System.currentTimeMillis()))
                 advance(attempt, Phase.INTENT, Phase.COPYING, null, null, active)
@@ -121,14 +121,14 @@ internal class RoomOcrTextExport(
 
     private fun verify(attempt: Attempt, phase: Phase, seal: String?, active: () -> Unit) {
         active()
-        if (!dao.ocrTextJournalMatches(attempt.tx, attempt.artifact, attempt.stage, attempt.final, attempt.payload,
+        if (!dao.ocrTextJournalMatches(attempt.tx, attempt.intent.journalOwner, attempt.artifact, attempt.stage, attempt.final, attempt.payload,
                 phase.name, seal, attempt.intent.textSha256, attempt.intent.byteCount)) invalid()
         active()
     }
 
     private fun advance(attempt: Attempt, previous: Phase, next: Phase, previousSeal: String?, seal: String?, active: () -> Unit) {
         active()
-        if (dao.advanceOcrTextJournal(attempt.tx, attempt.artifact, attempt.stage, attempt.final, attempt.payload,
+        if (dao.advanceOcrTextJournal(attempt.tx, attempt.intent.journalOwner, attempt.stage, attempt.final, attempt.payload,
                 previous.name, next.name, System.currentTimeMillis(), previousSeal, seal,
                 attempt.intent.textSha256, attempt.intent.byteCount) != 1) invalid()
         verify(attempt, next, seal, active)

@@ -3,7 +3,6 @@ package app.pristinepage.data
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.pristinepage.core.ocr.OcrConfiguration
-import app.pristinepage.core.ocr.OcrError
 import app.pristinepage.core.ocr.OcrLanguagePack
 import app.pristinepage.core.ocr.OcrLanguagePacks
 import app.pristinepage.core.ocr.OcrLayout
@@ -190,16 +189,20 @@ class RoomAlbumDeletionTest {
             assertTrue(running.footprint.blocked)
             assertTrue(repo.deleteDocument(f.document, 1, running.confirmationId) is DocumentMutationResult.Rejected)
             assertNull(repo.readDocumentDeletion(f.document, running.confirmationId))
-            assertTrue(attempts.fail(late, lateLease, OcrError.ENGINE_FAILED))
-
-            // Supersede an unleased generation without deleting its source pin or its predecessor's result.
+            // Replace the current pointer while the admitted predecessor still owns its lease.
             val current = queue.enqueue(editable, configuration, rerun = true)
+            val before = checkNotNull(database.jobLeases().job(late.jobId.value))
+            assertEquals("RUNNING", before.state)
+            assertEquals(owner, before.leaseOwner)
             val review = repo.prepareDocumentDeletion(f.document, 1)
             assertEquals(2, review.footprint.unresolvedWork)
             assertFalse(review.footprint.blocked)
             assertTrue(repo.deleteDocument(f.document, 1, review.confirmationId) is DocumentMutationResult.Applied)
             val failure = runCatching { publisher.publish(late, lateLease, OcrText("Late recognition")) }.exceptionOrNull() as RepositoryFailure
             assertEquals("ocr_job_no_longer_current", failure.error.safeMessageKey)
+            val retained = checkNotNull(database.jobLeases().job(late.jobId.value))
+            assertArrayEquals(before.input, retained.input)
+            assertEquals(before, retained.copy(input = before.input))
             for (job in listOf(initial.jobId, late.jobId, current)) {
                 assertTrue(database.ocrPageWork().hasExactJobPin(job.value, editable.sourceId.value))
             }
@@ -235,32 +238,59 @@ class RoomAlbumDeletionTest {
         }
     }
 
-    @Test fun populatedNativeTextExportJoinUsesTheProducerKey() = runBlocking {
+    @Test fun populatedNativeTextExportJoinSeeksNewOwnersAndStillFindsLegacyOwners() = runBlocking {
         fixture { f ->
             val sql = f.database.openHelper.writableDatabase
             RoomMetadataAccess(f.database).transaction {
-                repeat(192) {
-                    val job = UUID.randomUUID().toString()
+                val job = UUID.randomUUID().toString()
+                val key = "ocr-page-v2/${f.pages.first().value}/1"
+                val input = "pristinepage-ocr-page-v2\u0000${f.document.value}\u0000".toByteArray()
+                sql.execSQL("""INSERT INTO Job VALUES (?, 'PAGE_OCR', ?, ?, NULL, NULL, ?, 'SUCCEEDED',
+                    1,NULL,NULL,1,NULL,NULL,0,0)""", arrayOf<Any>(job, key, "d".repeat(64), input))
+                repeat(192) { n ->
                     val transaction = UUID.randomUUID().toString()
                     val artifact = UUID.randomUUID().toString()
-                    val input = "pristinepage-ocr-page-v2\u0000${f.document.value}\u0000".toByteArray()
-                    sql.execSQL("""INSERT INTO Job VALUES (?, 'PAGE_OCR', ?, ?, NULL, NULL, ?, 'SUCCEEDED',
-                        1,NULL,NULL,1,NULL,NULL,0,0)""", arrayOf<Any>(job, "fixture/$job", "d".repeat(64), input))
+                    val owner = if (n == 0) artifact else "ocr:$job/$artifact"
                     val payload = listOf("pristinepage-ocr-text-export-v1", transaction, artifact, job,
                         "d".repeat(64), "e".repeat(64), "21").joinToString("\u0000").toByteArray()
                     sql.execSQL("""INSERT INTO FileTransaction VALUES (?, 'OCR_TEXT', ?, 'COMMITTED',
-                        NULL,NULL,NULL,NULL,NULL,?,1,NULL,0)""", arrayOf<Any>(transaction, artifact, payload))
+                        NULL,NULL,NULL,NULL,NULL,?,1,NULL,0)""", arrayOf<Any>(transaction, owner, payload))
                 }
             }
             sql.query(ALBUM_FACTS, arrayOf<Any>(f.document.value)).use { rows ->
                 var exports = 0
-                while (rows.moveToNext()) if (rows.getString(0) == "TEXT_EXPORT") exports++
+                while (rows.moveToNext()) if (rows.getString(0) == "TEXT_EXPORT") {
+                    assertEquals("COMMITTED", rows.getString(2))
+                    exports++
+                }
                 assertEquals(192, exports)
             }
             sql.query("EXPLAIN QUERY PLAN $ALBUM_FACTS", arrayOf<Any>(f.document.value)).use { rows ->
                 val plan = buildList { while (rows.moveToNext()) add(rows.getString(3)) }
-                assertTrue(plan.joinToString("\n"), plan.any { it.contains("SEARCH") && it.contains("textProducer") && it.contains("jobId=?") })
+                assertTrue(plan.joinToString("\n"), plan.any { it.contains("SEARCH") && it.contains("modern") &&
+                    it.contains("kind=? AND ownerId>? AND ownerId<?") })
             }
+        }
+    }
+
+    @Test fun unrelatedJournalsAndAssetPinsCannotExhaustTheDiscardReview() = runBlocking {
+        fixture { f ->
+            val repo = repository(f)
+            val other = repo.createDocument("Unrelated catalog history")
+            val sql = f.database.openHelper.writableDatabase
+            RoomMetadataAccess(f.database).transaction {
+                repeat(2049) { n ->
+                    sql.execSQL("""INSERT INTO FileTransaction VALUES (?, 'FUTURE_OPERATION', ?, 'INTENT',
+                        NULL,NULL,NULL,NULL,NULL,x'01',?,NULL,0)""", arrayOf<Any>(UUID.randomUUID().toString(), other.value, n + 1))
+                    sql.execSQL("INSERT INTO AssetPin VALUES ('DOCUMENT', ?, ?, 'fixture', x'01')",
+                        arrayOf<Any>(other.value, n.toString(16).padStart(64, '0')))
+                }
+            }
+            val review = repo.prepareDocumentDeletion(f.document, 1)
+            assertTrue(repo.deleteDocument(f.document, 1, review.confirmationId) is DocumentMutationResult.Applied)
+            val failure = runCatching { repo.prepareDocumentDeletion(other, 1) }.exceptionOrNull() as RepositoryFailure
+            assertEquals(OperationErrorCode.RESOURCE_LIMIT, failure.error.code)
+            f.assertForeignKeys()
         }
     }
 

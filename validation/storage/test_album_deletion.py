@@ -120,23 +120,30 @@ class AlbumDeletionSqlTest(unittest.TestCase):
         self.assertIn(("ASSET_PIN", self.album, f"DOCUMENT/{'a' * 64}"), self.query("ALBUM_FACTS", self.album).fetchall())
         self.assertEqual([], self.query("ALBUM_FACTS", self.other).fetchall())
 
-    def test_journal_inventory_limits_refuse_instead_of_trusting_the_first_2048(self):
+    def test_journal_inventory_limits_only_count_album_owned_rows(self):
         self.db.executemany("""INSERT INTO FileTransaction VALUES (?, 'FUTURE_OPERATION', ?, 'INTENT',
                             NULL, NULL, NULL, NULL, NULL, x'01', ?, NULL, 7)""",
                             [(str(UUID(int=n+50)), self.other, n+1) for n in range(2049)])
-        self.assertIn(("SCAN_LIMIT", self.album, "ownership"), self.query("ALBUM_FACTS", self.album).fetchall())
+        self.db.executemany("INSERT INTO AssetPin VALUES ('DOCUMENT', ?, ?, 'fixture', x'01')",
+                            [(self.other, f"{n:064x}") for n in range(2049)])
+        self.assertEqual(5, len(self.query("ALBUM_FACTS", self.album).fetchall()))
+        self.assertEqual(2049, len(self.query("ALBUM_FACTS", self.other).fetchall()))
 
     def test_obsolete_ocr_pin_and_render_journal_are_bound_to_this_album(self):
-        ocr, render, journal = (str(UUID(int=n)) for n in (10, 11, 12))
+        ocr, render, journal, current = (str(UUID(int=n)) for n in (10, 11, 12, 13))
         digest = "f" * 64
         self.db.executemany("""INSERT INTO Job VALUES (?, ?, ?, ?, NULL, NULL, x'01', ?, 1, NULL, NULL, 1, NULL, NULL, 0, 0)""",
-                            [(ocr, "PAGE_OCR", f"ocr-page-v2/{self.page}/1", digest, "ADMITTED"),
+                            [(ocr, "PAGE_OCR", f"ocr-page-v2/{self.page}/1", digest, "RUNNING"),
+                             (current, "PAGE_OCR", f"ocr-page-v2/{self.page}/2", digest, "PENDING"),
                              (render, "PAGE_RENDER", "page-render-v1:fixture", digest, "RUNNING")])
+        self.db.execute("INSERT INTO OcrPageWork VALUES (?, ?, 2, ?, 1, NULL, NULL)", (self.page, current, digest))
         self.db.executemany("INSERT INTO SourceReference VALUES ('JOB', ?, ?, 0)", [(ocr, self.source), (render, self.source)])
         self.db.execute("""INSERT INTO FileTransaction VALUES (?, 'RENDER', ?, 'INTENT',
                         NULL, NULL, NULL, NULL, NULL, x'01', 1, NULL, 7)""", (journal, render))
         before = self.query("ALBUM_FACTS", self.album).fetchall()
-        self.assertIn(("OCR_JOB", ocr, f"{self.page}/{self.source}/ADMITTED/{digest}/1/1"), before)
+        self.assertIn(("OCR_JOB", ocr, f"{self.page}/{self.source}/RUNNING/{digest}/1/1"), before)
+        self.assertIn(("OCR_JOB", current, f"{self.page}/{self.source}/PENDING/{digest}/2/1"), before)
+        self.assertIn(("OCR", self.page, f"{current}/2/{digest}/1"), before)
         self.assertIn(("JOURNAL", journal, f"{render}/RENDER/INTENT/1/7"), before)
         self.db.execute("UPDATE FileTransaction SET state='SEALED' WHERE transactionId=?", (journal,))
         self.assertIn(("JOURNAL", journal, f"{render}/RENDER/SEALED/1/7"), self.query("ALBUM_FACTS", self.album).fetchall())
@@ -144,17 +151,21 @@ class AlbumDeletionSqlTest(unittest.TestCase):
 
     def test_export_text_from_the_same_album_remains_in_the_disclosed_footprint(self):
         producer, artifact, txn = (str(UUID(int=n)) for n in (10, 11, 12))
-        job_input = "\0".join(("pristinepage-ocr-page-v1", self.album, self.page, self.source, "1")).encode()
+        job_input = "\0".join(("pristinepage-ocr-page-v2", self.album, self.page, self.source, "1")).encode()
         self.db.execute("""INSERT INTO Job VALUES (?, 'PAGE_OCR', ?, ?, NULL, NULL, ?, 'SUCCEEDED',
-                        1, NULL, NULL, 1, NULL, NULL, 0, 0)""", (producer, f"ocr-page-v1/{self.page}/1", "f" * 64, job_input))
+                         1, NULL, NULL, 1, NULL, NULL, 0, 0)""", (producer, f"ocr-page-v2/{self.page}/1", "f" * 64, job_input))
         payload = "\0".join(("pristinepage-ocr-text-export-v1", txn, artifact, producer, "f" * 64, "e" * 64, "21")).encode()
         self.db.execute("""INSERT INTO FileTransaction VALUES (?, 'OCR_TEXT', ?, 'COMMITTED',
                         NULL, NULL, NULL, NULL, NULL, ?, 1, NULL, 0)""", (txn, artifact, payload))
         self.assertIn(("TEXT_EXPORT", txn, "COMMITTED"), self.query("ALBUM_FACTS", self.album).fetchall())
+        self.db.execute("UPDATE FileTransaction SET ownerId=? WHERE transactionId=?", (f"ocr:{producer}/{artifact}", txn))
+        self.assertIn(("TEXT_EXPORT", txn, "COMMITTED"), self.query("ALBUM_FACTS", self.album).fetchall())
         self.assertEqual([], self.query("ALBUM_FACTS", self.other).fetchall())
+        self.db.execute("UPDATE FileTransaction SET payload=? WHERE transactionId=?", (payload.replace(b"f" * 64, b"a" * 64), txn))
+        self.assertIn(("TEXT_EXPORT", txn, "UNVERIFIED"), self.query("ALBUM_FACTS", self.album).fetchall())
         statement = re.search(r'const val ALBUM_FACTS\s*=\s*"""(.*?)"""', SQL.read_text(encoding="utf-8"), re.S)[1]
         plan = [step[3] for step in self.db.execute("EXPLAIN QUERY PLAN " + statement, (self.album,))]
-        self.assertTrue(any("SEARCH" in step and "textProducer" in step and "jobId=?" in step for step in plan), plan)
+        self.assertTrue(any("SEARCH modern" in step and "kind=? AND ownerId>? AND ownerId<?" in step for step in plan), plan)
 
     def test_inventory_separates_a_metadata_receipt_from_file_authority(self):
         source = INVENTORY_SQL.read_text(encoding="utf-8")

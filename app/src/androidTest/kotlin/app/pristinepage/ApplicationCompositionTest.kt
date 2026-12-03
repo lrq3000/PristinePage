@@ -549,7 +549,12 @@ class ApplicationCompositionTest {
         }
     }
 
-    @Test fun editorPixelsPausedBeforeTheLastMembershipReadAreWithheldAfterDeletion() = runBlocking {
+    @Test fun editorAndThumbnailLoansWithholdPixelsWhenDeletionWinsBeforeTheMembershipRecheck() = runBlocking {
+        assertLateDeletionWithholdsPixels(thumbnail = false)
+        assertLateDeletionWithholdsPixels(thumbnail = true)
+    }
+
+    private suspend fun assertLateDeletionWithholdsPixels(thumbnail: Boolean) = coroutineScope {
         Fixture().use { f ->
             val services = ApplicationServices(f.context, f.budget, f.provider)
             services.imports().useStore { graph ->
@@ -558,6 +563,7 @@ class ApplicationCompositionTest {
                 val scan = graph.photoImports.importProviderReferences(listOf(f.good), batch.parentId).single() as IngestResult.Committed
                 val identity = app.pristinepage.editor.EditorIdentity(album, scan.pageId, graph.activation)
                 val page = services.loadDefaultEditorPage(identity)
+                val overview = graph.store.catalog.load(album)
                 val request = RenderRequest(scan.sourceId.value, scan.sourcePixelHash, scan.pageId.value, page.recipeRevision,
                     page.recipe, output, 1, null, FallbackPolicy.FAIL)
                 val review = graph.store.documents.prepareDocumentDeletion(album, scan.documentRevision)
@@ -572,7 +578,10 @@ class ApplicationCompositionTest {
                     }
                 }
                 val delivery = async(Dispatchers.IO) {
-                    runCatching { services.renderDefaultEditor(identity, request).use { it.status } }
+                    runCatching {
+                        if (thumbnail) services.renderDefaultLibraryThumbnail(graph.activation, overview.document, overview.pages.single()).close()
+                        else services.renderDefaultEditor(identity, request).close()
+                    }
                 }
                 try {
                     assertTrue(withContext(Dispatchers.IO) { paused.await(10, TimeUnit.SECONDS) })

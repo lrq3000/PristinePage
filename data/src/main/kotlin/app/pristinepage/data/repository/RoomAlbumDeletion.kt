@@ -24,6 +24,7 @@ internal class RoomAlbumDeletion(
         val facts: List<AlbumDeletionFact>,
     )
     private data class Offer(val album: DocumentId, val issued: Long, val inventory: Inventory, val intent: ByteArray)
+    private data class OcrOwner(val page: String, val state: String, val generation: Long, val digest: String, val extent: Int)
 
     // All accesses are serialized by the Room writer transaction; the insert-only Confirmation PK is the durable one-time spend.
     private val offers = LinkedHashMap<ConfirmationId, Offer>()
@@ -141,15 +142,20 @@ internal class RoomAlbumDeletion(
 
         fun count(kind: String, matches: (String) -> Boolean) = groups[kind].orEmpty().count { matches(it.binding) }
         val historicalOcr = groups["OCR_JOB"].orEmpty().associate { it.id to authenticateOcrJob(album, it) }
+        val currentOcr = groups["OCR"].orEmpty().mapNotNull { fact ->
+            val id = fact.binding.substringBefore('/')
+            val job = historicalOcr[id]
+            if (job != null && job.page == fact.id && fact.binding == "$id/${job.generation}/${job.digest}/${job.extent}") {
+                fact.id to job
+            } else null
+        }.toMap()
         val exports = count("ARTIFACT") { it == "READY" } + count("TEXT_EXPORT") { it == "COMMITTED" }
         val frozen = count("SNAPSHOT") { it in FROZEN }
         val shares = count("SHARE") { it.substringBefore('/') == "ACTIVE" && (it.substringAfter('/').toLongOrNull() ?: 0) > now }
         val unsettled = count("IMPORT") { it !in SETTLED } + count("INGEST") { it !in SETTLED } +
             count("DRAFT") { it !in setOf("COMMITTED", "ABANDONED") }
-        val unknown = count("OCR") {
-            val fields = it.split('/')
-            fields.size != 3 || historicalOcr[fields[0]] != fields[1] || (fields[2].toLongOrNull() ?: 0) <= 0
-        } + count("OCR_PRODUCER") { historicalOcr[it.substringBefore('/')] != "SUCCEEDED" || it.substringAfter('/') != "1" } +
+        val unknown = groups["OCR"].orEmpty().size - currentOcr.size +
+            count("OCR_PRODUCER") { historicalOcr[it.substringBefore('/')]?.state != "SUCCEEDED" || it.substringAfter('/') != "1" } +
             count("EXPORT_JOB") { it.substringBefore('/') !in EXPORT_JOBS || it.substringAfter('/') !in JOB_STATES } +
             count("JOB_PIN") { it.substringAfter('/') !in JOB_STATES } + count("SNAPSHOT") { it !in SNAPSHOT_STATES } +
             count("UNDO") { it !in setOf("AVAILABLE", "APPLIED", "EXPIRED") } +
@@ -157,16 +163,20 @@ internal class RoomAlbumDeletion(
             count("PUBLICATION") { it !in UNRESOLVED_PUBLICATION && it !in TERMINAL_PUBLICATION } +
             count("TEXT_EXPORT") { it !in JOURNAL_STATES } + count("JOURNAL") { it.split('/').getOrNull(2) !in JOURNAL_STATES } +
             groups["UNKNOWN_JOURNAL"].orEmpty().size + groups["ASSET_PIN"].orEmpty().size
-        val runningOcr = historicalOcr.values.count { it == "RUNNING" }
-        val queuedOcr = historicalOcr.values.count { it == "PENDING" || it == "ADMITTED" }
+        val runningOcr = historicalOcr.values.count { it.state == "RUNNING" }
+        // A newer authenticated pointer on the same page excludes the old job from the guarded publisher, even while its recorded lease survives.
+        val blockingOcr = historicalOcr.values.count {
+            it.state == "RUNNING" && (currentOcr[it.page]?.generation ?: 0) <= it.generation
+        }
+        val queuedOcr = historicalOcr.values.count { it.state == "PENDING" || it.state == "ADMITTED" }
         val outgoing = count("PUBLICATION") { it in UNRESOLVED_PUBLICATION } + count("TEXT_EXPORT") { it !in SETTLED }
         // A tombstone removes admission only. Keep even apparently unowned page records: polymorphic and serialized foreign owners do not have a complete inverse index.
         val footprint = DocumentDeletionFootprint(exports, frozen, shares, unsettled + unknown + runningOcr + queuedOcr + outgoing,
-            groups["BLOB"].orEmpty().isNotEmpty(), pageFacts.isNotEmpty(), unsettled + unknown + runningOcr > 0)
+            groups["BLOB"].orEmpty().isNotEmpty(), pageFacts.isNotEmpty(), unsettled + unknown + blockingOcr > 0)
         return Inventory(doc.documentRevision, doc.title, pages.size, footprint, facts)
     }
 
-    private fun authenticateOcrJob(album: DocumentId, fact: AlbumDeletionFact): String {
+    private fun authenticateOcrJob(album: DocumentId, fact: AlbumDeletionFact): OcrOwner {
         val parts = fact.binding.split('/')
         require(parts.size == 6)
         val (page, source, state, digest) = parts
@@ -177,7 +187,7 @@ internal class RoomAlbumDeletion(
         require(intent.documentId == album && intent.sourceId.value == source &&
             job.state == state && job.canonicalInputSha256 == digest && RoomOcrAttempts.hasConsistentStoredState(job) &&
             sql.hasOcrInput(album.value, page, source, intent.input.recipeRevision, intent.recipeSha256, intent.input.sourcePixelSha256))
-        return state
+        return OcrOwner(page, state, generation, digest, extent)
     }
 
     private fun encode(album: DocumentId, id: ConfirmationId, inventory: Inventory): ByteArray = ByteArrayOutputStream().also { bytes ->
