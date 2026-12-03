@@ -229,13 +229,13 @@ class AlbumExportJourneyTest {
             }.exceptionOrNull() as RepositoryFailure
             assertEquals(OperationErrorCode.STORAGE_FAILED, refusedDelivery.error.code)
             val ticket = checkNotNull(missed)
-            var cursor: JobId? = null
+            var cursor: Long? = null
             var rediscovered = false
             do {
                 val batch = store.pending(graph.activation, cursor, 32)
-                rediscovered = ticket in batch
-                cursor = batch.lastOrNull()?.jobId
-            } while (!rediscovered && batch.size == 32)
+                rediscovered = ticket in batch.tickets
+                cursor = batch.continuation
+            } while (!rediscovered && cursor != null)
             assertTrue(rediscovered)
             assertEquals(OperationErrorCode.REVISION_CONFLICT,
                 (runCatching { store.reopen(ticket) }.exceptionOrNull() as RepositoryFailure).error.code)

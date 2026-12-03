@@ -62,7 +62,6 @@ import app.pristinepage.data.repository.SourceMetadataQuery
 import app.pristinepage.data.repository.ImportInitializationCleanup
 import app.pristinepage.data.repository.NamedAlbumExports
 import app.pristinepage.data.repository.NamedExportTicket
-import app.pristinepage.data.model.JobId
 import app.pristinepage.export.NamedExportWake
 import app.pristinepage.export.ExportPagePlan
 import app.pristinepage.image.decode.AndroidSourceInspector
@@ -901,7 +900,7 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
             AlbumArtifactEncoder.PROFILE, namedEncoder(graph), explicitlyCanceled) { NamedExportWake.offer(context, it) }
     }
 
-    internal suspend fun pendingDefaultNamedExports(issuedAt: LibraryActivation, after: JobId?, limit: Int): List<NamedExportTicket>? =
+    internal suspend fun pendingDefaultNamedExports(issuedAt: LibraryActivation, after: Long?, limit: Int): NamedAlbumExports.PendingPage? =
         withDefaultLibrary(issuedAt) { graph ->
             OperationDelivery(if (canRunDefaultAutomaticWork(issuedAt)) {
                 graph.store.albumExports.pending(issuedAt, after, limit).also { requireSameDefault(issuedAt) }

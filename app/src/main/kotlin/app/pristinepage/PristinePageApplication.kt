@@ -3,7 +3,6 @@ package app.pristinepage
 import android.app.Application
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.design.AtelierPreferences
-import app.pristinepage.data.model.JobId
 import app.pristinepage.export.NamedExportWake
 import app.pristinepage.image.BundledOcrRuntime
 import app.pristinepage.ocr.SavedOcrAppSignals
@@ -70,13 +69,13 @@ class PristinePageApplication : Application() {
             try {
                 namedExportWalk.withLock {
                     if (services.recordedDefaultActivation() != activation) return@withLock
-                    var after: JobId? = null
+                    var after: Long? = null
                     do {
                         val page = services.pendingDefaultNamedExports(activation, after, 32) ?: return@withLock
-                        for (ticket in page) NamedExportWake.offer(this@PristinePageApplication, ticket)
-                        after = page.lastOrNull()?.jobId
+                        for (ticket in page.tickets) NamedExportWake.offer(this@PristinePageApplication, ticket)
+                        after = page.continuation
                         yield()
-                    } while (page.size == 32)
+                    } while (after != null)
                 }
             } catch (canceled: CancellationException) {
                 throw canceled

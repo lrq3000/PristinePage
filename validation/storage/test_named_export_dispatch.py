@@ -49,17 +49,29 @@ class NamedExportDispatchTest(unittest.TestCase):
         self.assertIsNotNone(match, f"Missing production named-export query: {method}")
         return self.db.execute(match.group(1), bind)
 
+    def test_scan_advances_past_invalid_and_other_activation_rows_within_the_same_budget(self):
+        self.db.execute("UPDATE Job SET rowid=? WHERE jobId=?", (-(2**63), self.job))
+        self.insert_job("malformed", self.scope)
+        self.insert_job(str(UUID(int=20)), self.scope[:-1] + b"2")
+        self.insert_job(str(UUID(int=21)), self.scope)
+        first = self.query("namedWakeRows", scope=self.scope, after=None, limit=2).fetchall()
+        self.assertEqual([(-(2**63), self.job), (-(2**63) + 1, None)], first)
+        second = self.query("namedWakeRows", scope=self.scope, after=first[-1][0], limit=2).fetchall()
+        self.assertEqual([(-(2**63) + 2, None), (-(2**63) + 3, str(UUID(int=21)))], second)
+        self.assertEqual([], self.query("namedWakeRows", scope=self.scope, after=second[-1][0], limit=2).fetchall())
+
     def test_committed_wake_reappears_after_missed_enqueue_and_stays_in_its_activation(self):
         second = str(UUID(int=20))
         self.insert_job(second, self.scope)
         self.insert_job(str(UUID(int=21)), self.scope[:-1] + b"2")
         self.insert_job(str(UUID(int=22)), None)
         self.db.commit()
-        first = self.query("namedWakeIds", scope=self.scope, after=None, limit=1).fetchall()
-        self.assertEqual([(self.job,)], first)
-        self.assertEqual([(second,)], self.query("namedWakeIds", scope=self.scope, after=self.job, limit=32).fetchall())
+        first = self.query("namedWakeRows", scope=self.scope, after=None, limit=1).fetchone()
+        self.assertEqual(self.job, first[1])
+        following = self.query("namedWakeRows", scope=self.scope, after=first[0], limit=32).fetchall()
+        self.assertEqual([second, None, None], [job for _, job in following])
         self.db.execute("UPDATE ExportSnapshot SET state='PRIVATE_READY' WHERE snapshotId=?", (self.snapshot,))
-        self.assertEqual([], self.query("namedWakeIds", scope=self.scope, after=None, limit=32).fetchall())
+        self.assertEqual([None] * 4, [job for _, job in self.query("namedWakeRows", scope=self.scope, after=None, limit=32)])
 
     def test_recovery_cas_refuses_different_owner_generation_and_terminal_state(self):
         self.db.execute("""UPDATE Job SET state='RUNNING', attempt=2, leaseGeneration=2,
@@ -111,9 +123,9 @@ class NamedExportDispatchTest(unittest.TestCase):
     def test_final_attempt_is_rediscovered_for_terminal_settlement(self):
         self.db.execute("""UPDATE Job SET state='RUNNING', attempt=3, leaseGeneration=3,
             leaseOwner=?, leaseUntil=900 WHERE jobId=?""", (self.owner, self.job))
-        self.assertEqual([(self.job,)], self.query("namedWakeIds", scope=self.scope, after=None, limit=1).fetchall())
+        self.assertEqual(self.job, self.query("namedWakeRows", scope=self.scope, after=None, limit=1).fetchone()[1])
         self.db.execute("UPDATE Job SET state='FAILED' WHERE jobId=?", (self.job,))
-        self.assertEqual([], self.query("namedWakeIds", scope=self.scope, after=None, limit=1).fetchall())
+        self.assertIsNone(self.query("namedWakeRows", scope=self.scope, after=None, limit=1).fetchone()[1])
 
 
 if __name__ == "__main__":

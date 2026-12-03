@@ -11,6 +11,8 @@ import app.pristinepage.data.repository.FrozenRenderJobIdentityRow
 import app.pristinepage.data.repository.RenderCompletionQueries
 import app.pristinepage.data.repository.RenderIntentQueries
 
+internal data class NamedWakeRow(val position: Long, val jobId: String?)
+
 @Dao abstract class ExportSnapshotDao : ExportSnapshotQueries, RenderIntentQueries {
     // Return only a scalar before Room extracts any settings bytes. SQLite length(BLOB) reads its byte count, not a Kotlin ByteArray; type checks prevent coercion of corrupt storage classes.
     // Both queries match the caller's canonical snapshotId by exact key. Other projected IDs and hashes need both extents because length(TEXT) stops at NUL.
@@ -403,19 +405,21 @@ import app.pristinepage.data.repository.RenderIntentQueries
     @Insert(onConflict = OnConflictStrategy.ABORT)
     internal abstract fun insertNamedAlbumArtifact(row: ExportArtifactRow)
 
-    // WorkManager receives only IDs. Use an exclusive primary-key cursor, skipping legacy unscoped jobs and terminal snapshots.
-    @Query("""SELECT j.jobId
-        FROM Job j JOIN ExportSnapshot s ON s.snapshotId=j.snapshotId
-        WHERE j.kind='ALBUM_ARTIFACT' AND j.checkpoint=:scope
+    // Limit the rowid window before testing eligibility. A malformed or unrelated row still advances the cursor, but nothing from it is sent to WorkManager.
+    @Query("""SELECT j.position, CASE WHEN j.kind='ALBUM_ARTIFACT' AND j.checkpoint=:scope
             AND j.state IN ('PENDING','ADMITTED','RUNNING','INTERRUPTED','WAITING_RESOURCE','RETRYABLE')
-            AND (typeof(j.attempt)='integer' AND j.attempt BETWEEN 0 AND 3)
-            AND (typeof(j.jobId)='text' AND length(CAST(j.jobId AS BLOB))=36
-                AND j.jobId GLOB '????????-????-????-????-????????????'
-                AND j.jobId NOT GLOB '*[^0-9a-f-]*' AND length(replace(j.jobId,'-',''))=32)
-            AND s.state='FROZEN' AND s.retainedUntil > CAST(strftime('%s','now') AS INTEGER)*1000
-            AND (:after IS NULL OR j.jobId>:after)
-        ORDER BY j.jobId LIMIT CASE WHEN :limit BETWEEN 1 AND 32 THEN :limit ELSE 0 END""")
-    internal abstract fun namedWakeIds(scope: ByteArray, after: String?, limit: Int): List<String>
+            AND typeof(j.attempt)='integer' AND j.attempt BETWEEN 0 AND 3
+            AND typeof(j.jobId)='text' AND length(CAST(j.jobId AS BLOB))=36
+            AND j.jobId GLOB '????????-????-????-????-????????????'
+            AND j.jobId NOT GLOB '*[^0-9a-f-]*' AND length(replace(j.jobId,'-',''))=32
+            AND EXISTS(SELECT 1 FROM ExportSnapshot s WHERE s.snapshotId=j.snapshotId AND s.state='FROZEN'
+                AND typeof(s.retainedUntil)='integer' AND s.retainedUntil > CAST(strftime('%s','now') AS INTEGER)*1000)
+        THEN j.jobId ELSE NULL END AS jobId FROM (
+            SELECT rowid AS position, jobId, kind, checkpoint, state, attempt, snapshotId FROM Job
+            WHERE rowid>=COALESCE(:after,-9223372036854775808) AND (:after IS NULL OR rowid>:after)
+            ORDER BY rowid LIMIT CASE WHEN :limit BETWEEN 1 AND 32 THEN :limit ELSE 0 END
+        ) j ORDER BY j.position""")
+    internal abstract fun namedWakeRows(scope: ByteArray, after: Long?, limit: Int): List<NamedWakeRow>
 
     @Query("""UPDATE Job SET state=:next, leaseOwner=:nextOwner, leaseUntil=:nextDeadline, errorCode=:error, updatedAt=:audit
         WHERE jobId=:jobId AND kind='ALBUM_ARTIFACT' AND checkpoint=:scope

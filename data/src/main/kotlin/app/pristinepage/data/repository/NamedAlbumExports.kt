@@ -74,14 +74,16 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
         }
     }
 
-    /** One bounded keyset page; hints carry no lease, input content or paths. The caller must borrow the issuing graph. */
-    suspend fun pending(activation: LibraryActivation, after: JobId?, limit: Int): List<NamedExportTicket> =
+    class PendingPage internal constructor(val tickets: List<NamedExportTicket>, val continuation: Long?)
+
+    /** One bounded inspection window; the Room continuation is transient and never enters a scheduler payload. */
+    suspend fun pending(activation: LibraryActivation, after: Long?, limit: Int): PendingPage =
         withContext(Dispatchers.IO) {
             require(limit in 1..32)
             store.lifetime.retain(activation.libraryId) {
-                dao.namedWakeIds(namedExportScope(activation), after?.value, limit).map { id ->
-                    storage(activation.libraryId) { NamedExportTicket(activation, JobId(id)) }
-                }
+                val rows = dao.namedWakeRows(namedExportScope(activation), after, limit)
+                val tickets = rows.mapNotNull { row -> row.jobId?.let { NamedExportTicket(activation, JobId(it)) } }
+                PendingPage(tickets, rows.lastOrNull()?.position.takeIf { rows.size == limit })
             }
         }
 
