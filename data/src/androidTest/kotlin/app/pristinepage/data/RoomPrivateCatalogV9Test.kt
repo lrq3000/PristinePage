@@ -435,10 +435,11 @@ class RoomPrivateCatalogV9Test {
 
     @Test fun retainedV8DraftReopensThroughAtelierPortsAndCountsItsClosedSibling() = runBlocking(Dispatchers.IO) {
         withScratch { root ->
-            val namespace = SelectedAtelierDraftNamespace(root.toPath(), ::androidPrivateLibraryNode) { PlatformDirectorySync.sync(it.toFile()) }
+            val files = root.canonicalFile
+            val namespace = SelectedAtelierDraftNamespace(files.toPath(), ::androidPrivateLibraryNode) { PlatformDirectorySync.sync(it.toFile()) }
             val (binding, receipt) = binding()
-            val owner = byteArrayOf(1, 2, 3)
-            val sibling = byteArrayOf(4, 5, 6)
+            val owner = "owner-1\n".toByteArray(Charsets.US_ASCII)
+            val sibling = "sibling-2\n".toByteArray(Charsets.US_ASCII)
             // Confirm the retained catalogs were built by the exact v8 Room definition before opening the current draft ports.
             fun initialize(path: java.nio.file.Path, draft: Boolean) {
                 val file = path.toFile()
