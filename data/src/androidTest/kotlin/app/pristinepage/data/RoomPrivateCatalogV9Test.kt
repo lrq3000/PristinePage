@@ -23,6 +23,7 @@ import app.pristinepage.data.library.ActiveLibraryFence
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryFolderGrantRecord
 import app.pristinepage.data.library.LibraryGeneration
+import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
 import app.pristinepage.data.library.LocalLibrarySettingsBootstrap
 import app.pristinepage.data.library.LocalSelectedLibraryAuthority.Selected.Folder
 import app.pristinepage.data.library.RoomDefaultRetirementCatalog
@@ -323,10 +324,19 @@ class RoomPrivateCatalogV9Test {
                 } finally { v8.close() }
             })
             assertTrue(initial.editing)
-            val page = checkNotNull(drafts.use(activation, generation.id) { scope ->
+            val (review, page) = checkNotNull(drafts.use(activation, generation.id) { scope ->
                 val resumed = checkNotNull(scope.pending())
                 assertEquals(initial, resumed)
-                scope.load(resumed, resumed.pages.single().pageId)
+                assertEquals("The reopened editing draft starts at step 0", 0, resumed.step)
+                val pageId = resumed.pages.single().pageId
+                val stepOne = scope.navigate(resumed, pageId, 1)
+                assertEquals("The reopened draft must advance through step 1", 1, stepOne.step)
+                val reviewed = scope.navigate(stepOne, pageId, 2)
+                assertEquals("Publication needs the completed review step", 2, reviewed.step)
+                assertTrue(reviewed.editing)
+                assertNull(reviewed.pending)
+                assertEquals(pageId, reviewed.selected)
+                reviewed to scope.load(reviewed, pageId)
             })
             val renderer = object : RenderCoordinator {
                 override suspend fun render(request: RenderRequest): RenderResult {
@@ -337,7 +347,7 @@ class RoomPrivateCatalogV9Test {
             }
             val publicationDirectory = Files.createDirectory(files.toPath().resolve("acquisition-stage"))
             val published = publicationDirectory.resolve("published.sqlite").toFile()
-            val staged = checkNotNull(drafts.withFrozenDraft(issuing, initial, listOf(page), { renderer }) { frozen ->
+            val staged = checkNotNull(drafts.withFrozenDraft(issuing, review, listOf(page), { renderer }) { frozen ->
                 val blob = frozen.snapshot.originals.single()
                 frozen.openOriginal(blob.sourceBlobId).use { assertArrayEquals(original, it.readBytes()) }
                 val stage = RoomSelectedAtelierAcquisitionStage(context)
@@ -350,9 +360,15 @@ class RoomPrivateCatalogV9Test {
                 }.exceptionOrNull() as? RepositoryFailure
                 assertEquals("selected_acquisition_stage_not_isolated", refusal?.error?.safeMessageKey)
                 assertFalse(forbidden.exists())
+                val expectedOriginal = ObjectId(backupSha256(original), original.size.toLong())
                 stage.stage(operation, empty, frozen.snapshot, null, published, {},
-                    openSelectedOriginal = { error("The empty predecessor has no original") },
-                    openDraftOriginal = { frozen.openOriginal(it.value) })
+                    openSelectedOriginal = { id ->
+                        assertEquals(expectedOriginal, id)
+                        null // The empty predecessor has no copy of this original.
+                    },
+                    openDraftOriginal = { frozen.openOriginal(it.value) }).also {
+                    assertEquals(mapOf(expectedOriginal to SourceBlobId(blob.sourceBlobId)), it.missingOriginals)
+                }
             })
             assertEquals(8, staged.schema)
             assertEquals(staged.catalog, fingerprintClosedLibraryCatalog(published) {})
