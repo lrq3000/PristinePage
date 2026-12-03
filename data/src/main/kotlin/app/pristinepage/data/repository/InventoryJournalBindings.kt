@@ -4,6 +4,7 @@ import app.pristinepage.core.pipeline.requireSha256
 import app.pristinepage.data.db.DefaultInventoryQueries
 import app.pristinepage.data.db.DefaultInventoryQueries.Journal
 import app.pristinepage.data.files.InventoryLeaf
+import app.pristinepage.data.files.InventoryDirectories
 import app.pristinepage.data.files.InventoryNamespace
 import app.pristinepage.data.files.InventoryObject
 import app.pristinepage.data.files.SourceFiles
@@ -12,6 +13,7 @@ import app.pristinepage.data.journal.IngestJournalCodec
 import app.pristinepage.data.model.FileTransactionState
 import app.pristinepage.data.model.PngExportItemIntent
 import app.pristinepage.data.model.RenderFileIntent
+import java.io.IOException
 import java.nio.ByteBuffer
 
 internal data class InventoryJournalBinding(
@@ -26,7 +28,23 @@ internal data class InventoryJournalBinding(
     val committedIngest: Boolean = false,
     /** SHA-256 of the canonical ingest receipt seal metadata; null when no committed ingest receipt is being bound. */
     val canonicalSealSha256: String? = null,
-)
+) {
+    /** A committed receipt must authenticate both the outer file envelope and its exact canonical inner seal. */
+    fun authenticatesCommittedSeal(files: InventoryDirectories, checkpoint: () -> Unit): Boolean {
+        val expected = canonicalSealSha256 ?: return false
+        val outerHash = sealHash ?: return false
+        val bytes = files.readSeal(seal, outerHash, checkpoint) ?: return false
+        return try {
+            val verified = SourceFiles.verifySealBytes(bytes, stage.parent, outerHash)
+            verified.sourceBlobId == target.parent && verified.byteSha256 == sha256 && verified.byteCount == extent &&
+                SourceFiles.sealMetadataHash(verified.metadata) == expected
+        } catch (_: IllegalArgumentException) {
+            false
+        } catch (_: IOException) {
+            false
+        }
+    }
+}
 
 /** Re-derive locators independently of the journal strings. These are positive catalog bindings, without an execution/reader/lease audit. */
 internal class InventoryJournalBindings(

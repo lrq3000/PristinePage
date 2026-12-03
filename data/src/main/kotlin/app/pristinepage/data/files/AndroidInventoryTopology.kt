@@ -23,6 +23,14 @@ internal interface InventoryTopology {
     fun openFile(path: Path, token: InventoryTopologyToken, key: Any?, extent: Long): InputStream
 }
 
+/** A distinct pathname is insufficient: an additional hard link to either payload keeps this observation unproven. */
+internal fun androidSingleLinkIdentity(path: Path): Pair<Long, Long>? = try {
+    val stat = Os.lstat(path.toString())
+    if (OsConstants.S_ISREG(stat.st_mode) && stat.st_nlink == 1L && stat.st_ino > 0L) stat.st_dev to stat.st_ino else null
+} catch (failure: ErrnoException) {
+    throw IOException("The inventory file identity is unavailable", failure)
+}
+
 /** Reopen only the fixed app-private chain, proving kernel mount and direct parent at every hop. Never enumerate through a pathname that was merely checked earlier. */
 internal class AndroidInventoryTopology(private val anchor: Path) : InventoryTopology {
     private data class Directory(val observation: AndroidLibraryDescriptorAncestry.Observation) {

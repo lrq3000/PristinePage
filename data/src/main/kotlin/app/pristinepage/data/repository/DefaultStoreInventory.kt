@@ -9,7 +9,6 @@ import app.pristinepage.data.files.InventoryDirectoryEntry
 import app.pristinepage.data.files.InventoryLeaf
 import app.pristinepage.data.files.InventoryNamespace
 import app.pristinepage.data.files.InventoryObject
-import app.pristinepage.data.files.SourceFiles
 import app.pristinepage.data.files.inventoryId
 import app.pristinepage.data.model.FileTransactionState
 import java.util.Collections
@@ -251,7 +250,8 @@ internal class DefaultStoreInventory(
         val requiresSeal = bound.state in SEALED_STATES
         val retained = settled || bound.state in RETAINED_STATES
         val seal = files.probe(bound.seal, null, bound.sealHash, checkpoint)
-        val sealTrusted = seal == Probe.MATCH && bound.sealHash != null && sealMatchesReceipt(bound, checkpoint)
+        val sealTrusted = seal == Probe.MATCH && bound.sealHash != null &&
+            (bound.canonicalSealSha256 == null || bound.authenticatesCommittedSeal(files, checkpoint))
         if (seal != Probe.MISSING || requiresSeal) {
             add(result(bound.seal, seal, if (retained) InventoryClassification.RETAINED else InventoryClassification.INTERRUPTED,
                 if (retained) InventoryReason.PROTECTED else InventoryReason.JOURNAL_BINDING))
@@ -315,26 +315,6 @@ internal class DefaultStoreInventory(
     private fun noteJournal(row: DefaultInventoryQueries.Journal): DefaultInventoryQueries.Journal {
         if (row.kind == "INGEST") observedOwners += InventoryOwnerFamily.DRAFT_ASSOCIATION
         return row
-    }
-
-    /** For a committed ingest, the seal file's inner canonical metadata must hash to the receipt seal captured during binding. */
-    private fun sealMatchesReceipt(bound: InventoryJournalBinding, checkpoint: () -> Unit): Boolean {
-        val expected = bound.canonicalSealSha256 ?: return true
-        val sealHash = bound.sealHash ?: return false
-        val bytes = files.readSeal(bound.seal, sealHash, checkpoint) ?: return false
-        return try {
-            val verified = SourceFiles.verifySealBytes(bytes, bound.stage.parent, sealHash)
-            // The outer envelope is part of the writer's claim: a valid-looking seal around the right receipt must not
-            // name a different Blob, digest or extent than the intent and journal row.
-            verified.sourceBlobId == bound.target.parent &&
-                verified.byteSha256 == bound.sha256 &&
-                verified.byteCount == bound.extent &&
-                SourceFiles.sealMetadataHash(verified.metadata) == expected
-        } catch (_: IllegalArgumentException) {
-            false
-        } catch (_: java.io.IOException) {
-            false
-        }
     }
 
     private fun admittedHash(value: String?): String? = value?.takeIf { runCatching { requireSha256(it) }.isSuccess }

@@ -37,6 +37,7 @@ import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.OrdinaryExportProfile
 import app.pristinepage.data.model.RepositoryFailure
+import app.pristinepage.data.model.TransactionId
 import java.io.File
 import java.io.IOException
 import java.nio.file.Path
@@ -115,6 +116,27 @@ class PrivateImportStore private constructor(
 
     private fun inventoryUnavailable(): Nothing =
         throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "default_inventory_unavailable", null))
+
+    /** The caller retains the issuing Default graph. An observed duplicate remains in place; no durable reclaim authority is installed. */
+    internal suspend fun inspectCommittedIngestStage(activation: LibraryActivation, transaction: TransactionId): CommittedIngestStageInspection =
+        exportLifetime.retainLibraryBackup {
+            withContext(Dispatchers.IO) {
+                if (!database.isOpen || root.toPath() != privateFiles.resolve("store")) inventoryUnavailable()
+                val checkpoint = { coroutineContext.ensureActive() }
+                try {
+                    withDefaultInventoryAdmission(privateFiles, activation, ::androidPrivateLibraryNode, checkpoint) {
+                        InventoryDirectories(root.toPath(), { androidPrivateLibraryNode(it).first }, ::androidPrivateLibraryNode,
+                            requireSecureStreams = true, androidTopology = AndroidInventoryTopology(privateFiles)).use { directories ->
+                            RoomCommittedIngestStageInspection(database, directories).inspect(transaction, checkpoint)
+                        }
+                    }
+                } catch (_: IOException) {
+                    inventoryUnavailable()
+                } catch (_: SecurityException) {
+                    inventoryUnavailable()
+                }
+            }
+        }
 
     /** Observe the existing owner only, without reopening Room or obtaining a file or provider write lane. */
     suspend fun defaultFolderImportStatus(activation: LibraryActivation, operation: String?): DefaultImportStatus =

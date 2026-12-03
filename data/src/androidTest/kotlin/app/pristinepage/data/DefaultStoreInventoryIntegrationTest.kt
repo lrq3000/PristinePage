@@ -22,7 +22,15 @@ import app.pristinepage.data.library.LocalLibrarySettingsBootstrap
 import app.pristinepage.data.library.SelectedAtelierDraftStore
 import app.pristinepage.data.library.withSelectedLibraryWriteLane
 import app.pristinepage.data.model.*
+import app.pristinepage.data.repository.CommittedIngestStageInspection
 import app.pristinepage.data.repository.IngestJobIdentity
+import app.pristinepage.data.repository.LocalOperationOwners
+import app.pristinepage.data.repository.RoomIngestCompletion
+import app.pristinepage.data.repository.RoomIngestLookup
+import app.pristinepage.data.repository.RoomIngestPhases
+import app.pristinepage.data.repository.RoomIngestPreparation
+import app.pristinepage.data.repository.RoomJobLeases
+import app.pristinepage.data.repository.RoomSourceStore
 import app.pristinepage.data.repository.RecipeAdmission
 import app.pristinepage.data.repository.SourceInput
 import app.pristinepage.data.repository.InventoryClassification
@@ -53,6 +61,89 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class DefaultStoreInventoryIntegrationTest {
+    @Test fun committedIngestDuplicateIsProvedButRetainedAcrossReopenRecoveryAndReplay() = runBlocking(Dispatchers.IO) {
+        withIsolatedFixture { _, isolated, privateFiles, activation ->
+            val root = privateFiles.resolve("store")
+            val (commit, filesBefore, rowsBefore) = openWithoutProvider(isolated).use { store ->
+                val (receipt, intent) = commitOrdinaryIngest(store, root)
+                val transaction = intent.transactionId
+                val stage = root.resolve("staging/${transaction.value}/original.part")
+                val final = root.resolve("sources/${intent.sourceBlobId.value}/original.bin")
+                assertArrayEquals(Files.readAllBytes(final), Files.readAllBytes(stage))
+                assertFalse(Files.isSameFile(stage, final))
+                write(root.resolve("staging/${transaction.value}/capture.part"), byteArrayOf(7))
+                write(root.resolve("quarantine/${id(27)}/original.part"), Files.readAllBytes(final))
+                val beforeFiles = files(root)
+                val sql = PrivateImportStore.OcrComposition.from(store).database.openHelper.readableDatabase
+                val beforeRows = rows(sql)
+                assertEquals(CommittedIngestStageInspection.DUPLICATE_REQUIRES_RECLAIM_AUTHORITY,
+                    store.inspectCommittedIngestStage(activation, transaction))
+                assertEquals(beforeFiles, files(root))
+                assertEquals(beforeRows, rows(sql))
+                Triple(receipt to transaction, beforeFiles, beforeRows)
+            }
+            val (committed, transaction) = commit
+            openWithoutProvider(isolated).use { reopened ->
+                repeat(2) {
+                    reopened.documents.reconcile()
+                    assertEquals(CommittedIngestStageInspection.DUPLICATE_REQUIRES_RECLAIM_AUTHORITY,
+                        reopened.inspectCommittedIngestStage(activation, transaction))
+                }
+                assertEquals(committed, reopened.sources.ingestBoundProvider("provider-is-unavailable", committed.sessionId))
+                val sql = PrivateImportStore.OcrComposition.from(reopened).database.openHelper.readableDatabase
+                assertEquals(rowsBefore, rows(sql))
+                assertEquals(filesBefore, files(root))
+                sql.query("PRAGMA foreign_key_check").use { assertFalse(it.moveToFirst()) }
+            }
+        }
+    }
+
+    @Test fun stageProofRefusesAnAliasedStageAndAnAtelierOwnedCommit() = runBlocking(Dispatchers.IO) {
+        withFixture { fixture, store, sql, activation ->
+            val root = fixture.resolve("files/store")
+            val (_, intent) = commitOrdinaryIngest(store, root)
+            val stage = root.resolve("staging/${intent.transactionId.value}/original.part")
+            val otherOwner = Files.createLink(root.resolve("staging/${intent.transactionId.value}/capture.part"), stage)
+            val aliased = files(root)
+            assertEquals(CommittedIngestStageInspection.UNPROVEN, store.inspectCommittedIngestStage(activation, intent.transactionId))
+            assertEquals(aliased, files(root))
+            Files.delete(otherOwner)
+            sql.execSQL("INSERT INTO AtelierDraft(draftId, stagingDocumentId, state, generation, step, createdAt) VALUES(?, ?, 'ACQUIRING', 1, 0, 1)",
+                arrayOf(id(99), intent.documentId.value))
+            val protected = rows(sql)
+            val separated = files(root)
+            assertEquals(CommittedIngestStageInspection.UNPROVEN, store.inspectCommittedIngestStage(activation, intent.transactionId))
+            assertEquals(protected, rows(sql))
+            assertEquals(separated, files(root))
+        }
+    }
+
+    private suspend fun openWithoutProvider(context: Context) =
+        PrivateImportStore.open(context, { error("No provider reads") }, { _, _ -> error("No inspection") })
+
+    private suspend fun commitOrdinaryIngest(store: PrivateImportStore, root: Path): Pair<IngestResult.Committed, IngestJournalIntent> {
+        val database = PrivateImportStore.OcrComposition.from(store).database
+        val files = SourceFiles(root.toFile())
+        val owners = LocalOperationOwners()
+        val completion = RoomIngestCompletion(database, files)
+        val lookup = RoomIngestLookup(database)
+        val preparation = RoomIngestPreparation(database)
+        val document = store.documents.createDocument("Synthetic ordinary album")
+        val batch = store.imports.beginImport(document, 1, null)
+        val reference = "content://fixture.documents/synthetic-source"
+        val item = store.selections.prepareSelection(batch.parentId, listOf(reference)).childIds.single()
+        val prepared = preparation.prepare(item, reference)
+        val final = files.finalFile(prepared.sourceBlobId.value).toPath()
+        // Model the supported already-present final path. The real move retains the real staged inode on this path.
+        val ingress = RoomSourceStore(files, { byteArrayOf(12, 34, 56).inputStream() }, { staged, _ ->
+            Files.createDirectories(final.parent)
+            Files.copy(staged.toPath(), final)
+            SourceInspection("image/png", PixelSize(2, 2), PixelSize(2, 2), 1, null, "fixture", "7".repeat(64))
+        }, preparation, lookup, completion, completion, RoomIngestPhases(database), RoomJobLeases(database, owners), owners)
+        val committed = ingress.ingestBoundProvider(reference, item) as IngestResult.Committed
+        return committed to checkNotNull(lookup.find(item))
+    }
+
     @Test fun populatedV8InventoryIsBoundedAndLeavesEveryRowAndByteUnchanged() = runBlocking(Dispatchers.IO) {
         withFixture { fixture, store, sql, activation ->
             val root = Files.createDirectories(fixture.resolve("files/store"))
