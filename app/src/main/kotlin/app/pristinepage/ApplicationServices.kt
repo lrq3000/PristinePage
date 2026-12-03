@@ -1189,7 +1189,7 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     private fun editorPageUnavailable(identity: EditorIdentity): Nothing =
         throw RepositoryFailure(OperationError(OperationErrorCode.SOURCE_UNAVAILABLE, false, "editor_page_unavailable", identity.pageId.value))
 
-    /** Capture the owned, detached pixels before leaving the lease so cancellation/late refusal cannot strand their allocation. */
+    /** Recheck saved membership at admission and before returning the pixel loan. A later tombstone does not revoke a detached loan or clear pixels already displayed. */
     private suspend fun <T : AutoCloseable> editorPixels(identity: EditorIdentity, sourceId: String, produce: suspend (ApplicationImports) -> T): T {
         suspend fun requireSource(graph: ApplicationImports) {
             if (editorPage(graph.store.catalog, identity).sourceId.value != sourceId) editorPageUnavailable(identity)

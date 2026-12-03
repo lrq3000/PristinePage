@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.pristinepage.data.model.*
+import app.pristinepage.editor.EditorViewModel
 import app.pristinepage.library.*
 import java.io.File
 import java.util.UUID
@@ -72,6 +73,40 @@ class AlbumDeletionJourneyTest {
             assertEquals(other, graph.store.catalog.load(other).document.documentId)
             assertArrayEquals(png, graph.store.committedSources.load(imported.sourceId).file.readBytes())
             assertArrayEquals(png, input.readBytes())
+        } finally {
+            check(input.delete() && !input.exists())
+        }
+    }
+
+    @Test fun anAlreadyOpenEditorCannotReadOrSaveAgainAfterTheAlbumIsRemoved() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val nonce = UUID.randomUUID().toString()
+        val dir = File(context.cacheDir, "editor-journey-fixtures")
+        check(dir.isDirectory || dir.mkdirs())
+        val input = File(dir, "$nonce.png")
+        check(input.createNewFile())
+        try {
+            input.writeBytes(OriginalPreviewIntegrationTest.asymmetricPng())
+            val services = (context.applicationContext as PristinePageApplication).services
+            val graph = services.imports()
+            val album = graph.store.documents.createDocument("Synthetic open editor $nonce")
+            val batch = graph.store.imports.beginImport(album, 1, null)
+            val scan = graph.photoImports.importProviderReferences(
+                listOf("content://${context.packageName}.editor-fixtures/$nonce"), batch.parentId,
+            ).single() as IngestResult.Committed
+            val library = compose.runOnUiThread { ViewModelProvider(compose.activity)[ImportLibraryViewModel::class.java].session }
+            compose.waitUntil(10_000) { !library.state.value.loading }
+            compose.runOnUiThread { library.accept(LibraryEvent.Open(album)) }
+            compose.waitUntil(10_000) { library.state.value.document?.pages?.singleOrNull()?.pageId == scan.pageId }
+            compose.onNodeWithTag("original-page-${scan.pageId.value}").performClick()
+            val editor = compose.runOnUiThread { ViewModelProvider(compose.activity)[EditorViewModel::class.java] }
+            compose.waitUntil(10_000) { editor.session.value?.preview?.value?.display != null }
+            val identity = app.pristinepage.editor.EditorIdentity(album, scan.pageId, graph.activation)
+            val page = services.loadDefaultEditorPage(identity)
+            val review = graph.store.documents.prepareDocumentDeletion(album, scan.documentRevision)
+            assertTrue(graph.store.documents.deleteDocument(album, review.documentRevision, review.confirmationId) is DocumentMutationResult.Applied)
+            assertTrue(runCatching { services.originalDefaultEditor(identity, page.sourceId.value).close() }.exceptionOrNull() is RepositoryFailure)
+            assertTrue(runCatching { services.saveDefaultEditorPage(identity, page.recipeRevision, page.recipe) }.exceptionOrNull() is RepositoryFailure)
         } finally {
             check(input.delete() && !input.exists())
         }

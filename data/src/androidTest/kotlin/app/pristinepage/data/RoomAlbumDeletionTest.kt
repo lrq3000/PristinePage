@@ -3,10 +3,15 @@ package app.pristinepage.data
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.pristinepage.core.ocr.OcrConfiguration
+import app.pristinepage.core.ocr.OcrError
+import app.pristinepage.core.ocr.OcrLanguagePack
+import app.pristinepage.core.ocr.OcrLanguagePacks
 import app.pristinepage.core.ocr.OcrLayout
+import app.pristinepage.core.ocr.OcrText
 import app.pristinepage.core.pipeline.OutputSpec
 import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.RenderPurpose
+import app.pristinepage.data.db.ALBUM_FACTS
 import app.pristinepage.data.db.OcrResultRow
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.model.*
@@ -157,27 +162,105 @@ class RoomAlbumDeletionTest {
             val repo = repository(f)
             val metadata = RoomMetadataAccess(f.database)
             val editable = RoomEditablePages(metadata, f.database.catalog()).load(f.document, f.pages.first())
-            val source = f.database.catalog().source(f.source)!!
             val database = f.database
-            val pending = RoomOcrQueue(database).enqueue(editable, OcrConfiguration("fixture-ocr", 1, OcrLayout.AUTOMATIC), rerun = false)
-            assertNotNull(pending)
+            val queue = RoomOcrQueue(database)
+            val configuration = OcrConfiguration("fixture-ocr", 1, OcrLayout.AUTOMATIC,
+                OcrLanguagePacks(listOf(OcrLanguagePack("eng", "d".repeat(64)))))
+            val owners = LeaseOwnerLiveness { LeaseOwnerState.ALIVE }
+            val attempts = RoomOcrAttempts(database, owners, leaseClock = { 0L })
+            val publisher = RoomOcrResults(database, owners, leaseClock = { 0L })
+            val owner = UUID.randomUUID().toString()
+            suspend fun start(rerun: Boolean): Pair<RoomOcrAttempts.Request, JobLease> {
+                val job = queue.enqueue(editable, configuration, rerun)
+                val intent = metadata.transaction { checkNotNull(RoomOcrCurrentWork(database).readInTransaction(editable.pageId)).intent }
+                val request = RoomOcrAttempts.Request(job, intent)
+                assertTrue(attempts.admit(request))
+                return request to (attempts.start(request, owner, 500) as AcquireLeaseResult.Granted).lease
+            }
+            val text = OcrText("PristineSynthetic")
+            val (initial, initialLease) = start(rerun = false)
+            publisher.publish(initial, initialLease, text)
+            val savedResult = OcrResultRow.fromRecognition(initial.binding.input, configuration, text)
             val results = database.ocrResults()
-            val text = "PristineSynthetic"
-            assertTrue(results.writeResult(OcrResultRow(0, editable.pageId.value, editable.recipeRevision, source.pixelSha256,
-                "fixture-ocr", 1, "AUTOMATIC", text, null)))
-            val terms = checkNotNull(OcrSearchTerms.create(text))
+            val terms = checkNotNull(OcrSearchTerms.create("PristineSynthetic"))
             assertEquals(listOf(editable.pageId.value), results.matchPages(terms, null, 2).map { it.pageId })
-            fun admitsLiveWrite() = database.ocrPageWork().liveInputMatches(editable.pageId.value, f.document.value,
-                source.sourceId, editable.recipeRevision, editable.recipeHash, source.pixelSha256)
-            assertTrue(admitsLiveWrite())
+
+            val (late, lateLease) = start(rerun = true)
+            val running = repo.prepareDocumentDeletion(f.document, 1)
+            assertTrue(running.footprint.blocked)
+            assertTrue(repo.deleteDocument(f.document, 1, running.confirmationId) is DocumentMutationResult.Rejected)
+            assertNull(repo.readDocumentDeletion(f.document, running.confirmationId))
+            assertTrue(attempts.fail(late, lateLease, OcrError.ENGINE_FAILED))
+
+            // Supersede an unleased generation without deleting its source pin or its predecessor's result.
+            val current = queue.enqueue(editable, configuration, rerun = true)
             val review = repo.prepareDocumentDeletion(f.document, 1)
-            assertEquals(1, review.footprint.unresolvedWork)
+            assertEquals(2, review.footprint.unresolvedWork)
             assertFalse(review.footprint.blocked)
             assertTrue(repo.deleteDocument(f.document, 1, review.confirmationId) is DocumentMutationResult.Applied)
-            assertFalse(admitsLiveWrite())
-            assertTrue(results.hasResult(editable.pageId.value))
+            val failure = runCatching { publisher.publish(late, lateLease, OcrText("Late recognition")) }.exceptionOrNull() as RepositoryFailure
+            assertEquals("ocr_job_no_longer_current", failure.error.safeMessageKey)
+            for (job in listOf(initial.jobId, late.jobId, current)) {
+                assertTrue(database.ocrPageWork().hasExactJobPin(job.value, editable.sourceId.value))
+            }
+            assertTrue(results.matchesResult(savedResult))
             assertTrue(results.matchPages(terms, null, 2).isEmpty())
             f.assertForeignKeys()
+        }
+    }
+
+    @Test fun theRealPublisherRefusesAnOtherwiseAdmittedLeaseOnceItsAlbumIsInactive() = runBlocking {
+        fixture { f ->
+            val database = f.database
+            val metadata = RoomMetadataAccess(database)
+            val page = RoomEditablePages(metadata, database.catalog()).load(f.document, f.pages.first())
+            val configuration = OcrConfiguration("fixture-ocr", 1, OcrLayout.AUTOMATIC,
+                OcrLanguagePacks(listOf(OcrLanguagePack("eng", "d".repeat(64)))))
+            val owners = LeaseOwnerLiveness { LeaseOwnerState.ALIVE }
+            val attempts = RoomOcrAttempts(database, owners, leaseClock = { 0L })
+            val publisher = RoomOcrResults(database, owners, leaseClock = { 0L })
+            val job = RoomOcrQueue(database).enqueue(page, configuration, rerun = false)
+            val intent = metadata.transaction { checkNotNull(RoomOcrCurrentWork(database).readInTransaction(page.pageId)).intent }
+            val request = RoomOcrAttempts.Request(job, intent)
+            assertTrue(attempts.admit(request))
+            val lease = (attempts.start(request, UUID.randomUUID().toString(), 500) as AcquireLeaseResult.Granted).lease
+            // Deletion itself refuses a running claim. Set just the lifecycle in this isolated fixture to exercise the publisher's independent last check.
+            database.openHelper.writableDatabase.execSQL("UPDATE Document SET lifecycle='TOMBSTONED',deletedAt=1 WHERE documentId=?",
+                arrayOf<Any>(f.document.value))
+            val failure = runCatching { publisher.publish(request, lease, OcrText("Late recognition")) }.exceptionOrNull() as RepositoryFailure
+            assertEquals("ocr_job_no_longer_current", failure.error.safeMessageKey)
+            assertNull(database.ocrResults().libraryResultRevision(page.pageId.value))
+            assertEquals("RUNNING", database.jobLeases().job(job.value)?.state)
+            assertTrue(database.ocrPageWork().hasExactJobPin(job.value, page.sourceId.value))
+        }
+    }
+
+    @Test fun populatedNativeTextExportJoinUsesTheProducerKey() = runBlocking {
+        fixture { f ->
+            val sql = f.database.openHelper.writableDatabase
+            RoomMetadataAccess(f.database).transaction {
+                repeat(192) {
+                    val job = UUID.randomUUID().toString()
+                    val transaction = UUID.randomUUID().toString()
+                    val artifact = UUID.randomUUID().toString()
+                    val input = "pristinepage-ocr-page-v2\u0000${f.document.value}\u0000".toByteArray()
+                    sql.execSQL("""INSERT INTO Job VALUES (?, 'PAGE_OCR', ?, ?, NULL, NULL, ?, 'SUCCEEDED',
+                        1,NULL,NULL,1,NULL,NULL,0,0)""", arrayOf<Any>(job, "fixture/$job", "d".repeat(64), input))
+                    val payload = listOf("pristinepage-ocr-text-export-v1", transaction, artifact, job,
+                        "d".repeat(64), "e".repeat(64), "21").joinToString("\u0000").toByteArray()
+                    sql.execSQL("""INSERT INTO FileTransaction VALUES (?, 'OCR_TEXT', ?, 'COMMITTED',
+                        NULL,NULL,NULL,NULL,NULL,?,1,NULL,0)""", arrayOf<Any>(transaction, artifact, payload))
+                }
+            }
+            sql.query(ALBUM_FACTS, arrayOf<Any>(f.document.value)).use { rows ->
+                var exports = 0
+                while (rows.moveToNext()) if (rows.getString(0) == "TEXT_EXPORT") exports++
+                assertEquals(192, exports)
+            }
+            sql.query("EXPLAIN QUERY PLAN $ALBUM_FACTS", arrayOf<Any>(f.document.value)).use { rows ->
+                val plan = buildList { while (rows.moveToNext()) add(rows.getString(3)) }
+                assertTrue(plan.joinToString("\n"), plan.any { it.contains("SEARCH") && it.contains("textProducer") && it.contains("jobId=?") })
+            }
         }
     }
 
@@ -217,19 +300,20 @@ class RoomAlbumDeletionTest {
         }
     }
 
-    @Test fun latePageRetirementFailureRollsBackTombstoneConsumptionAndMetadata() = runBlocking {
+    @Test fun lateUndoClosureFailureRollsBackTombstoneConsumptionAndMetadata() = runBlocking {
         fixture { f ->
             val repo = repository(f)
-            val review = repo.prepareDocumentDeletion(f.document, 1)
+            val revision = (repo.duplicatePage(f.pages.first(), 1) as DocumentMutationResult.Applied).documentRevision
+            val review = repo.prepareDocumentDeletion(f.document, revision)
             val sql = f.database.openHelper.writableDatabase
-            sql.execSQL("""CREATE TRIGGER refuse_page_retirement AFTER DELETE ON Page
-                BEGIN SELECT RAISE(ABORT, 'fixture'); END""")
+            sql.execSQL("""CREATE TRIGGER refuse_undo_closure AFTER UPDATE ON UndoEntry
+                WHEN NEW.state='EXPIRED' BEGIN SELECT RAISE(ABORT, 'fixture'); END""")
             val before = f.metadataState()
-            assertTrue(repo.deleteDocument(f.document, 1, review.confirmationId) is DocumentMutationResult.Rejected)
+            assertTrue(repo.deleteDocument(f.document, revision, review.confirmationId) is DocumentMutationResult.Rejected)
             assertEquals(before, f.metadataState())
             assertNull(repo.readDocumentDeletion(f.document, review.confirmationId))
-            sql.execSQL("DROP TRIGGER refuse_page_retirement")
-            assertTrue(repo.deleteDocument(f.document, 1, review.confirmationId) is DocumentMutationResult.Applied)
+            sql.execSQL("DROP TRIGGER refuse_undo_closure")
+            assertTrue(repo.deleteDocument(f.document, revision, review.confirmationId) is DocumentMutationResult.Applied)
         }
     }
 

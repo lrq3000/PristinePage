@@ -14,7 +14,7 @@ class RoomMetadataAccess @JvmOverloads constructor(
 ) : MetadataAccess {
     internal val albumDeletion by lazy {
         defaultDeletionActivation?.let {
-            RoomAlbumDeletion(this, AlbumDeletionQueries(database.openHelper.writableDatabase), it, deletionElapsed)
+            RoomAlbumDeletion(this, AlbumDeletionQueries(database.openHelper.writableDatabase), RoomOcrJobReader(database), it, deletionElapsed)
         }
     }
     internal val libraryScanNames by lazy { RoomLibraryScanNames(database.libraryScanNames()) }

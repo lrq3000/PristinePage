@@ -96,19 +96,51 @@ class AlbumDeletionSqlTest(unittest.TestCase):
         self.assertEqual((1,), self.db.execute("SELECT documentRevision FROM Document WHERE documentId=?", (self.album,)).fetchone())
         self.assertEqual((0,), self.query("UNCOVERED_OWNER", self.album).fetchone())
 
-    def test_recipe_retirement_requires_leaf_first_and_can_commit_with_page_removal(self):
+    def test_logical_tombstone_keeps_v8_names_history_and_foreign_payload_references(self):
         self.db.execute("UPDATE Page SET currentRecipeRevision=2 WHERE pageId=?", (self.page,))
         self.db.execute("INSERT INTO RecipeRevision VALUES (?, 2, ?, 1, x'02', ?, 1, 0)", (self.page, self.source, "d" * 64))
         self.db.execute("INSERT INTO LibraryScanName VALUES (?, ?, 'Synthetic.jpg', 'synthetic.jpg')", (self.page, self.album))
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.query("RETIRE_RECIPE", self.page, self.source, 1)
-        self.assertEqual(1, self.query("RETIRE_RECIPE", self.page, self.source, 2).rowcount)
-        self.assertEqual(1, self.query("RETIRE_RECIPE", self.page, self.source, 1).rowcount)
-        self.assertEqual(1, self.query("RETIRE_PAGE", self.album, self.page, self.source).rowcount)
+        reference = f"synthetic foreign payload {self.page}".encode()
+        self.db.execute("INSERT INTO UndoEntry VALUES (?, ?, ?, ?, 'PAGE_REMOVE', 1, 90, 'EXPIRED')",
+                        (self.tx, self.other, reference, reference))
+        self.assertEqual(1, self.query("TOMBSTONE_ALBUM", 2, 7, 7, self.album, 1).rowcount)
         self.db.commit()
         self.assertEqual([], self.db.execute("PRAGMA foreign_key_check").fetchall())
-        self.assertEqual([], self.db.execute("SELECT pageId FROM LibraryScanName").fetchall())
+        self.assertEqual([(self.page,)], self.db.execute("SELECT pageId FROM LibraryScanName").fetchall())
+        self.assertEqual([(1,), (2,)], self.db.execute("SELECT recipeRevision FROM RecipeRevision ORDER BY recipeRevision").fetchall())
+        self.assertEqual([(reference, reference)], self.db.execute("SELECT beforeState,afterState FROM UndoEntry").fetchall())
         self.assertEqual([(self.blob,)], self.db.execute("SELECT sourceBlobId FROM SourceBlob").fetchall())
+
+    def test_direct_unknown_album_journal_and_asset_pin_are_projected(self):
+        self.db.execute("""INSERT INTO FileTransaction VALUES (?, 'FUTURE_OPERATION', ?, 'INTENT',
+                        NULL, NULL, NULL, NULL, NULL, zeroblob(90), 1, NULL, 7)""", (self.tx, self.album))
+        self.db.execute("INSERT INTO AssetPin VALUES ('DOCUMENT', ?, ?, 'fixture', x'01')", (self.album, "a" * 64))
+        self.assertIn(("UNKNOWN_JOURNAL", self.tx, f"{self.album}/FUTURE_OPERATION/INTENT/1/7"),
+                      self.query("ALBUM_FACTS", self.album).fetchall())
+        self.assertIn(("ASSET_PIN", self.album, f"DOCUMENT/{'a' * 64}"), self.query("ALBUM_FACTS", self.album).fetchall())
+        self.assertEqual([], self.query("ALBUM_FACTS", self.other).fetchall())
+
+    def test_journal_inventory_limits_refuse_instead_of_trusting_the_first_2048(self):
+        self.db.executemany("""INSERT INTO FileTransaction VALUES (?, 'FUTURE_OPERATION', ?, 'INTENT',
+                            NULL, NULL, NULL, NULL, NULL, x'01', ?, NULL, 7)""",
+                            [(str(UUID(int=n+50)), self.other, n+1) for n in range(2049)])
+        self.assertIn(("SCAN_LIMIT", self.album, "ownership"), self.query("ALBUM_FACTS", self.album).fetchall())
+
+    def test_obsolete_ocr_pin_and_render_journal_are_bound_to_this_album(self):
+        ocr, render, journal = (str(UUID(int=n)) for n in (10, 11, 12))
+        digest = "f" * 64
+        self.db.executemany("""INSERT INTO Job VALUES (?, ?, ?, ?, NULL, NULL, x'01', ?, 1, NULL, NULL, 1, NULL, NULL, 0, 0)""",
+                            [(ocr, "PAGE_OCR", f"ocr-page-v2/{self.page}/1", digest, "ADMITTED"),
+                             (render, "PAGE_RENDER", "page-render-v1:fixture", digest, "RUNNING")])
+        self.db.executemany("INSERT INTO SourceReference VALUES ('JOB', ?, ?, 0)", [(ocr, self.source), (render, self.source)])
+        self.db.execute("""INSERT INTO FileTransaction VALUES (?, 'RENDER', ?, 'INTENT',
+                        NULL, NULL, NULL, NULL, NULL, x'01', 1, NULL, 7)""", (journal, render))
+        before = self.query("ALBUM_FACTS", self.album).fetchall()
+        self.assertIn(("OCR_JOB", ocr, f"{self.page}/{self.source}/ADMITTED/{digest}/1/1"), before)
+        self.assertIn(("JOURNAL", journal, f"{render}/RENDER/INTENT/1/7"), before)
+        self.db.execute("UPDATE FileTransaction SET state='SEALED' WHERE transactionId=?", (journal,))
+        self.assertIn(("JOURNAL", journal, f"{render}/RENDER/SEALED/1/7"), self.query("ALBUM_FACTS", self.album).fetchall())
+        self.assertEqual([], self.query("ALBUM_FACTS", self.other).fetchall())
 
     def test_export_text_from_the_same_album_remains_in_the_disclosed_footprint(self):
         producer, artifact, txn = (str(UUID(int=n)) for n in (10, 11, 12))
@@ -120,6 +152,9 @@ class AlbumDeletionSqlTest(unittest.TestCase):
                         NULL, NULL, NULL, NULL, NULL, ?, 1, NULL, 0)""", (txn, artifact, payload))
         self.assertIn(("TEXT_EXPORT", txn, "COMMITTED"), self.query("ALBUM_FACTS", self.album).fetchall())
         self.assertEqual([], self.query("ALBUM_FACTS", self.other).fetchall())
+        statement = re.search(r'const val ALBUM_FACTS\s*=\s*"""(.*?)"""', SQL.read_text(encoding="utf-8"), re.S)[1]
+        plan = [step[3] for step in self.db.execute("EXPLAIN QUERY PLAN " + statement, (self.album,))]
+        self.assertTrue(any("SEARCH" in step and "textProducer" in step and "jobId=?" in step for step in plan), plan)
 
     def test_inventory_separates_a_metadata_receipt_from_file_authority(self):
         source = INVENTORY_SQL.read_text(encoding="utf-8")

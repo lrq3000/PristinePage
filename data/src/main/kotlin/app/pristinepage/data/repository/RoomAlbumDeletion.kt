@@ -15,14 +15,14 @@ import java.util.UUID
 internal class RoomAlbumDeletion(
     private val metadata: RoomMetadataAccess,
     private val sql: AlbumDeletionQueries,
+    private val ocrJobs: RoomOcrJobReader,
     private val activation: LibraryActivation,
     private val elapsed: () -> Long,
 ) {
     private data class Inventory(
         val revision: Long, val title: String, val pageCount: Int, val footprint: DocumentDeletionFootprint,
-        val facts: List<AlbumDeletionFact>, val retirement: List<RetiredPage>,
+        val facts: List<AlbumDeletionFact>,
     )
-    private data class RetiredPage(val id: String, val source: String, val revisions: List<Long>)
     private data class Offer(val album: DocumentId, val issued: Long, val inventory: Inventory, val intent: ByteArray)
 
     // All accesses are serialized by the Room writer transaction; the insert-only Confirmation PK is the durable one-time spend.
@@ -75,10 +75,6 @@ internal class RoomAlbumDeletion(
             for (undo in live.facts.filter { it.kind == "UNDO" && it.binding == "AVAILABLE" }) {
                 check(sql.closeUndo(album.value, undo.id))
             }
-            for (page in live.retirement) {
-                checkpoint()
-                sql.retireUnownedPage(album.value, page.id, page.source, page.revisions)
-            }
             val stored = checkNotNull(sql.receipt(album.value, id.value))
             check(stored.revision == expected && stored.pageCount == live.pageCount && stored.title == live.title && stored.intent.contentEquals(offer.intent))
             checkpoint()
@@ -105,7 +101,7 @@ internal class RoomAlbumDeletion(
             repeat(factCount) {
                 require(input.readUTF().length in 1..16)
                 requireOpaqueId(input.readUTF())
-                require(input.readUTF().length in 1..160)
+                require(input.readUTF().length in 1..192)
             }
             val retirementCount = input.readInt()
             require(retirementCount in 0..factCount)
@@ -139,10 +135,12 @@ internal class RoomAlbumDeletion(
             fields.size == 3 && SourceId(fields[0]).value == fields[0] &&
                 (fields[1].toLongOrNull() ?: 0) > 0 && fields[2] in setOf("ACTIVE", "REMOVED")
         })
+        if (sql.hasRetainedAppend(album.value)) fail(OperationErrorCode.REVISION_CONFLICT, "album_delete_retained_append", album)
         if (sql.isShared(album.value)) fail(OperationErrorCode.REVISION_CONFLICT, "album_delete_shared_source", album)
         if (sql.hasUncoveredOwner(album.value)) fail(OperationErrorCode.INTEGRITY_FAILED, "album_delete_uncovered_owner", album)
 
         fun count(kind: String, matches: (String) -> Boolean) = groups[kind].orEmpty().count { matches(it.binding) }
+        val historicalOcr = groups["OCR_JOB"].orEmpty().associate { it.id to authenticateOcrJob(album, it) }
         val exports = count("ARTIFACT") { it == "READY" } + count("TEXT_EXPORT") { it == "COMMITTED" }
         val frozen = count("SNAPSHOT") { it in FROZEN }
         val shares = count("SHARE") { it.substringBefore('/') == "ACTIVE" && (it.substringAfter('/').toLongOrNull() ?: 0) > now }
@@ -150,36 +148,36 @@ internal class RoomAlbumDeletion(
             count("DRAFT") { it !in setOf("COMMITTED", "ABANDONED") }
         val unknown = count("OCR") {
             val fields = it.split('/')
-            fields.size != 3 || !runCatching { JobId(fields[0]) }.isSuccess || fields[1] !in JOB_STATES ||
-                (fields[2].toLongOrNull() ?: 0) <= 0
-        } + count("EXPORT_JOB") { it.substringBefore('/') !in EXPORT_JOBS || it.substringAfter('/') !in JOB_STATES } +
+            fields.size != 3 || historicalOcr[fields[0]] != fields[1] || (fields[2].toLongOrNull() ?: 0) <= 0
+        } + count("OCR_PRODUCER") { historicalOcr[it.substringBefore('/')] != "SUCCEEDED" || it.substringAfter('/') != "1" } +
+            count("EXPORT_JOB") { it.substringBefore('/') !in EXPORT_JOBS || it.substringAfter('/') !in JOB_STATES } +
             count("JOB_PIN") { it.substringAfter('/') !in JOB_STATES } + count("SNAPSHOT") { it !in SNAPSHOT_STATES } +
             count("UNDO") { it !in setOf("AVAILABLE", "APPLIED", "EXPIRED") } +
             count("SHARE") { it.substringBefore('/') !in setOf("ACTIVE", "REVOKED", "EXPIRED") || (it.substringAfter('/').toLongOrNull() ?: -1) < 0 } +
             count("PUBLICATION") { it !in UNRESOLVED_PUBLICATION && it !in TERMINAL_PUBLICATION } +
-            count("TEXT_EXPORT") { it !in SETTLED && it !in setOf("INTENT", "COPYING", "SEALED", "MOVED", "RETRYABLE") }
-        val coveredOcrWork = count("OCR") { it.substringAfter('/').substringBefore('/') in LIVE_JOBS }
+            count("TEXT_EXPORT") { it !in JOURNAL_STATES } + count("JOURNAL") { it.split('/').getOrNull(2) !in JOURNAL_STATES } +
+            groups["UNKNOWN_JOURNAL"].orEmpty().size + groups["ASSET_PIN"].orEmpty().size
+        val runningOcr = historicalOcr.values.count { it == "RUNNING" }
+        val queuedOcr = historicalOcr.values.count { it == "PENDING" || it == "ADMITTED" }
         val outgoing = count("PUBLICATION") { it in UNRESOLVED_PUBLICATION } + count("TEXT_EXPORT") { it !in SETTLED }
-        // A retained ingest or draft can authenticate a replay through the page, its current recipe, name and source. OCR and masks have their own replay/retention protocols.
-        val retirement = if (groups.keys.any { it in RETAIN_PAGE_OWNERS }) emptyList() else proveMetadataRetirement(pageFacts, groups["RECIPE"].orEmpty())
-        val footprint = DocumentDeletionFootprint(exports, frozen, shares, unsettled + unknown + coveredOcrWork + outgoing,
-            groups["BLOB"].orEmpty().isNotEmpty(), pageFacts.size != retirement.size, unsettled + unknown > 0)
-        return Inventory(doc.documentRevision, doc.title, pages.size, footprint, facts, retirement)
+        // A tombstone removes admission only. Keep even apparently unowned page records: polymorphic and serialized foreign owners do not have a complete inverse index.
+        val footprint = DocumentDeletionFootprint(exports, frozen, shares, unsettled + unknown + runningOcr + queuedOcr + outgoing,
+            groups["BLOB"].orEmpty().isNotEmpty(), pageFacts.isNotEmpty(), unsettled + unknown + runningOcr > 0)
+        return Inventory(doc.documentRevision, doc.title, pages.size, footprint, facts)
     }
 
-    private fun proveMetadataRetirement(pages: List<AlbumDeletionFact>, revisions: List<AlbumDeletionFact>): List<RetiredPage> {
-        val byPage = revisions.groupBy { it.id }
-        return pages.map { page ->
-            val (source, current) = page.binding.split('/')
-            val history = byPage[page.id].orEmpty().associate {
-                val (revision, parent) = it.binding.split('/')
-                revision.toLong() to parent.toLong()
-            }
-            require(history.containsKey(current.toLong()) && history.all { (revision, parent) ->
-                revision > 0 && (parent == 0L || parent in 1 until revision && history.containsKey(parent))
-            })
-            RetiredPage(page.id, source, history.keys.sortedDescending())
-        }
+    private fun authenticateOcrJob(album: DocumentId, fact: AlbumDeletionFact): String {
+        val parts = fact.binding.split('/')
+        require(parts.size == 6)
+        val (page, source, state, digest) = parts
+        val generation = parts[4].toLong()
+        val extent = parts[5].toInt()
+        require(generation > 0 && generation.toString() == parts[4] && extent in 1..3532)
+        val (intent, job) = ocrJobs.recoverInTransaction(JobId(fact.id), PageId(page), generation, digest, extent)
+        require(intent.documentId == album && intent.sourceId.value == source &&
+            job.state == state && job.canonicalInputSha256 == digest && RoomOcrAttempts.hasConsistentStoredState(job) &&
+            sql.hasOcrInput(album.value, page, source, intent.input.recipeRevision, intent.recipeSha256, intent.input.sourcePixelSha256))
+        return state
     }
 
     private fun encode(album: DocumentId, id: ConfirmationId, inventory: Inventory): ByteArray = ByteArrayOutputStream().also { bytes ->
@@ -205,8 +203,8 @@ internal class RoomAlbumDeletion(
                 output.writeUTF(fact.id)
                 output.writeUTF(fact.binding)
             }
-            output.writeInt(inventory.retirement.size)
-            for (page in inventory.retirement) output.writeUTF(page.id)
+            // Preserve the v1 receipt field for reading older records. This command never retires pages.
+            output.writeInt(0)
         }
         require(bytes.size() <= 524288 - 32)
     }.toByteArray().let { digest(it) + it }
@@ -222,6 +220,7 @@ internal class RoomAlbumDeletion(
         const val RECEIPT_TAG = "pristinepage-delete-album-v1"
         const val REVIEW_MILLIS = 120_000L
         val SETTLED = setOf("COMMITTED", "CANCELED", "FAILED", "QUARANTINED")
+        val JOURNAL_STATES = SETTLED + setOf("INTENT", "COPYING", "SEALED", "MOVED", "RETRYABLE")
         val FROZEN = setOf("FROZEN", "RENDERING", "ASSEMBLING")
         val SNAPSHOT_STATES = FROZEN + setOf("PRIVATE_READY", "FAILED", "CANCELED", "EXPIRED")
         val LIVE_JOBS = setOf("PENDING", "ADMITTED", "RUNNING", "CHECKPOINTED", "RETRYABLE", "WAITING_RESOURCE", "INTERRUPTED")
@@ -229,6 +228,5 @@ internal class RoomAlbumDeletion(
         val EXPORT_JOBS = setOf("PAGE_RENDER", "EXPORT_ASSEMBLY", "ALBUM_ARTIFACT")
         val UNRESOLVED_PUBLICATION = setOf("WAITING_DESTINATION", "WRITING", "COPYING", "PARTIAL_EXTERNAL", "NEEDS_VERIFICATION")
         val TERMINAL_PUBLICATION = setOf("OUTPUT_COMPLETED", "READBACK_VERIFIED", "CANCELED", "PERMISSION_LOST", "DESTINATION_REFUSED", "FAILED")
-        val RETAIN_PAGE_OWNERS = setOf("UNDO", "MASK", "IMPORT", "INGEST", "DRAFT", "OCR", "OCR_RESULT", "RENDER", "JOB_PIN", "TEXT_EXPORT")
     }
 }

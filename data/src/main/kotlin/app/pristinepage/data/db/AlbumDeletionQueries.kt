@@ -2,6 +2,9 @@ package app.pristinepage.data.db
 
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SimpleSQLiteQuery
+import app.pristinepage.data.model.OperationError
+import app.pristinepage.data.model.OperationErrorCode
+import app.pristinepage.data.model.RepositoryFailure
 
 internal data class AlbumDeletionFact(val kind: String, val id: String, val binding: String)
 internal data class AlbumDeletionRecord(val id: String, val revision: Long, val pageCount: Int, val title: String, val intent: ByteArray)
@@ -9,12 +12,21 @@ internal data class AlbumDeletionRecord(val id: String, val revision: Long, val 
 /** Uses the same writable Room connection as the command. No paths, provider URIs, job inputs, recipe bytes or OCR text enter this projection. */
 internal class AlbumDeletionQueries(private val db: SupportSQLiteDatabase) {
     fun isShared(album: String): Boolean = flag(SHARED_ALBUM_SOURCE, album)
+    fun hasRetainedAppend(album: String): Boolean = flag(SHARED_ATELIER_APPEND, album)
     fun hasUncoveredOwner(album: String): Boolean = flag(UNCOVERED_OWNER, album)
+    fun hasOcrInput(album: String, page: String, source: String, revision: Long, recipe: String, pixels: String): Boolean =
+        db.query(SimpleSQLiteQuery("""SELECT EXISTS(SELECT 1 FROM Page p JOIN RecipeRevision r ON r.pageId=p.pageId
+            JOIN Source s ON s.sourceId=p.sourceId WHERE p.documentId=? AND p.pageId=? AND p.sourceId=?
+            AND r.sourceId=p.sourceId AND r.recipeRevision=? AND r.recipeSha256=? AND s.pixelSha256=?)""",
+            arrayOf<Any>(album, page, source, revision, recipe, pixels))).use { it.moveToFirst() && it.getInt(0) == 1 }
 
     fun facts(album: String): List<AlbumDeletionFact> = db.query(ALBUM_FACTS, arrayOf<Any>(album)).use { rows ->
         buildList {
             while (rows.moveToNext()) {
-                require(size < 2048 && !rows.isNull(0) && !rows.isNull(1) && !rows.isNull(2))
+                if (size == 2048 || rows.getString(0) == "SCAN_LIMIT") {
+                    throw RepositoryFailure(OperationError(OperationErrorCode.RESOURCE_LIMIT, false, "album_delete_review_limit", album))
+                }
+                require(!rows.isNull(1) && !rows.isNull(2))
                 add(AlbumDeletionFact(rows.getString(0), rows.getString(1), rows.getString(2)))
             }
         }.sortedWith(compareBy(AlbumDeletionFact::kind, AlbumDeletionFact::id, AlbumDeletionFact::binding))
@@ -38,19 +50,6 @@ internal class AlbumDeletionQueries(private val db: SupportSQLiteDatabase) {
 
     fun closeUndo(album: String, id: String): Boolean =
         update("UPDATE UndoEntry SET state='EXPIRED' WHERE documentId=? AND undoId=? AND state='AVAILABLE'", album, id) == 1
-
-    fun retireUnownedPage(album: String, page: String, source: String, revisions: List<Long>) {
-        // The preflight proved exact local ownership. Remove polymorphic references before their owners; descending revision order handles RESTRICT parents.
-        for (revision in revisions) {
-            check(update("DELETE FROM SourceReference WHERE ownerType='RECIPE_HISTORY' AND ownerId=? AND sourceId=?",
-                "recipe-v1/$page/$revision", source) == 1)
-            check(update(RETIRE_RECIPE, page, source, revision) == 1)
-        }
-        check(update("DELETE FROM SourceReference WHERE ownerType='PAGE' AND ownerId=? AND sourceId=?", page, source) == 1)
-        check(update(RETIRE_PAGE, album, page, source) == 1)
-        check(update("""UPDATE Source SET refCount=(SELECT COUNT(*) FROM SourceReference WHERE sourceId=?)
-            WHERE sourceId=? AND state='READY'""", source, source) == 1)
-    }
 
     fun receipt(album: String, id: String?): AlbumDeletionRecord? = db.query(SimpleSQLiteQuery(
         """SELECT CASE WHEN
@@ -96,12 +95,11 @@ private const val TOMBSTONE_ALBUM = """
     WHERE documentId=? AND documentRevision=? AND lifecycle='ACTIVE' AND deletedAt IS NULL
 """
 
-private const val RETIRE_RECIPE = """
-    DELETE FROM RecipeRevision WHERE pageId=? AND sourceId=? AND recipeRevision=?
-"""
-
-private const val RETIRE_PAGE = """
-    DELETE FROM Page WHERE documentId=? AND pageId=? AND sourceId=?
+private const val SHARED_ATELIER_APPEND = """
+    SELECT EXISTS(SELECT 1 FROM AtelierDraft d
+        JOIN Page staged ON staged.documentId=d.stagingDocumentId
+        JOIN Page saved ON saved.documentId=d.committedDocumentId AND saved.sourceId=staged.sourceId
+        WHERE d.committedDocumentId=? AND d.state='COMMITTED' AND d.stagingDocumentId<>d.committedDocumentId)
 """
 
 private const val SHARED_ALBUM_SOURCE = """
@@ -176,8 +174,8 @@ private const val UNCOVERED_OWNER = """
             WHEN 'EXPORT_PAGE' THEN EXISTS(SELECT 1 FROM ExportPage ep JOIN ExportSnapshot e ON e.snapshotId=ep.snapshotId, album a
                 WHERE ep.sourceId=x.sourceId AND e.documentId=a.id AND x.ownerId='export-page-v1/' || ep.snapshotId || '/' || ep.ordinal)
             WHEN 'JOB' THEN EXISTS(SELECT 1 FROM Job j WHERE j.jobId=x.ownerId AND (
-                (j.kind='PAGE_OCR' AND EXISTS(SELECT 1 FROM OcrPageWork w JOIN pages p ON p.pageId=w.pageId
-                    WHERE p.sourceId=x.sourceId AND (w.jobId=j.jobId OR w.resultJobId=j.jobId)))
+                 (j.kind='PAGE_OCR' AND EXISTS(SELECT 1 FROM pages p WHERE p.sourceId=x.sourceId
+                     AND substr(j.idempotenceKey,1,49)='ocr-page-v2/' || p.pageId || '/'))
                 OR (j.kind='PAGE_RENDER' AND typeof(j.input)='blob' AND length(j.input) BETWEEN 1 AND 524288
                     AND substr(j.input,1,33)=CAST('pristinepage-render-input-v1' || char(0,0,0,0,36) AS BLOB)
                     AND EXISTS(SELECT 1 FROM ExportPage ep JOIN ExportSnapshot e ON e.snapshotId=ep.snapshotId, album a
@@ -189,23 +187,46 @@ private const val UNCOVERED_OWNER = """
 """
 
 // Select only identity and lifecycle scalars. The blob slices are the fixed position of the OCR producer UUID and the OCR input's tagged album UUID, not OCR text or destination data.
-private const val ALBUM_FACTS = """
+internal const val ALBUM_FACTS = """
     WITH album(id) AS (VALUES (?)),
          pages AS (SELECT p.pageId,p.sourceId,p.currentRecipeRevision,p.state FROM Page p, album a WHERE p.documentId=a.id),
          sources AS (SELECT DISTINCT s.sourceId,s.sourceBlobId FROM Source s JOIN pages p ON p.sourceId=s.sourceId),
          snapshots AS (SELECT e.snapshotId,e.state FROM ExportSnapshot e, album a WHERE e.documentId=a.id),
          artifacts AS (SELECT x.artifactId,x.state FROM ExportArtifact x JOIN snapshots e ON e.snapshotId=x.snapshotId),
          imports AS (SELECT i.sessionId,i.state FROM ImportSession i, album a WHERE i.documentId=a.id),
-         textExports AS (SELECT t.transactionId,t.state FROM FileTransaction t
-             JOIN Job j ON CAST(j.jobId AS BLOB)=substr(t.payload,107,36)
+         drafts AS (SELECT d.draftId,d.state FROM AtelierDraft d, album a
+             WHERE d.stagingDocumentId=a.id OR d.targetDocumentId=a.id OR d.committedDocumentId=a.id),
+         renders AS (SELECT r.renderId,r.jobId,r.state FROM RenderedPage r JOIN sources s ON s.sourceId=r.sourceId),
+         ocrJobs AS (SELECT j.jobId,j.state,j.canonicalInputSha256,p.sourceId,p.pageId,
+             substr(j.idempotenceKey,50) AS generation,length(j.input) AS extent FROM pages p JOIN Job j
+             ON j.idempotenceKey>=('ocr-page-v2/' || p.pageId || '/') AND j.idempotenceKey<('ocr-page-v2/' || p.pageId || '/:')),
+         jobIds(id) AS (SELECT j.jobId FROM Job j JOIN snapshots e ON e.snapshotId=j.snapshotId
+             UNION SELECT jobId FROM renders UNION SELECT jobId FROM ocrJobs
+             UNION SELECT x.ownerId FROM SourceReference x JOIN sources s ON s.sourceId=x.sourceId WHERE x.ownerType='JOB'),
+         owners(id) AS (SELECT id FROM album UNION SELECT pageId FROM pages UNION SELECT sourceId FROM sources
+             UNION SELECT sourceBlobId FROM sources UNION SELECT sessionId FROM imports UNION SELECT draftId FROM drafts
+             UNION SELECT undoId FROM UndoEntry u, album a WHERE u.documentId=a.id
+             UNION SELECT maskId FROM Mask m JOIN sources s ON s.sourceId=m.sourceId
+             UNION SELECT snapshotId FROM snapshots UNION SELECT artifactId FROM artifacts UNION SELECT renderId FROM renders
+             UNION SELECT id FROM jobIds UNION SELECT 'named-album-v1:' || id FROM jobIds),
+         assetOwners(ownerId,locator) AS (SELECT id,id FROM owners WHERE length(id)=36
+             UNION SELECT 'recipe-v1/' || r.pageId || '/' || r.recipeRevision,r.pageId FROM RecipeRevision r JOIN pages p ON p.pageId=r.pageId
+             UNION SELECT 'export-page-v1/' || e.snapshotId || '/' || e.ordinal,e.snapshotId FROM ExportPage e JOIN snapshots s ON s.snapshotId=e.snapshotId),
+         journalScan AS (SELECT rowid FROM FileTransaction ORDER BY rowid LIMIT 2049),
+         assetScan AS (SELECT rowid FROM AssetPin ORDER BY rowid LIMIT 2049),
+         textExports AS (SELECT t.transactionId,t.state FROM journalScan scan
+             JOIN FileTransaction t ON t.rowid=scan.rowid
+             JOIN Job textProducer ON textProducer.jobId=CAST(substr(t.payload,107,36) AS TEXT)
              CROSS JOIN album a
-             WHERE t.kind='OCR_TEXT' AND j.kind='PAGE_OCR'
-                 AND typeof(t.payload)='blob' AND length(t.payload) BETWEEN 274 AND 279
-                 AND substr(t.payload,1,32)=CAST('pristinepage-ocr-text-export-v1' || char(0) AS BLOB)
-                 AND (substr(j.input,1,62)=CAST('pristinepage-ocr-page-v1' || char(0) || a.id || char(0) AS BLOB)
-                   OR substr(j.input,1,62)=CAST('pristinepage-ocr-page-v2' || char(0) || a.id || char(0) AS BLOB))),
+             WHERE t.kind='OCR_TEXT' AND textProducer.kind='PAGE_OCR'
+                  AND typeof(t.payload)='blob' AND length(t.payload) BETWEEN 274 AND 279
+                  AND substr(t.payload,1,32)=CAST('pristinepage-ocr-text-export-v1' || char(0) AS BLOB)
+                  AND (substr(textProducer.input,1,62)=CAST('pristinepage-ocr-page-v1' || char(0) || a.id || char(0) AS BLOB)
+                    OR substr(textProducer.input,1,62)=CAST('pristinepage-ocr-page-v2' || char(0) || a.id || char(0) AS BLOB))),
          facts(kind,id,binding) AS (
-           SELECT 'PAGE',p.pageId,p.sourceId || '/' || p.currentRecipeRevision || '/' || p.state FROM pages p
+            SELECT 'SCAN_LIMIT',a.id,'ownership' FROM album a
+                WHERE (SELECT COUNT(*) FROM journalScan)=2049 OR (SELECT COUNT(*) FROM assetScan)=2049
+            UNION ALL SELECT 'PAGE',p.pageId,p.sourceId || '/' || p.currentRecipeRevision || '/' || p.state FROM pages p
            UNION ALL SELECT 'BLOB',s.sourceBlobId,s.sourceId FROM sources s
            UNION ALL SELECT 'RECIPE',r.pageId,r.recipeRevision || '/' || COALESCE(r.parentRevision,0) FROM RecipeRevision r JOIN pages p ON p.pageId=r.pageId
            UNION ALL SELECT 'UNDO',u.undoId,u.state FROM UndoEntry u, album a WHERE u.documentId=a.id
@@ -219,19 +240,35 @@ private const val ALBUM_FACTS = """
            UNION ALL SELECT 'EXPORT_JOB',j.jobId,j.kind || '/' || j.state FROM Job j JOIN snapshots e ON e.snapshotId=j.snapshotId
            UNION ALL SELECT 'IMPORT',i.sessionId,i.state FROM imports i
            UNION ALL SELECT 'INGEST',t.transactionId,t.state FROM imports i JOIN FileTransaction t ON t.kind='INGEST' AND t.ownerId=i.sessionId
-           UNION ALL SELECT 'DRAFT',d.draftId,d.state FROM AtelierDraft d, album a
-               WHERE d.stagingDocumentId=a.id OR d.targetDocumentId=a.id OR d.committedDocumentId=a.id
-           UNION ALL SELECT 'OCR',p.pageId,COALESCE(j.jobId,'') || '/' || COALESCE(j.state,'') || '/' || w.generation
-               FROM OcrPageWork w JOIN pages p ON p.pageId=w.pageId LEFT JOIN Job j ON j.jobId=w.jobId AND j.kind='PAGE_OCR'
+            UNION ALL SELECT 'DRAFT',d.draftId,d.state FROM drafts d
+            UNION ALL SELECT 'OCR_JOB',j.jobId,j.pageId || '/' || j.sourceId || '/' || j.state || '/' ||
+                j.canonicalInputSha256 || '/' || j.generation || '/' || j.extent FROM ocrJobs j
+            UNION ALL SELECT 'OCR',p.pageId,COALESCE(j.jobId,'') || '/' || COALESCE(j.state,'') || '/' || w.generation
+                FROM OcrPageWork w JOIN pages p ON p.pageId=w.pageId LEFT JOIN Job j ON j.jobId=w.jobId AND j.kind='PAGE_OCR'
+            UNION ALL SELECT 'OCR_PRODUCER',p.pageId,w.resultJobId || '/' || COALESCE(w.projectionVersion,0)
+                FROM OcrPageWork w JOIN pages p ON p.pageId=w.pageId WHERE w.resultJobId IS NOT NULL
            UNION ALL SELECT 'OCR_RESULT',p.pageId, r.recipeRevision || '/' || r.sourcePixelSha256
                FROM OcrResult r JOIN pages p ON p.pageId=r.pageId
-           UNION ALL SELECT 'RENDER',r.renderId,r.state FROM RenderedPage r JOIN sources s ON s.sourceId=r.sourceId
+            UNION ALL SELECT 'RENDER',r.renderId,r.state FROM renders r
+            UNION ALL SELECT CASE
+                WHEN (t.kind='INGEST' AND t.ownerId IN (SELECT sessionId FROM imports))
+                  OR (t.kind='RENDER' AND EXISTS(SELECT 1 FROM Job j
+                    WHERE j.jobId=t.ownerId AND j.kind='PAGE_RENDER' AND j.jobId IN (SELECT id FROM jobIds)))
+                  OR (t.kind='EXPORT' AND EXISTS(SELECT 1 FROM Job j WHERE j.jobId=substr(t.ownerId,16)
+                    AND t.ownerId='named-album-v1:' || j.jobId AND j.kind='ALBUM_ARTIFACT' AND j.jobId IN (SELECT id FROM jobIds)))
+                  OR t.transactionId IN (SELECT transactionId FROM textExports)
+                THEN 'JOURNAL' ELSE 'UNKNOWN_JOURNAL' END,
+                t.transactionId,t.ownerId || '/' || t.kind || '/' || t.state || '/' || t.attempt || '/' || t.updatedAt
+                FROM journalScan scan JOIN FileTransaction t ON t.rowid=scan.rowid
+                WHERE t.ownerId IN (SELECT id FROM owners) OR t.transactionId IN (SELECT transactionId FROM textExports)
+            UNION ALL SELECT 'ASSET_PIN',o.locator,p.ownerType || '/' || p.assetSha256
+                FROM assetScan scan JOIN AssetPin p ON p.rowid=scan.rowid JOIN assetOwners o ON o.ownerId=p.ownerId
            UNION ALL SELECT 'JOB_PIN',x.ownerId,x.sourceId || '/' || COALESCE(j.state,'')
                FROM SourceReference x JOIN sources s ON s.sourceId=x.sourceId LEFT JOIN Job j ON j.jobId=x.ownerId WHERE x.ownerType='JOB'
            UNION ALL SELECT 'PIN',s.sourceId,x.ownerType || '/' || x.ownerId
                FROM SourceReference x JOIN sources s ON s.sourceId=x.sourceId
          )
     SELECT kind, CASE WHEN (typeof(id)='text' AND length(CAST(id AS BLOB))=36) THEN id END,
-        CASE WHEN (typeof(binding)='text' AND length(CAST(binding AS BLOB)) BETWEEN 1 AND 160) THEN binding END
+         CASE WHEN (typeof(binding)='text' AND length(CAST(binding AS BLOB)) BETWEEN 1 AND 192) THEN binding END
       FROM facts LIMIT 2049
 """

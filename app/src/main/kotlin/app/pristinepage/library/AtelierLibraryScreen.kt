@@ -33,8 +33,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.isTraversalGroup
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -193,7 +195,11 @@ import kotlinx.coroutines.launch
                 state.deletedAlbum?.let { retained ->
                     item {
                         Column(Modifier.fillMaxWidth().testTag("album-delete-retained"), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(stringResource(R.string.album_delete_done), style = MaterialTheme.typography.titleMedium)
+                            Text(stringResource(R.string.album_delete_done), Modifier.semantics {
+                                heading()
+                                liveRegion = LiveRegionMode.Polite
+                            }, style = MaterialTheme.typography.titleMedium)
+                            Text(stringResource(R.string.album_delete_review_snapshot))
                             AlbumDeletionRetention(retained)
                             TextButton(onClick = { session.accept(LibraryEvent.DismissAlbumDeletionNotice) }) {
                                 Text(stringResource(R.string.album_delete_dismiss))
@@ -266,6 +272,8 @@ import kotlinx.coroutines.launch
                                 val message = when (error.safeMessageKey) {
                                     "album_delete_changed" -> R.string.album_delete_changed
                                     "album_delete_shared_source" -> R.string.album_delete_shared_owner
+                                    "album_delete_retained_append" -> R.string.album_delete_retained_append
+                                    "album_delete_review_limit" -> R.string.album_delete_review_limit
                                     "album_delete_review_invalid" -> R.string.album_delete_expired
                                     "album_delete_work_unresolved" -> R.string.album_delete_blocked
                                     "album_delete_delivery_unconfirmed", "album_delete_status_unavailable" -> R.string.album_delete_unconfirmed
@@ -374,9 +382,11 @@ import kotlinx.coroutines.launch
     state.deletionReview?.let { review ->
         AlertDialog(
             onDismissRequest = { if (!state.deleting) session.accept(LibraryEvent.CancelAlbumDeletion) },
-            title = { Text(stringResource(R.string.album_delete_named, review.title), Modifier.semantics { heading() }) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // The album title can be long; keep it in the scrollable body so it cannot crowd out the actions.
+                    Text(stringResource(R.string.album_delete_named, review.title), Modifier.semantics { heading() },
+                        style = MaterialTheme.typography.headlineSmall)
                     Text(stringResource(R.string.saved_page_count, review.pageCount))
                     Text(stringResource(R.string.album_delete_ends_editing))
                     AlbumDeletionRetention(review.footprint)
