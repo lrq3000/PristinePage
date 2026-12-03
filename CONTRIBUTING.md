@@ -37,7 +37,7 @@ The automated check covers the pull request author and the authors of the pull r
 
 Acceptance is recorded in the pull request's comment thread. The authoritative record is the acceptance comment itself: its author, body, timestamp, comment ID, and URL. The workflow reads the comment through the GitHub API and publishes a commit status. The comment thread is the signature store; there is no separate signature branch, database, or file. Maintainers must not delete or minimize acceptance comments before merge, and should preserve the comment ID and URL in the merge or release record. If an acceptance comment is edited or deleted, the workflow re-evaluates the pull request and may withdraw the passing status.
 
-The workflow does not check out or execute pull request code. It runs from the base repository on `pull_request_target` and `issue_comment` events. Its permissions are read-only for repository contents, pull requests, and issues, plus `statuses: write` to publish the required commit status. It uses the automatic `GITHUB_TOKEN`; no personal access token or repository secret is required. The only action used is pinned to an exact commit, not a floating tag.
+The workflow does not check out or execute pull request code. It runs from the base repository on `pull_request_target` and `issue_comment` events. Its permissions are read-only for repository contents and pull requests, with `issues: write` to maintain one prompt comment and `statuses: write` to publish the required commit status. It uses the automatic `GITHUB_TOKEN`; no personal access token or repository secret is required. The only action used is pinned to an exact commit, not a floating tag.
 
 The workflow publishes the commit status `CLA / contributor agreement` on the pull request's head commit. The repository must require that status before merge in branch protection or a repository ruleset. The workflow alone cannot prevent a merge. The workflow takes effect only after this file is merged to the default branch; the pull request that introduces it cannot be gated by it, so the maintainer must merge that process change under the existing review rules and then enable the required status. Repository administrators can bypass required checks; they must not do so without a recorded legal acceptance of the CLA.
 
@@ -65,7 +65,7 @@ Do not copy proprietary code, assets, model weights, or datasets. A public repos
 
 ## Pull request checklist
 
-Copy this checklist into your pull request and complete it honestly.
+Use the pull request template and review the full checklist below before requesting merge.
 
 - [ ] I have read [CLA.md](CLA.md) and posted the exact acceptance phrase as a single plain-text line in this pull request.
 - [ ] I am the author of the contribution, or I have authority to submit it and to make the assignment.
