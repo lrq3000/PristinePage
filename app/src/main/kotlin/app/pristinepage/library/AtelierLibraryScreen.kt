@@ -209,6 +209,9 @@ import kotlinx.coroutines.launch
                 }
                 if (state.reconnect) item {
                     Column {
+                        state.selectedFolderLabel?.takeIf { it.isNotBlank() }?.let {
+                            Text(it, style = MaterialTheme.typography.titleMedium)
+                        }
                         Text(stringResource(R.string.library_folder_unavailable))
                         TextButton(onClick = onReconnect, modifier = Modifier.heightIn(min = AtelierStyle.touchTarget)
                             .testTag("library-reconnect")) { Text(stringResource(R.string.library_reconnect)) }
