@@ -70,18 +70,19 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
     }
 
     class PendingPage internal constructor(
-        val tickets: List<NamedExportTicket>, val continuation: Long?, val lastScanned: Long?,
+        val tickets: List<NamedExportTicket>, val continuation: Long?, val through: Long?,
     )
 
     /** One bounded inspection window; the Room continuation is transient and never enters a scheduler payload. */
-    suspend fun pending(activation: LibraryActivation, after: Long?, limit: Int): PendingPage =
+    suspend fun pending(activation: LibraryActivation, after: Long?, through: Long?, limit: Int): PendingPage =
         withContext(Dispatchers.IO) {
             require(limit in 1..32)
             store.lifetime.retain(activation.libraryId) {
-                val rows = dao.namedWakeRows(namedExportScope(activation), after, limit)
+                val ceiling = through ?: dao.namedWakeCeiling() ?: return@retain PendingPage(emptyList(), null, null)
+                val rows = dao.namedWakeRows(namedExportScope(activation), after, ceiling, limit)
                 val tickets = rows.mapNotNull { row -> row.jobId?.let { NamedExportTicket(activation, JobId(it)) } }
-                val last = rows.lastOrNull()?.position
-                PendingPage(tickets, last.takeIf { rows.size == limit }, last)
+                val continuation = rows.lastOrNull()?.position?.takeIf { rows.size == limit && it < ceiling }
+                PendingPage(tickets, continuation, ceiling)
             }
         }
 
@@ -112,10 +113,26 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
     suspend fun status(ticket: NamedExportTicket): NamedExportDisposition = withContext(Dispatchers.IO) {
         storage(ticket.jobId.value) {
             store.lifetime.retain(ticket.jobId.value) {
-                metadata.transaction { terminalDisposition(readScopedJob(ticket)) ?: NamedExportDisposition.PENDING }
+                val observed = metadata.transaction { readScopedJob(ticket) }
+                terminalDisposition(observed)?.let { return@retain it }
+                if (!couldHaveUnleasedMarker(observed)) return@retain NamedExportDisposition.PENDING
+                // A live cooperating writer holds this lane across both registration and lease acquisition.
+                store.owners.withOrdinaryDerivedLane(ticket.jobId) {
+                    val job = metadata.transaction { readScopedJob(ticket) }
+                    terminalDisposition(job) ?: if (hasUnleasedMarker(ticket.jobId, job)) {
+                        NamedExportDisposition.OWNER_SLOT_BLOCKED
+                    } else NamedExportDisposition.PENDING
+                }
             }
         }
     }
+
+    private fun couldHaveUnleasedMarker(job: JobRow): Boolean =
+        job.leaseOwner == null && job.attempt in 0 until NAMED_EXPORT_ATTEMPTS &&
+            job.state in setOf("ADMITTED", "WAITING_RESOURCE", "RETRYABLE")
+
+    private fun hasUnleasedMarker(jobId: JobId, row: JobRow): Boolean =
+        couldHaveUnleasedMarker(row) && store.owners.namedAttemptOccupied(jobId, row.attempt + 1)
 
     suspend fun cancel(ticket: NamedExportTicket): Boolean =
         settleCancellation(ticket) == NamedExportDisposition.CANCELED
@@ -225,7 +242,9 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
             ExportAdmission(encoder::check), profile.rendererVersion, profile.encodingVersion, profile.backend, profile.precision)
 
     private suspend fun produceTicket(ticket: NamedExportTicket, encoder: Encoder, explicitlyCanceled: () -> Boolean): Ready {
-        val snapshot = metadata.transaction { ExportSnapshotId(checkNotNull(readScopedJob(ticket).snapshotId)) }
+        val row = metadata.transaction { readScopedJob(ticket) }
+        if (hasUnleasedMarker(ticket.jobId, row)) store.owners.spentNamedAttempt(ticket.jobId)
+        val snapshot = ExportSnapshotId(checkNotNull(row.snapshotId))
         val assembly = RoomFreshExportAssembly.forNamedAlbum(store, namedExportScope(ticket.activation)) { frozen, _ -> encoder.check(frozen) }
         val prepared = assembly.prepare(snapshot)
         if (prepared.jobId != ticket.jobId) integrity(ticket.jobId.value)

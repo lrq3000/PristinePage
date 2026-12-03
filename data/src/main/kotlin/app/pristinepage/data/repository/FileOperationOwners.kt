@@ -92,19 +92,28 @@ class FileOperationOwners @JvmOverloads constructor(root: File, retainedEnded: I
 
     /** One exclusive durable marker per named lease generation. An abandoned registration is preserved and blocks this slot rather than reusing its identity. */
     internal suspend fun <T> runNamedAttempt(job: JobId, attempt: Long, block: suspend CoroutineScope.(String) -> T): T {
-        require(attempt in 1..NAMED_EXPORT_ATTEMPTS)
-        val owner = UUID.nameUUIDFromBytes("named-export-owner-v1/${job.value}/$attempt".encodeToByteArray()).toString()
+        val owner = namedAttemptOwner(job, attempt)
         withContext(dispatcher) {
             try { pool.register(owner, rejectExisting = true) }
             catch (canceled: CancellationException) { throw canceled }
-            catch (_: FileAlreadyExistsException) {
-                throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT, false, "named_export_owner_slot_spent", job.value))
-            }
+            catch (_: FileAlreadyExistsException) { spentNamedAttempt(job) }
             catch (_: Exception) {
                 throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "owner_registration_failed", job.value))
             }
         }
         return pool.local.runRegistered(owner, block)
+    }
+
+    /** Observe under the ordinary-derived lane and outside Room. Presence alone blocks reuse; it grants no writer or termination authority. */
+    internal fun namedAttemptOccupied(job: JobId, attempt: Long): Boolean =
+        pool.operationRecordExists(pool.operationRecord(namedAttemptOwner(job, attempt)))
+
+    internal fun spentNamedAttempt(job: JobId): Nothing =
+        throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT, false, "named_export_owner_slot_spent", job.value))
+
+    private fun namedAttemptOwner(job: JobId, attempt: Long): String {
+        require(attempt in 1..NAMED_EXPORT_ATTEMPTS)
+        return UUID.nameUUIDFromBytes("named-export-owner-v1/${job.value}/$attempt".encodeToByteArray()).toString()
     }
 
     override suspend fun refresh(owner: String): LeaseOwnerState {
@@ -149,15 +158,17 @@ class FileOperationOwners @JvmOverloads constructor(root: File, retainedEnded: I
             return FileChannel.open(path, CREATE, WRITE, NOFOLLOW_LINKS)
         }
 
+        fun operationRecord(owner: String): File = beneath("ownership/operations/$owner.owner")
+
+        fun operationRecordExists(record: File): Boolean = try {
+            Files.readAttributes(record.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+            true
+        } catch (_: NoSuchFileException) { false }
+
         @Synchronized fun register(owner: String, rejectExisting: Boolean = false) {
             requireOpaqueId(owner)
-            val record = beneath("ownership/operations/$owner.owner")
-            if (rejectExisting) {
-                try {
-                    Files.readAttributes(record.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
-                    throw FileAlreadyExistsException(record.name)
-                } catch (_: NoSuchFileException) { /* CREATE_NEW still fences the write. */ }
-            }
+            val record = operationRecord(owner)
+            if (rejectExisting && operationRecordExists(record)) throw FileAlreadyExistsException(record.name)
             val process = lifetime ?: startLifetime().also { lifetime = it }
             check(process.channel.isOpen && process.lock.isValid) { "Process ownership channel lost" }
             Files.createDirectories(checkNotNull(record.parentFile).toPath())

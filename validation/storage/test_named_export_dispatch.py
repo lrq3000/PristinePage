@@ -44,6 +44,8 @@ class NamedExportDispatchTest(unittest.TestCase):
                          self.snapshot, b"frozen input", scope))
 
     def query(self, method, **bind):
+        if method == "namedWakeRows":
+            bind.setdefault("through", 2**63 - 1)
         pattern = r'@Query\("""((?:(?!""").)*)"""\)\s*internal abstract fun ' + method + r'\('
         match = re.search(pattern, DAO.read_text(encoding="utf-8"), re.S)
         self.assertIsNotNone(match, f"Missing production named-export query: {method}")
@@ -72,6 +74,15 @@ class NamedExportDispatchTest(unittest.TestCase):
         self.assertEqual([second, None, None], [job for _, job in following])
         self.db.execute("UPDATE ExportSnapshot SET state='PRIVATE_READY' WHERE snapshotId=?", (self.snapshot,))
         self.assertEqual([None] * 4, [job for _, job in self.query("namedWakeRows", scope=self.scope, after=None, limit=32)])
+
+    def test_scan_round_has_a_fixed_high_water_mark_despite_later_inserts(self):
+        first_row = self.db.execute("SELECT rowid FROM Job WHERE jobId=?", (self.job,)).fetchone()[0]
+        later = str(UUID(int=20))
+        self.insert_job(later, self.scope)
+        old_round = self.query("namedWakeRows", scope=self.scope, after=None, through=first_row, limit=32)
+        self.assertEqual([(first_row, self.job)], old_round.fetchall())
+        new_round = self.query("namedWakeRows", scope=self.scope, after=None, through=first_row + 1, limit=32)
+        self.assertEqual([(first_row, self.job), (first_row + 1, later)], new_round.fetchall())
 
     def test_recovery_cas_refuses_different_owner_generation_and_terminal_state(self):
         self.db.execute("""UPDATE Job SET state='RUNNING', attempt=2, leaseGeneration=2,

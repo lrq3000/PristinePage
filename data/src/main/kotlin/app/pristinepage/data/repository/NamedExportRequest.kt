@@ -5,7 +5,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-enum class NamedExportDisposition { PENDING, READY, FAILED, CANCELED, UNSETTLED }
+enum class NamedExportDisposition { PENDING, READY, FAILED, CANCELED, UNSETTLED, OWNER_SLOT_BLOCKED }
 
 /** Live handoff of the exact committed ticket, even when the foreground coroutine cannot deliver a result. */
 class NamedExportRequest {

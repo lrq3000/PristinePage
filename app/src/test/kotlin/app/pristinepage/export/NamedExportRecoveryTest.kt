@@ -23,16 +23,20 @@ class NamedExportRecoveryTest {
         val passed = CompletableDeferred<Unit>()
         val resume = CompletableDeferred<Unit>()
         val delivered = CompletableDeferred<Unit>()
-        val scannedTail = CompletableDeferred<Unit>()
-        val walk = NamedExportRecovery(this, { activation }, { _, cursor, limit ->
+        val rescanned = CompletableDeferred<Unit>()
+        val walk = NamedExportRecovery(this, { activation }, { _, cursor, through, limit ->
             assertEquals(32, limit)
             read += cursor
-            when (cursor) {
-                null -> NamedExportRecovery.Window(listOf(first), 32)
-                32L -> NamedExportRecovery.Window(listOf(second), null, 33)
+            when {
+                read.size == 1 -> NamedExportRecovery.Window(listOf(first), 32, 33)
+                cursor == 32L -> {
+                    assertEquals(33L, through)
+                    NamedExportRecovery.Window(listOf(second), null, 33)
+                }
                 else -> {
-                    scannedTail.complete(Unit)
-                    NamedExportRecovery.Window(emptyList(), null)
+                    assertEquals(null, through)
+                    rescanned.complete(Unit)
+                    NamedExportRecovery.Window(emptyList(), null, 33)
                 }
             }
         }, { ticket ->
@@ -47,8 +51,8 @@ class NamedExportRecoveryTest {
             assertEquals(listOf(first), offered)
             resume.complete(Unit)
             withTimeout(1_000) { delivered.await() }
-            withTimeout(1_000) { scannedTail.await() }
-            assertEquals(listOf(null, 32L, 33L), read)
+            withTimeout(1_000) { rescanned.await() }
+            assertEquals(listOf(null, 32L, null), read)
             assertEquals(listOf(first, second), offered)
         } finally { walk.worker.cancelAndJoin() }
     }
@@ -59,9 +63,9 @@ class NamedExportRecoveryTest {
         val failed = CompletableDeferred<Unit>()
         val delivered = CompletableDeferred<Unit>()
         var failOnce = true
-        val walk = NamedExportRecovery(this, { activation }, { _, cursor, _ ->
+        val walk = NamedExportRecovery(this, { activation }, { _, cursor, _, _ ->
             read += cursor
-            NamedExportRecovery.Window(listOf(first, second), null)
+            NamedExportRecovery.Window(listOf(first, second), null, 2)
         }, { ticket ->
             offered += ticket
             if (ticket == second && failOnce) {
@@ -83,10 +87,11 @@ class NamedExportRecoveryTest {
 
     @Test fun aSingleSignalStopsBeforeDrainingTheBacklogAndTheNextSignalResumes() = runBlocking {
         val reads = mutableListOf<Long?>()
-        val walk = NamedExportRecovery(this, { activation }, { _, cursor, _ ->
+        val walk = NamedExportRecovery(this, { activation }, { _, cursor, through, _ ->
             reads += cursor
+            assertEquals(if (cursor == null) null else 129L, through)
             if (cursor == 128L) NamedExportRecovery.Window(listOf(second), null, 129)
-            else NamedExportRecovery.Window(emptyList(), (cursor ?: 0) + 32)
+            else NamedExportRecovery.Window(emptyList(), (cursor ?: 0) + 32, 129)
         }, { }, pause = {})
         try {
             walk.request(activation)
@@ -95,6 +100,27 @@ class NamedExportRecoveryTest {
             walk.request(activation)
             yield()
             assertEquals(listOf(null, 32L, 64L, 96L, 128L), reads)
+        } finally { walk.worker.cancelAndJoin() }
+    }
+
+    @Test fun acknowledgedWakeIsOfferedAgainIfTheJobRemainsEligible() = runBlocking {
+        val offered = mutableListOf<NamedExportTicket>()
+        var eligible = true
+        val walk = NamedExportRecovery(this, { activation }, { _, cursor, _, _ ->
+            if (cursor == null) NamedExportRecovery.Window(listOf(first).filter { eligible }, null, 1)
+            else NamedExportRecovery.Window(emptyList(), null, 1)
+        }, { offered += it }, pause = {})
+        try {
+            walk.request(activation)
+            yield()
+            assertEquals(listOf(first), offered)
+            walk.request(activation)
+            yield()
+            assertEquals(listOf(first, first), offered)
+            eligible = false
+            walk.request(activation)
+            yield()
+            assertEquals(listOf(first, first), offered)
         } finally { walk.worker.cancelAndJoin() }
     }
 }

@@ -49,9 +49,9 @@ class PristinePageApplication : Application() {
     }
     private val backgroundScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
     private val namedExportWalk by lazy {
-        NamedExportRecovery(backgroundScope, services::recordedDefaultActivation, { activation, after, limit ->
-            services.pendingDefaultNamedExports(activation, after, limit)?.let {
-                NamedExportRecovery.Window(it.tickets, it.continuation, it.lastScanned)
+        NamedExportRecovery(backgroundScope, services::recordedDefaultActivation, { activation, after, through, limit ->
+            services.pendingDefaultNamedExports(activation, after, through, limit)?.let {
+                NamedExportRecovery.Window(it.tickets, it.continuation, it.through)
             }
         }, { ticket -> NamedExportWake.offer(this, ticket) })
     }

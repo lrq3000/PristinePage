@@ -24,6 +24,7 @@ import java.util.Locale
 @OptIn(ExperimentalLayoutApi::class)
 @Composable internal fun AlbumExportDialog(owner: AlbumExportViewModel) {
     val state by owner.state.collectAsStateWithLifecycle()
+    if (!state.visible) return
     val context = LocalContext.current
     val registry = checkNotNull(LocalActivityResultRegistryOwner.current).activityResultRegistry
     val publicationId = state.publicationId
@@ -53,8 +54,8 @@ import java.util.Locale
         try { exportOutputs(state.pages, state.size) } catch (_: IllegalArgumentException) { emptyList() }
     }
     val enabled = !state.busy && !state.waitingForTarget
-    val unresolved = state.disposition in setOf(NamedExportDisposition.PENDING, NamedExportDisposition.READY, NamedExportDisposition.UNSETTLED)
-    val editable = enabled && !unresolved
+    val unresolved = state.retainedTicket != null
+    val editable = state.canEdit
     val formats = if (review.pages.size == 1) listOf(ExportFormat.JPEG, ExportFormat.PDF) else listOf(ExportFormat.IMAGE_ZIP, ExportFormat.PDF)
     val name = when (format) {
         ExportFormat.JPEG -> checkNotNull(review.singleJpegName)
@@ -109,7 +110,8 @@ import java.util.Locale
                          NamedExportDisposition.READY -> R.string.album_export_ready_check
                          NamedExportDisposition.FAILED -> R.string.album_export_ended
                          NamedExportDisposition.CANCELED -> R.string.album_export_canceled
-                         NamedExportDisposition.UNSETTLED -> R.string.album_export_unsettled
+                          NamedExportDisposition.UNSETTLED -> R.string.album_export_unsettled
+                          NamedExportDisposition.OWNER_SLOT_BLOCKED -> R.string.album_export_owner_slot_blocked
                      }))
                  }
                 state.error?.let {
@@ -147,10 +149,13 @@ import java.util.Locale
                 if (state.shared) TextButton(owner::revokeShare, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp)) {
                     Text(stringResource(R.string.album_export_stop_sharing))
                 }
-                 val canCancel = state.filename == null && (state.busy || unresolved)
-                 TextButton(onClick = if (canCancel) owner::cancel else owner::dismiss,
-                     enabled = enabled || state.busy && state.filename == null, modifier = Modifier.heightIn(min = 48.dp)) {
-                     Text(stringResource(if (canCancel) R.string.atelier_batch_cancel else R.string.atelier_close))
+                if (state.canCancel) {
+                    TextButton(owner::cancel, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text(stringResource(R.string.album_export_cancel))
+                    }
+                }
+                TextButton(owner::dismiss, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp).testTag("album-export-close")) {
+                    Text(stringResource(R.string.atelier_close))
                 }
             }
         },

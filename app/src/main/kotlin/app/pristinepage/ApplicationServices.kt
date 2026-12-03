@@ -906,10 +906,12 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
             }
     }
 
-    internal suspend fun pendingDefaultNamedExports(issuedAt: LibraryActivation, after: Long?, limit: Int): NamedAlbumExports.PendingPage? =
+    internal suspend fun pendingDefaultNamedExports(
+        issuedAt: LibraryActivation, after: Long?, through: Long?, limit: Int,
+    ): NamedAlbumExports.PendingPage? =
         withDefaultLibrary(issuedAt) { graph ->
             OperationDelivery(if (canRunDefaultAutomaticWork(issuedAt)) {
-                graph.store.albumExports.pending(issuedAt, after, limit).also { requireSameDefault(issuedAt) }
+                graph.store.albumExports.pending(issuedAt, after, through, limit).also { requireSameDefault(issuedAt) }
             } else null)
         }?.value
 

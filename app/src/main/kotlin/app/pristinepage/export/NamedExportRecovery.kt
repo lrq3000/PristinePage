@@ -13,15 +13,16 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal class NamedExportRecovery(
     scope: CoroutineScope,
     private val currentActivation: suspend () -> LibraryActivation?,
-    private val read: suspend (LibraryActivation, Long?, Int) -> Window?,
+    private val read: suspend (LibraryActivation, Long?, Long?, Int) -> Window?,
     private val offer: suspend (NamedExportTicket) -> Unit,
     private val pause: suspend () -> Unit = { delay(1_000) },
 ) {
-    data class Window(val tickets: List<NamedExportTicket>, val next: Long?, val lastScanned: Long? = next)
+    data class Window(val tickets: List<NamedExportTicket>, val next: Long?, val through: Long?)
 
     private val requests = Channel<LibraryActivation>(Channel.CONFLATED)
     private var activation: LibraryActivation? = null
     private var cursor: Long? = null
+    private var through: Long? = null
     private var window: Window? = null
     private var offered = 0
 
@@ -43,6 +44,7 @@ internal class NamedExportRecovery(
                 if (activation != issuedAt) {
                     activation = issuedAt
                     cursor = null
+                    through = null
                     window = null
                     offered = 0
                 }
@@ -53,14 +55,16 @@ internal class NamedExportRecovery(
     }
 
     private suspend fun advance(issuedAt: LibraryActivation): Boolean {
-        val page = window ?: read(issuedAt, cursor, ROWS_PER_PASS)?.also { window = it } ?: return false
+        val page = window ?: read(issuedAt, cursor, through, ROWS_PER_PASS)?.also { window = it } ?: return false
         check(page.tickets.size <= ROWS_PER_PASS)
         while (offered < page.tickets.size) {
             if (currentActivation() != issuedAt) return false
             offer(page.tickets[offered])
             offered++
         }
-        cursor = page.lastScanned ?: cursor
+        // A round has a fixed tail even as jobs are added. Its end yields; the next signal revisits from the start.
+        cursor = page.next
+        through = page.through.takeUnless { cursor == null }
         window = null
         offered = 0
         return page.next != null

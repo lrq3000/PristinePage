@@ -7,11 +7,13 @@
     <string name="album_export_pdf">PDF</string>
     <string name="album_export_generate">Create export</string>
     <string name="album_export_check">Check export</string>
+    <string name="album_export_cancel">Cancel export</string>
     <string name="album_export_pending">This export is still pending. You can check its status or cancel it.</string>
     <string name="album_export_ready_check">The export was committed. Check it again to verify and open it.</string>
     <string name="album_export_ended">The previous export ended without a finished file.</string>
     <string name="album_export_canceled">Export canceled.</string>
     <string name="album_export_unsettled">The export’s status could not be confirmed. Check it again before creating another export.</string>
+    <string name="album_export_owner_slot_blocked">This export stopped before an attempt could start. Cancel it before creating another export.</string>
     <string name="album_export_save_as">Save as</string>
     <string name="album_export_share">Share</string>
     <string name="album_export_stop_sharing">Stop sharing</string>

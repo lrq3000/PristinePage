@@ -405,6 +405,9 @@ internal data class NamedWakeRow(val position: Long, val jobId: String?)
     @Insert(onConflict = OnConflictStrategy.ABORT)
     internal abstract fun insertNamedAlbumArtifact(row: ExportArtifactRow)
 
+    @Query("SELECT MAX(rowid) FROM Job")
+    internal abstract fun namedWakeCeiling(): Long?
+
     // Limit the rowid window before testing eligibility. A malformed or unrelated row still advances the cursor, but nothing from it is sent to WorkManager.
     @Query("""SELECT j.position, CASE WHEN j.kind='ALBUM_ARTIFACT' AND j.checkpoint=:scope
             AND j.state IN ('PENDING','ADMITTED','RUNNING','INTERRUPTED','WAITING_RESOURCE','RETRYABLE')
@@ -416,10 +419,11 @@ internal data class NamedWakeRow(val position: Long, val jobId: String?)
                 AND typeof(s.retainedUntil)='integer' AND s.retainedUntil > CAST(strftime('%s','now') AS INTEGER)*1000)
         THEN j.jobId ELSE NULL END AS jobId FROM (
             SELECT rowid AS position, jobId, kind, checkpoint, state, attempt, snapshotId FROM Job
-            WHERE rowid>=COALESCE(:after,-9223372036854775808) AND (:after IS NULL OR rowid>:after)
+             WHERE rowid>=COALESCE(:after,-9223372036854775808) AND (:after IS NULL OR rowid>:after)
+                 AND rowid<=:through
             ORDER BY rowid LIMIT CASE WHEN :limit BETWEEN 1 AND 32 THEN :limit ELSE 0 END
         ) j ORDER BY j.position""")
-    internal abstract fun namedWakeRows(scope: ByteArray, after: Long?, limit: Int): List<NamedWakeRow>
+    internal abstract fun namedWakeRows(scope: ByteArray, after: Long?, through: Long, limit: Int): List<NamedWakeRow>
 
     @Query("""UPDATE Job SET state=:next, leaseOwner=:nextOwner, leaseUntil=:nextDeadline, errorCode=:error, updatedAt=:audit
         WHERE jobId=:jobId AND kind='ALBUM_ARTIFACT' AND checkpoint=:scope
