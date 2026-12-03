@@ -4199,6 +4199,14 @@ class LibraryFolderFilesJourneyTest {
         val startup = AndroidLibraryStartup(context)
         val services = ApplicationServices(context, ApplicationImageBudget.create(64), SourceInput { error("Recovery must never reopen the ingest input") })
         val pointer = File(context.filesDir, "library-settings/active-library")
+        val absentLegacySource = args.getString("libraryEmptyMoveLegacyAbsentRoot") == "true"
+        val storeRoot = File(context.filesDir, "store").toPath()
+        val attempt = File(context.filesDir, "library-empty-move-v1/$operation")
+        val retained = if (absentLegacySource) {
+            assertEquals("The legacy fixture must recover on its issuing boot", writtenBoot, boot)
+            assertTrue(Files.notExists(storeRoot, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            listOf("move-empty.intent", "move-empty.complete", "catalog.sqlite").associateWith { sha256(File(attempt, it).readBytes()) }
+        } else emptyMap()
         val issuing = LibraryActivation(library, 1)
         val grants = LibraryIndependentRootGrants.inventory(app)
         LibraryIndependentRootGrants.spellings(LibraryIndependentRootGrants.paths(folder).first())
@@ -4215,6 +4223,10 @@ class LibraryFolderFilesJourneyTest {
                 assertEquals(operation, pointer.readLines()[4])
                 assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Clear, startup.selectedMoveStatus(adopted))
                 assertTrue(provider.readAttemptCount() > 0)
+                if (absentLegacySource) {
+                    assertTrue(Files.notExists(storeRoot, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                    for ((leaf, digest) in retained) assertEquals(digest, sha256(File(attempt, leaf).readBytes()))
+                }
             } else {
                 assertEquals(AndroidLibraryStartup.SelectedMoveStatus.DefaultRetained(operation), startup.selectedMoveStatus(issuing))
                 val refusal = runCatching { services.recoverSelectedMove(issuing, operation) }.exceptionOrNull()

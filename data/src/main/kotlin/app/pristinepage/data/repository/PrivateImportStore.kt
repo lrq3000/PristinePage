@@ -49,8 +49,6 @@ import app.pristinepage.data.model.SourceId
 import app.pristinepage.data.model.TransactionId
 import java.io.File
 import java.io.IOException
-import java.nio.file.FileAlreadyExistsException
-import java.nio.file.Files
 import java.nio.file.Path
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -445,7 +443,6 @@ class PrivateImportStore private constructor(
                     val startup = AndroidLibraryStartup(context)
                     val issuedAt = activation ?: startup.requireDefaultActivation()
                     val storeDirectory = privateFiles.resolve("store")
-                    try { Files.createDirectory(storeDirectory) } catch (_: FileAlreadyExistsException) { /* Validate the actual held directory below. */ }
                     val physicalSourceScope = AndroidDefaultSourceScope(privateFiles).scope
                     val database = Room.databaseBuilder(context.applicationContext, PristineDatabase::class.java, "pristinepage.db")
                         .openHelperFactory(RetainingRoomOpenHelper())

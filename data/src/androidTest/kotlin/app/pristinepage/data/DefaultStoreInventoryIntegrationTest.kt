@@ -23,11 +23,21 @@ import app.pristinepage.data.journal.IngestJournalCodec
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.ActiveLibraryFence
 import app.pristinepage.data.library.AndroidDefaultSourceScope
+import app.pristinepage.data.library.DefaultEmptyMoveSource
+import app.pristinepage.data.library.LibraryFolderGrantRecord
+import app.pristinepage.data.library.LibraryGeneration
+import app.pristinepage.data.library.LibraryMoveToEmptyIntent
+import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
 import app.pristinepage.data.library.LocalActiveLibrarySelection
 import app.pristinepage.data.library.LocalLibraryDirectory
 import app.pristinepage.data.library.LocalLibrarySettingsBootstrap
+import app.pristinepage.data.library.LocalMoveToEmptyAttempts
+import app.pristinepage.data.library.LocalSelectedLibraryAuthority.Selected
+import app.pristinepage.data.library.RoomLibraryCatalogStage
+import app.pristinepage.data.library.RoomLibrarySavedCatalog
 import app.pristinepage.data.library.SelectedAtelierDraftStore
 import app.pristinepage.data.library.androidPrivateLibraryNode
+import app.pristinepage.data.library.defaultMoveSourceRootKey
 import app.pristinepage.data.library.withSelectedLibraryWriteLane
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.CommittedIngestStageInspection
@@ -74,6 +84,57 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class DefaultStoreInventoryIntegrationTest {
+    @Test fun reopeningDefaultKeepsTheAbsentSourceOfARetainedCompletedEmptyMove() = runBlocking(Dispatchers.IO) {
+        withIsolatedFixture(moveDatabasePath = true) { _, isolated, privateFiles, activation ->
+            val databasePath = isolated.getDatabasePath("pristinepage.db").toPath()
+            val storePath = privateFiles.resolve("store")
+            // Seed Room and the v1 journal the way the pre-fence writer could, without creating an originals directory.
+            RoomLibraryCatalogStage(isolated).write(
+                RoomLibrarySavedCatalog.Snapshot(emptyList(), emptyList(), emptyList(), emptyList()), databasePath.toFile())
+            assertTrue(Files.notExists(storePath, NOFOLLOW_LINKS))
+            val beforeKey = defaultMoveSourceRootKey(isolated, privateFiles)
+            val issuer = Selected.Default(ActiveLibraryFence.Selection(ActiveLibraryFence.Location.Default,
+                ActiveLibraryFence.Identity(activation.libraryId, activation.number)))
+            val operation = id(193)
+            val journal = LocalMoveToEmptyAttempts(privateFiles, identity = ::androidPrivateLibraryNode)
+            val boot = 17
+            withSelectedLibraryWriteLane(privateFiles) { lane ->
+                val stage = journal.allocate(operation)
+                Files.copy(databasePath, stage.catalog)
+                val generation = LibraryGeneration(activation.libraryId, operation, null, 8,
+                    ObjectId(digest(Files.readAllBytes(stage.catalog)), Files.size(stage.catalog)))
+                val intent = LibraryMoveToEmptyIntent.capture(issuer, beforeKey,
+                    LibraryFolderGrantRecord(operation, "content://com.android.externalstorage.documents/tree/primary%3AMove", 3),
+                    "b".repeat(64), generation, boot)
+                val checkLane = { lane.requireCurrent(privateFiles) }
+                stage.recordIntent(intent, checkLane).complete(checkLane)
+            }
+            val retained = fileFacts(privateFiles.resolve("library-empty-move-v1"))
+
+            openWithoutProvider(isolated).use { upgraded ->
+                withSelectedLibraryWriteLane(privateFiles) { lane ->
+                    val scope = AndroidDefaultSourceScope(privateFiles).scope
+                    scope.exclusive { lease ->
+                        fun checkpoint() {
+                            lane.requireCurrent(privateFiles)
+                            lease.requireExclusive()
+                            assertEquals(beforeKey, defaultMoveSourceRootKey(isolated, privateFiles))
+                        }
+                        checkpoint()
+                        val receipt = checkNotNull(journal.pending(issuer, ::checkpoint))
+                        assertEquals(LibraryMoveToEmptyIntent.Recovery.Adopt, receipt.recovery(issuer, boot))
+                        val source = DefaultEmptyMoveSource(isolated, PrivateImportStore.OcrComposition.from(upgraded).database,
+                            storePath.toFile(), scope, upgraded::requireNoUnfinishedLibraryWork)
+                        source.requireRootIs(storePath)
+                        journal.withCatalog(receipt, ::checkpoint) { source.verify(it, ::checkpoint) }
+                        assertEquals(retained, fileFacts(privateFiles.resolve("library-empty-move-v1")))
+                        assertTrue(Files.notExists(storePath, NOFOLLOW_LINKS))
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun defaultPhotoSelectionAndDeferredRecoveryRefuseExclusiveAndStaleActivation() = runBlocking(Dispatchers.IO) {
         withFixture { fixture, store, sql, activation ->
             val files = fixture.resolve("files").toRealPath()
@@ -120,7 +181,7 @@ class DefaultStoreInventoryIntegrationTest {
             val privateFiles = fixture.resolve("files").toRealPath()
             val first = AndroidDefaultSourceScope(privateFiles).scope
             val second = AndroidDefaultSourceScope(privateFiles).scope
-            val marker = privateFiles.resolve("store/.default-source-v1.lock")
+            val marker = privateFiles.resolve(AndroidDefaultSourceScope.MARKER)
             first.read { lease ->
                 expect<IOException> { second.read(lease) { fail("A different scope accepted the token") } }
                 val extra = Files.createLink(marker.resolveSibling("extra-marker-link"), marker)
@@ -641,18 +702,20 @@ class DefaultStoreInventoryIntegrationTest {
     }
 
     private suspend fun withIsolatedFixture(
+        moveDatabasePath: Boolean = false,
         block: suspend (Path, Context, Path, LibraryActivation) -> Unit,
     ) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val fixture = Files.createTempDirectory(context.cacheDir.toPath(), "default-inventory-")
         try {
             val privateFiles = Files.createDirectory(fixture.resolve("files")).toRealPath()
+            val databases = if (moveDatabasePath) Files.createDirectory(fixture.resolve("databases")) else fixture
             val isolated = object : ContextWrapper(context) {
                 override fun getApplicationContext(): Context = this
                 override fun getFilesDir(): File = privateFiles.toFile()
                 override fun getDatabasePath(name: String): File {
                     check(name == "pristinepage.db")
-                    return fixture.resolve(name).toFile()
+                    return databases.resolve(name).toFile()
                 }
             }
             val settings = LocalLibrarySettingsBootstrap(isolated.filesDir)

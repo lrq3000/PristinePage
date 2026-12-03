@@ -842,18 +842,15 @@ class AndroidLibraryStartup(context: Context) {
         if (stillIssuing) source?.requireUnfinishedWorkClear?.invoke()
         mover.reopen(receipt, if (stillIssuing) source else null, ::requireCurrent) { child, requireLive ->
             fun requireCutover() {
-                requireSource()
                 mover.journal.requireExact(receipt, ::requireCurrent)
                 requireLive()
+                requireCurrent()
             }
             requireCutover()
             if (stillIssuing) {
                 try {
-                    authority.chooseFolder(current.selection, intent.adopted.selection, intent.destinationGrant, child, {
-                        beforePointerReplace()
-                        requireCutover()
-                    },
-                        ::androidPrivateLibraryNode, ::requireCutover)
+                    authority.chooseFolder(current.selection, intent.adopted.selection, intent.destinationGrant, child,
+                        beforePointerReplace, ::androidPrivateLibraryNode, ::requireCutover)
                 } catch (failure: IOException) {
                     if (authority.read() != intent.adopted) throw failure
                 }
@@ -911,18 +908,15 @@ class AndroidLibraryStartup(context: Context) {
         if (stillIssuing) defaultSource?.requireUnfinishedWorkClear?.invoke()
         val adopted = mover.independentlyReopen(receipt, stillIssuing, defaultSource, ::requireCurrent) { generation, requireLive ->
             fun requireCutover() {
-                requireSource()
                 mover.attempts.requireExact(receipt, ::requireCurrent)
                 requireLive()
+                requireCurrent()
             }
             requireCutover()
             if (stillIssuing) {
                 try {
-                    authority.chooseFolder(current.selection, intent.adopted.selection, intent.destination, generation, {
-                        beforePointerReplace()
-                        requireCutover()
-                    },
-                        ::androidPrivateLibraryNode, ::requireCutover)
+                    authority.chooseFolder(current.selection, intent.adopted.selection, intent.destination, generation,
+                        beforePointerReplace, ::androidPrivateLibraryNode, ::requireCutover)
                 } catch (failure: IOException) {
                     if (authority.read() != intent.adopted) throw failure
                 }
@@ -995,7 +989,7 @@ class AndroidLibraryStartup(context: Context) {
         }
         val files = app.filesDir.toPath().toRealPath()
         withSelectedLibraryWriteLane(files) { lease ->
-          val source = if (before is LocalSelectedLibraryAuthority.Selected.Default) AndroidDefaultSourceScope.forDeparture(files) else null
+          val source = if (before is LocalSelectedLibraryAuthority.Selected.Default) AndroidDefaultSourceScope(files).scope else null
           withDefaultMoveScope(source) { requireSource ->
             fun requireCurrent() {
                 coroutineContext.ensureActive()
@@ -1023,12 +1017,10 @@ class AndroidLibraryStartup(context: Context) {
                 val offered = ActiveLibraryFence.Selection(ActiveLibraryFence.Location.Folder(grant.grantId, generation.id), identity)
                 val exact = LocalSelectedLibraryAuthority.boundSelection(offered, grant, generation)
                 try {
-                     authority.chooseFolder(before.selection, exact, grant, generation, {
-                         beforePointerReplace()
-                         requireCurrent()
-                     }, checkpoint = {
+                     authority.chooseFolder(before.selection, exact, grant, generation, beforePointerReplace, checkpoint = {
                          requireCurrent()
                          checkDestination()
+                         requireCurrent()
                      })
                 } catch (failure: IOException) {
                     if (authority.read()?.selection != exact) throw failure
