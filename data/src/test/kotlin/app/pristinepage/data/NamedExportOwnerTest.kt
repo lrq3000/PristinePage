@@ -30,6 +30,9 @@ class NamedExportOwnerTest {
             val first = reserveThenFailLease(owners, job)
             assertTrue(FileOperationOwners(root).namedAttemptOccupied(job, 1))
             assertFalse(owners.namedAttemptOccupied(job, 2))
+            val records = root.resolve("ownership/operations")
+            val firstMarker = records.resolve("$first.owner")
+            val firstBytes = firstMarker.readBytes()
             var duplicateInvocations = 0
             repeat(4) {
                 val refusal = runCatching { owners.runNamedAttempt(job, 1) { duplicateInvocations++ } }
@@ -40,11 +43,11 @@ class NamedExportOwnerTest {
             }
             assertEquals(0, duplicateInvocations)
             assertEquals(LeaseOwnerState.ENDED, owners.state(first))
-            val records = root.resolve("ownership/operations")
-            assertEquals(listOf("$first.owner"), checkNotNull(records.list()).toList())
+            assertEquals(listOf(firstMarker.name), checkNotNull(records.list()).toList())
+            assertArrayEquals(firstBytes, firstMarker.readBytes())
             val second = owners.runNamedAttempt(job, 2) { it }
             assertNotEquals(first, second)
-            assertEquals(2, checkNotNull(records.list()).size)
+            assertEquals(setOf(firstMarker.name, "$second.owner"), checkNotNull(records.list()).toSet())
         } finally {
             // This pool belongs only to the unique test root. Release its process-lifetime lock before deleting the fixture tree.
             val pool = owners.javaClass.getDeclaredField("pool").apply { isAccessible = true }.get(owners)
@@ -66,7 +69,11 @@ class NamedExportOwnerTest {
                 throw failure
             }
         }
-        assertSame(failure, result.exceptionOrNull())
+        val observed = checkNotNull(result.exceptionOrNull())
+        assertEquals(failure.javaClass, observed.javaClass)
+        assertEquals(failure.message, observed.message)
+        // Coroutine stack-trace recovery may return a copy whose cause is the original exception.
+        assertSame(failure, if (observed === failure) observed else observed.cause)
         return recorded
     }
 

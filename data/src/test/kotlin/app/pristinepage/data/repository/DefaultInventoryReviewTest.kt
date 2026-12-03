@@ -87,7 +87,8 @@ class DefaultInventoryReviewTest {
                 when {
                     sql.journalRead() -> transaction.fields()
                     sql.producerRead() -> producer(id(7), "RECONCILE", null, IngestJobIdentity.hash(input), input, 1)
-                    "JOIN ImportSession b" in sql || "JOIN Source s" in sql -> listOf(1L)
+                    "JOIN ImportSession b" in sql -> listOf(id(10), 11L, 12L) // Batch ID, ITEM rowid, BATCH rowid.
+                    "JOIN Source s" in sql -> listOf(13L, 14L, 15L, 1L) // Blob, Source and Page rowids, then READY Blob sourceCount.
                     else -> null
                 }
             }
@@ -227,7 +228,8 @@ class DefaultInventoryReviewTest {
     private fun String.producerRead() = lineSequence().any { it.trim() == "FROM Job" }
 
     private fun producer(id: String, kind: String, snapshot: String?, digest: String, input: ByteArray?, attempt: Long = 3) =
-        listOf(id, kind, "SUCCEEDED", snapshot, digest, input, attempt, 1L, if (snapshot == null) 1L else 0L)
+        // Producer execution attempt and lease generation occupy separate columns, even when equal in the fixture.
+        listOf(id, kind, "SUCCEEDED", snapshot, digest, input, attempt, 1L, if (snapshot == null) 1L else 0L, attempt)
 
     private fun queries(record: (String) -> List<Any?>?): DefaultInventoryQueries {
         val db = proxy<SupportSQLiteDatabase> { name, args ->
