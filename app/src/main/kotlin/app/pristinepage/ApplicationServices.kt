@@ -61,6 +61,9 @@ import app.pristinepage.data.repository.SavedOcrWork.TextSaveOutcome
 import app.pristinepage.data.repository.SourceMetadataQuery
 import app.pristinepage.data.repository.ImportInitializationCleanup
 import app.pristinepage.data.repository.NamedAlbumExports
+import app.pristinepage.data.repository.NamedExportTicket
+import app.pristinepage.data.model.JobId
+import app.pristinepage.export.NamedExportWake
 import app.pristinepage.export.ExportPagePlan
 import app.pristinepage.image.decode.AndroidSourceInspector
 import app.pristinepage.image.decode.ImageAllocationBudget
@@ -892,12 +895,38 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
         }
 
     internal suspend fun generateDefaultAlbumExport(issuedAt: LibraryActivation, review: AlbumExportReview,
-        settings: ExportSettings): NamedAlbumExports.Ready = readDefaultHome(issuedAt) { graph ->
-        // The renderer and original store stay paired for the entire private artifact transaction.
-        val encoder = AlbumArtifactEncoder(File(context.cacheDir.canonicalFile, "album-export-scratch"), graph.store.committedSources,
-            graph.renderer, graph.budget)
-        graph.store.albumExports.export(review.documentId, review.expectedDocumentRevision, settings, AlbumArtifactEncoder.PROFILE, encoder)
+        settings: ExportSettings, explicitlyCanceled: () -> Boolean = { false },
+    ): NamedAlbumExports.Ready = readDefaultHome(issuedAt) { graph ->
+        graph.store.albumExports.exportDurably(issuedAt, review.documentId, review.expectedDocumentRevision, settings,
+            AlbumArtifactEncoder.PROFILE, namedEncoder(graph), explicitlyCanceled) { NamedExportWake.offer(context, it) }
     }
+
+    internal suspend fun pendingDefaultNamedExports(issuedAt: LibraryActivation, after: JobId?, limit: Int): List<NamedExportTicket>? =
+        withDefaultLibrary(issuedAt) { graph ->
+            OperationDelivery(if (canRunDefaultAutomaticWork(issuedAt)) {
+                graph.store.albumExports.pending(issuedAt, after, limit).also { requireSameDefault(issuedAt) }
+            } else null)
+        }?.value
+
+    /** Return false only for a temporarily blocked exact Default graph; stale deliveries are inert. */
+    internal suspend fun executeDefaultNamedExport(ticket: NamedExportTicket): Boolean {
+        if (recordedDefaultActivation() != ticket.activation) return true
+        return withDefaultLibrary(ticket.activation) { graph ->
+            if (!canRunDefaultAutomaticWork(ticket.activation)) false
+            else {
+                graph.store.albumExports.execute(ticket, namedEncoder(graph))
+                true
+            }
+        } ?: (recordedDefaultActivation() != ticket.activation)
+    }
+
+    /** One exact private-ready re-entry; still no chooser, external replay or file path in the result. */
+    internal suspend fun reopenDefaultNamedExport(ticket: NamedExportTicket): NamedAlbumExports.Ready =
+        readDefaultHome(ticket.activation) { it.store.albumExports.reopen(ticket) }
+
+    private fun namedEncoder(graph: ApplicationImports) =
+        AlbumArtifactEncoder(File(context.cacheDir.canonicalFile, "album-export-scratch"), graph.store.committedSources,
+            graph.renderer, graph.budget)
 
     /** Borrow the issuing port through the actual external operation and its cleanup; nothing returns a live port. */
     internal suspend fun <T : Any> useDefaultAlbumExport(issuedAt: LibraryActivation,

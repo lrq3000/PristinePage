@@ -26,6 +26,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -62,6 +63,7 @@ internal class AlbumExportViewModel(application: Application, private val servic
     private var picker: Picker? = null
     private var share: Share? = null
     private var worker: Job? = null
+    private var cancelGeneration: AtomicBoolean? = null
     private var activation: LibraryActivation? = null
 
     fun show(issuedAt: LibraryActivation?) {
@@ -106,15 +108,21 @@ internal class AlbumExportViewModel(application: Application, private val servic
         if (!mayEdit() || state.pages.size != names.pages.size) return
         val filename = name(names, format)
         run(issuedAt) {
-            val dimensions = exportOutputs(state.pages, state.size)
-            val settings = ExportSettings(format, dimensions, AlbumArtifactEncoder.PDF.takeIf { format == ExportFormat.PDF },
-                state.quality.settings.takeIf { format == ExportFormat.JPEG || format == ExportFormat.IMAGE_ZIP }, emptyList(),
-                AlbumExportScope(names.albumTitle, state.pages.map { it.position }))
-            val result = services.generateDefaultAlbumExport(issuedAt, names, settings)
-            check(result.filename == filename)
-            if (activation == issuedAt) {
-                completed = Completed(issuedAt, result, filename)
-                current.value = current.value.copy(filename = filename)
+            val explicitlyCanceled = AtomicBoolean()
+            cancelGeneration = explicitlyCanceled
+            try {
+                val dimensions = exportOutputs(state.pages, state.size)
+                val settings = ExportSettings(format, dimensions, AlbumArtifactEncoder.PDF.takeIf { format == ExportFormat.PDF },
+                    state.quality.settings.takeIf { format == ExportFormat.JPEG || format == ExportFormat.IMAGE_ZIP }, emptyList(),
+                    AlbumExportScope(names.albumTitle, state.pages.map { it.position }))
+                val result = services.generateDefaultAlbumExport(issuedAt, names, settings, explicitlyCanceled::get)
+                check(result.filename == filename)
+                if (activation == issuedAt) {
+                    completed = Completed(issuedAt, result, filename)
+                    current.value = current.value.copy(filename = filename)
+                }
+            } finally {
+                cancelGeneration = null
             }
         }
     }
@@ -335,7 +343,10 @@ internal class AlbumExportViewModel(application: Application, private val servic
     }
 
     fun cancel() {
-        if (!current.value.waitingForTarget && completed == null) worker?.cancel()
+        if (!current.value.waitingForTarget && completed == null) {
+            cancelGeneration?.set(true)
+            worker?.cancel()
+        }
     }
 
     fun dismiss() {

@@ -3,6 +3,8 @@ package app.pristinepage
 import android.app.Application
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.design.AtelierPreferences
+import app.pristinepage.data.model.JobId
+import app.pristinepage.export.NamedExportWake
 import app.pristinepage.image.BundledOcrRuntime
 import app.pristinepage.ocr.SavedOcrAppSignals
 import app.pristinepage.ocr.SavedOcrApplication
@@ -16,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.yield
 
 /** Process lifetime owns the service root. No eager camera permission, provider read, database open or background-completion promise is attached to Application.onCreate. */
 class PristinePageApplication : Application() {
@@ -46,6 +49,7 @@ class PristinePageApplication : Application() {
         )
     }
     private val backgroundScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
+    private val namedExportWalk = Mutex()
     internal val savedOcrSignals by lazy {
         SavedOcrAppSignals(backgroundScope, SavedOcrScheduling.withWorkManager(this, savedOcr::reconciliation))
     }
@@ -58,5 +62,27 @@ class PristinePageApplication : Application() {
         }
         savedOcrSignals.requireStartupReconciliation(activation)
         savedOcrSignals.onStartup(activation)
+        onNamedExportStartup(activation)
+    }
+
+    internal fun onNamedExportStartup(activation: LibraryActivation) {
+        backgroundScope.launch {
+            try {
+                namedExportWalk.withLock {
+                    if (services.recordedDefaultActivation() != activation) return@withLock
+                    var after: JobId? = null
+                    do {
+                        val page = services.pendingDefaultNamedExports(activation, after, 32) ?: return@withLock
+                        for (ticket in page) NamedExportWake.offer(this@PristinePageApplication, ticket)
+                        after = page.lastOrNull()?.jobId
+                        yield()
+                    } while (page.size == 32)
+                }
+            } catch (canceled: CancellationException) {
+                throw canceled
+            } catch (_: Exception) {
+                // A failed observation leaves all Room work eligible for a later startup/recovery pass.
+            }
+        }
     }
 }

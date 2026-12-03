@@ -8,7 +8,7 @@ import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.RepositoryFailure
 
-/** A foreground render-and-encode job. The snapshot hash authenticates its ordered inputs; there are no promised child render jobs. */
+/** A single render-and-encode job. The snapshot hash authenticates its ordered inputs; there are no child render jobs. */
 internal object NamedAlbumJobInput {
     const val KIND = "ALBUM_ARTIFACT"
     fun key(id: ExportSnapshotId) = "named-album-out-v1/${id.value}"

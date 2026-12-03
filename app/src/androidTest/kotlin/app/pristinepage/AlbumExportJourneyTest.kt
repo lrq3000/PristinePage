@@ -14,6 +14,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.NamedAlbumExports
+import app.pristinepage.data.repository.NamedExportTicket
 import app.pristinepage.export.ExportPagePlan
 import app.pristinepage.export.ExportSize
 import app.pristinepage.export.exportOutputs
@@ -23,10 +24,12 @@ import app.pristinepage.library.ImportLibraryViewModel
 import app.pristinepage.library.LibraryEvent
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
 import java.io.ByteArrayInputStream
 import java.io.DataInputStream
 import java.util.UUID
 import java.util.zip.ZipInputStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule
@@ -114,7 +117,15 @@ class AlbumExportJourneyTest {
             suspend fun exportZip(size: ExportSize, quality: AlbumJpegQuality): Pair<NamedAlbumExports.Ready, List<Int>> {
                 val settings = ExportSettings(ExportFormat.IMAGE_ZIP, exportOutputs(plans, size), null,
                     quality.settings, emptyList(), AlbumExportScope(title, listOf(1, 3)))
-                val artifact = store.export(document, overview.document.documentRevision, settings, AlbumArtifactEncoder.PROFILE, encoder)
+                val produced = store.exportDurably(graph.activation, document, overview.document.documentRevision, settings,
+                    AlbumArtifactEncoder.PROFILE, encoder) { /* Model an absent scheduler; foreground completion still owns the same Room job. */ }
+                val ticket = checkNotNull(produced.ticket)
+                val artifact = (context.applicationContext as PristinePageApplication).services.reopenDefaultNamedExport(ticket)
+                assertEquals(produced.artifactId, artifact.artifactId)
+                assertEquals(produced.sha256, artifact.sha256)
+                assertEquals(produced.byteCount, artifact.byteCount)
+                assertFalse(store.cancel(ticket))
+                assertFalse(store.retireUnstarted(ticket))
                 assertEquals("$title.zip", artifact.filename)
                 assertEquals("application/zip", artifact.mime)
                 val quantizers = mutableListOf<Int>()
@@ -178,6 +189,7 @@ class AlbumExportJourneyTest {
                         assertNull(zip.nextEntry)
                     }
                 }
+                assertFalse(store.retireUnstarted(checkNotNull(result.ticket)))
                 assertThrows(FileNotFoundException::class.java) { context.contentResolver.openFileDescriptor(uri, "rw")?.close() }
                 val foreign = Uri.withAppendedPath(checkNotNull(uri.buildUpon().path("/finished_exports/$shareId").build()), "Unrelated.zip")
                 assertThrows(FileNotFoundException::class.java) { context.contentResolver.openFileDescriptor(foreign, "r")?.close() }
@@ -189,6 +201,64 @@ class AlbumExportJourneyTest {
             } finally {
                 share.delete()
                 folder.delete()
+            }
+
+            val settings = ExportSettings(ExportFormat.IMAGE_ZIP, exportOutputs(plans, ExportSize.SMALL), null,
+                AlbumJpegQuality.BALANCED.settings, emptyList(), AlbumExportScope(title, listOf(1, 3)))
+            var canceledTicket: NamedExportTicket? = null
+            val canceledDelivery = runCatching {
+                store.exportDurably(graph.activation, document, overview.document.documentRevision, settings,
+                    AlbumArtifactEncoder.PROFILE, encoder, explicitlyCanceled = { true }) {
+                    canceledTicket = it
+                    throw CancellationException("Synthetic user cancellation after freeze")
+                }
+            }.exceptionOrNull()
+            assertTrue(canceledDelivery is CancellationException)
+            val canceled = checkNotNull(canceledTicket)
+            assertTrue(store.cancel(canceled))
+            assertTrue(store.retireUnstarted(canceled))
+            assertFalse(store.retireUnstarted(canceled))
+            assertEquals(OperationErrorCode.SESSION_EXPIRED,
+                (runCatching { store.reopen(canceled) }.exceptionOrNull() as RepositoryFailure).error.code)
+
+            // Stop the foreground adapter after Room returns the committed intent, before an enqueue or encoder entry.
+            var missed: NamedExportTicket? = null
+            val refusedDelivery = runCatching {
+                store.exportDurably(graph.activation, document, overview.document.documentRevision, settings,
+                    AlbumArtifactEncoder.PROFILE, encoder) { ticket -> missed = ticket; throw IOException("Synthetic lost enqueue") }
+            }.exceptionOrNull() as RepositoryFailure
+            assertEquals(OperationErrorCode.STORAGE_FAILED, refusedDelivery.error.code)
+            val ticket = checkNotNull(missed)
+            var cursor: JobId? = null
+            var rediscovered = false
+            do {
+                val batch = store.pending(graph.activation, cursor, 32)
+                rediscovered = ticket in batch
+                cursor = batch.lastOrNull()?.jobId
+            } while (!rediscovered && batch.size == 32)
+            assertTrue(rediscovered)
+            assertEquals(OperationErrorCode.REVISION_CONFLICT,
+                (runCatching { store.reopen(ticket) }.exceptionOrNull() as RepositoryFailure).error.code)
+
+            val foreignActivation = graph.activation.copy(number = graph.activation.number + 1)
+            assertEquals(OperationErrorCode.SOURCE_UNAVAILABLE,
+                (runCatching { store.execute(ticket.copy(activation = foreignActivation), encoder) }
+                    .exceptionOrNull() as RepositoryFailure).error.code)
+            assertTrue(graph.store.documents.renameDocument(document, overview.document.documentRevision, "$title renamed")
+                is DocumentMutationResult.Applied)
+            store.execute(ticket, encoder)
+            val resumed = store.reopen(ticket)
+            store.execute(ticket, encoder)
+            assertEquals(resumed.artifactId, store.reopen(ticket).artifactId)
+            assertEquals("$title.zip", resumed.filename)
+            store.copy(resumed) { source, _ ->
+                ZipInputStream(source).use { zip ->
+                    assertEquals("${title}_1.jpg", zip.nextEntry.name)
+                    zip.closeEntry()
+                    assertEquals("${title}_3.jpg", zip.nextEntry.name)
+                    zip.closeEntry()
+                    assertNull(zip.nextEntry)
+                }
             }
         } finally { files.forEach { it.delete() } }
     }

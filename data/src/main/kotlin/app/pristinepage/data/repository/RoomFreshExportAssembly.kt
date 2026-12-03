@@ -26,6 +26,7 @@ internal class RoomFreshExportAssembly private constructor(
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val lifetime: OrdinaryExportLifetime? = null,
     private val namedAlbum: Boolean = false,
+    private val namedScope: ByteArray? = null,
 ) {
     constructor(database: PristineDatabase, liveness: LeaseOwnerLiveness, preflight: suspend (ExportSnapshot, List<JobId>) -> OperationError?) : this(
         RoomStore(database), liveness, preflight,
@@ -33,6 +34,7 @@ internal class RoomFreshExportAssembly private constructor(
 
     private val assembly = RoomExportAssemblyReads(store, store::assemblyBounds, store::assemblyIdentity, dispatcher, store::renderJobIdByKey)
     private val leases = RoomJobLeases(store, store, liveness, auditClock, leaseClock, dispatcher)
+    private val namedDao get() = (store as RoomStore).database.exportSnapshots()
 
     /** All reads and writes, including the lease CAS, run in this participant's transaction. */
     sealed class Store : MetadataAccess, ExportSnapshotQueries, JobLeaseQueries {
@@ -70,6 +72,75 @@ internal class RoomFreshExportAssembly private constructor(
     suspend fun acquire(admitted: Admitted, owner: String, durationMillis: Long): Acquired =
         Acquired.acquire(this, admitted, owner, durationMillis)
 
+    /** Positive old-owner proof is performed without holding Room. The exact observed row must still match in the writer. */
+    suspend fun admitNamed(prepared: Prepared, requester: String, refresh: suspend (String) -> LeaseOwnerState): Admitted =
+        withContext(dispatcher) {
+            val active = { coroutineContext.ensureActive() }
+            val scope = checkNotNull(namedScope)
+            prepared.requireIssuer(this@RoomFreshExportAssembly)
+            val id = prepared.jobId.value
+            fun read(): JobRow {
+                val current = liveSnapshot(prepared)
+                current.requireRetained(auditClock())
+                requireJobInput(prepared, active)
+                if (store.leaseBounds(id) != true) invalid(id)
+                return (store.job(id) ?: invalid(id)).also {
+                    if (!prepared.matches(it) || it.attempt != it.leaseGeneration ||
+                        (it.leaseOwner == null) != (it.leaseUntil == null) || (it.state == "RUNNING" && it.leaseOwner == null)
+                    ) invalid(id)
+                    if (it.state !in namedRetryStates) conflict(id)
+                    if (it.attempt > MAX_NAMED_ATTEMPTS) invalid(id)
+                    requireNamedPins(prepared.snapshot)
+                }
+            }
+            val observed = storage(id) { store.transaction { read() } }
+            val oldOwner = observed.leaseOwner
+            if (oldOwner != null && (oldOwner == requester || refresh(oldOwner) != LeaseOwnerState.ENDED)) conflict(id)
+            active()
+            val exhausted = observed.attempt == MAX_NAMED_ATTEMPTS
+            val refusal = if (exhausted) OperationError(OperationErrorCode.SESSION_EXPIRED, false, "named_export_attempt_limit", id)
+                else preflight(prepared.snapshot, prepared.orderedJobIds)
+            val next = when {
+                refusal == null -> "ADMITTED"
+                refusal.code == OperationErrorCode.RESOURCE_LIMIT -> "WAITING_RESOURCE"
+                refusal.code == OperationErrorCode.STORAGE_FAILED && refusal.retryable -> "RETRYABLE"
+                else -> "FAILED"
+            }
+            val admitted = storage(id) {
+                store.transaction {
+                    val row = read()
+                    if (!sameRow(observed, row) || (oldOwner != null && liveness.state(oldOwner) != LeaseOwnerState.ENDED)) conflict(id)
+                    if (liveness.state(requester) != LeaseOwnerState.ALIVE) invalid(id)
+                    val audit = auditClock()
+                    val retainedOwner = oldOwner.takeIf { exhausted }
+                    val retainedDeadline = row.leaseUntil.takeIf { exhausted }
+                    active()
+                    if (namedDao.transitionNamedJob(id, scope, row.state, row.attempt, oldOwner, row.leaseUntil, row.updatedAt,
+                            row.errorCode, next, retainedOwner, retainedDeadline, refusal?.code?.name, audit) != 1
+                    ) conflict(id)
+                    val expected = row.copy(state = next, leaseOwner = retainedOwner, leaseUntil = retainedDeadline,
+                        errorCode = refusal?.code?.name, updatedAt = audit)
+                    if (!sameRow(expected, store.job(id) ?: invalid(id))) invalid(id)
+                    if (next == "FAILED" && namedDao.failNamedAlbumSnapshot(prepared.snapshot.snapshotId.value,
+                            prepared.snapshot.snapshotHash, next) != 1
+                    ) conflict(id)
+                    active()
+                    Admitted(prepared, expected)
+                }
+            }
+            active()
+            refusal?.let { throw RepositoryFailure(it) }
+            admitted
+        }
+
+    private fun requireNamedPins(snapshot: ExportSnapshot) {
+        for (page in snapshot.pages) {
+            if (!namedDao.exactNamedExportPin("export-page-v1/${snapshot.snapshotId.value}/${page.ordinal}", page.sourceId.value)) {
+                invalid(snapshot.snapshotId.value)
+            }
+        }
+    }
+
     private suspend fun <T> retainIfScoped(id: String, block: suspend () -> T): T {
         val storeLifetime = lifetime
         return if (storeLifetime == null) block() else storeLifetime.retain(id, block)
@@ -84,6 +155,7 @@ internal class RoomFreshExportAssembly private constructor(
         private val issuer: Store,
         private val lifetime: OrdinaryExportLifetime?,
         private val namedAlbum: Boolean,
+        private val namedScope: ByteArray?,
     ) {
         private val input = if (namedAlbum) NamedAlbumJobInput.encode(snapshot) else ExportAssemblyInput.encode(snapshot.snapshotId, snapshot.snapshotHash, orderedJobIds)
         val key = if (namedAlbum) NamedAlbumJobInput.key(snapshot.snapshotId) else ExportAssemblyInput.key(snapshot.snapshotId)
@@ -91,7 +163,8 @@ internal class RoomFreshExportAssembly private constructor(
         fun inputBytes(): ByteArray = input.copyOf()
 
         fun requireIssuer(service: RoomFreshExportAssembly) {
-            if (!issuer.sameIssuer(service.store) || lifetime !== service.lifetime || namedAlbum != service.namedAlbum) {
+            if (!issuer.sameIssuer(service.store) || lifetime !== service.lifetime || namedAlbum != service.namedAlbum ||
+                !namedScope.contentEquals(service.namedScope)) {
                 reject(jobId.value, OperationErrorCode.INTEGRITY_FAILED, "export_assembly_store_mismatch")
             }
         }
@@ -116,7 +189,7 @@ internal class RoomFreshExportAssembly private constructor(
 
         fun matches(row: JobRow): Boolean = row.jobId == jobId.value && row.kind == (if (namedAlbum) NamedAlbumJobInput.KIND else "EXPORT_ASSEMBLY") &&
             row.snapshotId == snapshot.snapshotId.value && row.pageOrdinal == null && row.idempotenceKey == key &&
-            row.canonicalInputSha256 == digest && row.input.contentEquals(input)
+            row.canonicalInputSha256 == digest && row.input.contentEquals(input) && row.checkpoint.contentEquals(namedScope)
 
         companion object {
             suspend fun prepare(service: RoomFreshExportAssembly, id: ExportSnapshotId): Prepared =
@@ -138,13 +211,15 @@ internal class RoomFreshExportAssembly private constructor(
                         it.assetSetHash != OrdinaryExportProfile.emptyAssetSetHash }
                 ) reject(id.value, OperationErrorCode.PROVIDER_UNAVAILABLE, "export_assembly_ordinary_png_required")
                 val (jobId, references) = service.assembly.loadForSnapshot(snapshot, service.namedAlbum)
-                Prepared(snapshot, references, jobId, captured, service.store, service.lifetime, service.namedAlbum).also { coroutineContext.ensureActive() }
+                Prepared(snapshot, references, jobId, captured, service.store, service.lifetime, service.namedAlbum, service.namedScope)
+                    .also { coroutineContext.ensureActive() }
             }
         }
     }
 
     /** An admitted first-attempt row, not a reservation or stable file/target ownership. */
-    class Admitted private constructor(val prepared: Prepared, private val row: JobRow) {
+    class Admitted internal constructor(val prepared: Prepared, private val row: JobRow) {
+        val attempt get() = row.attempt
         fun matches(current: JobRow): Boolean = sameRow(row, current)
 
         companion object {
@@ -191,6 +266,7 @@ internal class RoomFreshExportAssembly private constructor(
         private val issuingService: RoomFreshExportAssembly,
         private val running: JobRow,
     ) {
+        internal val attempt get() = running.attempt
         /** The final reader is constructed privately by the existing retained entry; this is not an arbitrary callback or an attempt handle. */
         @JvmSynthetic
         internal suspend fun readRetainedTerminalSet(reader: RoomTerminalPngReads.Retained.AcquiredSetReader): List<RoomTerminalPngReads.Receipt> =
@@ -202,7 +278,7 @@ internal class RoomFreshExportAssembly private constructor(
         }
 
         /** Foreground unwind only. Crash recovery needs independent positive owner-death evidence and must not use this path. */
-        internal fun failAlbum(context: CoroutineContext, error: OperationErrorCode, write: (Long) -> Unit) {
+        internal fun failAlbum(context: CoroutineContext, error: OperationErrorCode, state: String, write: (Long) -> Unit) {
             val service = issuingService
             check(service.namedAlbum)
             val prepared = admitted.prepared
@@ -215,8 +291,9 @@ internal class RoomFreshExportAssembly private constructor(
                 val now = service.auditClock()
                 write(now)
                 checkTerminalClocks(live, context)
-                val terminal = if (error == OperationErrorCode.CANCELED) "CANCELED" else "FAILED"
-                if (service.store.updateLease(row.copy(state = terminal, leaseOwner = null, leaseUntil = null, errorCode = error.name, updatedAt = now),
+                val held = service.namedScope != null // Preserve positive owner proof for any staged evidence after this unwind.
+                if (service.store.updateLease(row.copy(state = state, leaseOwner = row.leaseOwner.takeIf { held },
+                        leaseUntil = row.leaseUntil.takeIf { held }, errorCode = error.name, updatedAt = now),
                         lease.generation) != 1) conflict(lease.jobId.value)
                 checkTerminalClocks(live, context)
             }
@@ -239,6 +316,7 @@ internal class RoomFreshExportAssembly private constructor(
                 active = active,
                 commitMetadata = {
                     val live = service.liveSnapshot(prepared)
+                    if (service.namedScope != null) service.requireNamedPins(prepared.snapshot)
                     checkTerminalClocks(live, context)
                     write(live.record, service.auditClock())
                 },
@@ -338,8 +416,14 @@ internal class RoomFreshExportAssembly private constructor(
                     val snapshot = if (full) service.liveSnapshot(prepared) else null
                     val checkpoint = {
                         context.ensureActive()
-                        service.requireJobInput(prepared) { context.ensureActive() }
-                        service.requireJobPhase(id, "RUNNING", running.attempt, running.leaseOwner, running.leaseUntil)
+                        if (service.namedScope == null) {
+                            service.requireJobInput(prepared) { context.ensureActive() }
+                            service.requireJobPhase(id, "RUNNING", running.attempt, running.leaseOwner, running.leaseUntil)
+                        } else {
+                            val actual = service.readJob(prepared, "RUNNING", running.attempt, running.leaseOwner,
+                                running.leaseUntil, { context.ensureActive() })
+                            if (!sameRow(running, actual)) conflict(id)
+                        }
                         // Every write also checks the live header, including cancellation/retention changes between short phase transactions.
                         val snapshotId = prepared.snapshot.snapshotId.value
                         if (service.store.snapshotMetadataIsBounded(snapshotId) != true) invalid(id)
@@ -390,7 +474,7 @@ internal class RoomFreshExportAssembly private constructor(
                     read = { active ->
                         active()
                         live = service.liveSnapshot(prepared)
-                        service.readJob(prepared, "ADMITTED", active = active).also {
+                        service.readJob(prepared, "ADMITTED", admitted.attempt, active = active).also {
                             if (!admitted.matches(it)) conflict(prepared.jobId.value)
                         }
                     },
@@ -436,7 +520,7 @@ internal class RoomFreshExportAssembly private constructor(
         active()
         val row = store.job(id) ?: invalid(id)
         if (!prepared.matches(row) || row.state != state || row.attempt != attempt || row.leaseGeneration != attempt ||
-            row.leaseOwner != owner || row.leaseUntil != until || row.checkpoint != null || row.errorCode != null
+            row.leaseOwner != owner || row.leaseUntil != until || row.errorCode != null
         ) invalid(id)
         return row.copy(input = row.input.copyOf())
     }
@@ -451,7 +535,12 @@ internal class RoomFreshExportAssembly private constructor(
 
     private fun requireJobPhase(id: String, state: String, attempt: Long, owner: String?, until: Long?, afterWrite: Boolean = false) {
         if (store.leaseBounds(id) != true) invalid(id)
-        if (store.phaseMatches(id, state, attempt, owner, until) != true) {
+        val matches = if (namedScope == null) store.phaseMatches(id, state, attempt, owner, until) == true
+        else store.job(id)?.let {
+            it.state == state && it.attempt == attempt && it.leaseGeneration == attempt && it.leaseOwner == owner &&
+                it.leaseUntil == until && it.errorCode == null && it.checkpoint.contentEquals(namedScope)
+        } == true
+        if (!matches) {
             if (afterWrite) invalid(id) else conflict(id)
         }
     }
@@ -462,12 +551,16 @@ internal class RoomFreshExportAssembly private constructor(
     catch (_: Exception) { throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "export_assembly_metadata_failed", id)) }
 
     companion object {
+        private const val MAX_NAMED_ATTEMPTS = 3L
+        private val namedRetryStates = setOf("PENDING", "ADMITTED", "RUNNING", "INTERRUPTED", "WAITING_RESOURCE", "RETRYABLE")
         internal fun forOrdinaryExport(
             store: PrivateImportStore.ExportComposition, preflight: suspend (ExportSnapshot, List<JobId>) -> OperationError?,
         ): RoomFreshExportAssembly = RoomFreshExportAssembly(RoomStore(store.database), store.owners, preflight, lifetime = store.lifetime)
 
-        internal fun forNamedAlbum(store: PrivateImportStore.ExportComposition, preflight: suspend (ExportSnapshot, List<JobId>) -> OperationError?) =
-            RoomFreshExportAssembly(RoomStore(store.database), store.owners, preflight, lifetime = store.lifetime, namedAlbum = true)
+        internal fun forNamedAlbum(store: PrivateImportStore.ExportComposition, scope: ByteArray? = null,
+            preflight: suspend (ExportSnapshot, List<JobId>) -> OperationError?,
+        ) = RoomFreshExportAssembly(RoomStore(store.database), store.owners, preflight, lifetime = store.lifetime, namedAlbum = true,
+            namedScope = scope)
 
         @JvmSynthetic
         internal fun forSyntheticTests(
@@ -476,7 +569,8 @@ internal class RoomFreshExportAssembly private constructor(
         ): RoomFreshExportAssembly = RoomFreshExportAssembly(store, liveness, preflight, auditClock, leaseClock, dispatcher, lifetime)
 
         private fun sameRow(expected: JobRow, actual: JobRow): Boolean =
-            expected == actual.copy(input = expected.input) && expected.input.contentEquals(actual.input)
+            expected == actual.copy(input = expected.input, checkpoint = expected.checkpoint) &&
+                expected.input.contentEquals(actual.input) && expected.checkpoint.contentEquals(actual.checkpoint)
 
         private fun invalid(id: String): Nothing =
             reject(id, OperationErrorCode.INTEGRITY_FAILED, "export_assembly_job_metadata_invalid")
