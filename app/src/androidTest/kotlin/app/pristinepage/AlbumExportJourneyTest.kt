@@ -18,9 +18,11 @@ import app.pristinepage.data.repository.NamedExportDisposition
 import app.pristinepage.data.repository.NamedExportRequest
 import app.pristinepage.data.repository.NamedExportTicket
 import app.pristinepage.data.repository.PrivateImportStore
+import app.pristinepage.export.AlbumExportState
 import app.pristinepage.export.ExportPagePlan
 import app.pristinepage.export.ExportSize
 import app.pristinepage.export.exportOutputs
+import app.pristinepage.image.decode.ImageAllocationBudget
 import app.pristinepage.image.export.AlbumArtifactEncoder
 import app.pristinepage.image.export.AlbumJpegQuality
 import app.pristinepage.library.ImportLibraryViewModel
@@ -118,6 +120,53 @@ class AlbumExportJourneyTest {
             val selected = listOf(overview.pages[0], overview.pages[2])
             val plans = selected.map { ExportPagePlan(graph.store.editablePages.load(document, it.pageId), it.ordinal + 1) }
             val store = graph.store.albumExports
+            // Repeat the same small JPEG with synthetic free-space readings; do not fill the guest disk.
+            val small = listOf(ExportPagePlan(graph.store.editablePages.load(document, overview.pages[1].pageId), 2))
+            val smallSettings = ExportSettings(ExportFormat.JPEG, exportOutputs(small, ExportSize.SMALL), null,
+                AlbumJpegQuality.BALANCED.settings, emptyList(), AlbumExportScope(title, listOf(2)))
+            val floor = 513L * 1024 * 1024
+            val memory = ImageAllocationBudget(32L * 1024 * 1024)
+            suspend fun exportSmall(scratchBytes: Long, artifactBytes: Long, request: NamedExportRequest,
+                onTicket: suspend (NamedExportTicket) -> Unit): NamedAlbumExports.Ready =
+                graph.store.withDefaultSourceRead { loan ->
+                    val scratchParent = object : File(checkNotNull(scratch.parentFile).path) {
+                        override fun getUsableSpace() = scratchBytes
+                    }
+                    val measuredScratch = object : File(scratch.path) {
+                        override fun getParentFile() = scratchParent
+                    }
+                    val measuredArtifactVolume = object : File(context.filesDir.path) {
+                        override fun getUsableSpace() = artifactBytes
+                    }
+                    val encoder = AlbumArtifactEncoder(measuredScratch, loan, graph.sourceRenderer.usingDefaultSource(loan),
+                        memory, artifactVolume = measuredArtifactVolume)
+                    store.exportDurably(graph.activation, document, overview.document.documentRevision, smallSettings,
+                        AlbumArtifactEncoder.PROFILE, encoder, loan, request, onTicket)
+                }
+            suspend fun refuseSmall(scratchBytes: Long, artifactBytes: Long, reason: String, message: String) {
+                val request = NamedExportRequest()
+                val refusal = runCatching { exportSmall(scratchBytes, artifactBytes, request) { error("Refusal offered a ticket") } }
+                assertNull(refusal.getOrNull())
+                val failure = refusal.exceptionOrNull() as RepositoryFailure
+                assertEquals(OperationErrorCode.RESOURCE_LIMIT, failure.error.code)
+                assertEquals(reason, failure.error.safeMessageKey)
+                assertNull(request.ticket)
+                val dialog = AlbumExportState(visible = true).withFailure(failure)
+                assertEquals(message, context.resources.getResourceEntryName(checkNotNull(dialog.errorMessageResource)))
+                assertNull(dialog.filename)
+                assertNull(dialog.disposition)
+                assertNull(dialog.launch)
+                assertNull(dialog.notice)
+            }
+            refuseSmall(floor - 1, floor, "named_export_disk_capacity", "album_export_disk_capacity")
+            refuseSmall(floor, floor - 1, "named_export_disk_capacity", "album_export_disk_capacity")
+            memory.reserve(memory.capacityBytes).use {
+                refuseSmall(floor, floor, "export_jpeg_budget", "error_resource_limit")
+            }
+            val admitted = exportSmall(floor, floor, NamedExportRequest()) { }
+            assertEquals("${title}_2.jpg", admitted.filename)
+            assertEquals(admitted.artifactId, store.reopen(checkNotNull(admitted.ticket)).artifactId)
+
             val zipDimensions = listOf(listOf(1280 to 800, 720 to 1280), listOf(1024 to 640, 576 to 1024), listOf(640 to 400, 360 to 640))
             suspend fun <T> withEncoder(use: suspend (AlbumArtifactEncoder, PrivateImportStore.DefaultSourceRead) -> T): T =
                 graph.store.withDefaultSourceRead { loan ->

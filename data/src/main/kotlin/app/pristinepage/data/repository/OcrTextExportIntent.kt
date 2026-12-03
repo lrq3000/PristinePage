@@ -25,6 +25,10 @@ internal class OcrTextExportIntent(
     // Keep artifact-only owners readable. New intents can be found by producer with the existing kind/ownerId/attempt index.
     val journalOwner: String get() = "ocr:${producer.value}/${artifact.value}"
 
+    fun matchesJournal(transactionId: String, ownerId: String, attempt: Long, expectedSha256: String?, expectedByteCount: Long?): Boolean =
+        transaction.value == transactionId && (artifact.value == ownerId || journalOwner == ownerId) &&
+            attempt == 1L && textSha256 == expectedSha256 && byteCount == expectedByteCount
+
     fun encode(): ByteArray =
         listOf(TAG, transaction.value, artifact.value, producer.value, producerInputSha256, textSha256, byteCount.toString())
             .joinToString("\u0000").encodeToByteArray()
@@ -33,8 +37,8 @@ internal class OcrTextExportIntent(
         private const val TAG = "pristinepage-ocr-text-export-v1"
         private const val EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         // One to six ASCII digits for the bounded byte count; everything else has fixed canonical width.
-        private const val MIN_BYTES = 274
-        private const val MAX_BYTES = 279
+        const val MIN_BYTES = 274
+        const val MAX_BYTES = 279
 
         fun decode(bytes: ByteArray): OcrTextExportIntent {
             require(bytes.size in MIN_BYTES..MAX_BYTES)

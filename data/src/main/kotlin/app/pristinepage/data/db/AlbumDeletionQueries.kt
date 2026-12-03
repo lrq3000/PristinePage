@@ -1,12 +1,14 @@
 package app.pristinepage.data.db
 
+import android.database.Cursor
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SimpleSQLiteQuery
 import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.RepositoryFailure
+import app.pristinepage.data.repository.OcrTextExportIntent
 
-internal data class AlbumDeletionFact(val kind: String, val id: String, val binding: String)
+internal data class AlbumDeletionFact(val kind: String, val id: String, val binding: String, val journalState: String?)
 internal data class AlbumDeletionRecord(val id: String, val revision: Long, val pageCount: Int, val title: String, val intent: ByteArray)
 
 /** Uses the same writable Room connection as the command. No paths, provider URIs, job inputs, recipe bytes or OCR text enter this projection. */
@@ -21,15 +23,36 @@ internal class AlbumDeletionQueries(private val db: SupportSQLiteDatabase) {
             arrayOf<Any>(album, page, source, revision, recipe, pixels))).use { it.moveToFirst() && it.getInt(0) == 1 }
 
     fun facts(album: String): List<AlbumDeletionFact> = db.query(ALBUM_FACTS, arrayOf<Any>(album)).use { rows ->
+        val unverifiedTextExports = HashSet<String>()
         buildList {
             while (rows.moveToNext()) {
                 if (size == 2048) {
                     throw RepositoryFailure(OperationError(OperationErrorCode.RESOURCE_LIMIT, false, "album_delete_review_limit", album))
                 }
                 require(!rows.isNull(1) && !rows.isNull(2))
-                add(AlbumDeletionFact(rows.getString(0), rows.getString(1), rows.getString(2)))
+                val journalState = if (rows.isNull(3)) null else rows.getString(3)
+                val fact = AlbumDeletionFact(rows.getString(0), rows.getString(1), rows.getString(2), journalState)
+                if (fact.kind == "TEXT_EXPORT" && (fact.binding == "UNVERIFIED" || !hasVerifiedOcrTextReceipt(rows, fact.id))) {
+                    unverifiedTextExports.add(fact.id)
+                    add(fact.copy(binding = "UNVERIFIED"))
+                } else {
+                    add(fact)
+                }
             }
+        }.map { fact ->
+            if (fact.kind == "JOURNAL" && fact.id in unverifiedTextExports) fact.copy(kind = "UNKNOWN_JOURNAL") else fact
         }.sortedWith(compareBy(AlbumDeletionFact::kind, AlbumDeletionFact::id, AlbumDeletionFact::binding))
+    }
+
+    private fun hasVerifiedOcrTextReceipt(rows: Cursor, transactionId: String): Boolean {
+        if ((4..8).any(rows::isNull)) return false
+        return try {
+            OcrTextExportIntent.decode(rows.getBlob(4)).matchesJournal(
+                transactionId, rows.getString(5), rows.getLong(6), rows.getString(7), rows.getLong(8),
+            )
+        } catch (_: IllegalArgumentException) {
+            false
+        }
     }
 
     fun wasIssued(id: String): Boolean = flag(
@@ -186,7 +209,7 @@ private const val UNCOVERED_OWNER = """
     )
 """
 
-// Select only identity and lifecycle scalars. The blob slices are the fixed position of the OCR producer UUID and the OCR input's tagged album UUID, not OCR text or destination data.
+// The fixed-offset slices attribute OCR journals to this album. Only candidate receipts are materialized, with bounded proof fields for the canonical decoder.
 internal const val ALBUM_FACTS = """
     WITH album(id) AS (VALUES (?)),
          pages AS (SELECT p.pageId,p.sourceId,p.currentRecipeRevision,p.state FROM Page p, album a WHERE p.documentId=a.id),
@@ -212,34 +235,40 @@ internal const val ALBUM_FACTS = """
          assetOwners(ownerId,locator) AS (SELECT id,id FROM owners WHERE length(id)=36
              UNION SELECT 'recipe-v1/' || r.pageId || '/' || r.recipeRevision,r.pageId FROM RecipeRevision r JOIN pages p ON p.pageId=r.pageId
              UNION SELECT 'export-page-v1/' || e.snapshotId || '/' || e.ordinal,e.snapshotId FROM ExportPage e JOIN snapshots s ON s.snapshotId=e.snapshotId),
-         textExportBindings(transactionId,state,producerId,receiptMatches) AS (
-             SELECT modern.transactionId,modern.state,producer.jobId,
-                    COALESCE(typeof(modern.payload)='blob' AND length(modern.payload) BETWEEN 274 AND 279
+          modernTextExportBindings(transactionId,state,producerId,receiptIdentityMatches) AS (
+              SELECT modern.transactionId,modern.state,producer.jobId,
+                     COALESCE(typeof(modern.payload)='blob' AND length(modern.payload) BETWEEN ${OcrTextExportIntent.MIN_BYTES} AND ${OcrTextExportIntent.MAX_BYTES}
                     AND substr(modern.payload,1,32)=CAST('pristinepage-ocr-text-export-v1' || char(0) AS BLOB)
                     AND substr(modern.payload,33,36)=CAST(modern.transactionId AS BLOB)
                     AND modern.ownerId='ocr:' || producer.jobId || '/' || CAST(substr(modern.payload,70,36) AS TEXT)
                     AND substr(modern.payload,107,36)=CAST(producer.jobId AS BLOB)
                     AND substr(modern.payload,144,64)=CAST(producer.canonicalInputSha256 AS BLOB),0)
-               FROM ocrJobs producer CROSS JOIN FileTransaction modern
-               WHERE modern.kind='OCR_TEXT' AND modern.ownerId>=('ocr:' || producer.jobId || '/')
-                   AND modern.ownerId<('ocr:' || producer.jobId || '0')
-             UNION ALL
-             SELECT legacy.transactionId,legacy.state,textProducer.jobId,
-                    COALESCE(typeof(legacy.payload)='blob' AND length(legacy.payload) BETWEEN 274 AND 279
-                    AND substr(legacy.payload,1,32)=CAST('pristinepage-ocr-text-export-v1' || char(0) AS BLOB)
-                    AND substr(legacy.payload,33,36)=CAST(legacy.transactionId AS BLOB)
-                    AND substr(legacy.payload,70,36)=CAST(legacy.ownerId AS BLOB)
-                    AND substr(legacy.payload,144,64)=CAST(textProducer.canonicalInputSha256 AS BLOB),0)
-               FROM FileTransaction legacy
-               JOIN Job textProducer ON textProducer.jobId=CAST(substr(legacy.payload,107,36) AS TEXT)
-              CROSS JOIN album a
-              WHERE legacy.kind='OCR_TEXT' AND legacy.ownerId>='0' AND legacy.ownerId<'g'
-                   AND (substr(textProducer.input,1,62)=CAST('pristinepage-ocr-page-v1' || char(0) || a.id || char(0) AS BLOB)
+                FROM ocrJobs producer CROSS JOIN FileTransaction modern
+                WHERE modern.kind='OCR_TEXT' AND modern.ownerId>=('ocr:' || producer.jobId || '/')
+                    AND modern.ownerId<('ocr:' || producer.jobId || '0')),
+          textExportBindings(transactionId,state,producerId,receiptIdentityMatches) AS (
+              SELECT transactionId,state,producerId,receiptIdentityMatches FROM modernTextExportBindings
+              UNION ALL
+              -- The receipt's producer also attributes a contradictory owner. Only a matching legacy owner can qualify through this branch.
+              SELECT retained.transactionId,retained.state,textProducer.jobId,
+                     COALESCE(retained.ownerId>='0' AND retained.ownerId<'g'
+                     AND typeof(retained.payload)='blob'
+                     AND length(retained.payload) BETWEEN ${OcrTextExportIntent.MIN_BYTES} AND ${OcrTextExportIntent.MAX_BYTES}
+                     AND substr(retained.payload,1,32)=CAST('pristinepage-ocr-text-export-v1' || char(0) AS BLOB)
+                     AND substr(retained.payload,33,36)=CAST(retained.transactionId AS BLOB)
+                     AND substr(retained.payload,70,36)=CAST(retained.ownerId AS BLOB)
+                     AND substr(retained.payload,144,64)=CAST(textProducer.canonicalInputSha256 AS BLOB),0)
+                FROM FileTransaction retained
+                JOIN Job textProducer ON textProducer.jobId=CAST(substr(retained.payload,107,36) AS TEXT)
+               CROSS JOIN album a
+               WHERE retained.kind='OCR_TEXT'
+                    AND retained.transactionId NOT IN (SELECT transactionId FROM modernTextExportBindings)
+                    AND (substr(textProducer.input,1,62)=CAST('pristinepage-ocr-page-v1' || char(0) || a.id || char(0) AS BLOB)
                      OR substr(textProducer.input,1,62)=CAST('pristinepage-ocr-page-v2' || char(0) || a.id || char(0) AS BLOB))),
          textExports AS (
              SELECT binding.transactionId,binding.state,
-                    CASE WHEN binding.receiptMatches=1 AND EXISTS(SELECT 1 FROM Job
-                        WHERE jobId=binding.producerId AND $OCR_SUCCESSFUL_PRODUCER) THEN 1 ELSE 0 END AS verified
+                     CASE WHEN binding.receiptIdentityMatches=1 AND EXISTS(SELECT 1 FROM Job
+                         WHERE jobId=binding.producerId AND $OCR_SUCCESSFUL_PRODUCER) THEN 1 ELSE 0 END AS candidate
                FROM textExportBindings binding),
          facts(kind,id,binding) AS (
             SELECT 'PAGE',p.pageId,p.sourceId || '/' || p.currentRecipeRevision || '/' || p.state FROM pages p
@@ -251,7 +280,7 @@ internal const val ALBUM_FACTS = """
            UNION ALL SELECT 'ARTIFACT',x.artifactId,x.state FROM artifacts x
            UNION ALL SELECT 'SHARE',l.shareId,l.state || '/' || l.expiresAt FROM ShareLease l JOIN artifacts x ON x.artifactId=l.artifactId
            UNION ALL SELECT 'PUBLICATION',v.publicationId,v.state FROM Publication v JOIN artifacts x ON x.artifactId=v.artifactId
-            UNION ALL SELECT 'TEXT_EXPORT',t.transactionId,CASE WHEN t.verified=1 THEN t.state ELSE 'UNVERIFIED' END FROM textExports t
+             UNION ALL SELECT 'TEXT_EXPORT',t.transactionId,CASE WHEN t.candidate=1 THEN t.state ELSE 'UNVERIFIED' END FROM textExports t
            UNION ALL SELECT 'PUBLICATION',v.consentId,v.state FROM OcrTextPublication v JOIN textExports t ON t.transactionId=v.transactionId
            UNION ALL SELECT 'EXPORT_JOB',j.jobId,j.kind || '/' || j.state FROM Job j JOIN snapshots e ON e.snapshotId=j.snapshotId
            UNION ALL SELECT 'IMPORT',i.sessionId,i.state FROM imports i
@@ -263,28 +292,45 @@ internal const val ALBUM_FACTS = """
                  FROM OcrPageWork w JOIN pages p ON p.pageId=w.pageId
             UNION ALL SELECT 'OCR_PRODUCER',p.pageId,w.resultJobId || '/' || COALESCE(w.projectionVersion,0)
                 FROM OcrPageWork w JOIN pages p ON p.pageId=w.pageId WHERE w.resultJobId IS NOT NULL
-           UNION ALL SELECT 'OCR_RESULT',p.pageId, r.recipeRevision || '/' || r.sourcePixelSha256
-               FROM OcrResult r JOIN pages p ON p.pageId=r.pageId
+            UNION ALL SELECT 'OCR_RESULT',p.pageId, r.recipeRevision || '/' || r.sourcePixelSha256
+                FROM OcrResult r JOIN pages p ON p.pageId=r.pageId
             UNION ALL SELECT 'RENDER',r.renderId,r.state FROM renders r
-            UNION ALL SELECT CASE
+             UNION ALL SELECT 'ASSET_PIN',o.locator,p.ownerType || '/' || p.assetSha256
+                 FROM AssetPin p JOIN assetOwners o ON o.ownerId=p.ownerId
+            UNION ALL SELECT 'JOB_PIN',x.ownerId,x.sourceId || '/' || COALESCE(j.state,'')
+                FROM SourceReference x JOIN sources s ON s.sourceId=x.sourceId LEFT JOIN Job j ON j.jobId=x.ownerId WHERE x.ownerType='JOB'
+            UNION ALL SELECT 'PIN',s.sourceId,x.ownerType || '/' || x.ownerId
+                FROM SourceReference x JOIN sources s ON s.sourceId=x.sourceId
+          ),
+          factsWithJournalState(kind,id,binding,journalState) AS (
+             SELECT kind,id,binding,NULL FROM facts
+             UNION ALL SELECT CASE
                 WHEN (t.kind='INGEST' AND t.ownerId IN (SELECT sessionId FROM imports))
                   OR (t.kind='RENDER' AND EXISTS(SELECT 1 FROM Job j
                     WHERE j.jobId=t.ownerId AND j.kind='PAGE_RENDER' AND j.jobId IN (SELECT id FROM jobIds)))
                   OR (t.kind='EXPORT' AND EXISTS(SELECT 1 FROM Job j WHERE j.jobId=substr(t.ownerId,16)
                     AND t.ownerId='named-album-v1:' || j.jobId AND j.kind='ALBUM_ARTIFACT' AND j.jobId IN (SELECT id FROM jobIds)))
-                   OR t.transactionId IN (SELECT transactionId FROM textExports WHERE verified=1)
+                    OR t.transactionId IN (SELECT transactionId FROM textExports WHERE candidate=1)
                 THEN 'JOURNAL' ELSE 'UNKNOWN_JOURNAL' END,
-                t.transactionId,t.ownerId || '/' || t.kind || '/' || t.state || '/' || t.attempt || '/' || t.updatedAt
-                 FROM FileTransaction t
-                 WHERE t.ownerId IN (SELECT id FROM owners) OR t.transactionId IN (SELECT transactionId FROM textExports)
-            UNION ALL SELECT 'ASSET_PIN',o.locator,p.ownerType || '/' || p.assetSha256
-                 FROM AssetPin p JOIN assetOwners o ON o.ownerId=p.ownerId
-           UNION ALL SELECT 'JOB_PIN',x.ownerId,x.sourceId || '/' || COALESCE(j.state,'')
-               FROM SourceReference x JOIN sources s ON s.sourceId=x.sourceId LEFT JOIN Job j ON j.jobId=x.ownerId WHERE x.ownerType='JOB'
-           UNION ALL SELECT 'PIN',s.sourceId,x.ownerType || '/' || x.ownerId
-               FROM SourceReference x JOIN sources s ON s.sourceId=x.sourceId
-         )
-    SELECT kind, CASE WHEN (typeof(id)='text' AND length(CAST(id AS BLOB))=36) THEN id END,
-         CASE WHEN (typeof(binding)='text' AND length(CAST(binding AS BLOB)) BETWEEN 1 AND 192) THEN binding END
-      FROM facts LIMIT 2049
+                 t.transactionId,t.ownerId || '/' || t.kind || '/' || t.state || '/' || t.attempt || '/' || t.updatedAt,
+                 CASE WHEN typeof(t.state)='text' THEN t.state END
+                  FROM FileTransaction t
+                  WHERE t.ownerId IN (SELECT id FROM owners) OR t.transactionId IN (SELECT transactionId FROM textExports)
+          )
+     SELECT f.kind, CASE WHEN (typeof(f.id)='text' AND length(CAST(f.id AS BLOB))=36) THEN f.id END,
+          CASE WHEN (typeof(f.binding)='text' AND length(CAST(f.binding AS BLOB)) BETWEEN 1 AND 192)
+               THEN f.binding END,
+          CASE WHEN length(CAST(f.journalState AS BLOB)) BETWEEN 1 AND 192 THEN f.journalState END,
+          CASE WHEN typeof(receipt.payload)='blob'
+                    AND length(receipt.payload) BETWEEN ${OcrTextExportIntent.MIN_BYTES} AND ${OcrTextExportIntent.MAX_BYTES}
+               THEN receipt.payload END,
+          CASE WHEN typeof(receipt.ownerId)='text' AND length(CAST(receipt.ownerId AS BLOB)) IN (36,77)
+               THEN receipt.ownerId END,
+          CASE WHEN typeof(receipt.attempt)='integer' THEN receipt.attempt END,
+          CASE WHEN typeof(receipt.expectedByteSha256)='text' AND length(CAST(receipt.expectedByteSha256 AS BLOB))=64
+               THEN receipt.expectedByteSha256 END,
+          CASE WHEN typeof(receipt.expectedByteCount)='integer' THEN receipt.expectedByteCount END
+       FROM factsWithJournalState f LEFT JOIN FileTransaction receipt
+         ON f.kind='TEXT_EXPORT' AND f.binding<>'UNVERIFIED' AND receipt.kind='OCR_TEXT' AND receipt.transactionId=f.id
+      LIMIT 2049
 """
