@@ -6,6 +6,8 @@ import android.system.Os
 import android.system.OsConstants
 import app.pristinepage.data.files.openAndroidNoFollow
 import java.io.IOException
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.Files
 import java.nio.file.Path
 
 /** Storage-only interlock. All participants must retain this marker; it is never a reclaim candidate. */
@@ -65,7 +67,14 @@ internal class AndroidDefaultSourceScope(private val privateFiles: Path) {
         if (allowAbsent && failure.errno == OsConstants.ENOENT) null else throw IOException("The Default source marker is unavailable", failure)
     }
 
-    private companion object {
+    companion object {
+        /** A first Open/Start-empty may precede any Default graph; give it the same real root before pointer authority is consumed. */
+        fun forDeparture(privateFiles: Path): DefaultSourceScope {
+            try { Files.createDirectory(privateFiles.resolve("store")) }
+            catch (_: FileAlreadyExistsException) { /* The descriptor checks distinguish a directory from a replacement. */ }
+            return AndroidDefaultSourceScope(privateFiles).scope
+        }
+
         const val MARKER = ".default-source-v1.lock"
         val directoryFlags get() = OsConstants.O_RDONLY or OsConstants.O_NONBLOCK
         fun descriptorPath(held: ParcelFileDescriptor) = "/proc/self/fd/${held.fd}"

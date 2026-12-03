@@ -23,7 +23,7 @@ fun interface SourceFileDecoder {
 /** The output is a downstream render destination: geometry samples this full oriented source directly. Neither preview dimensions nor geometry aspect can redefine source identity, trigger premature source resizing or bypass full-source memory admission. The caller retains a page/history/job/snapshot source owner until the result closes. */
 class SourceDecoder(private val sources: ScopedCommittedOriginals, private val decoder: SourceFileDecoder) {
     /** Reuse the same codec and budget with a caller's already-held original loan. */
-    fun withCommittedSources(sources: CommittedSources): SourceDecoder = SourceDecoder(sources, decoder)
+    fun withCommittedSources(sources: ScopedCommittedOriginals): SourceDecoder = SourceDecoder(sources, decoder)
 
     constructor(sources: CommittedSources, decoder: SourceFileDecoder) : this(
         ScopedCommittedOriginals { id, expected, read ->

@@ -56,12 +56,16 @@ class DefaultSourceScopeTest {
         refuses { expired.requireCurrent() }
     }
 
-    @Test fun foreignNativeReaderExcludesCutoverUntilItsProcessDies() = fixture { root ->
+    @Test fun foreignNativeReaderExcludesCutoverUntilItsProcessDies() = assertProcessExclusion(shared = true)
+
+    @Test fun foreignNativeCutoverExcludesReadersUntilItsProcessDies() = assertProcessExclusion(shared = false)
+
+    private fun assertProcessExclusion(shared: Boolean) = fixture { root ->
         val java = Path.of(System.getProperty("java.home"), "bin", "java").toString()
         val classpath = listOf(Child::class.java, Unit::class.java).joinToString(File.pathSeparator) {
             Path.of(it.protectionDomain.codeSource.location.toURI()).toString()
         }
-        val child = ProcessBuilder(java, "-XX:-UsePerfData", "-cp", classpath, Child::class.java.name, root.toString())
+        val child = ProcessBuilder(java, "-XX:-UsePerfData", "-cp", classpath, Child::class.java.name, root.toString(), shared.toString())
             .redirectError(ProcessBuilder.Redirect.INHERIT).start()
         try {
             child.inputStream.bufferedReader().use { output ->
@@ -69,14 +73,18 @@ class DefaultSourceScopeTest {
                 while (!output.ready() && child.isAlive) delay(10)
                 assertEquals("held", output.readLine())
                 val fence = scope(root)
-                fence.read { it.requireCurrent() }
-                refuses { fence.exclusive { fail("Cutover entered while a foreign reader held the file") } }
+                if (shared) {
+                    fence.read { it.requireCurrent() }
+                    refuses { fence.exclusive { fail("Cutover entered while a foreign reader held the file") } }
+                } else {
+                    refuses { fence.read { fail("A reader entered while a foreign cutover held the file") } }
+                }
                 child.destroyForcibly()
                 assertTrue("The reader process did not exit", child.waitFor(10, TimeUnit.SECONDS))
                 // Windows may release kernel handles shortly after the process handle signals.
                 while (true) {
                     try {
-                        fence.exclusive { it.requireCurrent() }
+                        if (shared) fence.exclusive { it.requireExclusive() } else fence.read { it.requireCurrent() }
                         break
                     } catch (_: DefaultSourceScopeBusy) {
                         delay(10)
@@ -97,6 +105,51 @@ class DefaultSourceScopeTest {
         fence.read { held ->
             withContext(DefaultSourceSubordinateLane) { fence.read(held) { assertSame(held, it) } }
         }
+    }
+
+    @Test fun independentlyOpenedGraphCannotBorrowAnotherGraphsToken() = fixture { root ->
+        val first = scope(root)
+        val second = scope(root)
+        first.read { loan ->
+            refuses { second.read(loan) { fail("A different graph accepted the loan") } }
+        }
+    }
+
+    @Test fun admissionRechecksTheIssuerAfterTheNativeLockAndBeforeSelectionOrRecovery() = fixture { root ->
+        val physical = scope(root)
+        var activation = 1
+        val old = physical.forIssuer {
+            if (activation != 1) throw IOException("The issuing activation changed")
+        }
+        val replacement = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val mover = launch {
+            physical.exclusive {
+                activation = 2
+                replacement.complete(Unit)
+                finish.await()
+            }
+        }
+        replacement.await()
+        refuses { old.read { fail("A shared reader entered while Move held exclusive admission") } }
+        finish.complete(Unit)
+        mover.join()
+        refuses { old.read { fail("A stale graph entered after the exclusive loan released") } }
+        physical.forIssuer { check(activation == 2) }.read { it.requireCurrent() }
+    }
+
+    @Test fun cancelingTheLastReaderLetsExclusiveRetirementEnter() = fixture { root ->
+        val physical = scope(root)
+        val graph = physical.forIssuer {}
+        val entered = CompletableDeferred<Unit>()
+        val reader = launch {
+            graph.read { entered.complete(Unit); awaitCancellation() }
+        }
+        entered.await()
+        graph.read { held -> refuses { held.requireExclusive() } }
+        refuses { physical.exclusive { fail("Retirement entered with a live reader") } }
+        reader.cancelAndJoin()
+        physical.exclusive { it.requireCurrent() }
     }
 
     private inline fun <T> fixture(crossinline block: suspend kotlinx.coroutines.CoroutineScope.(Path) -> T) {
@@ -123,10 +176,11 @@ class DefaultSourceScopeTest {
 
     object Child {
         @JvmStatic fun main(args: Array<String>) {
-            val path = Path.of(args.single()).resolve("marker")
+            val path = Path.of(args[0]).resolve("marker")
+            val shared = args[1].toBooleanStrict()
             FileChannel.open(path, CREATE, READ, WRITE, NOFOLLOW_LINKS).use { channel ->
-                channel.lock(0, 1, true).use {
-                    check(it.isShared)
+                channel.lock(0, 1, shared).use {
+                    check(it.isShared == shared)
                     println("held")
                     System.out.flush()
                     System.`in`.read()

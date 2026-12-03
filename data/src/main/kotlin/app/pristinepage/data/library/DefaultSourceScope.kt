@@ -25,16 +25,23 @@ internal class DefaultSourceScope(
     private val store: Any,
     private val observeStore: () -> Any,
     private val openMarker: (shared: Boolean) -> Marker,
+    private val requireIssuer: () -> Unit = {},
 ) {
     internal class Marker(val channel: FileChannel, val identity: Any, val requireCurrent: () -> Unit)
 
-    internal class Lease internal constructor(private val verify: () -> Unit) :
+    internal class Lease internal constructor(
+        internal val issuer: DefaultSourceScope, private val shared: Boolean, private val verify: () -> Unit,
+    ) :
         AbstractCoroutineContextElement(Key) {
         @Volatile private var active = true
         internal fun expire() { active = false }
         fun requireCurrent() {
             if (!active) throw IOException("The Default source loan has ended")
             verify()
+        }
+        fun requireExclusive() {
+            if (shared) throw IOException("The Default source loan is shared")
+            requireCurrent()
         }
         companion object Key : CoroutineContext.Key<Lease>
     }
@@ -50,12 +57,16 @@ internal class DefaultSourceScope(
 
     private val pool = synchronized(pools) { pools.getOrPut(store, ::Pool) }
 
+    /** A separate issuer shares the same kernel lock and process pool, never the other graph's loan. */
+    fun forIssuer(requireCurrent: () -> Unit): DefaultSourceScope =
+        DefaultSourceScope(store, observeStore, openMarker, requireCurrent)
+
     suspend fun <T> read(held: Lease? = null, block: suspend (Lease) -> T): T {
         if (held == null) return acquire(shared = true, block)
         val context = currentCoroutineContext()
         context.ensureActive()
-        if (context[Lease] !== held || context[Store]?.identity != store) order()
-        withContext(Dispatchers.IO) { requireStore(); held.requireCurrent() }
+        if (context[Lease] !== held || held.issuer !== this) order()
+        withContext(Dispatchers.IO) { held.requireCurrent(); requireIssuer() }
         return coroutineScope { block(held) }
     }
 
@@ -69,9 +80,12 @@ internal class DefaultSourceScope(
         return withContext(Dispatchers.IO) {
             ensureActive()
             val handle = enter(shared)
-            val lease = Lease { requireStore(); verify(handle) }
+            val lease = Lease(this@DefaultSourceScope, shared) { requireStore(); verify(handle) }
             try {
-                withContext(context.minusKey(Job) + lease + Store(store)) { ensureActive(); block(lease) }
+                // Recheck the presentation only after the native lock excludes cooperating cutovers.
+                ensureActive()
+                requireIssuer()
+                withContext(context.minusKey(Job) + lease) { ensureActive(); block(lease) }
             } finally {
                 lease.expire()
                 leave(handle)
@@ -134,10 +148,6 @@ internal class DefaultSourceScope(
     private fun verify(held: Held) {
         if (!held.lock.isValid) throw IOException("The Default source lock is unavailable")
         held.marker.requireCurrent()
-    }
-
-    private class Store(val identity: Any) : AbstractCoroutineContextElement(Key) {
-        companion object Key : CoroutineContext.Key<Store>
     }
 
     private companion object {

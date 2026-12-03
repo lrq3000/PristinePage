@@ -23,6 +23,7 @@ import kotlinx.coroutines.ensureActive
 internal class DefaultPopulatedMoveSource(
     private val app: Context, private val database: PristineDatabase, private val originals: File,
     val sourceScope: DefaultSourceScope,
+    val requireUnfinishedWorkClear: suspend () -> Unit,
 ) {
     private val reader = RoomLibraryCatalogReader(app, MAX_PORTABLE_BYTES)
     private val files = SourceFiles(originals)

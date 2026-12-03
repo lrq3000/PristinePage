@@ -45,17 +45,14 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
     private val dao = store.database.exportSnapshots()
     private val metadata = RoomMetadataAccess(store.database)
 
-    suspend fun export(documentId: DocumentId, revision: Long, settings: ExportSettings, profile: OrdinaryExportProfile, encoder: Encoder): Ready =
-        export(documentId, revision, settings, profile, encoder, null)
-
     suspend fun export(documentId: DocumentId, revision: Long, settings: ExportSettings, profile: OrdinaryExportProfile, encoder: Encoder,
-        sourceLoan: PrivateImportStore.DefaultSourceRead?,
+        sourceLoan: PrivateImportStore.DefaultSourceRead,
     ): Ready =
         withContext(Dispatchers.IO) {
             storage(documentId.value) {
                 if (settings.albumScope == null || settings.format == ExportFormat.PNG) refuse(documentId.value, OperationErrorCode.INVALID_INPUT, "named_export_scope_required")
                 store.lifetime.retain(documentId.value) {
-                    val produce = suspend {
+                    sourceLoan.use(store.sourceScope) {
                         // Serialize under the existing derived-file lane, from freeze through completion.
                         store.owners.withOrdinaryDerivedLane(JobId(documentId.value)) {
                             val snapshots = RoomExportSnapshots(store.database, FileExportSourceProof(SourceFiles(store.files.canonicalRoot)),
@@ -72,8 +69,6 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
                             }
                         }
                     }
-                    if (sourceLoan == null) store.sourceScope.read { produce() }
-                    else sourceLoan.use(store.sourceScope, produce)
                 }
             }
         }

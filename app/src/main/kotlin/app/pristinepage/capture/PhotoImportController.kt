@@ -4,12 +4,15 @@ import android.net.Uri
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.BoundSourceIngest
 import app.pristinepage.data.repository.ImportSelections
+import app.pristinepage.data.repository.PrivateImportStore
 import app.pristinepage.ocr.sendCommittedOcrHint
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
 /** Routes one picker callback to its originally persisted BATCH, never the currently visible document. Selection/bindings commit atomically before serial source IO; only SourceStore decides byte acceptance and durable page visibility. No provider reopening, grant acquisition, coroutine launch or UI lifetime is hidden here. */
-class PhotoImportController(private val selections: ImportSelections, private val sources: BoundSourceIngest) {
+class PhotoImportController(private val selections: ImportSelections, private val sources: BoundSourceIngest,
+    private val defaultStore: PrivateImportStore? = null,
+) {
     suspend fun import(uris: List<Uri>, session: ImportSessionId, onPagesSaved: ((DocumentId, List<PageId>) -> Unit)? = null): List<IngestResult> {
         checkCount(uris.size, session)
         return importProviderReferences(uris.map { it.toString() }, session, onPagesSaved)
@@ -17,7 +20,15 @@ class PhotoImportController(private val selections: ImportSelections, private va
 
     /** Private process-local adapter boundary, also usable by an explicitly retained selection. References never enter saved-state bundles, scheduler input, logs or result/error messages. Android selection/grant validation is distinct from a successful metadata handoff. */
     suspend fun importProviderReferences(references: List<String>, session: ImportSessionId,
-        onPagesSaved: ((DocumentId, List<PageId>) -> Unit)? = null): List<IngestResult> {
+        onPagesSaved: ((DocumentId, List<PageId>) -> Unit)? = null): List<IngestResult> =
+        if (defaultStore == null) importInScope(references, session, onPagesSaved, selections, sources)
+        else defaultStore.withDefaultPhotoImport { selections, sources ->
+            importInScope(references, session, onPagesSaved, selections, sources)
+        }
+
+    private suspend fun importInScope(references: List<String>, session: ImportSessionId,
+        onPagesSaved: ((DocumentId, List<PageId>) -> Unit)?, selections: ImportSelections, sources: BoundSourceIngest,
+    ): List<IngestResult> {
         val context = currentCoroutineContext()
         context.ensureActive()
         checkCount(references.size, session)

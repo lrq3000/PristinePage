@@ -57,8 +57,10 @@ class BatchEditingJourneyTest {
         val scratch = File(context.cacheDir, "batch-encoder-${UUID.randomUUID()}")
         check(scratch.mkdir())
         val artifact = try {
-            val encoder = AlbumArtifactEncoder(scratch, store.committedSources, graph.renderer, graph.budget)
-            store.albumExports.export(doc, revision, settings, AlbumArtifactEncoder.PROFILE, encoder)
+            store.withDefaultSourceRead { loan ->
+                val encoder = AlbumArtifactEncoder(scratch, loan, graph.sourceRenderer.usingDefaultSource(loan), graph.budget)
+                store.albumExports.export(doc, revision, settings, AlbumArtifactEncoder.PROFILE, encoder, loan)
+            }
         } finally {
             check(scratch.deleteRecursively() && !scratch.exists())
         }

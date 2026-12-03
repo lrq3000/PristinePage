@@ -346,12 +346,14 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
             val old = storageLocation()
             if (old.activation != activation) activationChanged()
             val scratch = selectedLibraryScratch()
-            suspend fun adopt() = when (preview) {
-                is AndroidLibraryStartup.FolderPreview.Existing -> libraryStartup.openVerifiedExistingFolder(scratch, preview.token, beforePointerReplace)
-                is AndroidLibraryStartup.FolderPreview.Empty -> libraryStartup.startVerifiedEmptyFolder(scratch, preview, beforePointerReplace)
+            suspend fun adopt(beforeDefaultDeparture: (suspend () -> Unit)? = null) = when (preview) {
+                is AndroidLibraryStartup.FolderPreview.Existing ->
+                    libraryStartup.openVerifiedExistingFolder(scratch, preview.token, beforeDefaultDeparture, beforePointerReplace)
+                is AndroidLibraryStartup.FolderPreview.Empty ->
+                    libraryStartup.startVerifiedEmptyFolder(scratch, preview, beforeDefaultDeparture, beforePointerReplace)
             }
             if (old.folderLabel != null) return@withSelectedLibraryLane adopt()
-            departDefault(activation) { adopt() }
+            departDefault(activation) { graph -> adopt(graph.store::requireNoUnfinishedLibraryWork) }
         }
 
     private suspend fun <T : Any> departDefault(activation: LibraryActivation, change: suspend (ApplicationImports) -> T): T =
@@ -783,12 +785,14 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     /** The wizard and its retained editor receive only detached values; raw ports stay within the lease. */
     private suspend fun <T : Any> useDefaultAtelier(issuedAt: LibraryActivation, operation: suspend (AtelierAcquisition, RenderCoordinator) -> T): T =
         withDefaultLibrary(issuedAt) { graph ->
-            val value = operation(graph.store.atelier, graph.renderer)
-            try { requireSameDefault(issuedAt) } catch (failure: RepositoryFailure) {
-                if (value !is AtelierSavedPages) throw failure
-                throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, false, "atelier_save_delivery_unconfirmed", null))
+            graph.store.withDefaultSourceRead { loan ->
+                val value = operation(graph.store.atelier, graph.sourceRenderer.usingDefaultSource(loan))
+                try { requireSameDefault(issuedAt) } catch (failure: RepositoryFailure) {
+                    if (value !is AtelierSavedPages) throw failure
+                    throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, false, "atelier_save_delivery_unconfirmed", null))
+                }
+                value
             }
-            value
         } ?: activationChanged()
 
     internal suspend fun useDefaultAtelierPhoto(issuedAt: LibraryActivation, draft: AtelierDraftView, request: PhotoImportRequest,
@@ -1234,14 +1238,14 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
             override suspend fun inspectForIngest(file: File, expectedByteSha256: String) =
                 decodeQueue.withLock { normalizer.inspectForIngest(file, expectedByteSha256) }
         }
-        val store = PrivateImportStore.open(context, provider, ingress, ClassicalRecipeAdmission())
+        val store = PrivateImportStore.openForDefaultActivation(context, activation, provider, ingress, ClassicalRecipeAdmission())
         try {
             // A verified completed Move may still need its exact source projection. Do not run background startup repairs ahead of the explicit recovery action.
             val report = if (!canReconcile) {
                 RecoveryReport(0, 0, 0, 0, 0, emptyList())
             } else store.documents.reconcile()
             currentCoroutineContext().ensureActive()
-            return ApplicationImports(store, PhotoImportController(store.selections, store.sources), SourceDecoder(store.scopedDefaultOriginals(), normalizer),
+            return ApplicationImports(store, PhotoImportController(store.selections, store.sources, store), SourceDecoder(store.scopedDefaultOriginals(), normalizer),
                 budget, report, activation, decodeQueue, startupDeferred = !canReconcile)
                 .also {
                     defaultOperations = DefaultLibraryOperations(activation, it)
@@ -1303,7 +1307,7 @@ class ApplicationImports internal constructor(val store: PrivateImportStore, val
     internal suspend fun originalPreview(sourceId: String, longEdge: Int = 1024): OriginalPreviewBitmap =
         store.withDefaultSourceRead { loan ->
             decodeQueue.withLock {
-                OriginalPreviewBitmapLoader(OriginalPreviewLoader(loan, decoder.withCommittedSources(loan), budget), budget)
+                OriginalPreviewBitmapLoader(OriginalPreviewLoader(decoder.withCommittedSources(loan), budget), budget)
                     .load(sourceId, longEdge)
             }
         }

@@ -2,6 +2,7 @@ package app.pristinepage.data.repository
 
 import android.content.Context
 import android.net.Uri
+import androidx.annotation.RestrictTo
 import androidx.room.Room
 import app.pristinepage.data.db.DefaultInventoryQueries
 import app.pristinepage.data.db.PristineDatabase
@@ -34,12 +35,14 @@ import app.pristinepage.data.library.androidPrivateLibraryNode
 import app.pristinepage.data.library.requireDefaultNotRetired
 import app.pristinepage.data.library.withDefaultInventoryAdmission
 import app.pristinepage.data.model.ExportSnapshot
+import app.pristinepage.data.model.DocumentId
 import app.pristinepage.data.model.ImportSessionId
 import app.pristinepage.data.model.IngestResult
 import app.pristinepage.data.model.JobId
 import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.OrdinaryExportProfile
+import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.RecoveryReport
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.model.SourceId
@@ -60,17 +63,17 @@ class PrivateImportStore private constructor(
     private val database: PristineDatabase,
     private val root: File,
     private val privateFiles: Path,
+    private val physicalSourceScope: DefaultSourceScope,
     private val sourceScope: DefaultSourceScope,
     private val sourceRecovery: DefaultSourceRecovery,
     private val defaultImportHistory: RoomDefaultImportHistory,
     private val owners: FileOperationOwners,
     private val terminalPngVerification: RoomTerminalPngReads.AcquiredSetVerification?,
     val documents: DocumentRepository,
-    val imports: ImportSessionCommands,
-    val selections: ImportSelections,
-    val lifecycle: ImportSessionLifecycle,
+    private val sessionPorts: RoomImportSessions,
     val sources: BoundSourceIngest,
-    val committedSources: CommittedSources,
+    private val boundIngress: BoundSourceIngest,
+    private val originals: CommittedSources,
     private val documentCatalog: RoomDocumentCatalog,
     val editablePages: EditablePages,
     internal val atelierDrafts: RoomAtelierDrafts,
@@ -83,13 +86,40 @@ class PrivateImportStore private constructor(
     val savedOcr: SavedOcrWork by lazy { SavedOcrWork.bind(OcrComposition.from(this)) }
     val sourceMetadata: RoomSourceMetadataSearch by lazy { SourceMetadataComposition.bind(this) }
 
+    val imports: ImportSessionCommands = object : ImportSessionCommands {
+        override suspend fun beginImport(documentId: DocumentId, expectedDocumentRevision: Long, anchorPageId: PageId?) =
+            withDefaultSourceRead { sessionPorts.beginImport(documentId, expectedDocumentRevision, anchorPageId) }
+
+        override suspend fun reserveImportItems(sessionId: ImportSessionId, count: Int) =
+            withDefaultSourceRead { sessionPorts.reserveImportItems(sessionId, count) }
+
+        override suspend fun bindImportItem(sessionId: ImportSessionId, ordinal: Int, uri: Uri) =
+            withDefaultSourceRead { sessionPorts.bindImportItem(sessionId, ordinal, uri) }
+    }
+
+    val selections = ImportSelections { session, references ->
+        withDefaultSourceRead { sessionPorts.prepareSelection(session, references) }
+    }
+
+    val lifecycle: ImportSessionLifecycle = object : ImportSessionLifecycle {
+        override suspend fun cancelBatch(sessionId: ImportSessionId) =
+            withDefaultSourceRead { sessionPorts.cancelBatch(sessionId) }
+
+        override suspend fun cancelUnboundBatch(sessionId: ImportSessionId) =
+            withDefaultSourceRead { sessionPorts.cancelUnboundBatch(sessionId) }
+    }
+
+    /** Compatibility for existing synthetic assertions. Production callers borrow an original through a scoped consumer. */
+    @get:RestrictTo(RestrictTo.Scope.TESTS)
+    val committedSources: CommittedSources get() = originals
+
     override fun close() = exportLifetime.close()
 
     /** Take before a decode/execution queue. Pass the loan to every nested original reader; it expires before return. */
     suspend fun <T> withDefaultSourceRead(read: suspend (DefaultSourceRead) -> T): T {
         var result: T? = null
         try {
-            return sourceScope.read { lease -> read(DefaultSourceRead(sourceScope, lease, committedSources)).also { result = it } }
+            return sourceScope.read { lease -> read(DefaultSourceRead(sourceScope, lease, originals)).also { result = it } }
         } catch (failure: Throwable) {
             // A cancellation can prevent delivery after a renderer transferred an owned raster to this boundary.
             try { (result as? AutoCloseable)?.close() }
@@ -105,10 +135,14 @@ class PrivateImportStore private constructor(
         private val scope: DefaultSourceScope,
         private val lease: DefaultSourceScope.Lease,
         private val sources: CommittedSources,
-    ) : CommittedSources, ProducerCommittedSources {
-        override suspend fun load(sourceId: SourceId) = scope.read(lease) { sources.load(sourceId) }
-        override suspend fun loadForProducer(sourceId: SourceId, expected: ExportSourceBinding) =
-            scope.read(lease) { (sources as ProducerCommittedSources).loadForProducer(sourceId, expected) }
+    ) : ScopedCommittedOriginals {
+        override suspend fun withOriginal(
+            sourceId: SourceId, expected: ExportSourceBinding?, read: suspend (CommittedSourceBinding, File) -> Unit,
+        ) = use(scope) {
+            val source = if (expected == null) sources.load(sourceId)
+                else (sources as ProducerCommittedSources).loadForProducer(sourceId, expected)
+            read(source.binding(), source.file)
+        }
 
         internal suspend fun <T> use(expected: DefaultSourceScope, read: suspend () -> T): T =
             expected.read(lease) { read() }
@@ -116,11 +150,21 @@ class PrivateImportStore private constructor(
 
     /** For standalone decode callers which have not entered a render, OCR or export queue. */
     fun scopedDefaultOriginals(): ScopedCommittedOriginals = ScopedCommittedOriginals { id, expected, read ->
-        withDefaultSourceRead { loan ->
-            val source = if (expected == null) loan.load(id) else loan.loadForProducer(id, expected)
-            read(source.binding(), source.file)
-        }
+        withDefaultSourceRead { loan -> loan.withOriginal(id, expected, read) }
     }
+
+    /** Keep selection preparation and every child's first replay in the same graph-bound shared loan. */
+    suspend fun <T> withDefaultPhotoImport(run: suspend (ImportSelections, BoundSourceIngest) -> T): T =
+        withDefaultSourceRead { loan ->
+            val prepare = ImportSelections { session, references ->
+                loan.use(sourceScope) { sessionPorts.prepareSelection(session, references) }
+            }
+            val ingest = object : BoundSourceIngest {
+                override suspend fun ingestBoundProvider(boundReference: String, session: ImportSessionId): IngestResult =
+                    loan.use(sourceScope) { boundIngress.ingestBoundProvider(boundReference, session) }
+            }
+            run(prepare, ingest)
+        }
 
     /** Enter the source scope before the app serializes deferred startup bookkeeping. */
     suspend fun withDefaultRecovery(recover: suspend (suspend () -> RecoveryReport) -> Unit) {
@@ -222,24 +266,25 @@ class PrivateImportStore private constructor(
         retainDestination: () -> Unit, beforePointerReplace: () -> Unit = {},
     ): app.pristinepage.data.library.LibraryActivation =
         app.pristinepage.data.library.AndroidLibraryStartup(context).confirmEmptyMove(scratch, preview, retainDestination, beforePointerReplace,
-            app.pristinepage.data.library.DefaultEmptyMoveSource(context, database, root, sourceScope))
+            app.pristinepage.data.library.DefaultEmptyMoveSource(context, database, root, physicalSourceScope, ::requireNoUnfinishedLibraryWork))
 
     suspend fun recoverDefaultMoveToEmptyFolder(scratch: File, activation: app.pristinepage.data.library.LibraryActivation, operation: String):
         app.pristinepage.data.library.LibraryActivation? =
         app.pristinepage.data.library.AndroidLibraryStartup(context).recoverEmptyMove(scratch, activation, operation,
-            app.pristinepage.data.library.DefaultEmptyMoveSource(context, database, root, sourceScope))
+            app.pristinepage.data.library.DefaultEmptyMoveSource(context, database, root, physicalSourceScope, ::requireNoUnfinishedLibraryWork))
 
     /** The application must keep the exact Default graph exclusively borrowed throughout this live cutover. */
     suspend fun moveDefaultToPopulatedFolder(scratch: File, preview: AndroidLibraryStartup.DefaultPopulatedMovePreview,
         retainDestination: () -> Unit, beforePointerReplace: () -> Unit = {},
     ): app.pristinepage.data.library.LibraryActivation =
         AndroidLibraryStartup(context).confirmDefaultPopulatedMove(scratch, preview,
-            app.pristinepage.data.library.DefaultPopulatedMoveSource(context, database, root, sourceScope), retainDestination, beforePointerReplace)
+            app.pristinepage.data.library.DefaultPopulatedMoveSource(context, database, root, physicalSourceScope, ::requireNoUnfinishedLibraryWork),
+            retainDestination, beforePointerReplace)
 
     suspend fun recoverDefaultMoveToPopulatedFolder(scratch: File, activation: app.pristinepage.data.library.LibraryActivation, operation: String):
         app.pristinepage.data.library.LibraryActivation? =
         AndroidLibraryStartup(context).recoverDefaultPopulatedMove(scratch, activation, operation,
-            app.pristinepage.data.library.DefaultPopulatedMoveSource(context, database, root, sourceScope))
+            app.pristinepage.data.library.DefaultPopulatedMoveSource(context, database, root, physicalSourceScope, ::requireNoUnfinishedLibraryWork))
 
     /** A detached review of the current Default graph and the exact read-only Files source. */
     suspend fun inspectDefaultFolderImport(activation: app.pristinepage.data.library.LibraryActivation, source: android.net.Uri, scratch: File):
@@ -369,23 +414,27 @@ class PrivateImportStore private constructor(
             val editable = RoomEditablePages(metadata, database.catalog())
             val originals = RoomCommittedSources(metadata, database.catalog(), files)
             return AtelierPorts(metadata, sessions, sources, originals, editable, documents, drafts,
-                AtelierAcquisition(drafts, draftRows, editable, documents), scopedRecovery)
+                AtelierAcquisition(drafts, draftRows, editable, documents), scopedRecovery, ingress)
         }
 
         /** No destructive migration fallback, provider resumption or optimistic renderer admission. Opening verifies Room on IO; cancellation during result dispatch closes the database even if the caller never receives the constructed owner. */
         @JvmStatic @JvmOverloads suspend fun open(context: Context, provider: SourceInput, inspector: SourceInspector, admission: RecipeAdmission = RecipeAdmission { _, _ -> OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, "renderer_unavailable", null) }): PrivateImportStore =
-            openStore(context, provider, inspector, admission, null)
+            openStore(context, provider, inspector, admission, null, null)
+
+        suspend fun openForDefaultActivation(context: Context, issuedAt: LibraryActivation, provider: SourceInput,
+            inspector: SourceInspector, admission: RecipeAdmission,
+        ): PrivateImportStore = openStore(context, provider, inspector, admission, null, issuedAt)
 
         /** Trusted construction only; neither the opened store nor its export facade can replace this pair. No verifier is wired by the import-only entry. */
         @JvmSynthetic
         internal suspend fun openWithTerminalPngVerification(
             context: Context, provider: SourceInput, inspector: SourceInspector, admission: RecipeAdmission,
             verification: RoomTerminalPngReads.AcquiredSetVerification,
-        ): PrivateImportStore = openStore(context, provider, inspector, admission, verification)
+        ): PrivateImportStore = openStore(context, provider, inspector, admission, verification, null)
 
         private suspend fun openStore(
             context: Context, provider: SourceInput, inspector: SourceInspector, admission: RecipeAdmission,
-            verification: RoomTerminalPngReads.AcquiredSetVerification?,
+            verification: RoomTerminalPngReads.AcquiredSetVerification?, activation: LibraryActivation?,
         ): PrivateImportStore {
             var opened: PristineDatabase? = null
             try {
@@ -393,25 +442,36 @@ class PrivateImportStore private constructor(
                     coroutineContext.ensureActive()
                     val privateFiles = context.applicationContext.filesDir.canonicalFile.toPath()
                     requireDefaultNotRetired(privateFiles)
+                    val startup = AndroidLibraryStartup(context)
+                    val issuedAt = activation ?: startup.requireDefaultActivation()
+                    val storeDirectory = privateFiles.resolve("store")
+                    try { Files.createDirectory(storeDirectory) } catch (_: FileAlreadyExistsException) { /* Validate the actual held directory below. */ }
+                    val physicalSourceScope = AndroidDefaultSourceScope(privateFiles).scope
                     val database = Room.databaseBuilder(context.applicationContext, PristineDatabase::class.java, "pristinepage.db")
                         .openHelperFactory(RetainingRoomOpenHelper())
                         .addMigrations(AtelierDraftMigration, OcrIndexMigration, OcrWorkMigration, SourceCaptureDayMigration,
                             OcrTextPublicationMigration, OcrTextPublicationRetryMigration, LibraryScanNameMigration).build()
                     opened = database
-                    val sql = database.openHelper.writableDatabase
-                    val storeDirectory = privateFiles.resolve("store")
-                    try { Files.createDirectory(storeDirectory) } catch (_: FileAlreadyExistsException) { /* Validate the actual held directory below. */ }
-                    val sourceScope = AndroidDefaultSourceScope(privateFiles).scope
-                    sourceScope.read { requireDefaultNotRetired(privateFiles) }
+                    val databasePath = context.applicationContext.getDatabasePath("pristinepage.db").toPath()
+                    val (sql, databaseNode) = physicalSourceScope.read {
+                        startup.requireDefaultSourceIssuer(privateFiles, issuedAt, checkMove = false)
+                        database.openHelper.writableDatabase to androidPrivateLibraryNode(databasePath)
+                    }
+                    val sourceScope = physicalSourceScope.forIssuer {
+                        if (!database.isOpen || androidPrivateLibraryNode(databasePath) != databaseNode) {
+                            throw IOException("The issuing Default catalog changed")
+                        }
+                        startup.requireDefaultSourceIssuer(privateFiles, issuedAt)
+                    }
                     val root = storeDirectory.toFile()
                     val files = SourceFiles(root)
                     val owners = FileOperationOwners(root)
                     // Direct/test callers remain fail-closed by default. Application supplies the image-owned structural policy explicitly; data never imports rendering or infers capability from a stored recipe name.
                     val atelier = bindAtelier(database, files, owners, provider, inspector, admission, recoverDefault = true, sourceScope = sourceScope)
                     coroutineContext.ensureActive()
-                    PrivateImportStore(context.applicationContext, database, root, privateFiles, sourceScope, checkNotNull(atelier.sourceRecovery),
+                    PrivateImportStore(context.applicationContext, database, root, privateFiles, physicalSourceScope, sourceScope, checkNotNull(atelier.sourceRecovery),
                         RoomDefaultImportHistory(sql, privateFiles, root),
-                        owners, verification, atelier.documents, atelier.sessions, atelier.sessions, atelier.sessions, atelier.sources,
+                        owners, verification, atelier.documents, atelier.sessions, atelier.sources, atelier.boundIngress,
                         atelier.originals, RoomDocumentCatalog(atelier.metadata, database.catalog()),
                         atelier.editable, atelier.drafts, atelier.acquisition)
                 }
@@ -447,5 +507,6 @@ class PrivateImportStore private constructor(
         val metadata: RoomMetadataAccess, val sessions: RoomImportSessions, val sources: BoundSourceIngest, val originals: RoomCommittedSources,
         val editable: EditablePages, val documents: DocumentRepository, val drafts: RoomAtelierDrafts, val acquisition: AtelierAcquisition,
         val sourceRecovery: DefaultSourceRecovery?,
+        val boundIngress: BoundSourceIngest,
     )
 }

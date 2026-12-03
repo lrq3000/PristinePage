@@ -6,13 +6,29 @@ import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.core.recipe.SourceBinding
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.CommittedSources
+import app.pristinepage.data.repository.CommittedSourceBinding
+import app.pristinepage.data.repository.ScopedCommittedOriginals
 import app.pristinepage.image.preview.PreviewProcessing
 import app.pristinepage.image.render.ClassicalRecipeAdmission
 import app.pristinepage.image.render.GeometryEngine
 import kotlinx.coroutines.*
 
 /** One ordinary frozen page to a complete owned raster through the Application renderer. Caller retains its snapshot/job source pins until close; this is not a lease acquisition, journal checkpoint, encoder, completed export or accepted-degraded replay path. */
-class FrozenPageRenderer @JvmOverloads constructor(private val sources: CommittedSources, private val renderer: RenderCoordinator, private val rendererVersion: String, encodingVersion: String, backend: String, precision: String, private val dispatcher: CoroutineDispatcher = PreviewProcessing.dispatcher) {
+class FrozenPageRenderer private constructor(
+    private val sourceBinding: suspend (SourceId) -> CommittedSourceBinding, private val renderer: RenderCoordinator,
+    rendererVersion: String, encodingVersion: String, backend: String, precision: String, private val dispatcher: CoroutineDispatcher,
+) {
+    @JvmOverloads constructor(sources: CommittedSources, renderer: RenderCoordinator, rendererVersion: String, encodingVersion: String,
+        backend: String, precision: String, dispatcher: CoroutineDispatcher = PreviewProcessing.dispatcher,
+    ) : this({ sources.load(it).binding() }, renderer, rendererVersion, encodingVersion, backend, precision, dispatcher)
+
+    constructor(sources: ScopedCommittedOriginals, renderer: RenderCoordinator, rendererVersion: String, encodingVersion: String,
+        backend: String, precision: String,
+    ) : this({ id ->
+        var binding: CommittedSourceBinding? = null
+        sources.withOriginal(id, null) { observed, _ -> binding = observed }
+        checkNotNull(binding)
+    }, renderer, rendererVersion, encodingVersion, backend, precision, PreviewProcessing.dispatcher)
     private val requests = OrdinaryFrozenPageRequest(OrdinaryExportProfile(rendererVersion,encodingVersion,backend,precision))
 
     suspend fun render(page: ExportPageSnapshot): RenderResult {
@@ -21,7 +37,7 @@ class FrozenPageRenderer @JvmOverloads constructor(private val sources: Committe
             val delivered = withContext(dispatcher) {
                 currentCoroutineContext().ensureActive()
                 val request = requests.build(page)
-                val source = try { sources.load(page.sourceId) }
+                val source = try { sourceBinding(page.sourceId) }
                 catch (canceled: CancellationException) { throw canceled }
                 catch (failure: RepositoryFailure) { throw failure }
                 catch (_: Exception) { refuse(OperationErrorCode.STORAGE_FAILED,"export_source_read_failed",page) }

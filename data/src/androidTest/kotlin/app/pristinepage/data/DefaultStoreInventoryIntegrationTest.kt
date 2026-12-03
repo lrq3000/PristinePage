@@ -58,11 +58,13 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.CoroutineContext
@@ -72,6 +74,47 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class DefaultStoreInventoryIntegrationTest {
+    @Test fun defaultPhotoSelectionAndDeferredRecoveryRefuseExclusiveAndStaleActivation() = runBlocking(Dispatchers.IO) {
+        withFixture { fixture, store, sql, activation ->
+            val files = fixture.resolve("files").toRealPath()
+            val document = store.documents.createDocument("Synthetic admission race")
+            val batch = store.imports.beginImport(document, 1, null)
+            val snapshot = rows(sql)
+            val physical = AndroidDefaultSourceScope(files).scope
+            coroutineScope {
+                val held = CompletableDeferred<Unit>()
+                val advance = CompletableDeferred<Unit>()
+                val move = launch {
+                    physical.exclusive {
+                        held.complete(Unit)
+                        advance.await()
+                        // Drive a real durable selection change without a provider or a production Move writer.
+                        val pointer = LocalActiveLibrarySelection(files.resolve("library-settings").toFile())
+                        val before = checkNotNull(pointer.observe())
+                        assertEquals(activation.number, before.identity.activation)
+                        assertTrue(pointer.replace(before, before.copy(identity = before.identity.copy(activation = activation.number + 1))))
+                    }
+                }
+                held.await()
+                try {
+                    expect<RepositoryFailure> {
+                        store.withDefaultPhotoImport { selections, _ -> selections.prepareSelection(batch.parentId, listOf("fixture:busy")) }
+                    }
+                    expect<RepositoryFailure> { store.withDefaultRecovery { fail("Recovery entered while Move held exclusive") } }
+                    assertEquals(snapshot, rows(sql))
+                } finally {
+                    advance.complete(Unit)
+                }
+                move.join()
+                expect<RepositoryFailure> {
+                    store.withDefaultPhotoImport { selections, _ -> selections.prepareSelection(batch.parentId, listOf("fixture:stale")) }
+                }
+                expect<RepositoryFailure> { store.withDefaultRecovery { fail("Recovery entered on an obsolete activation") } }
+                assertEquals(snapshot, rows(sql))
+            }
+        }
+    }
+
     @Test fun defaultNativeSourceMarkerCoalescesAndRefusesAnAliasedOrReplacedMarker() = runBlocking(Dispatchers.IO) {
         withFixture { fixture, _, _, _ ->
             val privateFiles = fixture.resolve("files").toRealPath()
@@ -79,7 +122,7 @@ class DefaultStoreInventoryIntegrationTest {
             val second = AndroidDefaultSourceScope(privateFiles).scope
             val marker = privateFiles.resolve("store/.default-source-v1.lock")
             first.read { lease ->
-                second.read(lease) { assertSame(lease, it) }
+                expect<IOException> { second.read(lease) { fail("A different scope accepted the token") } }
                 val extra = Files.createLink(marker.resolveSibling("extra-marker-link"), marker)
                 try { expect<IOException> { lease.requireCurrent() } } finally { Files.delete(extra) }
                 lease.requireCurrent()
@@ -317,7 +360,7 @@ class DefaultStoreInventoryIntegrationTest {
         }
         val ingress = RoomSourceStore(files, { byteArrayOf(12, 34, 56).inputStream() }, inspector, preparation, lookup,
             completion, completion, RoomIngestPhases(database), RoomJobLeases(database, owners), owners)
-        val committed = ingress.ingestBoundProvider(reference, item) as IngestResult.Committed
+        val committed = store.withDefaultSourceRead { ingress.ingestBoundProvider(reference, item) } as IngestResult.Committed
         return committed to checkNotNull(lookup.find(item))
     }
 
