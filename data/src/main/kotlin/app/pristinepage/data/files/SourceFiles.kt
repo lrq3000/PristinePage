@@ -21,6 +21,14 @@ class SealedSource internal constructor(val staged: StagedSource, metadata: Byte
     val metadata: ByteArray get() = ownedMetadata.copyOf()
 }
 
+/** Verified outer SourceFiles seal fields plus its canonical inner metadata. The caller must bind all outer fields and the metadata to its own record. */
+internal class VerifiedSourceSeal(
+    val metadata: ByteArray,
+    val sourceBlobId: String,
+    val byteSha256: String,
+    val byteCount: Long,
+)
+
 @Serializable private data class SourceSeal(val version: Int = 1, val transactionId: String, val sourceBlobId: String, val byteSha256: String, val byteCount: Long, val metadataBase64: String)
 private val sourceSealJson = Json { encodeDefaults = true; ignoreUnknownKeys = false }
 
@@ -174,7 +182,7 @@ class SourceFiles @JvmOverloads constructor(root: File, private val directorySyn
          * Verify a SourceFiles seal byte string read through the inventory's held-descriptor path and return the
          * canonical inner ingest receipt metadata. This binds the stored outer seal digest to its committed receipt.
          */
-        internal fun verifySealBytes(bytes: ByteArray, transactionId: String, expectedSealSha256: String): ByteArray {
+        internal fun verifySealBytes(bytes: ByteArray, transactionId: String, expectedSealSha256: String): VerifiedSourceSeal {
             requireSha256(expectedSealSha256)
             require(sha256(bytes) == expectedSealSha256) { "Seal integrity mismatch" }
             val seal = sourceSealJson.decodeFromString(SourceSeal.serializer(), bytes.toString(Charsets.UTF_8))
@@ -183,7 +191,7 @@ class SourceFiles @JvmOverloads constructor(root: File, private val directorySyn
             require(seal.byteCount in 1..100L * 1024 * 1024)
             val metadata = Base64.getDecoder().decode(seal.metadataBase64)
             require(metadata.isNotEmpty() && metadata.size <= 524288)
-            return metadata
+            return VerifiedSourceSeal(metadata, seal.sourceBlobId, seal.byteSha256, seal.byteCount)
         }
 
         internal fun sealMetadataHash(metadata: ByteArray): String = sha256(metadata)

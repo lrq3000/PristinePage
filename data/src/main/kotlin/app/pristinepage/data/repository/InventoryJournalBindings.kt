@@ -29,7 +29,11 @@ internal data class InventoryJournalBinding(
 )
 
 /** Re-derive locators independently of the journal strings. These are positive catalog bindings, without an execution/reader/lease audit. */
-internal class InventoryJournalBindings(private val rows: DefaultInventoryQueries) {
+internal class InventoryJournalBindings(
+    private val rows: DefaultInventoryQueries,
+    /** Called only after the named bounded owner query actually returned; a malformed payload never records an owner check. */
+    private val checked: (InventoryOwnerFamily) -> Unit = {},
+) {
     fun bind(row: Journal): InventoryJournalBinding {
         require(row.validNullableFields)
         val tx = requireNotNull(inventoryId(row.id))
@@ -71,19 +75,25 @@ internal class InventoryJournalBindings(private val rows: DefaultInventoryQuerie
 
     private fun ingest(row: Journal, tx: String, owner: String, attempt: Long, payload: ByteArray, committed: Boolean): IngestBinding {
         require(inventoryId(owner) != null)
-        val job = requireNotNull(rows.ingestProducer(owner, attempt))
-        val input = requireNotNull(job.input)
+        val job = rows.ingestProducer(owner, attempt)
+        checked(InventoryOwnerFamily.INGEST_PRODUCER)
+        val producer = requireNotNull(job)
+        val input = requireNotNull(producer.input)
         val intent = IngestJournalCodec.decodeIntent(input)
-        require(job.id == intent.jobId.value && job.kind == "RECONCILE" && job.detached &&
-            job.digest == IngestJobIdentity.hash(input))
+        require(producer.id == intent.jobId.value && producer.kind == "RECONCILE" && producer.detached &&
+            producer.digest == IngestJobIdentity.hash(input))
         require(intent.transactionId.value == tx && intent.sessionId.value == owner && intent.attempt == attempt)
-        require(rows.ingestOwner(owner, intent.documentId.value, intent.pageId.value, tx, row.state!!))
+        val itemBatch = rows.ingestOwner(owner, intent.documentId.value, intent.pageId.value, tx, row.state!!)
+        checked(InventoryOwnerFamily.INGEST_ITEM_BATCH)
+        require(itemBatch)
         val target = InventoryObject(InventoryNamespace.SOURCES, intent.sourceBlobId.value, InventoryLeaf.ORIGINAL)
         val canonicalSealSha256 = if (committed) {
             val receipt = IngestJournalCodec.decodeCommit(payload, intent)
-            require(job.state == "SUCCEEDED" && job.unleased && receipt.seal.sourceByteHash == row.hash &&
+            require(producer.state == "SUCCEEDED" && producer.unleased && receipt.seal.sourceByteHash == row.hash &&
                 receipt.seal.byteCount == row.count)
-            require(rows.committedIngest(receipt, target.relative))
+            val committedBinding = rows.committedIngest(receipt, target.relative)
+            checked(InventoryOwnerFamily.COMMITTED_SOURCE_BINDINGS)
+            require(committedBinding)
             // The stored journal seal is the SourceFiles outer seal digest. Binding its inner canonical metadata to this
             // receipt is a separate file read performed by the inventory before it trusts the seal.
             SourceFiles.sealMetadataHash(IngestJournalCodec.encodeSeal(receipt.seal))
@@ -110,8 +120,10 @@ internal class InventoryJournalBindings(private val rows: DefaultInventoryQuerie
         require(input.long > 0)
         input.hash()
         require(input.int > 0 && input.int > 0 && !input.hasRemaining())
-        val job = requireNotNull(rows.producerById(owner))
-        require(job.kind == "PAGE_RENDER" && job.digest == digest && (job.attempt ?: 0L) >= attempt)
+        val job = rows.producerById(owner)
+        checked(InventoryOwnerFamily.RENDER_PRODUCERS)
+        val producer = requireNotNull(job)
+        require(producer.kind == "PAGE_RENDER" && producer.digest == digest && (producer.attempt ?: 0L) >= attempt)
         return InventoryObject(InventoryNamespace.RENDERS, render, InventoryLeaf.RENDER)
     }
 
@@ -123,11 +135,16 @@ internal class InventoryJournalBindings(private val rows: DefaultInventoryQuerie
             val hash = fields[1].also(::requireSha256)
             val snapshot = requireNotNull(inventoryId(fields[2]))
             val artifact = requireNotNull(inventoryId(fields[3]))
-            val job = requireNotNull(rows.producerById(jobId))
+            val job = rows.producerById(jobId)
+            checked(InventoryOwnerFamily.EXPORT_PRODUCERS)
+            val producer = requireNotNull(job)
             val expected = "pristinepage-named-album-out-v1\u0000$snapshot\u0000$hash".encodeToByteArray()
-            require(job.kind == NamedAlbumJobInput.KIND && job.snapshot == snapshot &&
-                job.input?.contentEquals(expected) == true && job.digest == ExportAssemblyInput.digest(expected) &&
-                (job.attempt ?: 0L) >= attempt && rows.namedSnapshot(snapshot, hash))
+            require(producer.kind == NamedAlbumJobInput.KIND && producer.snapshot == snapshot &&
+                producer.input?.contentEquals(expected) == true && producer.digest == ExportAssemblyInput.digest(expected) &&
+                (producer.attempt ?: 0L) >= attempt)
+            val snapshotBound = rows.namedSnapshot(snapshot, hash)
+            checked(InventoryOwnerFamily.EXPORT_SNAPSHOTS)
+            require(snapshotBound)
             return InventoryObject(InventoryNamespace.EXPORTS, snapshot, InventoryLeaf.ARTIFACT, artifact)
         }
         val input = fixed(payload, PngExportItemIntent.payloadBytes, "pristinepage-ordinary-png-export-item-v1")
@@ -149,9 +166,14 @@ internal class InventoryJournalBindings(private val rows: DefaultInventoryQuerie
         input.hash()
         val artifact = input.id()
         require(input.id() == tx && !input.hasRemaining() && owner == "export-item-v1:$job:$ordinal")
-        val producer = requireNotNull(rows.producerById(job))
+        val producerRow = rows.producerById(job)
+        checked(InventoryOwnerFamily.EXPORT_PRODUCERS)
+        val producer = requireNotNull(producerRow)
         require(producer.kind == "EXPORT_ASSEMBLY" && producer.snapshot == snapshot && producer.digest == digest &&
-            (producer.attempt ?: 0L) >= attempt && rows.namedSnapshot(snapshot, snapshotHash))
+            (producer.attempt ?: 0L) >= attempt)
+        val snapshotBound = rows.namedSnapshot(snapshot, snapshotHash)
+        checked(InventoryOwnerFamily.EXPORT_SNAPSHOTS)
+        require(snapshotBound)
         return InventoryObject(InventoryNamespace.EXPORTS, snapshot, InventoryLeaf.ARTIFACT, artifact)
     }
 
@@ -159,7 +181,9 @@ internal class InventoryJournalBindings(private val rows: DefaultInventoryQuerie
         val intent = OcrTextExportIntent.decode(payload)
         require(intent.transaction.value == tx && intent.artifact.value == owner && attempt == 1L &&
             intent.byteCount == row.count && intent.textSha256 == row.hash)
-        val producer = requireNotNull(rows.producerById(intent.producer.value))
+        val producerRow = rows.producerById(intent.producer.value)
+        checked(InventoryOwnerFamily.OCR_PRODUCERS)
+        val producer = requireNotNull(producerRow)
         require(producer.kind == OcrJobInput.KIND && producer.state == "SUCCEEDED" && producer.detached &&
             producer.digest == intent.producerInputSha256 &&
             producer.input?.let(ExportAssemblyInput::digest) == intent.producerInputSha256)

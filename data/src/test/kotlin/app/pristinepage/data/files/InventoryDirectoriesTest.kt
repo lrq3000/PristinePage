@@ -118,7 +118,34 @@ class InventoryDirectoriesTest {
         }
     }
 
-    @Test fun `a same-device mount change is blocked before the payload is opened`() {
+    @Test fun `a successful same-mount topology probe reaches the hash checkpoint`() {
+        val root = scratch.root.toPath().resolve("store")
+        val source = Files.createDirectories(root.resolve("sources/$ID")).resolve("original.bin")
+        Files.write(source, byteArrayOf(1))
+        val member = InventoryObject(InventoryNamespace.SOURCES, ID, InventoryLeaf.ORIGINAL)
+        val topology = object : InventoryTopology {
+            var opened = 0
+            override fun observe(path: Path): InventoryTopologyToken {
+                val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                return InventoryTopologyToken(attrs.fileKey() ?: path.toRealPath(), "stable-mount")
+            }
+            override fun openListing(path: Path, token: InventoryTopologyToken): DirectoryStream<Path> =
+                Files.newDirectoryStream(path)
+            override fun openFile(path: Path, token: InventoryTopologyToken, key: Any?, extent: Long): InputStream {
+                opened++
+                return Files.newInputStream(path, READ, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+            }
+        }
+        var checkpoints = 0
+        InventoryDirectories(root, androidTopology = topology).use { scan ->
+            val result = scan.probe(member, 1, ONE_HASH) { checkpoints++ }
+            assertEquals(InventoryDirectories.Probe.MATCH, result)
+            assertTrue("The hash checkpoint must run before the topology is treated as stable", checkpoints > 0)
+            assertEquals("A stable mount may open the payload exactly once", 1, topology.opened)
+        }
+    }
+
+    @Test fun `a same-device mount change is blocked after the replacement checkpoint runs`() {
         val root = scratch.root.toPath().resolve("store")
         val source = Files.createDirectories(root.resolve("sources/$ID")).resolve("original.bin")
         Files.write(source, byteArrayOf(1))
@@ -128,7 +155,7 @@ class InventoryDirectoriesTest {
             var opened = 0
             override fun observe(path: Path): InventoryTopologyToken {
                 val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, java.nio.file.LinkOption.NOFOLLOW_LINKS)
-                return InventoryTopologyToken(attrs.fileKey() ?: path.toRealPath().toString(), mount)
+                return InventoryTopologyToken(attrs.fileKey() ?: path.toRealPath(), mount)
             }
             override fun openListing(path: Path, token: InventoryTopologyToken): DirectoryStream<Path> {
                 if (token.mount != mount) throw IOException("The mounted directory changed")
@@ -140,9 +167,14 @@ class InventoryDirectoriesTest {
                 return Files.newInputStream(path, READ, java.nio.file.LinkOption.NOFOLLOW_LINKS)
             }
         }
+        var checkpoints = 0
         InventoryDirectories(root, androidTopology = topology).use { scan ->
-            val result = scan.probe(member, 1, ONE_HASH) { topology.mount = "mount-b" }
+            val result = scan.probe(member, 1, ONE_HASH) {
+                checkpoints++
+                topology.mount = "mount-b"
+            }
             assertEquals(InventoryDirectories.Probe.BLOCKED, result)
+            assertEquals("The replacement must happen at the first hash checkpoint", 1, checkpoints)
             assertEquals("A replaced mount must not reach the payload read", 0, topology.opened)
         }
     }

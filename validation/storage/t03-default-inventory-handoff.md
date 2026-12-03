@@ -44,7 +44,7 @@ This section records the local correction of the independent review findings. It
 | Minor — short OCR copy | An unsealed OCR copy shorter than the intended extent is `INTERRUPTED`, not `BYTE_MISMATCH`; the hash/extent requirement applies only to a sealed or otherwise trusted target. `DefaultInventoryReviewTest.a short OCR copy is interrupted...` covers it. |
 | Minor — staging leaf role | Observations carry `PAYLOAD`/`SEAL` only, never a filename. `DefaultInventoryReviewTest.missing staging payload and seal have distinct opaque roles` covers the missing-member case. |
 
-### Current verification (this worktree)
+### Prior correction-batch verification (this worktree)
 
 - `gradlew.bat --offline --no-daemon --console=plain --max-workers=2 --dependency-verification=strict -Pkotlin.compiler.execution.strategy=in-process :data:testDebugUnitTest --tests *Inventory*Test :data:compileDebugAndroidTestKotlin` — passed; all focused inventory/guard cases and Android test-source compilation are current.
 - Full `:data:testDebugUnitTest` through the checked `run_review.py` wrapper — **1,421 tests, 0 failures, 0 errors, 0 skipped**; 135 result files. Scoped growth: 105,238,327 logical bytes, volume free 16,455,245,824 bytes, delta -36,347,904 bytes, zero retained APKs, no violations. The runner verified its owned scratch teardown.
@@ -54,3 +54,30 @@ This section records the local correction of the independent review findings. It
 ### Remaining gates
 
 The Android instrumentation evidence (corruption preservation, native secure streams, foreign/reused tickets, cancellation, unreadable member, persisted Move evidence, delivery fencing, populated Room fixture) is compile-only until an authorized online LDPlayer target with the exact test package is available. Device/runtime, power-loss and filesystem-failure qualification, physical/performance gates, exact reclamation, confirmed album deletion, export durability, FR-17, independent review of these corrections, and T-03/product acceptance remain open. No push, merge, release, install, deletion or reclamation authority is claimed.
+
+## Second review disposition — further default-inventory fixes
+
+This section records the independent re-review corrections. It does not accept T-03, increment 1 or FR-17 and enables no reclaim, deletion or export writer.
+
+| Finding | Correction and regression evidence |
+| --- | --- |
+| 1. KNOWN_RESIDUE inverse contradiction | `SourceFiles.verifySealBytes` now returns the verified outer Blob ID, source digest and extent together with the inner metadata. `DefaultStoreInventory.sealMatchesReceipt` compares all three outer fields to the intent/journal and still compares the canonical receipt metadata hash. `DefaultInventoryReviewTest.known residue requires the canonical receipt seal...` adds a writer-generated inverse envelope: correct inner metadata, different valid outer Blob ID, journal target still the receipt Blob. RED observed with the outer comparisons removed: the scan emitted `KNOWN_RESIDUE`; GREEN retains the stage and blocks the final. |
+| 2. Coverage accounting placement | Coverage is no longer marked by journal kind before binding. `InventoryJournalBindings` calls a callback only after each actual owner query returns: ingest producer, ingest ITEM/BATCH, committed source binding, render producer, export producer, export snapshot and OCR producer. The SQL-only draft association is renamed `DRAFT_ASSOCIATION` and recorded where the journal projection is read. `DefaultInventoryReviewTest.a malformed render payload does not mark producer coverage` and `producer coverage is recorded after the job lookup runs` detect premature marking; `draft association coverage is recorded for an ingest projection` checks the renamed association. RED observed with the old premark (`PARTIAL` where `UNEXAMINED` is required); GREEN is the focused run. |
+| 3. Directory topology test weakness | The fake topology now returns the same `Path` fallback as production, plus a successful same-mount control. `InventoryDirectoriesTest.a successful same-mount topology probe reaches the hash checkpoint` requires `MATCH` and an executed checkpoint; `a same-device mount change is blocked after the replacement checkpoint runs` asserts the replacement checkpoint count is exactly one and no payload open. RED observed with the old String fallback: the control returned `BLOCKED`; GREEN is the focused run. |
+| 4. Delivery-fence host test weakness | `DefaultInventoryReadLaneTest.activation changed during inspection cannot be delivered` provisions the existing read-lane lock, sets `replaced` only after `pointer.replace`, and asserts the refusal is the post-inspection activation check. It cannot pass before the callback reaches the pointer change. GREEN is the focused run. The compiled instrumentation case remains additional coverage, not a substitute. |
+| 5. `:app` consumer | `:app:compileDebugKotlin` passed. The targeted activation/storage host tests passed: `ImportLibrarySessionTest`, `LibraryStorageRoutingTest`, `LibraryTreeGrantTest` and `ActivationBoundOcrWakeTest` — 72 tests, 0 failures, 0 errors, 0 skipped. |
+| 6. Instrumentation on LDPlayer | The self-targeted `data-debug-androidTest.apk` was built and signed with the existing development key (6,340,010 bytes, SHA-256 `47e64ad097e92589a19cdbe5e11ee1ac35d3085c2644080022aa24d49ec2a544`). The shared allocator refused the claim before launch because `agent-joli-modes-f395bdb0a365.json` is `stopped-released` with an empty owner but retains `reservedKiB=4194304`. The exact runner error is retained in `validation/raw/t03-inventory/device-inventory/runner.log`. `allocation.lock` is absent, `allocation-owner.json` is released, and every `list2` guest remains stopped. No guest was launched, installed on, modified or claimed; the runtime gate did not pass. |
+| 7. Final verification | See the current evidence below. |
+
+### Second-review verification (current)
+
+- Focused `:data:testDebugUnitTest --tests *Inventory*Test` — **20 tests, 0 failures, 0 errors, 0 skipped**; `:data:compileDebugAndroidTestKotlin` passed.
+- Full `:data:testDebugUnitTest` — **1,425 tests, 0 failures, 0 errors, 0 skipped**; 135 result files.
+- `:app:testDebugUnitTest` targeted classes — **72 tests, 0 failures, 0 errors, 0 skipped**; `:app:compileDebugKotlin` passed.
+- Host SQL `python -B -m unittest discover -s validation/storage -p test_default_store_inventory.py` — **6 tests, OK**.
+- Build-growth check: scoped logical bytes 223,922,908 versus a 216,920,964 baseline (+7,001,944 bytes), zero retained APKs, but the postflight refused at `volume_free_bytes=6,970,359,808` because the volume fell below the 8 GiB project floor during the batch (`volume_free_delta_bytes=-3,311,808,512`). The drop is outside this worktree’s scoped build outputs; no shared cache, other worktree or unknown file was deleted. This storage gate remains open and is not reported as passed.
+- Device instrumentation is blocked by the allocator reservation above; the populated fixture, native secure streams, corruption preservation, delivery fencing, Default startup/reopen and Selected Atelier create/reopen/refusal cases remain unexecuted on device.
+
+### Remaining gates
+
+The Android instrumentation evidence is still unexecuted because the shared allocator is blocked by another guest’s retained reservation; no bypass or takeover was attempted. The volume is below the project floor after the batch, so further heavy builds require storage reconciliation by the owner of the external growth. Device/runtime, power-loss and filesystem-failure qualification, physical/performance gates, exact reclamation, confirmed album deletion, export durability, FR-17, independent review of these corrections, and T-03/product acceptance remain open. No push, merge, release, install, deletion or reclamation authority is claimed.
