@@ -4043,7 +4043,10 @@ class LibraryFolderFilesJourneyTest {
 
     @Test fun interruptedRetirementKeepsTheExactPrivateCustodyCopy() = verifyDefaultRetirement(frozen = false, interrupted = true)
 
-    private fun verifyDefaultRetirement(frozen: Boolean, interrupted: Boolean = false) {
+    @Test fun anyReclaimRecordRefusesRetirementBeforeSpendingTheLiveConfirmation() =
+        verifyDefaultRetirement(frozen = false, checkReclaimLedger = true)
+
+    private fun verifyDefaultRetirement(frozen: Boolean, interrupted: Boolean = false, checkReclaimLedger: Boolean = false) {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext
         val folder = settingsFixtureFolder()
         var preserveDestination = false
@@ -4106,6 +4109,28 @@ class LibraryFolderFilesJourneyTest {
                         assertEquals("library_default_source_pinned", refusal?.error?.safeMessageKey)
                         assertArrayEquals(image, original.readBytes())
                         assertFalse(File(context.filesDir, "library-default-retirement-v1").exists())
+                    } else if (checkReclaimLedger) {
+                        val review = storage.prepareDefaultRetirement(selected)
+                        for ((state, wrongDocument) in listOf("INTENT" to false, "MOVED" to false, "INTENT" to true,
+                            "MALFORMED" to false, "COMMITTED" to false)) {
+                            seedRetirementReclaim(database, state, issuing, wrongDocument)
+                            val injected = database.readBytes()
+                            val refusal = runCatching { storage.retireDefaultOriginal(review) }.exceptionOrNull()
+                            assertEquals("The old Default catalog contains unresolved ingest stage reclaim evidence", refusal?.message)
+                            assertArrayEquals(injected, database.readBytes())
+                            assertArrayEquals(image, original.readBytes())
+                            assertArrayEquals(before, pointer.readBytes())
+                            assertArrayEquals(receipt, seal.readBytes())
+                            assertFalse(custody.parentFile?.exists() ?: true)
+                            // Restore only the test-owned file's exact pre-injection bytes and original node. Reusing the same offer then proves refusal did not spend it.
+                            java.io.RandomAccessFile(database, "rw").use {
+                                it.write(databaseBefore)
+                                it.setLength(databaseBefore.size.toLong())
+                                it.fd.sync()
+                            }
+                        }
+                        storage.retireDefaultOriginal(review)
+                        assertTrue(Files.notExists(original.toPath(), NOFOLLOW_LINKS))
                     } else if (interrupted) {
                         val review = storage.prepareDefaultRetirement(selected)
                         val refusal = runCatching { storage.retireDefaultOriginal(review) }.exceptionOrNull()
@@ -4152,6 +4177,30 @@ class LibraryFolderFilesJourneyTest {
                 assertEquals(baseline + (destination.toString() to (true to true)), LibraryIndependentRootGrants.inventory(app))
             }
         }
+    }
+
+    private fun seedRetirementReclaim(database: File, state: String, issuing: LibraryActivation, wrongDocument: Boolean) {
+        SQLiteDatabase.openDatabase(database.path, null, SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.NO_LOCALIZED_COLLATORS).use { sql ->
+            assertEquals(9, sql.version)
+            val generation = when (state) {
+                "COMMITTED" -> 3
+                "MOVED" -> 2
+                else -> 1
+            }
+            sql.execSQL("""INSERT INTO IngestStageReclaim(reclaimId,formatVersion,libraryId,activation,storeRootKey,ingestTransactionId,
+                ingestAttempt,itemId,documentId,stageRole,binding,bindingSha256,state,generation,reservedAt,movedAt,movedWitness,committedAt)
+                SELECT ?,1,?,?,?,t.transactionId,t.attempt,i.sessionId,coalesce(?,i.documentId),'COMMITTED_INGEST_ORIGINAL_PART',
+                    X'00',?,?,?,0,?,?,? FROM FileTransaction t JOIN ImportSession i ON i.transactionId=t.transactionId
+                WHERE t.kind='INGEST' AND t.state='COMMITTED'""",
+                arrayOf(UUID.randomUUID().toString(), issuing.libraryId, issuing.number, "a".repeat(64),
+                    UUID.randomUUID().toString().takeIf { wrongDocument }, "b".repeat(64), state, generation,
+                    0.takeIf { generation > 1 }, byteArrayOf(1).takeIf { generation > 1 }, 0.takeIf { generation == 3 }))
+            sql.rawQuery("SELECT count(*) FROM IngestStageReclaim", null).use {
+                assertTrue(it.moveToFirst())
+                assertEquals(1, it.getInt(0))
+            }
+        }
+        assertEquals(listOf(database.name), checkNotNull(database.parentFile?.list()).toList())
     }
 
     private fun showRetirementSettings(

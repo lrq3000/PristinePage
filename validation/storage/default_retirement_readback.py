@@ -16,6 +16,18 @@ RETIRE_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#confirmedRetiremen
 PIN_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#retirementRefusesAnOldOriginalStillPinnedByItsFrozenExport"
 INTERRUPTED_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#interruptedRetirementKeepsTheExactPrivateCustodyCopy"
 
+PORTABLE_V8_IDENTITY = "651bb494aea4ddf4c27c21a98d1289fb"
+PRIVATE_V9_IDENTITY = "79c1f803c740ccd084ecb9a90a6141ce"
+
+
+def verify_retirement_history(portable, private_v9, error):
+    with portable.open("rb") as source:
+        c.need(source.read(20)[18:20] == b"\x01\x01", error)
+    history = read_synthetic_move_history(portable, (1,), error, expected_version=8, expected_identity=PORTABLE_V8_IDENTITY)
+    private = read_synthetic_move_history(private_v9, (1,), error, expected_version=9, expected_identity=PRIVATE_V9_IDENTITY)
+    c.need(history == private, error)
+    return history
+
 
 def private_catalog(private, remote, path):
     maximum = 2 * 1024 * 1024
@@ -172,9 +184,8 @@ def readback(run, adb, private, folder, empty, boot, grants, *, pinned, interrup
     c.need(not path.exists(), "The new independent catalog evidence path is already occupied")
     adb("pull", f"{root}/{catalog}", path, timeout=30)
     c.need((path.stat().st_size, c.sha(path)) == (int(fields[4]), fields[5]), error)
-    history, originals = read_synthetic_move_history(path, (1,), error)
-    c.need(len(history) == 1 and history[0][0] == "Synthetic Default retirement" and originals == {digest: extent} and
-           read_synthetic_move_history(local_database, (1,), error) == (history, originals), error)
+    history, originals = verify_retirement_history(path, local_database, error)
+    c.need(len(history) == 1 and history[0][0] == "Synthetic Default retirement" and originals == {digest: extent}, error)
     sqlite = shutil.which("sqlite3")
     c.need(sqlite is not None, "The independent SQLite reader is unavailable")
     database = str(path.resolve(strict=True))

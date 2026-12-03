@@ -36,8 +36,9 @@ internal class AndroidDefaultOriginalRetirement(private val app: Context, privat
 
     suspend fun verify(
         selected: Selected.Folder, lease: SelectedLibraryWriteLease, sourceLoan: DefaultSourceScope.Lease,
-        requireCurrent: () -> Unit, confirmed: Proof? = null,
+        requireCurrent: () -> Unit, confirmed: Proof? = null, claimConfirmation: (() -> Boolean)? = null,
     ): Proof {
+        require((confirmed == null) == (claimConfirmation == null))
         if (confirmed == null) sourceLoan.requireCurrent() else sourceLoan.requireExclusive()
         requireDefaultNotRetired(files)
         val attempts = LocalMoveToEmptyAttempts(files, identity = ::androidPrivateLibraryNode)
@@ -72,6 +73,8 @@ internal class AndroidDefaultOriginalRetirement(private val app: Context, privat
                 sql.query("PRAGMA foreign_key_check").use {
                     if (it.moveToFirst()) unavailable()
                 }
+                // This fingerprint-verified clone belongs to the old Default root under the source loan. Check it before either comparing the review fingerprint or spending confirmation.
+                requireClearDefaultRetirementLedger(sql)
                 val projection = RoomLibrarySavedCatalog(room).capture()
                 val blob = projection.originals.singleOrNull() ?: unavailable()
                 val source = projection.sources.singleOrNull() ?: unavailable()
@@ -154,6 +157,7 @@ internal class AndroidDefaultOriginalRetirement(private val app: Context, privat
                         if (destinationNode(anchor, binding.payload) != selectedNode) unavailable()
                         forceCopy(selectedNode)
                     }
+                    if (!checkNotNull(claimConfirmation).invoke()) throw IOException("This retirement confirmation was already used")
                     custody.reclaim(binding, lease, ::requireLive, ::requireCopy, ::openBoundCopy)
                 }
             }

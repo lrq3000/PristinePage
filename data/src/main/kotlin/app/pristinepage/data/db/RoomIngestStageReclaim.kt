@@ -12,6 +12,22 @@ private const val KEY_LOOKUP = """
     ingestTransactionId = :transaction OR (itemId = :item AND ingestAttempt = :attempt) OR reclaimId = :id
 """
 
+private const val HEX_DIGIT = "[0-9a-f]"
+private const val UUID_GROUP = "$HEX_DIGIT$HEX_DIGIT$HEX_DIGIT$HEX_DIGIT"
+private const val UUID_GLOB = "$UUID_GROUP$UUID_GROUP-$UUID_GROUP-$UUID_GROUP-$UUID_GROUP-$UUID_GROUP$UUID_GROUP$UUID_GROUP"
+
+// An invalid key might alias any requested slot. Admit only complete coverage of the key columns; never cast a malformed key into a match or skip it.
+private const val UNCERTAIN_KEYS = """
+    SELECT count(*) > 1024 OR coalesce(max(badKey), 0) != 0 FROM (
+        SELECT CASE WHEN
+            (typeof(reclaimId) = 'text' AND length(CAST(reclaimId AS BLOB)) = 36 AND reclaimId GLOB '$UUID_GLOB')
+            AND (typeof(ingestTransactionId) = 'text' AND length(CAST(ingestTransactionId AS BLOB)) = 36 AND ingestTransactionId GLOB '$UUID_GLOB')
+            AND (typeof(itemId) = 'text' AND length(CAST(itemId AS BLOB)) = 36 AND itemId GLOB '$UUID_GLOB')
+            AND (typeof(ingestAttempt) = 'integer' AND ingestAttempt BETWEEN 1 AND 2147483647)
+            THEN 0 ELSE 1 END AS badKey FROM IngestStageReclaim LIMIT 1025
+    )
+"""
+
 // Keep malformed and unknown rows observable. Do not fetch a variable-sized column or use a generated type conversion until the scalar guard succeeds.
 private const val ROW_SHAPE = """
     ((typeof(formatVersion) = 'integer' AND formatVersion = 1)
@@ -36,6 +52,9 @@ private const val ROW_SHAPE = """
 
 @Dao
 internal interface IngestStageReclaimDao {
+    @Query(UNCERTAIN_KEYS)
+    fun uncertainKeys(): Boolean
+
     // The ITEM prefix also exposes an unsupported role at the same ITEM attempt. LIMIT 2 is sufficient to detect conflicting rows.
     @Query("""SELECT CASE WHEN (typeof(formatVersion) = 'integer' AND formatVersion > 1) THEN 2
         WHEN $ROW_SHAPE THEN 1 ELSE 0 END FROM IngestStageReclaim WHERE ($KEY_LOOKUP) LIMIT 2""")
@@ -67,6 +86,7 @@ private const val INSERT_INTENT = """
     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INTENT', 1
     WHERE NOT EXISTS (SELECT 1 FROM IngestStageReclaim WHERE ingestTransactionId = ?)
       AND NOT EXISTS (SELECT 1 FROM IngestStageReclaim WHERE itemId = ? AND ingestAttempt = ?)
+      AND NOT ($UNCERTAIN_KEYS)
 """
 
 private const val IMMUTABLE_MATCH = """
@@ -158,6 +178,7 @@ internal class RoomIngestStageReclaim(private val database: PristineDatabase) {
     }
 
     private fun lookup(keys: Keys, id: String? = null): Lookup {
+        if (dao.uncertainKeys()) return Lookup.Conflict
         val shapes = dao.candidateShapes(keys.transaction, keys.item, keys.attempt, id)
         if (shapes.isEmpty()) return Lookup.Clear
         when (shapes.singleOrNull()) {

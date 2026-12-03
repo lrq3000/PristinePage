@@ -269,9 +269,8 @@ class AndroidLibraryStartup(context: Context) {
                 requireCurrent()
                 RoomSelectedLibraryMerge.requireNoUnsettledMove(files, selected, ::requireCurrent)
                 requireCurrent()
-                if (review != null && !review.claim()) throw IOException("This retirement confirmation was already used")
                 return AndroidDefaultOriginalRetirement(app, files, scratch)
-                    .verify(selected, lease, sourceLoan, ::requireCurrent, review?.proof)
+                    .verify(selected, lease, sourceLoan, ::requireCurrent, review?.proof, review?.let { it::claim })
             }
             if (review == null) source.read { verify(it) } else source.exclusive { verify(it) }
         }

@@ -61,7 +61,8 @@ def ledger_sql(name):
         raise AssertionError("Private reclaim CAS SQL is missing")
     sql = source.read_text(encoding="utf-8")
     def resolve(key):
-        body, = re.findall(rf'const val {key} = """(.*?)"""', sql, re.S)
+        multi, single = re.search(rf'const val {key} = (?:"""(.*?)"""|"([^"\n]*)")', sql, re.S).groups()
+        body = multi if multi is not None else single
         return re.sub(r'\$([A-Z_]+)', lambda match: resolve(match[1]), body)
     return resolve(name)
 
@@ -111,6 +112,57 @@ def structure(db):
 
 
 class IngestStageReclaimSqlTest(unittest.TestCase):
+    def test_private_schema_query_includes_every_fts_trigger_and_detects_a_changed_tail(self):
+        source = DB.parent / "library/RoomDefaultRetirementCatalog.kt"
+        reader = DB.parent / "library/RoomLibraryCatalogReader.kt"
+        values = dict(re.findall(r'const val (\w+) = "([^"\n]*)"', reader.read_text(encoding="utf-8")))
+        private_values = dict(re.findall(r'const val (\w+) = "([^"\n]*)"', source.read_text(encoding="utf-8")))
+        query = private_values.get("PRIVATE_SCHEMA_QUERY", values["SCHEMA_QUERY"]).replace(
+            "$SCHEMA_BOUNDS", values["SCHEMA_BOUNDS"])
+        with closing(sqlite3.connect(":memory:")) as db:
+            initialize(db, 9)
+            db.execute("CREATE TABLE android_metadata (locale TEXT)")
+            expected = db.execute(query).fetchall()
+            self.assertEqual(len(entries(db)), len(expected))
+            names = [name for kind, name, _, _ in entries(db) if kind == "trigger"]
+            self.assertEqual(4, len(names))
+            self.assertEqual(names, [row[2] for row in expected if row[1] == "trigger"])
+            name = names[-1]
+            db.execute(f"DROP TRIGGER `{name}`")
+            self.assertNotEqual(expected, db.execute(query).fetchall())
+            db.execute(f"CREATE TRIGGER `{name}` AFTER INSERT ON OcrResult BEGIN SELECT 1; END")
+            self.assertNotEqual(expected, db.execute(query).fetchall())
+            for number in range(32):
+                db.execute(f"CREATE TRIGGER extra_{number} AFTER INSERT ON Document BEGIN SELECT 1; END")
+            self.assertGreater(len(entries(db)), 161)
+            self.assertEqual(161, len(db.execute(query).fetchall()))
+
+    def test_insert_antijoin_refuses_a_competing_item_attempt_stored_as_blob(self):
+        def id_(n):
+            return f"aaaaaaaa-aaaa-4aaa-8aaa-{n:012d}"
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            initialize(db, 9)
+            ingest(db, id_(1), id_(3), 1, "COMMITTED", b"\x00\xff")
+            ingest(db, id_(2), id_(4), 1, "COMMITTED", b"\x00\xff")
+            row = (id_(5), 1, id_(6), 1, "a" * 64, id_(1), 1, id_(3).encode(), id_(7), ROLE,
+                   b"binding", "b" * 64, 10)
+            insert = "INSERT INTO IngestStageReclaim(reclaimId,formatVersion,libraryId,activation,storeRootKey,ingestTransactionId," \
+                     "ingestAttempt,itemId,documentId,stageRole,binding,bindingSha256,reservedAt,state,generation)" \
+                     " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'INTENT',1)"
+            db.execute(insert, row)
+            candidate = (id_(8), *row[1:5], id_(2), 1, id_(3), *row[8:])
+            statement = ledger_sql("INSERT_INTENT")
+            parameters = (*candidate, id_(2), id_(3), 1)
+            self.assertEqual(0, db.execute(statement, parameters).rowcount)
+            self.assertEqual((1,), db.execute("SELECT COUNT(*) FROM IngestStageReclaim").fetchone())
+            for malformed in (id_(3).upper(), id_(3) + "\x00", "bad-item"):
+                with self.subTest(malformed=malformed):
+                    db.execute("UPDATE IngestStageReclaim SET itemId=?", (malformed,))
+                    self.assertEqual(0, db.execute(statement, parameters).rowcount)
+            db.execute("UPDATE IngestStageReclaim SET itemId=?", (id_(4),))
+            self.assertEqual(1, db.execute(statement, parameters).rowcount)
+
     def test_every_populated_supported_upgrade_chain_reaches_the_private_v9_structure(self):
         migrations = {}
         for path in DB.glob("*Migration.kt"):

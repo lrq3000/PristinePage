@@ -6,7 +6,12 @@ import androidx.room.RoomDatabase
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import app.pristinepage.core.image.RgbImage
 import app.pristinepage.core.pipeline.PixelSize
+import app.pristinepage.core.pipeline.RenderCoordinator
+import app.pristinepage.core.pipeline.RenderRequest
+import app.pristinepage.core.pipeline.RenderResult
+import app.pristinepage.core.pipeline.RenderStatus
 import app.pristinepage.data.db.PristineDatabase
 import app.pristinepage.data.db.PortableV8Database
 import app.pristinepage.data.db.RoomIngestStageReclaim
@@ -14,18 +19,32 @@ import app.pristinepage.data.db.RoomIngestStageReclaim.Status
 import app.pristinepage.data.journal.*
 import app.pristinepage.data.files.SourceFiles
 import app.pristinepage.data.files.PlatformDirectorySync
+import app.pristinepage.data.library.ActiveLibraryFence
+import app.pristinepage.data.library.LibraryActivation
+import app.pristinepage.data.library.LibraryFolderGrantRecord
+import app.pristinepage.data.library.LibraryGeneration
+import app.pristinepage.data.library.LocalLibrarySettingsBootstrap
+import app.pristinepage.data.library.LocalSelectedLibraryAuthority.Selected.Folder
 import app.pristinepage.data.library.RoomDefaultRetirementCatalog
 import app.pristinepage.data.library.RoomLibraryCatalogReader
 import app.pristinepage.data.library.RoomLibraryCatalogStage
 import app.pristinepage.data.library.RoomLibrarySavedCatalog
+import app.pristinepage.data.library.RoomSelectedAtelierAcquisitionStage
+import app.pristinepage.data.library.LibraryPortableCatalogProjection
 import app.pristinepage.data.library.SelectedAtelierDraftNamespace
 import app.pristinepage.data.library.SelectedAtelierDraftStore
 import app.pristinepage.data.library.SELECTED_ATELIER_CHARGED_COPIES_SQL
 import app.pristinepage.data.library.androidPrivateLibraryNode
+import app.pristinepage.data.library.backupSha256
+import app.pristinepage.data.library.fingerprintClosedLibraryCatalog
+import app.pristinepage.data.library.requireClearDefaultRetirementLedger
+import app.pristinepage.data.library.verifyStagedProjection
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.FileOperationOwners
 import app.pristinepage.data.repository.PrivateImportStore
 import app.pristinepage.data.repository.RecipeAdmission
+import app.pristinepage.data.repository.SourceInput
+import app.pristinepage.data.files.SourceInspector
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -45,15 +64,16 @@ class RoomPrivateCatalogV9Test {
             val v8 = File(root, "default-v8.db")
             val v9 = File(root, "default.db")
             val (binding, receipt) = binding()
-            privateRoom(v9).useRoom { db ->
+            privateRoom(v9, RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING).useRoom { db ->
                 val sql = db.openHelper.writableDatabase
                 assertEquals(9, sql.version)
                 sql.execSQL("INSERT INTO Document VALUES (?, 'Synthetic album', 1, 'ACTIVE', 0, 0, NULL)", arrayOf(id(3)))
                 assertEquals(8, RoomLibraryCatalogStage(app).write(RoomLibrarySavedCatalog(db).capture(), portable))
                 seedIngest(sql, binding, receipt)
                 assertTrue(RoomIngestStageReclaim(db).reserve(binding))
-                requireClosedJournal(sql)
             }
+            assertArrayEquals(byteArrayOf(2, 2), v9.readBytes().copyOfRange(18, 20))
+            assertEquals(setOf(portable.name, v9.name), checkNotNull(root.list()).toSet())
             portable.copyTo(v8)
             val retained = Room.databaseBuilder(isolated(v8), PortableV8Database::class.java, v8.name)
                 .setJournalMode(RoomDatabase.JournalMode.TRUNCATE).build()
@@ -91,6 +111,193 @@ class RoomPrivateCatalogV9Test {
             }
             val caught = runCatching { opener.useClone(forged) { fail("Forged schema reached the clone consumer") } }.exceptionOrNull()
             assertTrue(caught is IOException)
+            val sidecar = v9.copyTo(File(root, "dirty.db"))
+            File(root, "dirty.db-wal").writeText("unadmitted sidecar")
+            assertTrue(runCatching { opener.useClone(sidecar) { fail("A sidecar reached the clone consumer") } }.exceptionOrNull() is IOException)
+            for (replace in listOf(false, true)) {
+                val badTrigger = v9.copyTo(File(root, "missing-trigger-$replace.db"))
+                privateRoom(badTrigger, RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING).useRoom { db ->
+                    val sql = db.openHelper.writableDatabase
+                    val last = sql.scalar("SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name DESC LIMIT 1")
+                    sql.execSQL("DROP TRIGGER `$last`")
+                    if (replace) sql.execSQL("CREATE TRIGGER `$last` AFTER INSERT ON OcrResult BEGIN SELECT 1; END")
+                }
+                assertArrayEquals(byteArrayOf(2, 2), badTrigger.readBytes().copyOfRange(18, 20))
+                assertTrue(runCatching { opener.useClone(badTrigger) { fail("Incorrect FTS triggers reached the consumer") } }
+                    .exceptionOrNull() is IOException)
+                assertTrue(listOf("-wal", "-shm", "-journal").none { File(root, badTrigger.name + it).exists() })
+            }
+            val tooMany = v9.copyTo(File(root, "overfilled-schema.db"))
+            privateRoom(tooMany).useRoom { db ->
+                val sql = db.openHelper.writableDatabase
+                repeat(32) { sql.execSQL("CREATE TRIGGER `extra_$it` AFTER INSERT ON Document BEGIN SELECT 1; END") }
+                requireClosedJournal(sql)
+            }
+            val overflow = runCatching { opener.useClone(tooMany) { fail("Overflowing schema reached the consumer") } }.exceptionOrNull()
+            assertEquals("Invalid library catalog schema entry", overflow?.message)
+        }
+    }
+
+    @Test fun lookupAndReserveRefuseACompetingBlobItemKeyBeforeAnyInsert() = runBlocking(Dispatchers.IO) {
+        withScratch { root ->
+            privateRoom(File(root, "blob-key.db")).useRoom { db ->
+                val sql = db.openHelper.writableDatabase
+                val (binding, receipt) = binding()
+                val ingest = binding.ingest
+                sql.execSQL("INSERT INTO Document VALUES (?, 'Synthetic album', 1, 'ACTIVE', 0, 0, NULL)", arrayOf(ingest.documentId))
+                seedIngest(sql, binding, receipt)
+                val otherTransaction = id(21)
+                sql.execSQL("""INSERT INTO FileTransaction(transactionId, kind, ownerId, state, payload, attempt, updatedAt)
+                    VALUES (?, 'INGEST', ?, 'COMMITTED', X'', 1, 0)""", arrayOf(otherTransaction, id(22)))
+                sql.execSQL("""INSERT INTO IngestStageReclaim(reclaimId,formatVersion,libraryId,activation,storeRootKey,ingestTransactionId,
+                    ingestAttempt,itemId,documentId,stageRole,binding,bindingSha256,state,generation,reservedAt)
+                    VALUES(?,1,?,1,?,?,1,CAST(? AS BLOB),?,'COMMITTED_INGEST_ORIGINAL_PART',X'00',?,'INTENT',1,0)""",
+                    arrayOf(id(23), binding.issuer.pair.libraryId, binding.issuer.storeRootKey, otherTransaction, ingest.itemId,
+                        ingest.documentId, "f".repeat(64)))
+                val ledger = RoomIngestStageReclaim(db)
+                val keys = RoomIngestStageReclaim.Keys(ingest.transactionId, ingest.itemId, ingest.attempt)
+                assertEquals(Status.Conflict, ledger.status(keys))
+                assertFalse(ledger.reserve(binding))
+                assertEquals("1", sql.scalar("SELECT COUNT(*) FROM IngestStageReclaim"))
+            }
+        }
+    }
+
+    @Test fun retirementLedgerRefusesAllOccupiedPhasesOfTheClosedPrivateCatalog() = runBlocking(Dispatchers.IO) {
+        withScratch { root ->
+            val (binding, receipt) = binding()
+            val portable = File(root, "match.db")
+            val private = File(root, "source.db")
+            privateRoom(private).useRoom { db ->
+                val sql = db.openHelper.writableDatabase
+                sql.execSQL("INSERT INTO Document VALUES (?, 'Synthetic album', 1, 'ACTIVE', 0, 0, NULL)", arrayOf(id(3)))
+                RoomLibraryCatalogStage(app).write(RoomLibrarySavedCatalog(db).capture(), portable)
+                seedIngest(sql, binding, receipt)
+                requireClosedJournal(sql)
+            }
+            val reader = RoomLibraryCatalogReader(app, RoomLibraryCatalogReader.MAX_PORTABLE_BYTES)
+            val opener = RoomDefaultRetirementCatalog(app)
+            val before = portable.readBytes()
+            suspend fun verify(label: String): Int {
+                val clone = private.copyTo(File(root, "verify-$label.db"))
+                return opener.useClone(clone) { reopened ->
+                    val sql = reopened.openHelper.readableDatabase
+                    requireClearDefaultRetirementLedger(sql)
+                    reader.verifyStagedProjection(portable, RoomLibrarySavedCatalog(reopened).capture()) {}
+                    sql.version
+                }
+            }
+            assertEquals(9, verify("empty"))
+            val witness = ReclaimMoveWitness(binding.id, IngestStageReclaimCodec.digest(IngestStageReclaimCodec.encode(binding)),
+                binding.files.stageParent, node(14), binding.files.stage)
+            val updates: List<(PristineDatabase) -> Unit> = listOf(
+                { db -> assertTrue(RoomIngestStageReclaim(db).reserve(binding)) },
+                { db -> assertTrue(RoomIngestStageReclaim(db).markMoved(ReclaimRecord.Intent(binding), 1, witness)) },
+                { db -> assertTrue(RoomIngestStageReclaim(db).acknowledge(ReclaimRecord.Moved(binding, 1, witness), 2)) },
+                { db -> db.openHelper.writableDatabase.execSQL("UPDATE IngestStageReclaim SET documentId=CAST(documentId AS BLOB)") },
+            )
+            for ((index, update) in updates.withIndex()) {
+                privateRoom(private).useRoom { db ->
+                    db.openHelper.writableDatabase
+                    update(db)
+                    requireClosedJournal(db.openHelper.writableDatabase)
+                }
+                val retained = private.readBytes()
+                val refusal = runCatching { verify("blocked-$index") }.exceptionOrNull()
+                assertEquals("The old Default catalog contains unresolved ingest stage reclaim evidence", refusal?.message)
+                assertArrayEquals(retained, private.readBytes())
+            }
+            assertArrayEquals(before, portable.readBytes())
+        }
+    }
+
+    @Test fun retainedV8DraftWithAnOriginalCanPublishAClosedV8CatalogAfterReopen() = runBlocking(Dispatchers.IO) {
+        withScratch { root ->
+            val files = root.canonicalFile
+            val context = object : ContextWrapper(app) {
+                override fun getApplicationContext() = this
+                override fun getFilesDir() = files
+            }
+            val namespace = SelectedAtelierDraftNamespace(files.toPath(), ::androidPrivateLibraryNode) { PlatformDirectorySync.sync(it.toFile()) }
+            val reader = RoomLibraryCatalogReader(context, RoomLibraryCatalogReader.MAX_PORTABLE_BYTES)
+            val predecessor = File(files, "predecessor.sqlite")
+            val empty = RoomLibrarySavedCatalog.Snapshot(emptyList(), emptyList(), emptyList(), emptyList())
+            assertEquals(8, RoomLibraryCatalogStage(context).write(empty, predecessor))
+            val generation = LibraryGeneration(id(31), id(32), null, 8, fingerprintClosedLibraryCatalog(predecessor) {})
+            val grant = LibraryFolderGrantRecord(id(33), "content://com.android.externalstorage.documents/tree/primary%3ARetained", 3)
+            val authority = LocalLibrarySettingsBootstrap(files).open()
+            val old = checkNotNull(authority.read()).selection
+            val next = ActiveLibraryFence.Selection(ActiveLibraryFence.Location.Folder(grant.grantId, generation.id),
+                ActiveLibraryFence.Identity(generation.libraryId, old.identity.activation + 1))
+            val selected = authority.chooseFolder(old, next, grant, generation)
+            val issuing = authority.read() as Folder
+            val activation = LibraryActivation(selected.identity.libraryId, selected.identity.activation)
+            val digest = (selected.location as ActiveLibraryFence.Location.Folder).verificationSha256
+            val owner = "pristinepage-selected-atelier-private-v1\n${activation.number}\n$digest\n".toByteArray(Charsets.US_ASCII) +
+                generation.encode()
+            val original = byteArrayOf(40, 41, 42)
+            val admission = RecipeAdmission { _, _ -> null }
+            val provider = SourceInput { original.inputStream() }
+            val inspector = SourceInspector { _, _ ->
+                SourceInspection("image/png", PixelSize(2, 2), PixelSize(2, 2), 1, null, "fixture", "c".repeat(64))
+            }
+            val drafts = SelectedAtelierDraftStore(context, { error("Reopen must not use a provider") },
+                { _, _ -> error("Reopen must not inspect an original") }, admission)
+            fun v8Room(path: java.nio.file.Path) =
+                Room.databaseBuilder(isolated(path.toFile()), PortableV8Database::class.java, path.fileName.toString())
+                    .setJournalMode(RoomDatabase.JournalMode.TRUNCATE).build()
+            val initial = checkNotNull(namespace.use(activation.number, owner, true, { path ->
+                val db = v8Room(path)
+                try { requireClosedJournal(db.openHelper.writableDatabase) } finally { db.close() }
+            }) { slot ->
+                val v8 = v8Room(slot.database)
+                try {
+                    val sql = v8.openHelper.writableDatabase
+                    assertEquals(8, sql.version)
+                    requireClosedJournal(sql)
+                    val files = SourceFiles(slot.originals.toFile())
+                    val ports = PrivateImportStore.bindAtelier(v8, files, FileOperationOwners(slot.originals.toFile()),
+                        provider, inspector, admission, recoverDefault = false)
+                    val draftId = slot.bindings.create(null) { ports.acquisition.create("Retained Selected", null, null).id }
+                    val draft = checkNotNull(ports.acquisition.pending())
+                    assertEquals(draftId, draft.id)
+                    val parent = ports.acquisition.begin(draft)
+                    val reference = "content://synthetic/retained"
+                    val item = ports.sessions.prepareSelection(parent, listOf(reference)).childIds.single()
+                    assertTrue(ports.boundIngress.ingestBoundProvider(reference, item) is IngestResult.Committed)
+                    ports.acquisition.finish(ports.acquisition.refresh(draft))
+                } finally { v8.close() }
+            })
+            assertTrue(initial.editing)
+            val page = checkNotNull(drafts.use(activation, generation.id) { scope ->
+                val resumed = checkNotNull(scope.pending())
+                assertEquals(initial, resumed)
+                scope.load(resumed, resumed.pages.single().pageId)
+            })
+            val renderer = object : RenderCoordinator {
+                override suspend fun render(request: RenderRequest): RenderResult {
+                    val (width, height) = request.output.size
+                    return RenderResult(request, RenderStatus.OK, RgbImage(width, height, width * 3, ByteArray(width * height * 3)),
+                        emptyList(), emptyList())
+                }
+            }
+            val published = File(files, "published.sqlite")
+            val staged = checkNotNull(drafts.withFrozenDraft(issuing, initial, listOf(page), { renderer }) { frozen ->
+                val blob = frozen.snapshot.originals.single()
+                frozen.openOriginal(blob.sourceBlobId).use { assertArrayEquals(original, it.readBytes()) }
+                RoomSelectedAtelierAcquisitionStage(context).stage(TransactionId(id(34)), empty, frozen.snapshot, null, published, {},
+                    openSelectedOriginal = { error("The empty predecessor has no original") },
+                    openDraftOriginal = { frozen.openOriginal(it.value) })
+            })
+            assertEquals(8, staged.schema)
+            assertEquals(generation.catalog, fingerprintClosedLibraryCatalog(predecessor) {})
+            reader.read(published) { sql ->
+                val result = LibraryPortableCatalogProjection(sql) {}.snapshot()
+                assertEquals(page.pageId.value, result.albums.single().pages.single().row.pageId)
+                assertEquals(page.sourceId.value, result.sources.single().sourceId)
+                assertEquals(original.size.toLong(), result.originals.single().byteCount)
+                assertEquals(backupSha256(original), result.originals.single().byteSha256)
+            }
         }
     }
 
@@ -123,9 +330,12 @@ class RoomPrivateCatalogV9Test {
             }
             repeat(2) {
                 privateRoom(path).useRoom { db ->
-                    val observed = RoomIngestStageReclaim(db).status(keys) as Status.Observed
-                    assertEquals(ReclaimPhase.COMMITTED, observed.phase)
-                    assertTrue(observed.durableAcknowledgmentUnconfirmed)
+                    val ledger = RoomIngestStageReclaim(db)
+                    assertEquals(Status.Unavailable, ledger.status(keys))
+                    assertEquals(9, db.openHelper.readableDatabase.version)
+                    val observed = ledger.status(keys)
+                    assertEquals(Status.Observed(binding.id, ReclaimPhase.COMMITTED), observed)
+                    assertTrue((observed as Status.Observed).durableAcknowledgmentUnconfirmed)
                 }
             }
             privateRoom(path).useRoom { db ->
@@ -232,9 +442,9 @@ class RoomPrivateCatalogV9Test {
         ) to payload
     }
 
-    private fun privateRoom(file: File): PristineDatabase {
+    private fun privateRoom(file: File, mode: RoomDatabase.JournalMode = RoomDatabase.JournalMode.TRUNCATE): PristineDatabase {
         return Room.databaseBuilder(isolated(file), PristineDatabase::class.java, file.name)
-            .setJournalMode(RoomDatabase.JournalMode.TRUNCATE).build()
+            .setJournalMode(mode).build()
     }
 
     private fun isolated(file: File) = object : ContextWrapper(app) {
