@@ -435,7 +435,8 @@ class RoomPrivateCatalogV9Test {
 
     @Test fun retainedV8DraftReopensThroughAtelierPortsAndCountsItsClosedSibling() = runBlocking(Dispatchers.IO) {
         withScratch { root ->
-            val namespace = SelectedAtelierDraftNamespace(root.toPath(), ::androidPrivateLibraryNode) { PlatformDirectorySync.sync(it.toFile()) }
+            val files = root.canonicalFile
+            val namespace = SelectedAtelierDraftNamespace(files.toPath(), ::androidPrivateLibraryNode) { PlatformDirectorySync.sync(it.toFile()) }
             val (binding, receipt) = binding()
             val owner = byteArrayOf(1, 2, 3)
             val sibling = byteArrayOf(4, 5, 6)
