@@ -1,0 +1,197 @@
+{
+  "app_excludes": [
+    "validation/release/0.10.2-debug/SOURCE-DELIVERY.md"
+  ],
+  "archive": "PristinePage-0.10.2-source-supplemented.tar.gz",
+  "archive_root": "PristinePage-0.10.2-source",
+  "assets": {
+    "PristinePage-0.10.2-source-supplemented.tar.gz": {
+      "sha256": "68e0ba55fd57a1bbbf6d844a600bd1a53ecc060e6d723e683ea719fb31d541b4",
+      "size": 359727174
+    },
+    "RUNTIME-SOURCE-COVERAGE.json": {
+      "sha256": "2a021868c0acbf5f8f394c66f0b8ab0c1579ba37cb2bfcaf2509ea1230cb5fba",
+      "size": 433156
+    },
+    "SHA256SUMS": {
+      "sha256": "719558f858cfce41501bae6872f4797bd6d2a1cbb1dc8b27e38693962f0d5739",
+      "size": 197
+    },
+    "SOURCE-DELIVERY.md": {
+      "sha256": "c686466f1360ed765c070775f16801978773dc19bfcc060285317f81fa0d70e2",
+      "size": 17842
+    },
+    "SOURCE-INPUTS.zip": {
+      "sha256": "43ca293d00c7ef91687d190a14009e2a9653e0d8d56b37ad532b12e566c5a232",
+      "size": 629202
+    },
+    "source-manifest.json": {
+      "sha256": "ee9bbc78ac5848729db71ccc8b5d066e5a69cf079a23baab89df8ec00736e1d3",
+      "size": 4106
+    }
+  },
+  "dependency_inputs": {
+    "app/build.gradle.kts": "df2ac48dcfeda28716081ba62a7c35d6b529d60b9a75d771071aef764417ad47",
+    "app/gradle.lockfile": "9aaf43cb4645c79e4585e2a3af003fa57e38a154dedce9387a0b2ca8cc491f92",
+    "build.gradle.kts": "3d20281cb95a5a94d195697d821382f90188f595aef413032e187a08c789059f",
+    "core/build.gradle.kts": "1da45114807113a6d7d34f46d2c1dc6e0b78f0ff83fc27f02eaa22bc3936531d",
+    "core/gradle.lockfile": "111312b96022be6c53add6aa05789fab10de9439ce928f171698b3fef738f1ed",
+    "data/build.gradle.kts": "935e4a3dc7ca094c61f055f211b9f89b4f315139a33428ccea68b44f857d8a35",
+    "data/gradle.lockfile": "c45193b863be9bb003b5e9406c9bb4d99badd2153f563931c6a98d40b420cd0e",
+    "gradle.properties": "2455de272bf571b7bccb8d345b8d979d1a11037296b565e83946fba7a7c8ac93",
+    "gradle/libs.versions.toml": "4b43053a04b75c2cfc476b4a2c5c6da4eeb2240dc0e009f1c092dcdb4b178430",
+    "gradle/verification-metadata.xml": "6b6a5b0ef9090d4296b6bd108ba3cdbb2b8b158af1e030439a0c3e1bc3be9c93",
+    "gradle/wrapper/gradle-wrapper.jar": "b3a875ddc1f044746e1b1a55f645584505f4a10438c1afea9f15e92a7c42ec13",
+    "gradle/wrapper/gradle-wrapper.properties": "e8eb0006a229f9e5e0ffa03d65b111d56a11dc4d956c7f5713da4005874b663f",
+    "gradlew": "fb68debc1b1acf8ec55dc0d5e5495e1dedd0bd6b61f304bee61613eeb2bd9b92",
+    "gradlew.bat": "9ca26d733ada3a45f27b2151288f54e75c9f95b287d1f82ef942ec5cc2d4f006",
+    "image-android/build.gradle.kts": "08699b2372808996f967f6abe646e1c9294c836b14bd78af719cfab6fa8d1ade",
+    "image-android/gradle.lockfile": "3e70b92c084f2ebf64ece8398795e8da71fd0f21860846f760dd6439dc31d2d5",
+    "settings-gradle.lockfile": "6656e3aed66762d2f39666de089080c66a3224078aabdf27764b041da508df84",
+    "settings.gradle.kts": "00a2f2c339010cde5ad89f6933701925fe4b54aa1caf228818abae7768beb5e6",
+    "test-fixtures/build.gradle.kts": "3c7ed2419207ec018038eff2828302d790980337379876e69fa3ee44656ca39e",
+    "test-fixtures/gradle.lockfile": "14194846ea037631443441cad63c07440e2e1a16b3222998bec7f0ea2b7a1b59",
+    "validation/geometry/resolve_svd_artifacts.init.gradle.kts": "94e5906a99d89a1da0c21d18f81cf51779039079714eba66dfc1d3e68f6b0205",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/chi_sim-clean.png": "858d316f0b75634d9f15c19c8133d4a93be4558c309ef417e5131847e89ddff5",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/chi_sim-perspective.png": "539b3597d0f4a117a8a4f5181d9a75ef7133d36d10374f8c580e88aba9049bc7",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/chi_sim-receipt.png": "f46887ac79e527f4b7c01382d3a4d9a32fde4a55f29dda38e09bd4d6a6fabbb0",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/chi_sim-tilt.png": "84f0c608bb35bc3f84e48ddbe69b2b0831252525748a686e9145120ea2ad0bea",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/chi_sim-tint.png": "33f5315944407110e6747dd05fd3c085eb095b998b1a4731cf79b60768343fbd",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/eng-clean.png": "a8e46a99dad8736979d515d10ab5e52fa7988f440ef3300cc80ab4a5d0353708",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/eng-perspective.png": "aa651faa160465780834a1c44b87abf1c57e06431bc5188fef36bf8de9e34acc",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/eng-receipt.png": "b9d50b9c3a1bedfad777b9a4b6dc938ee87b6f17f83a2f39f32242058459ff4a",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/eng-tilt.png": "f43f6ffca20c3e38bcba0d8e2038adb77b64b29ef54b1b84fc195ae37e1669a5",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/eng-tint.png": "a74373239495c7c18698d326d1ea9bd8564c599f3b3639edccf632dece19201c",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/fra-clean.png": "e5b5016a379acfc96e812d249d228c4a68c3012198852c6f6647092cb6d77a3e",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/fra-perspective.png": "5f2469e15e5bf0cc2be6378b557ed01331a09185ccaf44df00dabe5d626787ac",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/fra-receipt.png": "b90d52f5db3780412a536e4b41af850355ec3644a40e5f939f6498d08e713bc2",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/fra-tilt.png": "4799f5612d203c6e360de3824d11cb5d63535b3f7b055510e4c87ce9c8159890",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/fra-tint.png": "825769a291550857ab7d16124d5de0df8bdf45c10835ba64d9be863a50732001",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/jpn-clean.png": "1046906bf8368a67e93f0f2ac475cea2845533899bd915b51bc917e418a2fe0a",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/jpn-perspective.png": "33290496ee433750a6ef23fc8afc1a0342a9764a33e4e790aba341eae95e8825",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/jpn-receipt.png": "7478534b298f6c14224e36203c96e0d156bce9dbbd4d5619c40ecd3e938fa97f",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/jpn-tilt.png": "e7bfe20191789583398378db39cece2cf336e8147c5dfa14aefd13dd0eb9c035",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/jpn-tint.png": "16c1a8530e4ca4c0e1f83e75162c7075a0e41bd8eadf47d7f08758b6114a3e13",
+    "validation/providers/android-ocr-probe-assets/ocr-probe/smoke/references.json": "8eed7a170fdfc3252ffafb6c2c5568720aa824f4d2b0a0068afd99276c5b8fcf",
+    "validation/providers/android-ocr-probe/app/pristinepage/image/LocalSavedOcrIntegrationTest.kt": "8aa8ca402e61193f82af777ea07053922350cd7abf0046751441ef1fa7b79de9",
+    "validation/providers/android-ocr-probe/app/pristinepage/image/LocalTesseractProbeTest.java": "d3184a8605f692b14a362837c3a201cb858f044bd244b49dedb983962dc46a36",
+    "validation/providers/build_ocr_diagnostic_runtime.py": "acf7fcd11a49fcba0209006a7f223734c7cbcbc88fba45136eb1920abc3a0c8c",
+    "validation/providers/fetch_tessdata_fast_languages.py": "639cdc490584cebf10c5e9c9de6d8999e18f5a5d0b119580ba003a1e9f6e8917",
+    "validation/providers/generate_ocr_smoke_fixtures.py": "249ae80eeacb92a2deb23366c2e87a1e006e7e07f306f4ae4e363d8143da800a",
+    "validation/providers/local-ocr-engine-test.init.gradle": "3f8fcc1e12c4d2eb9b6510ba2e9d6a47f6444fac8d552b52cb2382961b635820",
+    "validation/providers/local_jpeg_destination.py": "9c9e9699562f8ab2ad4ee36f7f0d6954e50760849846edb19e7c1614e4e7ad3e",
+    "validation/providers/local_ocr_airplane.py": "8f3d62634b821a5875d6b59b4bb8cca257e0f7245b18f3a98dbb929177309d4d",
+    "validation/providers/local_ocr_files_journey.py": "57e199d2169ff05d662a15d9a50b56d15f0c7123c38144870a1373f2092ea55f",
+    "validation/providers/ort-android/DocQuadHostProposal.java": "1f0e6d695f221704c7da930719da01fefe8401cd22f33db94386368651ce16a0",
+    "validation/providers/ort-android/OrtDocQuadCpu.java": "2c72a26a5cc6dea61950453a46d0298736857cc8ec5567193a8e7f89d417d44d",
+    "validation/providers/prepare_ocr_android_probe.py": "8b1087ccf39fe564e3b520b4bda5fde385c3a27657bb052bf059000ceaaa6bf3",
+    "validation/providers/prepare_ocr_local_app.py": "f6a37411704a947f904f6f0b1f4064e6e6283c656b3cac13429e6d4c6827b2fe",
+    "validation/providers/probe_docquad_cpu.py": "b858b3c72b6fbc03c5a207412b94b15df49e19482636a4ff7fbb38ab63fd3b1c",
+    "validation/providers/probe_ocr_language_packs.py": "01f62ece8f42fd85235478650602238b428c7d5e6ddca14560aa662373bfeda0",
+    "validation/providers/probe_ocr_tesseract.py": "eb7b2425bd3e9424c3e55b3d9edb382e7660226d9aa2233c474ee8c4fae87922",
+    "validation/providers/probe_uvdoc_cpu.py": "ba58b3216a6b6828a8474121e0d727c26b6afdf28b85f2aabad71595b4e64d73",
+    "validation/providers/run_local_ocr_airplane.py": "8f235177f03a9b8684b0072d2ce4c0b78aaf0207ba3aee7da04fa98016237e86",
+    "validation/providers/run_local_ocr_fresh_airplane.py": "7ea041c6cc9a72bc0ac2bee5c9ea02229d525ae33daa2eb49d0e84919ac752fc",
+    "validation/providers/run_local_ocr_guest.py": "8200664409c1a571ed11d9a0d17823202741bf7249297144187e673948941716",
+    "validation/providers/run_local_ocr_large_page.py": "6ac8a1f86cb152347680881d029d88c8f64f15897352dce9c648824bc6e44b2f",
+    "validation/providers/run_local_ocr_native_init_sinks.py": "307e706f265f3fb27652d6a2732b0b32847123ab81e593fdf44aa9f941a986e6",
+    "validation/providers/run_local_ocr_text_chooser_death.py": "6699eaac73feb4b0d75a987861284a450c4ceceef1c88e673f6067e6ac8c1330",
+    "validation/providers/run_local_ocr_text_publication.py": "0ae8d7627b623ac0f37f3b6605aeacb19cb999f1f486955abcc51e94e10221b3",
+    "validation/providers/run_ocr_diagnostic_release.py": "7328fa39204d297cb22222521447b01b476f34e9d79942554450bc85e94763c2",
+    "validation/providers/tessdata-fast-4.1.0-pins.tsv": "c5f5fb6841f421dbb38c2c2f0a5bac01d9b00058fde0c8e24d2ac0810707f85a",
+    "validation/providers/tesseract4android-4.9.0-diagnostics.patch": "0bbd6bc4d43aabdb2d19da67d1846c403baaaf1cc3b5ea5d3d572e292ac04c8c",
+    "validation/providers/tesseract4android-4.9.0-r28c-pins.tsv": "fca6d1c91481eeed7a3d1fe87edd75d054fd8c4a352bf02c43e69850af240e67",
+    "validation/providers/tesseract4android-link-evidence.cmake": "d9e81e86ba873976398a07e708905ab4d589565ec7bedc4a51f13ff167b7fb58",
+    "validation/providers/test_local_ocr_guest.py": "b5dc7644359193a51cddbc0c7b4b3701eadac9c8001dfbb0afdc1acd1e2765dc",
+    "validation/providers/test_ocr_smoke_fixtures.py": "adef2d972f6c5d00304b149db4520a3340389b63a92dcecb0381ec415df033d5",
+    "validation/providers/test_prepare_ocr_android_probe.py": "41cfbe9a886f6c1e532cc1e2b7ad63cd488f2241c656650b84fc834cad5a9b6c",
+    "validation/providers/test_prepare_ocr_local_app.py": "2af30f2276aaaa9028c765619b8231c638f3ec70a223803ac9d266bc1ed139f1",
+    "validation/providers/test_run_local_ocr_text_chooser_death.py": "83254b1356ce264a1a97fa2d5341e6d4a043f95974a31794a18b547df0b02b8e",
+    "validation/providers/test_run_local_ocr_text_publication.py": "5c1cf39f2de5a3c6e692df06ee133c5ba16254aa02400dab35de4f477bcdac8b"
+  },
+  "golden": {
+    "apk": {
+      "name": "pristinepage-0.10.2-debug-arm64-v8a-3d3d1010ce52.apk",
+      "sha256": "3d3d1010ce52c280022a3b64a2f2a2e039243ff5b675a2641a6850243d785c14",
+      "size": 217846965
+    },
+    "commit": "5c73452b8a3df8b1269ccb12a01ec175922ff9b2",
+    "tree": "6fc481addba980d4747c9c0de23bd665fafbc346"
+  },
+  "groups": {
+    "app": {
+      "files": 1457,
+      "paths": [
+        "PristinePage/"
+      ],
+      "sha256": "bef6ea68c466ccba0568f25dd7cce43d562aee0c3e7d7764ece74f1b8bb3fc2c"
+    },
+    "candidate_aar": {
+      "files": 1,
+      "paths": [
+        "build-inputs/candidate/tesseract4android.aar"
+      ],
+      "sha256": "d63c69c64d860273d0ffc6ccf843c30dfec080739a166762c3150381eceea384"
+    },
+    "dependency_sources": {
+      "files": 1911,
+      "paths": [
+        "dependency-source/"
+      ],
+      "sha256": "05cf92258739a5f705dde48ab68544c83b30527a8dd69ed35b907a605ba0818f"
+    },
+    "historical": {
+      "files": 4,
+      "paths": [
+        "BUILD-SOURCE.md",
+        "SOURCE-SUPPLEMENT.md",
+        "recipient-recipe.py",
+        "verify-source-supplement.py"
+      ],
+      "sha256": "4559a58a8a38193cd0fc618bf7c47e9d1ef8811a53794f608da0232690d37693"
+    },
+    "notices": {
+      "files": 14,
+      "paths": [
+        "third-party/",
+        "build-inputs/ocr-app-standard-full/assets/ocr-local/notices/"
+      ],
+      "sha256": "654709fce203cc7ffcc7bba9d4462437eb29adc306efb4d355fcc02257bdcbe4"
+    },
+    "ocr_baseline": {
+      "files": 3,
+      "paths": [
+        "build-inputs/ocr-app-standard-full/catalog/",
+        "build-inputs/ocr-app-standard-full/classes.jar",
+        "build-inputs/ocr-app-standard-full/tesseract4android.aar"
+      ],
+      "sha256": "eb91a899648de7486ec9f2ef09cb8a690d7855e42db4eee906da93b1e1baf166"
+    },
+    "ocr_packs": {
+      "files": 125,
+      "paths": [
+        "build-inputs/ocr-app-standard-full/assets/ocr-local/tessdata/",
+        "build-inputs/ocr-app-standard-full/pins.tsv"
+      ],
+      "sha256": "8d82fb58df8af77b789c7c7dafd60a7abf62a661caaa75945fd19a50da8576f5"
+    },
+    "provenance": {
+      "files": 3,
+      "paths": [
+        "provenance/",
+        "COMPONENT-SOURCE.md"
+      ],
+      "sha256": "23581081cf9279babbe57c72f1e57868d41cec7fcf2baf743cf15762652b429c"
+    },
+    "tesseract": {
+      "files": 2650,
+      "paths": [
+        "Tesseract4Android/"
+      ],
+      "sha256": "3bdc14fd02b29f257de1c2eb166be5e827ccfeb245ff14bbccfe5ed9813f9896"
+    }
+  },
+  "ocr_pack_count": 124,
+  "public_release_url": "https://github.com/lrq3000/PristinePage/releases/download/v0.10.2-source",
+  "schema": 1
+}
