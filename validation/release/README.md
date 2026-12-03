@@ -1,6 +1,6 @@
 # Debug release automation
 
-The stdlib-only `build_source_release.py` assembles an AGPL-3.0 Corresponding Source TAR from an exact Git ref and a reviewed input bundle. It reads raw Git blobs, authenticates the pinned materials and 124-pack OCR receipt, and writes a sorted, normalized PAX TAR with a deterministic gzip header and an internal `CONTENTS.tsv`. The output directory also contains `SOURCE-INPUTS.zip`, `SOURCE-DELIVERY.md`, `source-manifest.json`, `RUNTIME-SOURCE-COVERAGE.json` and `SHA256SUMS`. The manifest identifies the exact APK, Git commit/tree and input lock. Output is verified in a fresh sibling directory before promotion. Use a new destination for every build.
+The stdlib-only `build_source_release.py` assembles an AGPL-3.0 Corresponding Source TAR from an exact Git ref and a reviewed input bundle. It reads raw Git blobs, authenticates the pinned materials and 124-pack OCR receipt, and writes a sorted, normalized PAX TAR with a deterministic gzip header and an internal `CONTENTS.tsv`. The output directory also contains `SOURCE-INPUTS.zip`, `SOURCE-DELIVERY.md`, `source-manifest.json`, `RUNTIME-SOURCE-COVERAGE.json` and `SHA256SUMS`. The manifest identifies the exact APK, Git commit/tree and canonical JSON SHA-256 of the input lock. Output is verified in a fresh sibling directory before promotion. Use a new destination for every build.
 
 ## Inputs and local commands
 

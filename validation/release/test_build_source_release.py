@@ -114,6 +114,9 @@ class Fixture(unittest.TestCase):
         first = self.build()
         self.assertEqual(first.returncode, 0, first.stderr)
         second = self.root / "another"
+        # A Windows checkout may change the lock's line endings without changing any pin.
+        original_lock = json.loads(self.lock.read_bytes())
+        self.lock.write_bytes((json.dumps(original_lock, indent=2) + "\n").replace("\n", "\r\n").encode())
         self.assertEqual(self.build(output=second).returncode, 0)
         self.assertEqual({p.name: sha(p.read_bytes()) for p in self.output.iterdir()},
                          {p.name: sha(p.read_bytes()) for p in second.iterdir()})
