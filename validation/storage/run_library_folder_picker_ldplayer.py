@@ -920,8 +920,16 @@ def stage_independent_fixture_pair(adb, guest_root, folder, fixtures, admit):
          "The staged independent fixtures must match the exact fresh guest folder")
     admit()
     adb("shell", "mkdir", guest_root)
-    for name, (fixture, files) in zip(children, fixtures):
-        stage_synthetic_files(adb, fixture, f"{guest_root}/{name}", files)
+    for name, entry in zip(children, fixtures):
+        destination = f"{guest_root}/{name}"
+        if entry is None:
+            # An explicitly empty fixture is different from a missing populated inventory.
+            adb("shell", "mkdir", destination)
+            need(not adb("shell", "ls", "-A", "-1", destination).splitlines(),
+                 "The fresh synthetic Move destination is not empty")
+        else:
+            fixture, files = entry
+            stage_synthetic_files(adb, fixture, destination, files)
 
 
 def exercise_selected_append(run, adb, ns, raw, guest_root, folder, files, received, hashes, operation, missing, missing_bytes):

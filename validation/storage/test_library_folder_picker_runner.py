@@ -8,7 +8,7 @@ import shutil
 from subprocess import TimeoutExpired, run
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 from make_library_folder_picker_fixture import synthetic_scan
 
 from run_library_folder_picker_ldplayer import (
@@ -1091,6 +1091,21 @@ class LibraryFolderPickerRunnerTest(unittest.TestCase):
                          independent_fixture_children("PristinePage-tree-0123456789ab"))
         with self.assertRaisesRegex(RuntimeError, "synthetic parent"):
             independent_fixture_children("PristinePage-tree-../other")
+
+    def test_move_pair_stages_the_exact_nonce_named_empty_destination(self):
+        folder = "PristinePage-tree-0123456789ab"
+        parent = f"/sdcard/Documents/{folder}"
+        left = f"{parent}/Library-Left-0123456789ab"
+        right = f"{parent}/Library-Right-0123456789ab"
+        inventory = {"synthetic": "inventory"}
+        admission = Mock()
+        adb = Mock(return_value="")
+        with patch("run_library_folder_picker_ldplayer.stage_synthetic_files") as populated:
+            stage_independent_fixture_pair(adb, parent, folder, (("source", inventory), None), admission)
+            populated.assert_called_once_with(adb, "source", left, inventory)
+        admission.assert_called_once_with()
+        self.assertEqual([call("shell", "mkdir", parent), call("shell", "mkdir", right),
+                          call("shell", "ls", "-A", "-1", right)], adb.call_args_list)
 
     def test_independent_probe_rejects_broad_permissions_from_either_apk(self):
         require_independent_manifests(({"manifest": "E: manifest"}, {"manifest": "E: instrumentation"}))
