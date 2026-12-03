@@ -294,6 +294,57 @@ class RoomAlbumDeletionTest {
         }
     }
 
+    @Test fun pendingProducerCannotAuthorizeACommittedTextExportAtDeletionReview() = runBlocking {
+        assertContradictoryTextExportBlocksDeletion(modern = true)
+    }
+
+    @Test fun anAlbumOwnedLegacyTextExportWithADamagedTagBlocksDeletion() = runBlocking {
+        assertContradictoryTextExportBlocksDeletion(modern = false)
+    }
+
+    private suspend fun assertContradictoryTextExportBlocksDeletion(modern: Boolean) = fixture { f ->
+        val database = f.database
+        val metadata = RoomMetadataAccess(database)
+        val page = RoomEditablePages(metadata, database.catalog()).load(f.document, f.pages.first())
+        val configuration = OcrConfiguration("fixture-ocr", 1, OcrLayout.AUTOMATIC,
+            OcrLanguagePacks(listOf(OcrLanguagePack("eng", "d".repeat(64)))))
+        val job = RoomOcrQueue(database).enqueue(page, configuration, rerun = false)
+        val binding = metadata.transaction { checkNotNull(RoomOcrCurrentWork(database).readInTransaction(page.pageId)).intent }
+        val bytes = "Synthetic text export".encodeToByteArray()
+        if (!modern) {
+            val owners = LeaseOwnerLiveness { LeaseOwnerState.ALIVE }
+            val attempts = RoomOcrAttempts(database, owners, leaseClock = { 0L })
+            val request = RoomOcrAttempts.Request(job, binding)
+            assertTrue(attempts.admit(request))
+            val lease = (attempts.start(request, UUID.randomUUID().toString(), 500) as AcquireLeaseResult.Granted).lease
+            RoomOcrResults(database, owners, leaseClock = { 0L }).publish(request, lease, OcrText(bytes.decodeToString()))
+        }
+        val transaction = TransactionId(UUID.randomUUID().toString())
+        val artifact = ArtifactId(UUID.randomUUID().toString())
+        val intent = OcrTextExportIntent(transaction, artifact, job, binding.digest, ExportAssemblyInput.digest(bytes), bytes.size.toLong())
+        val payload = intent.encode()
+        if (!modern) payload[0] = 'x'.code.toByte()
+        val sql = database.openHelper.writableDatabase
+        sql.execSQL("""INSERT INTO FileTransaction VALUES (?, 'OCR_TEXT', ?, 'COMMITTED', ?, ?, ?, ?, ?, ?, 1, NULL, 0)""",
+            arrayOf<Any>(transaction.value, if (modern) intent.journalOwner else artifact.value,
+                "staging/${transaction.value}/derived.part", "ocr-text-exports/${artifact.value}/text.bin",
+                "e".repeat(64), intent.textSha256, intent.byteCount, payload))
+        val repo = repository(f)
+        val before = f.metadataState()
+        val review = repo.prepareDocumentDeletion(f.document, 1)
+        assertEquals(0, review.footprint.privateExports)
+        assertTrue(review.footprint.blocked)
+        val rejected = repo.deleteDocument(f.document, 1, review.confirmationId) as DocumentMutationResult.Rejected
+        assertEquals("album_delete_work_unresolved", rejected.error.safeMessageKey)
+        assertEquals(before, f.metadataState())
+        assertNull(repo.readDocumentDeletion(f.document, review.confirmationId))
+        sql.query("SELECT payload FROM FileTransaction WHERE transactionId=?", arrayOf<Any>(transaction.value)).use {
+            assertTrue(it.moveToFirst())
+            assertArrayEquals(payload, it.getBlob(0))
+        }
+        f.assertForeignKeys()
+    }
+
     @Test fun frozenExportAndCommittedIngestReplaySurviveWithoutAdmittingANewFreeze() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().context
         val owned = Files.createTempDirectory(context.cacheDir.toPath(), "room-delete-frozen-").toFile()

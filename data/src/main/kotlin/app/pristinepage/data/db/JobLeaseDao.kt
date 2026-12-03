@@ -4,6 +4,8 @@ import androidx.room.Dao
 import androidx.room.Query
 import app.pristinepage.data.repository.JobLeaseQueries
 
+internal const val OCR_SUCCESSFUL_PRODUCER = "kind='PAGE_OCR' AND state='SUCCEEDED'"
+
 internal data class OcrProducerLocator(val idempotenceKey: String, val digest: String, val extent: Int)
 
 /** Restrict writes to lease/progress fields, retaining every canonical job identity byte. The surrounding Room transaction validates owner/state and the generation predicate fences a late runner. */
@@ -31,7 +33,7 @@ internal data class OcrProducerLocator(val idempotenceKey: String, val digest: S
 
     // Read only bounded locator scalars for a retained producing job. Its exact v2 envelope is admitted and checked separately.
     @Query("""SELECT idempotenceKey,canonicalInputSha256 AS digest,length(input) AS extent FROM Job
-        WHERE jobId=:id AND kind='PAGE_OCR' AND state='SUCCEEDED'
+        WHERE jobId=:id AND $OCR_SUCCESSFUL_PRODUCER
           AND (typeof(idempotenceKey)='text' AND length(idempotenceKey)=length(CAST(idempotenceKey AS BLOB)) AND length(idempotenceKey) BETWEEN 50 AND 68)
           AND (typeof(canonicalInputSha256)='text' AND length(canonicalInputSha256)=64 AND length(CAST(canonicalInputSha256 AS BLOB))=64
             AND canonicalInputSha256 NOT GLOB '*[^0-9a-f]*')

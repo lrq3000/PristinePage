@@ -1,5 +1,6 @@
 """Exercise saved-album deletion's writer predicates against exported Room v8 DDL."""
 
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -44,11 +45,19 @@ class AlbumDeletionSqlTest(unittest.TestCase):
         self.db.execute("INSERT INTO SourceReference VALUES ('PAGE', ?, ?, 0)", (page, source))
         self.db.execute("INSERT INTO SourceReference VALUES ('RECIPE_HISTORY', ?, ?, 0)", (f"recipe-v1/{page}/1", source))
 
-    def query(self, name, *arguments):
+    def statement(self, name):
         content = SQL.read_text(encoding="utf-8") if SQL.exists() else ""
         match = re.search(rf'const val {name}\s*=\s*"""(.*?)"""', content, re.S)
         self.assertIsNotNone(match, f"Missing deletion writer predicate: {name}")
-        return self.db.execute(match[1], arguments)
+        if "$OCR_SUCCESSFUL_PRODUCER" not in match[1]:
+            return match[1]
+        dao = SQL.with_name("JobLeaseDao.kt").read_text(encoding="utf-8")
+        producer = re.search(r'const val OCR_SUCCESSFUL_PRODUCER\s*=\s*"([^"]+)"', dao)
+        self.assertIsNotNone(producer, "Missing shared successful OCR producer predicate")
+        return match[1].replace("$OCR_SUCCESSFUL_PRODUCER", producer[1])
+
+    def query(self, name, *arguments):
+        return self.db.execute(self.statement(name), arguments)
 
     def test_compare_and_set_tombstones_only_named_active_revision_once(self):
         self.assertEqual(0, self.query("TOMBSTONE_ALBUM", 2, 7, 7, self.album, 9).rowcount)
@@ -163,9 +172,31 @@ class AlbumDeletionSqlTest(unittest.TestCase):
         self.assertEqual([], self.query("ALBUM_FACTS", self.other).fetchall())
         self.db.execute("UPDATE FileTransaction SET payload=? WHERE transactionId=?", (payload.replace(b"f" * 64, b"a" * 64), txn))
         self.assertIn(("TEXT_EXPORT", txn, "UNVERIFIED"), self.query("ALBUM_FACTS", self.album).fetchall())
-        statement = re.search(r'const val ALBUM_FACTS\s*=\s*"""(.*?)"""', SQL.read_text(encoding="utf-8"), re.S)[1]
-        plan = [step[3] for step in self.db.execute("EXPLAIN QUERY PLAN " + statement, (self.album,))]
+        plan = [step[3] for step in self.db.execute("EXPLAIN QUERY PLAN " + self.statement("ALBUM_FACTS"), (self.album,))]
         self.assertTrue(any("SEARCH modern" in step and "kind=? AND ownerId>? AND ownerId<?" in step for step in plan), plan)
+
+    def test_committed_modern_text_export_with_pending_producer_is_unverified(self):
+        self.assert_contradictory_text_export_is_unverified(modern=True)
+
+    def test_legacy_text_export_with_damaged_tag_is_attributed_but_unverified(self):
+        self.assert_contradictory_text_export_is_unverified(modern=False)
+
+    def assert_contradictory_text_export_is_unverified(self, modern):
+        producer, artifact, txn = (str(UUID(int=n)) for n in (10, 11, 12))
+        job_input = "\0".join(("pristinepage-ocr-page-v2", self.album, self.page, self.source, "1",
+                              "d" * 64, "c" * 64, "1", "fixture", "1", "AUTOMATIC", "1", "eng", "e" * 64)).encode()
+        digest = hashlib.sha256(job_input).hexdigest()
+        state, attempt = ("PENDING", 0) if modern else ("SUCCEEDED", 1)
+        self.db.execute("""INSERT INTO Job VALUES (?, 'PAGE_OCR', ?, ?, NULL, NULL, ?, ?,
+                         ?, NULL, NULL, ?, NULL, NULL, 0, 0)""",
+                        (producer, f"ocr-page-v2/{self.page}/1", digest, job_input, state, attempt, attempt))
+        tag = "pristinepage-ocr-text-export-v1" if modern else "pristinepage-ocr-text-export-x1"
+        payload = "\0".join((tag, txn, artifact, producer, digest, "e" * 64, "21")).encode()
+        owner = f"ocr:{producer}/{artifact}" if modern else artifact
+        self.db.execute("""INSERT INTO FileTransaction VALUES (?, 'OCR_TEXT', ?, 'COMMITTED',
+                        NULL, NULL, NULL, NULL, NULL, ?, 1, NULL, 0)""", (txn, owner, payload))
+        self.assertIn(("TEXT_EXPORT", txn, "UNVERIFIED"), self.query("ALBUM_FACTS", self.album).fetchall())
+        self.assertEqual([], self.query("ALBUM_FACTS", self.other).fetchall())
 
     def test_inventory_separates_a_metadata_receipt_from_file_authority(self):
         source = INVENTORY_SQL.read_text(encoding="utf-8")
