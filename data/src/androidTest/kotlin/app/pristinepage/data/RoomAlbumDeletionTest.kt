@@ -323,7 +323,11 @@ class RoomAlbumDeletionTest {
         checkCommittedTextExportDeletion(modern = false, damagedCount = "20")
     }
 
-    private suspend fun checkCommittedTextExportDeletion(modern: Boolean, damagedCount: String? = null) {
+    @Test fun modernTextExportWithAContradictoryOwnerBlocksOldAndFreshDeletionReviews() = runBlocking {
+        checkCommittedTextExportDeletion(modern = true, wrongProducer = true)
+    }
+
+    private suspend fun checkCommittedTextExportDeletion(modern: Boolean, damagedCount: String? = null, wrongProducer: Boolean = false) {
         val context = InstrumentationRegistry.getInstrumentation().context
         val owned = Files.createTempDirectory(context.cacheDir.toPath(), "room-delete-text-").toFile()
         try {
@@ -378,10 +382,20 @@ class RoomAlbumDeletionTest {
                 assertEquals(1, review.footprint.privateExports)
                 assertEquals(0, review.footprint.unresolvedWork)
                 assertFalse(review.footprint.blocked)
-                if (damagedCount != null) {
-                    assertEquals(21L, intent.byteCount)
-                    val damaged = payload.copyOfRange(0, payload.size - 2) + damagedCount.encodeToByteArray()
-                    sql.execSQL("UPDATE FileTransaction SET payload=? WHERE transactionId=?", arrayOf<Any>(damaged, transaction.value))
+                if (damagedCount != null || wrongProducer) {
+                    if (wrongProducer) {
+                        val missing = UUID.randomUUID().toString()
+                        assertNull(db.jobLeases().job(missing))
+                        val receiptFields = "SELECT payload, expectedByteSha256, expectedByteCount, updatedAt FROM FileTransaction WHERE kind='OCR_TEXT'"
+                        val intact = rows(receiptFields)
+                        sql.execSQL("UPDATE FileTransaction SET ownerId=? WHERE transactionId=?",
+                            arrayOf<Any>("ocr:$missing/${artifact.value}", transaction.value))
+                        assertEquals(intact, rows(receiptFields))
+                    } else {
+                        assertEquals(21L, intent.byteCount)
+                        val damaged = payload.copyOfRange(0, payload.size - 2) + checkNotNull(damagedCount).encodeToByteArray()
+                        sql.execSQL("UPDATE FileTransaction SET payload=? WHERE transactionId=?", arrayOf<Any>(damaged, transaction.value))
+                    }
                     val afterDamage = retainedQueries.map(::rows)
                     assertEquals(before.dropLast(1), afterDamage.dropLast(1))
                     assertEquals(listOf(listOf("21", "7")), rows(

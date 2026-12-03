@@ -195,6 +195,64 @@ class AlbumDeletionSqlTest(unittest.TestCase):
         plan = [step[3] for step in self.db.execute("EXPLAIN QUERY PLAN " + self.statement("ALBUM_FACTS"), (self.album,))]
         self.assertTrue(any("SEARCH modern" in step and "kind=? AND ownerId>? AND ownerId<?" in step for step in plan), plan)
 
+    def assert_one_unresolved_text_export(self, album, txn, owner):
+        bound = [row for row in self.query("ALBUM_FACTS", album) if row[1] == txn]
+        self.assertCountEqual([
+            ("TEXT_EXPORT", txn, "UNVERIFIED", None, None, None, None, None, None),
+            ("UNKNOWN_JOURNAL", txn, f"{owner}/OCR_TEXT/COMMITTED/1/0", "COMMITTED", None, None, None, None, None),
+        ], bound)
+
+    def test_receipt_album_retains_unresolved_modern_owner_with_no_job(self):
+        producer, artifact, txn, _ = self.insert_committed_text_export()
+        self.db.execute("UPDATE FileTransaction SET ownerId=? WHERE transactionId=?", (f"ocr:{producer}/{artifact}", txn))
+        self.assertIn(("TEXT_EXPORT", txn, "COMMITTED"), self.facts(self.album))
+        other_before = self.query("ALBUM_FACTS", self.other).fetchall()
+        before = self.db.execute("SELECT payload, expectedByteSha256, expectedByteCount, updatedAt FROM FileTransaction").fetchone()
+        missing = str(UUID(int=20))
+        self.assertIsNone(self.db.execute("SELECT jobId FROM Job WHERE jobId=?", (missing,)).fetchone())
+        wrong_owner = f"ocr:{missing}/{artifact}"
+        self.db.execute("UPDATE FileTransaction SET ownerId=? WHERE transactionId=?", (wrong_owner, txn))
+
+        self.assert_one_unresolved_text_export(self.album, txn, wrong_owner)
+        self.assertEqual(other_before, self.query("ALBUM_FACTS", self.other).fetchall())
+        self.assertEqual(before, self.db.execute(
+            "SELECT payload, expectedByteSha256, expectedByteCount, updatedAt FROM FileTransaction").fetchone())
+
+    def test_legacy_owner_artifact_mismatch_remains_unresolved(self):
+        _, _, txn, _ = self.insert_committed_text_export()
+        wrong_owner = str(UUID(int=20))
+        self.db.execute("UPDATE FileTransaction SET ownerId=? WHERE transactionId=?", (wrong_owner, txn))
+        self.assert_one_unresolved_text_export(self.album, txn, wrong_owner)
+        self.assertEqual([], self.facts(self.other))
+
+    def test_other_job_in_the_same_album_does_not_duplicate_a_receipt_attribution(self):
+        _, artifact, txn, _ = self.insert_committed_text_export()
+        other_job = str(UUID(int=20))
+        self.db.execute("""INSERT INTO Job VALUES (?, 'PAGE_OCR', ?, ?, NULL, NULL, ?, 'SUCCEEDED',
+                          1, NULL, NULL, 1, NULL, NULL, 0, 0)""",
+                        (other_job, f"ocr-page-v2/{self.page}/2", "f" * 64,
+                         f"pristinepage-ocr-page-v2\0{self.album}\0".encode()))
+        wrong_owner = f"ocr:{other_job}/{artifact}"
+        self.db.execute("UPDATE FileTransaction SET ownerId=? WHERE transactionId=?", (wrong_owner, txn))
+        self.assert_one_unresolved_text_export(self.album, txn, wrong_owner)
+        self.assertEqual([], self.facts(self.other))
+
+    def test_owner_job_in_another_album_blocks_each_attributed_album_once(self):
+        _, artifact, txn, _ = self.insert_committed_text_export()
+        other_page, other_job, unrelated = (str(UUID(int=n)) for n in (20, 21, 22))
+        self.page_with_recipe(self.other, other_page, self.source)
+        self.db.execute("""INSERT INTO Job VALUES (?, 'PAGE_OCR', ?, ?, NULL, NULL, ?, 'SUCCEEDED',
+                          1, NULL, NULL, 1, NULL, NULL, 0, 0)""",
+                        (other_job, f"ocr-page-v2/{other_page}/1", "f" * 64,
+                         f"pristinepage-ocr-page-v2\0{self.other}\0".encode()))
+        self.db.execute("INSERT INTO Document VALUES (?, 'Unrelated', 1, 'ACTIVE', 1, 1, NULL)", (unrelated,))
+        wrong_owner = f"ocr:{other_job}/{artifact}"
+        self.db.execute("UPDATE FileTransaction SET ownerId=? WHERE transactionId=?", (wrong_owner, txn))
+
+        self.assert_one_unresolved_text_export(self.other, txn, wrong_owner)
+        self.assert_one_unresolved_text_export(self.album, txn, wrong_owner)
+        self.assertEqual([], self.facts(unrelated))
+
     def test_count_only_damage_changes_the_deletion_proof_for_either_owner(self):
         producer, artifact, txn, payload = self.insert_committed_text_export()
         for owner in (artifact, f"ocr:{producer}/{artifact}"):

@@ -235,7 +235,7 @@ internal const val ALBUM_FACTS = """
          assetOwners(ownerId,locator) AS (SELECT id,id FROM owners WHERE length(id)=36
              UNION SELECT 'recipe-v1/' || r.pageId || '/' || r.recipeRevision,r.pageId FROM RecipeRevision r JOIN pages p ON p.pageId=r.pageId
              UNION SELECT 'export-page-v1/' || e.snapshotId || '/' || e.ordinal,e.snapshotId FROM ExportPage e JOIN snapshots s ON s.snapshotId=e.snapshotId),
-          textExportBindings(transactionId,state,producerId,receiptIdentityMatches) AS (
+          modernTextExportBindings(transactionId,state,producerId,receiptIdentityMatches) AS (
               SELECT modern.transactionId,modern.state,producer.jobId,
                      COALESCE(typeof(modern.payload)='blob' AND length(modern.payload) BETWEEN ${OcrTextExportIntent.MIN_BYTES} AND ${OcrTextExportIntent.MAX_BYTES}
                     AND substr(modern.payload,1,32)=CAST('pristinepage-ocr-text-export-v1' || char(0) AS BLOB)
@@ -243,21 +243,27 @@ internal const val ALBUM_FACTS = """
                     AND modern.ownerId='ocr:' || producer.jobId || '/' || CAST(substr(modern.payload,70,36) AS TEXT)
                     AND substr(modern.payload,107,36)=CAST(producer.jobId AS BLOB)
                     AND substr(modern.payload,144,64)=CAST(producer.canonicalInputSha256 AS BLOB),0)
-               FROM ocrJobs producer CROSS JOIN FileTransaction modern
-               WHERE modern.kind='OCR_TEXT' AND modern.ownerId>=('ocr:' || producer.jobId || '/')
-                   AND modern.ownerId<('ocr:' || producer.jobId || '0')
-             UNION ALL
-             SELECT legacy.transactionId,legacy.state,textProducer.jobId,
-                     COALESCE(typeof(legacy.payload)='blob' AND length(legacy.payload) BETWEEN ${OcrTextExportIntent.MIN_BYTES} AND ${OcrTextExportIntent.MAX_BYTES}
-                    AND substr(legacy.payload,1,32)=CAST('pristinepage-ocr-text-export-v1' || char(0) AS BLOB)
-                    AND substr(legacy.payload,33,36)=CAST(legacy.transactionId AS BLOB)
-                    AND substr(legacy.payload,70,36)=CAST(legacy.ownerId AS BLOB)
-                    AND substr(legacy.payload,144,64)=CAST(textProducer.canonicalInputSha256 AS BLOB),0)
-               FROM FileTransaction legacy
-               JOIN Job textProducer ON textProducer.jobId=CAST(substr(legacy.payload,107,36) AS TEXT)
-              CROSS JOIN album a
-              WHERE legacy.kind='OCR_TEXT' AND legacy.ownerId>='0' AND legacy.ownerId<'g'
-                   AND (substr(textProducer.input,1,62)=CAST('pristinepage-ocr-page-v1' || char(0) || a.id || char(0) AS BLOB)
+                FROM ocrJobs producer CROSS JOIN FileTransaction modern
+                WHERE modern.kind='OCR_TEXT' AND modern.ownerId>=('ocr:' || producer.jobId || '/')
+                    AND modern.ownerId<('ocr:' || producer.jobId || '0')),
+          textExportBindings(transactionId,state,producerId,receiptIdentityMatches) AS (
+              SELECT transactionId,state,producerId,receiptIdentityMatches FROM modernTextExportBindings
+              UNION ALL
+              -- The receipt's producer also attributes a contradictory owner. Only a matching legacy owner can qualify through this branch.
+              SELECT retained.transactionId,retained.state,textProducer.jobId,
+                     COALESCE(retained.ownerId>='0' AND retained.ownerId<'g'
+                     AND typeof(retained.payload)='blob'
+                     AND length(retained.payload) BETWEEN ${OcrTextExportIntent.MIN_BYTES} AND ${OcrTextExportIntent.MAX_BYTES}
+                     AND substr(retained.payload,1,32)=CAST('pristinepage-ocr-text-export-v1' || char(0) AS BLOB)
+                     AND substr(retained.payload,33,36)=CAST(retained.transactionId AS BLOB)
+                     AND substr(retained.payload,70,36)=CAST(retained.ownerId AS BLOB)
+                     AND substr(retained.payload,144,64)=CAST(textProducer.canonicalInputSha256 AS BLOB),0)
+                FROM FileTransaction retained
+                JOIN Job textProducer ON textProducer.jobId=CAST(substr(retained.payload,107,36) AS TEXT)
+               CROSS JOIN album a
+               WHERE retained.kind='OCR_TEXT'
+                    AND retained.transactionId NOT IN (SELECT transactionId FROM modernTextExportBindings)
+                    AND (substr(textProducer.input,1,62)=CAST('pristinepage-ocr-page-v1' || char(0) || a.id || char(0) AS BLOB)
                      OR substr(textProducer.input,1,62)=CAST('pristinepage-ocr-page-v2' || char(0) || a.id || char(0) AS BLOB))),
          textExports AS (
              SELECT binding.transactionId,binding.state,
