@@ -691,12 +691,39 @@ class DefaultStoreInventoryIntegrationTest {
         }
     }
 
+    @Test fun fixtureDatabaseAllowsParentAliasButRefusesDifferentCatalogOrLocation() = runBlocking {
+        withIsolatedFixture(moveDatabasePath = true) { fixture, isolated, _, _ ->
+            val catalog = isolated.getDatabasePath("pristinepage.db").toPath()
+            Files.write(catalog, byteArrayOf(21))
+            val alias = Files.createSymbolicLink(fixture.resolve("database-parent-alias"), catalog.parent)
+            assertFixtureDatabase(catalog, alias.resolve(catalog.fileName))
+
+            val otherDirectory = Files.createDirectory(fixture.resolve("outside-databases"))
+            val otherCatalog = Files.copy(catalog, otherDirectory.resolve(catalog.fileName))
+            expect<AssertionError> { assertFixtureDatabase(catalog, otherCatalog) }
+            Files.delete(otherCatalog)
+            Files.createLink(otherCatalog, catalog)
+            expect<AssertionError> { assertFixtureDatabase(catalog, otherCatalog) }
+        }
+    }
+
+    private fun assertFixtureDatabase(expected: Path, opened: Path) {
+        // SQLite reports the spelling it was opened with. The app-private directory can have a platform alias on Android.
+        assertTrue("Room must report an absolute database path", opened.isAbsolute)
+        assertEquals(expected.fileName, opened.fileName)
+        assertTrue("Room must open a regular fixture catalog", Files.isRegularFile(opened, NOFOLLOW_LINKS))
+        assertTrue("The intended fixture catalog must be a regular file", Files.isRegularFile(expected, NOFOLLOW_LINKS))
+        assertTrue("Room must open the catalog inside the fixture database directory", Files.isSameFile(expected.parent, opened.parent))
+        assertTrue("Room must open the exact fixture catalog", Files.isSameFile(expected, opened))
+    }
+
     private suspend fun withFixture(block: suspend (Path, PrivateImportStore, SupportSQLiteDatabase, LibraryActivation) -> Unit) {
         withIsolatedFixture { fixture, isolated, _, activation ->
+            val fixtureRoot = fixture.toRealPath()
             PrivateImportStore.open(isolated, { error("No provider reads") }, { _, _ -> error("No inspection") }).use { store ->
                 val sql = PrivateImportStore.OcrComposition.from(store).database.openHelper.writableDatabase
-                assertEquals(isolated.getDatabasePath("pristinepage.db").canonicalPath, sql.path)
-                block(fixture, store, sql, activation)
+                assertFixtureDatabase(fixtureRoot.resolve("pristinepage.db"), File(checkNotNull(sql.path)).toPath())
+                block(fixtureRoot, store, sql, activation)
             }
         }
     }
