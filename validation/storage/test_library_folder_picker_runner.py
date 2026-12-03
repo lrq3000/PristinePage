@@ -9,6 +9,7 @@ from subprocess import TimeoutExpired, run
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, call, patch
+from uuid import UUID
 from make_library_folder_picker_fixture import synthetic_scan
 
 from run_library_folder_picker_ldplayer import (
@@ -1106,6 +1107,81 @@ class LibraryFolderPickerRunnerTest(unittest.TestCase):
         admission.assert_called_once_with()
         self.assertEqual([call("shell", "mkdir", parent), call("shell", "mkdir", right),
                           call("shell", "ls", "-A", "-1", right)], adb.call_args_list)
+
+    def test_default_empty_move_rerun_checks_the_exact_files_destination_before_dispatch(self):
+        from run_library_folder_picker_ldplayer import exercise_default_empty_move, RUNNER
+
+        nonce = UUID("01234567-89ab-4cde-8123-456789abcdef")
+        folder = "PristinePage-tree-0123456789ab"
+        parent = f"/sdcard/Documents/{folder}"
+        left, right = f"{parent}/Library-Left-0123456789ab", f"{parent}/Library-Right-0123456789ab"
+        case = ("app.pristinepage.LibraryFolderFilesJourneyTest"
+                "#defaultMoveToAnEmptyFilesFolderReopensTheSavedScanAndPreservesTheDefaultCopy")
+        cls, method = case.split("#")
+        status = f"INSTRUMENTATION_STATUS: class={cls}\nINSTRUMENTATION_STATUS: test={method}\n"
+        report = (status + "INSTRUMENTATION_STATUS_CODE: 1\n" + status + "INSTRUMENTATION_STATUS_CODE: 0\n"
+                  "INSTRUMENTATION_RESULT: stream=\nOK (1 test)\nINSTRUMENTATION_CODE: -1\n")
+        marker = "01234567-89ab-4cde-8123-456789abcdef"
+        leaves = {"objects": "a" * 64, "catalogs": f"{marker}.sqlite", "generations": f"{marker}.complete"}
+        inventory = {f"{namespace}/{name}": "b" * 64 for namespace, name in leaves.items()}
+        hashes = {"app": "c" * 64, "test": "d" * 64}
+
+        for empty in (True, False):
+            with (self.subTest(empty=empty), TemporaryDirectory(prefix="default-empty-move-host-") as tmp,
+                  patch("run_library_folder_picker_ldplayer.uuid.uuid4", return_value=nonce),
+                  patch("run_library_folder_picker_ldplayer.recheck_target")):
+                root = Path(tmp)
+                run = Mock()
+                run.path.side_effect = lambda name: root / name
+                adb = Mock()
+                staging = [
+                    call("shell", "mkdir", "-p", "/sdcard/Documents"),
+                    call("shell", "mkdir", parent),
+                    call("shell", "mkdir", left),
+                    call("shell", "mkdir", *(f"{left}/{namespace}" for namespace in sorted(leaves))),
+                    *(call("push", root / name, f"{left}/{name}") for name in inventory),
+                ]
+                verify_left = [
+                    call("shell", "ls", "-A", "-1", left),
+                    *(call("shell", "ls", "-A", "-1", f"{left}/{namespace}")
+                      for namespace in ("catalogs", "generations", "objects")),
+                    *(call("shell", "sha256sum", f"{left}/{name}") for name in inventory),
+                ]
+                responses = {
+                    left: "\n".join(leaves),
+                    **{f"{left}/{namespace}": name for namespace, name in leaves.items()},
+                    right: "" if empty else "unexpected",
+                }
+
+                def command(*args, **opts):
+                    if args[:4] == ("shell", "ls", "-A", "-1"):
+                        return responses[args[-1]]
+                    if args[:2] == ("shell", "sha256sum"):
+                        name = args[-1].removeprefix(left + "/")
+                        return f"{inventory[name]}  {args[-1]}"
+                    if args[:3] == ("shell", "am", "instrument"):
+                        return report
+                    return ""
+
+                adb.side_effect = command
+                expected = staging + verify_left + [
+                    call("shell", "mkdir", right), call("shell", "ls", "-A", "-1", right)
+                ]
+                if empty:
+                    self.assertFalse(exercise_default_empty_move(run, adb, {}, root, inventory, hashes))
+                    dispatch = call("shell", "am", "instrument", "-w", "-r", "-e", "class", case,
+                                    "-e", "libraryFixtureFolder", folder, RUNNER, timeout=210, allowed=(0, 1))
+                    expected += [dispatch, *verify_left]
+                    self.assertLess(adb.call_args_list.index(call("shell", "ls", "-A", "-1", right)),
+                                    adb.call_args_list.index(dispatch))
+                    self.assertEqual(report, (root / "default-empty-move-instrumentation.txt").read_text(encoding="utf-8"))
+                    run.save.assert_any_call(root / "outcomes.json",
+                                             {"passed": [case], "failed": [], "installedSha256": hashes}, durable=True)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "Move destination is not empty"):
+                        exercise_default_empty_move(run, adb, {}, root, inventory, hashes)
+                    self.assertFalse((root / "default-empty-move-instrumentation.txt").exists())
+                self.assertCountEqual(expected, adb.call_args_list)
 
     def test_independent_probe_rejects_broad_permissions_from_either_apk(self):
         require_independent_manifests(({"manifest": "E: manifest"}, {"manifest": "E: instrumentation"}))

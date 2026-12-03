@@ -82,6 +82,8 @@ ACTIVATION_COMPATIBILITY = (
 )
 WRITE_PROBE_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#grantedTreeCanStageAndPublishOneSyntheticFileWithoutOverwriting"
 BACKUP_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#defaultLibraryExportsItsOriginalAndAcceptedEditIntoANewFilesBackup"
+DEFAULT_EMPTY_MOVE_CASE = ("app.pristinepage.LibraryFolderFilesJourneyTest"
+                           "#defaultMoveToAnEmptyFilesFolderReopensTheSavedScanAndPreservesTheDefaultCopy")
 SETTINGS_BACKUP_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#settingsPublishesOneBackupOfTheSyntheticDefaultLibrary"
 SETTINGS_PICKER_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#settingsOpensAndCancelsFilesWithoutStartingABackup"
 MAIN_SETTINGS_OPEN_CASE = "app.pristinepage.LibraryFolderFilesJourneyTest#mainSettingsOpensAnExistingLibraryAndReturnsToTheUnchangedDefault"
@@ -930,6 +932,30 @@ def stage_independent_fixture_pair(adb, guest_root, folder, fixtures, admit):
         else:
             fixture, files = entry
             stage_synthetic_files(adb, fixture, destination, files)
+
+
+def exercise_default_empty_move(run, adb, ns, fixture, files, hashes):
+    folder = "PristinePage-tree-" + uuid.uuid4().hex[:12]
+    parent = f"/sdcard/Documents/{folder}"
+    left, right = (f"{parent}/{child}" for child in independent_fixture_children(folder))
+
+    def admit():
+        recheck_target(run, ns)
+
+    admit()
+    adb("shell", "mkdir", "-p", "/sdcard/Documents")
+    # Files requests both nonce-suffixed children. Use the same folder token for staging and for the exact JUnit method.
+    stage_independent_fixture_pair(adb, parent, folder, ((fixture, files), None), admit)
+    run.save(run.path("default-empty-move-fixture.json"), {"folder": folder, "left": left, "right": right}, durable=True)
+    admit()
+    output = adb("shell", "am", "instrument", "-w", "-r", "-e", "class", DEFAULT_EMPTY_MOVE_CASE,
+                 "-e", "libraryFixtureFolder", folder, RUNNER, timeout=210, allowed=(0, 1))
+    run.path("default-empty-move-instrumentation.txt").write_text(output, encoding="utf-8")
+    admit()
+    verify_unchanged_settings_destination(adb, left, files)
+    passed, failed = read_results(output, (DEFAULT_EMPTY_MOVE_CASE,))
+    run.save(run.path("outcomes.json"), {"passed": passed, "failed": failed, "installedSha256": hashes}, durable=True)
+    return bool(failed)
 
 
 def exercise_selected_append(run, adb, ns, raw, guest_root, folder, files, received, hashes, operation, missing, missing_bytes):
@@ -2711,6 +2737,11 @@ def run(args):
          not subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "--", *INPUTS]),
          "The checked-out production/test build inputs do not match the admitted source")
     need(re.fullmatch(r"agent-pristinepage-tree-[a-f0-9]{12}", args.guest), "Require a dedicated library app-test guest name")
+    default_empty_move = getattr(args, "default_empty_move", False)
+    if default_empty_move:
+        base_arguments = {"commit", "app_sha", "test_sha", "guest", "previous", "default_empty_move"}
+        need(args.previous and not any(value for name, value in vars(args).items() if name not in base_arguments),
+             "Default Empty Move requires an exact retained pair and a standalone invocation")
     settings_open = select_main_settings_open(args)
     reuse_empty_settings = args.settings_open_reuse
     retry_open = args.settings_open_retry
@@ -2812,7 +2843,7 @@ def run(args):
              "The OCR regression batch requires the retained app guest and does not operate on Files fixtures")
     prefix = "picker-adapter-library-tree-" + uuid.uuid4().hex[:12]
     raw = ROOT / "validation/raw/storage" / prefix
-    stage = ROOT / "validation/raw/providers/ocr-app-standard-full"
+    stage = ROOT / "validation/raw/providers" / ("ocr-app-standard-r28c" if default_empty_move else "ocr-app-standard-full")
     built = {
         APP: ROOT / "app/build/outputs/apk/debug/app-debug.apk",
         TEST: ROOT / "app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk",
@@ -2823,7 +2854,7 @@ def run(args):
     raw.mkdir()
     hashes = dict(zip(built, [args.app_sha, args.test_sha]))
     proof = {package: exact_apk(path, hashes[package], stage, package == TEST) for package, path in built.items()}
-    if independent_cases or selected_recipe or settings_open:
+    if independent_cases or selected_recipe or settings_open or default_empty_move:
         require_independent_manifests(proof.values())
     previous = {}
     open_retry = None
@@ -3326,8 +3357,8 @@ def run(args):
     try:
         wait_for_allocator(run, lambda: run.prepare(args.fresh, None, args.fresh), before_claim=True)
         recheck_target(run, ns)
-        if selected_recipe or settings_open:
-            need(run.owned()["api"] == 28, "This selected Files witness requires API 28")
+        if selected_recipe or settings_open or default_empty_move:
+            need(run.owned()["api"] == 28, "This Files witness requires API 28")
         if recipe_baseline:
             current = run.owned()
             verify_completed_guest(recipe_baseline, current)
@@ -3603,6 +3634,8 @@ def run(args):
             need(run.installed_hash(p) == hashes[p], "Installed APK differs from the admitted candidate")
         need(adb("shell", "pm", "list", "instrumentation", APP).splitlines() ==
              [f"instrumentation:{RUNNER} (target={APP})"], "The instrumentation registry differs")
+        if default_empty_move:
+            return exercise_default_empty_move(run, adb, ns, fixture, files, hashes)
         if settings_open:
             require_cold_backup_app(adb)
             if open_retry:
@@ -3986,6 +4019,8 @@ if __name__ == "__main__":
     parser.add_argument("--activation-compatibility", action="store_true")
     parser.add_argument("--probe-write", action="store_true", help="Write only in a fresh synthetic probe subdirectory")
     parser.add_argument("--backup-export", action="store_true", help="Export an isolated default library into a separately named backup child")
+    parser.add_argument("--default-empty-move", action="store_true",
+                        help="Rerun the isolated Default Move into an exact empty Files child on a retained app-test guest")
     parser.add_argument("--settings-backup", action="store_true", help="Exercise real Settings publication on an admitted synthetic guest")
     parser.add_argument("--settings-picker-only", action="store_true", help="Open and cancel Files from Settings on the retained synthetic guest; never select a destination")
     parser.add_argument("--settings-open", action="store_true", help="Open a complete synthetic library from the real MainActivity Settings and return to Default on a fresh app guest")
