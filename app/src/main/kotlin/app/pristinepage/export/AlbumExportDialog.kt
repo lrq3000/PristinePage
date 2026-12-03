@@ -67,6 +67,10 @@ import java.util.Locale
         title = { Text(stringResource(R.string.album_export_title)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                state.earlierAlbumTitle?.let { title ->
+                    Text(stringResource(R.string.album_export_earlier_album, title), style = MaterialTheme.typography.titleMedium)
+                    if (state.reenteredFromAnotherAlbum) Text(stringResource(R.string.album_export_earlier_album_explanation))
+                }
                 Text(name, style = MaterialTheme.typography.titleMedium)
                 Text(stringResource(R.string.album_export_count, review.pages.size))
                 if (state.filename == null) {
@@ -133,8 +137,11 @@ import java.util.Locale
         confirmButton = {
              if (unresolved) Button(owner::checkExport, enabled = enabled,
                  modifier = Modifier.heightIn(min = 48.dp).testTag("album-export-check")) { Text(stringResource(R.string.album_export_check)) }
-             else if (state.filename == null) Button(owner::generate, enabled = editable && format != ExportFormat.PDF && outputs.size == review.pages.size,
-                modifier = Modifier.heightIn(min = 48.dp).testTag("album-export-generate")) { Text(stringResource(R.string.album_export_generate)) }
+              else if (state.filename == null) {
+                  if (!state.reenteredFromAnotherAlbum) Button(owner::generate,
+                      enabled = editable && format != ExportFormat.PDF && outputs.size == review.pages.size,
+                      modifier = Modifier.heightIn(min = 48.dp).testTag("album-export-generate")) { Text(stringResource(R.string.album_export_generate)) }
+              }
             else FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 TextButton(owner::saveAs, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp).testTag("album-export-save-as")) {
                     Text(stringResource(R.string.album_export_save_as))

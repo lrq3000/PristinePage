@@ -53,7 +53,7 @@ class PristinePageApplication : Application() {
             services.pendingDefaultNamedExports(activation, after, through, limit)?.let {
                 NamedExportRecovery.Window(it.tickets, it.continuation, it.through)
             }
-        }, { ticket -> NamedExportWake.offer(this, ticket) })
+        }, services::offerPendingDefaultNamedExport)
     }
     internal val savedOcrSignals by lazy {
         SavedOcrAppSignals(backgroundScope, SavedOcrScheduling.withWorkManager(this, savedOcr::reconciliation))

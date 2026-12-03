@@ -127,6 +127,8 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
         }
     }
 
+    suspend fun shouldOfferWake(ticket: NamedExportTicket): Boolean = ticket.shouldOfferNamedWake(::status)
+
     private fun couldHaveUnleasedMarker(job: JobRow): Boolean =
         job.leaseOwner == null && job.attempt in 0 until NAMED_EXPORT_ATTEMPTS &&
             job.state in setOf("ADMITTED", "WAITING_RESOURCE", "RETRYABLE")

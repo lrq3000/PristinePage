@@ -52,14 +52,17 @@ internal data class AlbumExportState(
     val notice: ExportNotice? = null,
     val disposition: NamedExportDisposition? = null,
     val retainedTicket: NamedExportTicket? = null,
+    val reenteredFromAnotherAlbum: Boolean = false,
     val shared: Boolean = false,
     val launch: Intent? = null,
 ) {
     val canEdit: Boolean get() = visible && review != null && !busy && !waitingForTarget &&
-        filename == null && retainedTicket == null
+        filename == null && retainedTicket == null && !reenteredFromAnotherAlbum
 
     val canCancel: Boolean get() = visible && !waitingForTarget && filename == null &&
         (busy || retainedTicket != null) && disposition != NamedExportDisposition.READY
+
+    val earlierAlbumTitle: String? get() = review?.albumTitle.takeIf { retainedTicket != null || reenteredFromAnotherAlbum }
 
     fun dismiss(): AlbumExportState = when {
         busy || waitingForTarget -> this
@@ -67,7 +70,9 @@ internal data class AlbumExportState(
         else -> AlbumExportState()
     }
 
-    fun resumeRetained(): AlbumExportState = if (retainedTicket == null) this else copy(visible = true)
+    fun resumeRetained(fromAlbum: DocumentId): AlbumExportState = if (retainedTicket == null) this else copy(
+        visible = true, reenteredFromAnotherAlbum = review?.documentId != fromAlbum,
+    )
 }
 
 internal class AlbumExportViewModel(application: Application, private val services: ApplicationServices) : AndroidViewModel(application) {
@@ -100,7 +105,7 @@ internal class AlbumExportViewModel(application: Application, private val servic
         if (activation != issuedAt || state.busy || state.visible) return
         if (state.retainedTicket != null) {
             // Return to the exact earlier request before allowing a different review to freeze a snapshot.
-            current.value = state.resumeRetained()
+            current.value = state.resumeRetained(overview.document.documentId)
             return
         }
         if (selected?.isEmpty() == true) return

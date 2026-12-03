@@ -7,6 +7,8 @@
     <string name="album_export_pdf">PDF</string>
     <string name="album_export_generate">Create export</string>
     <string name="album_export_check">Check export</string>
+    <string name="album_export_earlier_album">Earlier export for “%1$s”</string>
+    <string name="album_export_earlier_album_explanation">You opened Export from a different album.</string>
     <string name="album_export_cancel">Cancel export</string>
     <string name="album_export_pending">This export is still pending. You can check its status or cancel it.</string>
     <string name="album_export_ready_check">The export was committed. Check it again to verify and open it.</string>

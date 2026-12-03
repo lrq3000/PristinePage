@@ -915,6 +915,13 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
             } else null)
         }?.value
 
+    internal suspend fun offerPendingDefaultNamedExport(ticket: NamedExportTicket): Unit =
+        useDefaultAlbumExport(ticket.activation) { store, confirm ->
+            val eligible = store.shouldOfferWake(ticket)
+            confirm()
+            if (eligible) NamedExportWake.offer(context, ticket)
+        }
+
     /** Return false only for a temporarily blocked exact Default graph; stale deliveries are inert. */
     internal suspend fun executeDefaultNamedExport(ticket: NamedExportTicket): Boolean {
         if (recordedDefaultActivation() != ticket.activation) return true

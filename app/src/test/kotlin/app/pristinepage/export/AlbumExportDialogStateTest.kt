@@ -40,7 +40,7 @@ class AlbumExportDialogStateTest {
         assertEquals(ticket, closed.retainedTicket)
         assertFalse(closed.canEdit)
 
-        val returned = closed.resumeRetained()
+        val returned = closed.resumeRetained(review.documentId)
         assertTrue(returned.visible)
         assertEquals(ticket, returned.retainedTicket)
         assertEquals(disposition, returned.disposition)
@@ -48,5 +48,17 @@ class AlbumExportDialogStateTest {
         assertSame(review, returned.review)
         assertFalse(returned.canEdit)
         assertEquals(canCancel, returned.canCancel)
+        assertEquals(review.albumTitle, returned.earlierAlbumTitle)
+        assertFalse(returned.reenteredFromAnotherAlbum)
+
+        val differentAlbum = DocumentId("aaaaaaaa-aaaa-4aaa-8aaa-000000000055")
+        val redirected = closed.resumeRetained(differentAlbum)
+        assertTrue(redirected.reenteredFromAnotherAlbum)
+        assertEquals("Synthetic", redirected.earlierAlbumTitle)
+        assertEquals(ticket, redirected.retainedTicket)
+        assertFalse(redirected.canEdit)
+        val settled = redirected.copy(retainedTicket = null, disposition = NamedExportDisposition.CANCELED)
+        assertEquals("Synthetic", settled.earlierAlbumTitle)
+        assertFalse(settled.canEdit)
     }
 }

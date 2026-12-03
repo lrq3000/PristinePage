@@ -1,11 +1,16 @@
 package app.pristinepage.data
 
+import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.model.JobId
+import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.repository.FileOperationOwners
 import app.pristinepage.data.repository.LeaseOwnerState
 import app.pristinepage.data.repository.NamedAlbumExports
+import app.pristinepage.data.repository.NamedExportDisposition
+import app.pristinepage.data.repository.NamedExportTicket
+import app.pristinepage.data.repository.shouldOfferNamedWake
 import java.nio.channels.FileChannel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -70,5 +75,27 @@ class NamedExportOwnerTest {
         assertFalse(NamedAlbumExports.jpegDiskAdmitted(bothCaps, bothCaps))
         assertFalse(NamedAlbumExports.jpegDiskAdmitted(Long.MAX_VALUE, 0))
         assertTrue(NamedAlbumExports.jpegDiskAdmitted(bothCaps + 1024 * 1024, bothCaps + 1024 * 1024))
+    }
+
+    @Test fun recurringWakeWindowsSuppressOnlyPositivelyBlockedOwners() = runBlocking {
+        val activation = LibraryActivation("aaaaaaaa-aaaa-4aaa-8aaa-000000000001", 1)
+        val blocked = NamedExportTicket(activation, JobId("aaaaaaaa-aaaa-4aaa-8aaa-000000000011"))
+        val pending = NamedExportTicket(activation, JobId("aaaaaaaa-aaaa-4aaa-8aaa-000000000022"))
+        val busy = NamedExportTicket(activation, JobId("aaaaaaaa-aaaa-4aaa-8aaa-000000000033"))
+        val window = listOf(blocked, pending, busy)
+        repeat(2) {
+            val wakeable = window.filter { candidate ->
+                candidate.shouldOfferNamedWake { ticket ->
+                    when (ticket) {
+                        blocked -> NamedExportDisposition.OWNER_SLOT_BLOCKED
+                        pending -> NamedExportDisposition.PENDING
+                        else -> throw RepositoryFailure(OperationError(
+                            OperationErrorCode.REVISION_CONFLICT, true, "ordinary_derived_store_busy", ticket.jobId.value,
+                        ))
+                    }
+                }
+            }
+            assertEquals(listOf(pending, busy), wakeable)
+        }
     }
 }

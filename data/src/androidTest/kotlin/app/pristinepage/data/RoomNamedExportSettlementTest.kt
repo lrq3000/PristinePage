@@ -17,6 +17,7 @@ import app.pristinepage.data.repository.NamedExportDisposition
 import app.pristinepage.data.repository.NamedExportRequest
 import app.pristinepage.data.repository.PrivateImportStore
 import java.io.File
+import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.util.UUID
@@ -96,6 +97,20 @@ class RoomNamedExportSettlementTest {
                         }
                         assertLeaseAbsent("ADMITTED")
                         db.execSQL("DROP TRIGGER reject_named_lease")
+                        val another = NamedExportRequest()
+                        val delivery = runCatching {
+                            exports.exportDurably(activation, document, revision, settings, profile, encoder, another) {
+                                throw IOException("Synthetic interruption before admission")
+                            }
+                        }.exceptionOrNull() as RepositoryFailure
+                        assertEquals(OperationErrorCode.STORAGE_FAILED, delivery.error.code)
+                        val pending = checkNotNull(another.ticket)
+                        repeat(2) {
+                            // Scan from the beginning of a fresh round, as a later foreground signal will.
+                            val candidates = exports.pending(activation, null, null, 32).tickets
+                            assertEquals(listOf(ticket, pending), candidates)
+                            assertEquals(listOf(pending), candidates.filter { exports.shouldOfferWake(it) })
+                        }
                         assertEquals(NamedExportDisposition.OWNER_SLOT_BLOCKED, exports.status(ticket))
                         val retry = runCatching { exports.execute(ticket, encoder) }.exceptionOrNull() as RepositoryFailure
                         assertEquals("named_export_owner_slot_spent", retry.error.safeMessageKey)
