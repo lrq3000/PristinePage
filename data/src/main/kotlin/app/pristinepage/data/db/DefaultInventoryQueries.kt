@@ -210,7 +210,8 @@ private const val COMMITTED_INGEST_PROJECTION = """
      JOIN Source s ON s.sourceBlobId = b.sourceBlobId
      JOIN Page p ON p.sourceId = s.sourceId
      WHERE b.sourceBlobId = ? AND b.ingestTransactionId = ? AND b.byteSha256 = ? AND b.byteCount = ?
-       AND b.state = 'READY' AND s.sourceId = ? AND p.pageId = ? AND p.documentId = ?
+        AND b.state = 'READY' AND typeof(b.sourceCount) = 'integer' AND b.sourceCount > 0
+        AND s.sourceId = ? AND p.pageId = ? AND p.documentId = ?
        AND b.mime = ? AND b.encodedWidth = ? AND b.encodedHeight = ?
        AND s.width = ? AND s.height = ? AND s.exifOrientation = ? AND s.conversionFingerprint = ?
        AND s.profileSha256 IS ? AND s.pixelSha256 = ? AND s.state = 'READY' AND b.relativePath = ?

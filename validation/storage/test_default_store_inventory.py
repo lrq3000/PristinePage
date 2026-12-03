@@ -150,6 +150,8 @@ class DefaultInventorySqlTest(unittest.TestCase):
         for update in (
             "UPDATE Source SET exifOrientation = 1",
             "UPDATE SourceBlob SET relativePath = 'other'",
+            "UPDATE SourceBlob SET sourceCount = 0",
+            "UPDATE SourceBlob SET sourceCount = -1",
             "UPDATE SourceCaptureDay SET epochDay = 999",
             "UPDATE SourceCaptureDay SET byteSha256 = 'different'",
             "UPDATE LibraryScanName SET comparisonKey = 'wrong.png'",
