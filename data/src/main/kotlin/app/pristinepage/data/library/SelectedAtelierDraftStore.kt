@@ -540,7 +540,7 @@ class SelectedAtelierDraftStore(
         /** The exact closed terminal draft is archived under the same lease on both live adoption and Reconnect. */
         internal suspend fun settleAdopted(
             context: Context, issuing: Folder, adopted: Folder, proof: SelectedAtelierDraftTerminalProof, lease: SelectedLibraryWriteLease,
-            readTerminalProof: () -> SelectedAtelierDraftTerminalProof,
+            readTerminalProof: () -> SelectedAtelierDraftTerminalProof, archivedOnly: Boolean,
         ): Unit = withContext(Dispatchers.IO) {
             val app = context.applicationContext
             val files = app.filesDir.canonicalFile
@@ -567,7 +567,8 @@ class SelectedAtelierDraftStore(
             val header = "pristinepage-selected-atelier-settlement-v1\n${proof.draftId}\n${proof.draftGeneration}\n${proof.reviewSha256}\n"
             val terminal = header.toByteArray(Charsets.US_ASCII) + adopted.seal(2)
             val catalog = RoomLibraryCatalogReader(app, RoomLibraryCatalogReader.MAX_PORTABLE_BYTES)
-            namespace(files).archive(issuing.activation().number, issuing.seal(2), terminal, ::requireAdoption, issuing.seal(1)) { slot ->
+            namespace(files).archive(issuing.activation().number, issuing.seal(2), terminal, ::requireAdoption, issuing.seal(1),
+                archivedOnly = archivedOnly) { slot ->
                 if (slot.database in unacknowledgedRoomClosures) throw IOException("A Selected Atelier database close is still unconfirmed")
                 verifySelectedAtelierTerminalSlot(slot, catalog, proof) { ensureActive() }
             }

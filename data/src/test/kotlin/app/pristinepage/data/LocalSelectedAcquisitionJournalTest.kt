@@ -15,6 +15,7 @@ import app.pristinepage.data.library.LocalLibraryRecipeEditJournal.Intent
 import app.pristinepage.data.library.LocalLibraryRecipeEditJournal.Phase
 import app.pristinepage.data.library.LocalSelectedLibraryAuthority
 import app.pristinepage.data.library.LocalSelectedRecipeAttempts
+import app.pristinepage.data.library.SelectedAtelierDraftNamespace
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -115,6 +116,7 @@ class LocalSelectedAcquisitionJournalTest {
         live.recordAfterProviderClosure(successor)
         val selected = intent.adoptedSelection()
         val attempts = attempts(files)
+        Files.createDirectories(files.toPath().resolve("library-selected-atelier-v1/activation-3"))
         val next = "443f27bc-4106-4298-ad09-288e5083e82a"
         val verifyChild: suspend (Intent) -> Unit = { assertEquals(intent, it) }
 
@@ -125,10 +127,19 @@ class LocalSelectedAcquisitionJournalTest {
         assertFalse(Files.exists(attempt.parent.resolve(next)))
         assertFalse(Files.exists(attempt))
 
+        assertFailsWith<IOException> {
+            attempts.prepareFollowingEdit(selected, next, { error("The catalog attempt is archived") },
+                {}, { selected }, { throw IOException("The old acquisition mount no longer exists") },
+                readArchivedPredecessor = { _, _, _ -> binding },
+                settleDraft = { _, _ -> error("Do not settle a live draft without verifying its acquisition root") }) {}
+        }
+        assertFalse(Files.exists(attempt.parent.resolve(next)))
+
         var settled = false
         val admitted = attempts.prepareFollowingEdit(selected, next, { error("The catalog attempt is archived") },
             {}, { selected }, verifyChild, readArchivedPredecessor = { _, _, _ -> binding },
-            settleDraft = { archived ->
+            settleDraft = { archived, archivedOnly ->
+                assertFalse(archivedOnly)
                 assertEquals(intent, archived)
                 val terminal = attempts.requireTerminalAcquisition(archived, selected) {}
                 assertEquals(successor.id, terminal.draftId)
@@ -176,6 +187,50 @@ class LocalSelectedAcquisitionJournalTest {
         assertThrows(IOException::class.java) {
             attempts.requireRecordedAcquisitionRoot(adopted, "f".repeat(64), resolve)
         }
+    }
+
+    @Test fun freshApplyAndMoveCanFollowAnExactlyArchivedAcquisitionAfterTheMountChanges() = runBlocking {
+        val (files, attempt) = fixture()
+        val intent = acquisition.copy(acquisition = AcquisitionProof(successor.id, 5, proof.reviewSha256, listOf(original)))
+        val live = journal(attempt).start(intent) {}
+        LocalLibraryDirectory(files, sync).spendCatalogRevision(predecessor, successor) {}
+        spend(live, providerLeaves())
+        live.recordAfterProviderClosure(successor)
+        val selected = intent.adoptedSelection()
+        val attempts = attempts(files)
+        assertEquals(true, attempts.settleAdopted(intent, selected) {})
+
+        val drafts = SelectedAtelierDraftNamespace(files.toPath(), syncDirectory = { true })
+        val ownerSeal = ascii("synthetic owner\n")
+        val terminal = ascii("synthetic terminal receipt\n")
+        val originalSlot = checkNotNull(drafts.use(3, ownerSeal, true, { Files.write(it, catalog) }) { it.database.parent })
+        suspend fun archive(archivedOnly: Boolean = false) =
+            drafts.archive(3, ownerSeal, terminal, requireAdopted = {}, archivedOnly = archivedOnly) { slot ->
+                assertArrayEquals(catalog, Files.readAllBytes(slot.database))
+            }
+        assertFailsWith<IOException> { archive(archivedOnly = true) }
+        assertArrayEquals(catalog, Files.readAllBytes(originalSlot.resolve("atelier.sqlite")))
+        val archivedSlot = archive()
+        val observedRoot = "f".repeat(64)
+        val resolve = { _: Long, _: String, _: LibraryGeneration -> binding }
+        val verifyOldRoot: suspend (Intent) -> Unit = {
+            if (it.rootSha256 != observedRoot) throw IOException("The old acquisition mount no longer exists")
+        }
+        val verifyDraft: suspend (Intent, Boolean) -> Unit = { observed, archivedOnly ->
+            assertEquals(intent, observed)
+            assertEquals(true, archivedOnly)
+            assertEquals(archivedSlot, archive(archivedOnly))
+        }
+        assertThrows(IOException::class.java) { attempts.requireRecordedAcquisitionRoot(selected, observedRoot, resolve) }
+
+        val next = "443f27bc-4106-4298-ad09-288e5083e82a"
+        val candidate = attempts.prepareFollowingEdit(selected, next, { error("Acquisition already adopted") }, {},
+            { selected }, verifyOldRoot, resolve, verifyDraft) {}
+        attempts.settleCurrentForPublication(selected, { error("Acquisition already adopted") }, {},
+            { selected }, verifyOldRoot, resolve, verifyDraft, requireOwner = {})
+        assertFalse(Files.exists(candidate))
+        assertFalse(Files.exists(originalSlot))
+        assertArrayEquals(catalog, Files.readAllBytes(archivedSlot.resolve("atelier.sqlite")))
     }
 
     @Test fun missingOriginalInventoryIsBoundedCanonicalAndDetachedFromItsCaller() {

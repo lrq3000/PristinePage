@@ -81,7 +81,7 @@ internal class LocalSelectedRecipeAttempts(
         readCurrent: () -> LocalSelectedLibraryAuthority.Selected?,
         verifyCurrentChild: suspend (LocalLibraryRecipeEditJournal.Intent) -> Unit,
         readArchivedPredecessor: (Long, String, LibraryGeneration) -> LocalSelectedLibraryAuthority.Selected.Folder? = { _, _, _ -> null },
-        settleDraft: suspend (LocalLibraryRecipeEditJournal.Intent) -> Unit = { unavailable() },
+        settleDraft: suspend (LocalLibraryRecipeEditJournal.Intent, archivedOnly: Boolean) -> Unit = { _, _ -> unavailable() },
         requireOwner: () -> Unit,
     ): Path {
         requireOwner()
@@ -107,7 +107,7 @@ internal class LocalSelectedRecipeAttempts(
         readCurrent: () -> LocalSelectedLibraryAuthority.Selected?,
         verifyCurrentChild: suspend (LocalLibraryRecipeEditJournal.Intent) -> Unit,
         readArchivedPredecessor: (Long, String, LibraryGeneration) -> LocalSelectedLibraryAuthority.Selected.Folder?,
-        settleDraft: suspend (LocalLibraryRecipeEditJournal.Intent) -> Unit = { unavailable() },
+        settleDraft: suspend (LocalLibraryRecipeEditJournal.Intent, archivedOnly: Boolean) -> Unit = { _, _ -> unavailable() },
         acquisitionOnly: Boolean = false,
         requireOwner: () -> Unit,
     ) {
@@ -119,8 +119,10 @@ internal class LocalSelectedRecipeAttempts(
         suspend fun settleExactDraft(intent: LocalLibraryRecipeEditJournal.Intent, verifiedLiveChild: Boolean) {
             if (intent.acquisition == null || intent.adoptedSelection() != selected) return
             requireSelected()
-            if (!verifiedLiveChild) verifyCurrentChild(intent)
-            settleDraft(intent)
+            // A fresh writer binds the current provider root independently. A completed private archive must not depend on the acquisition boot's mount ID.
+            val archivedOnly = !acquisitionOnly && !verifiedLiveChild && !hasPreviousActiveDraft(selected)
+            if (!verifiedLiveChild && !archivedOnly) verifyCurrentChild(intent)
+            settleDraft(intent, archivedOnly)
             requireSelected()
         }
         requireSelected()
