@@ -549,6 +549,54 @@ class ApplicationCompositionTest {
         }
     }
 
+    @Test fun editorAndThumbnailLoansWithholdPixelsWhenDeletionWinsBeforeTheMembershipRecheck() = runBlocking {
+        assertLateDeletionWithholdsPixels(thumbnail = false)
+        assertLateDeletionWithholdsPixels(thumbnail = true)
+    }
+
+    private suspend fun assertLateDeletionWithholdsPixels(thumbnail: Boolean) = coroutineScope {
+        Fixture().use { f ->
+            val services = ApplicationServices(f.context, f.budget, f.provider)
+            services.imports().useStore { graph ->
+                val album = graph.store.documents.createDocument("Synthetic editor deletion")
+                val batch = graph.store.imports.beginImport(album, 1, null)
+                val scan = graph.photoImports.importProviderReferences(listOf(f.good), batch.parentId).single() as IngestResult.Committed
+                val identity = app.pristinepage.editor.EditorIdentity(album, scan.pageId, graph.activation)
+                val page = services.loadDefaultEditorPage(identity)
+                val overview = graph.store.catalog.load(album)
+                val request = RenderRequest(scan.sourceId.value, scan.sourcePixelHash, scan.pageId.value, page.recipeRevision,
+                    page.recipe, output, 1, null, FallbackPolicy.FAIL)
+                val review = graph.store.documents.prepareDocumentDeletion(album, scan.documentRevision)
+                val paused = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                var checks = 0
+                f.afterRoomOpen = {
+                    if (++checks == 2) {
+                        assertTrue(f.budget.usedBytes > 0)
+                        paused.countDown()
+                        check(release.await(10, TimeUnit.SECONDS))
+                    }
+                }
+                val delivery = async(Dispatchers.IO) {
+                    runCatching {
+                        if (thumbnail) services.renderDefaultLibraryThumbnail(graph.activation, overview.document, overview.pages.single()).close()
+                        else services.renderDefaultEditor(identity, request).close()
+                    }
+                }
+                try {
+                    assertTrue(withContext(Dispatchers.IO) { paused.await(10, TimeUnit.SECONDS) })
+                    assertTrue(graph.store.documents.deleteDocument(album, review.documentRevision, review.confirmationId) is DocumentMutationResult.Applied)
+                } finally {
+                    release.countDown()
+                    f.afterRoomOpen = {}
+                }
+                val failure = delivery.await().exceptionOrNull() as RepositoryFailure
+                assertEquals(OperationErrorCode.SOURCE_UNAVAILABLE, failure.error.code)
+                assertEquals(0L, f.budget.usedBytes)
+            }
+        }
+    }
+
     @Test fun aColdWorkerCannotCreateOrBorrowADefaultLibraryUntilTheExactActivationExists() = runBlocking {
         Fixture().use { f ->
             val service = ApplicationServices(f.context, f.budget, f.provider)

@@ -160,7 +160,7 @@ internal class DefaultStoreInventory(
             val row = noteJournal(rows.journalAfter(after) ?: return end())
             entries++
             after = row.key
-            if (row.kind in EXCLUDED_JOURNALS) {
+            if (row.kind in EXCLUDED_JOURNALS || row.kind == "DELETE_DOCUMENT" && row.role == "METADATA_ONLY") {
                 excluded++
                 return emptyList()
             }
@@ -202,9 +202,11 @@ internal class DefaultStoreInventory(
                     return emptyList()
                 }
                 InventoryNamespace.OCR_TEXT -> {
-                    val journal = rows.ocrJournal(file.id) ?: return listOf(unexplained(file))
-                    val bound = bind(journal) ?: return listOf(badMetadata(namespace, file.id))
-                    return if (file == bound.target) emptyList() else listOf(badMetadata(namespace, file.id))
+                    val journal = rows.ocrJournal(file.id)
+                    if (journal != null) {
+                        val bound = bind(journal) ?: return listOf(badMetadata(namespace, file.id))
+                        return if (file == bound.target) emptyList() else listOf(badMetadata(namespace, file.id))
+                    }
                 }
                 InventoryNamespace.MASKS -> {
                     val mask = rows.member(Catalog.MASK, file.id)
@@ -214,12 +216,14 @@ internal class DefaultStoreInventory(
                 }
                 else -> Unit
             }
-            val kind = Catalog.entries.single { it.namespace == namespace }
-            val catalog = rows.member(kind, file.id)
-            if (catalog != null) {
-                return listOf(if (target(kind, catalog) == file) {
-                    observation(namespace, InventoryClassification.RETAINED, InventoryReason.DIRECTORY_BINDING, file.id)
-                } else badMetadata(namespace, file.id))
+            if (namespace != InventoryNamespace.OCR_TEXT) {
+                val kind = Catalog.entries.single { it.namespace == namespace }
+                val catalog = rows.member(kind, file.id)
+                if (catalog != null) {
+                    return listOf(if (target(kind, catalog) == file) {
+                        observation(namespace, InventoryClassification.RETAINED, InventoryReason.DIRECTORY_BINDING, file.id)
+                    } else badMetadata(namespace, file.id))
+                }
             }
             // In v8 finalPath has no index. Do not query for its first match in an arbitrarily large table. Seek one physical row per future turn, including misses, leaving every other lane runnable.
             pending = file

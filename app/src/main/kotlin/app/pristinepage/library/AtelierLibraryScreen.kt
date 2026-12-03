@@ -33,8 +33,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.isTraversalGroup
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -105,10 +107,10 @@ import kotlinx.coroutines.launch
     LaunchedEffect(presentedRenameOwner, state.loading) {
         if (sheet == "rename" && !state.loading && renameOwner != presentedRenameOwner) sheet = null
     }
-    val canOpenPage = !state.reconnect && !state.loading && !state.preparingImport && state.request == null && !state.renaming
+    val canOpenPage = !state.reconnect && !state.loading && !state.preparingImport && state.request == null && !state.renaming && !state.deleting
     val canAcquire = !state.selectedFolder && canOpenPage
     val canUseAtelier = canOpenPage && (canAcquire || openAtelier != null && state.canAcquireInSelectedFolder)
-    val canClose = state.request == null && !state.preparingImport && !state.renaming
+    val canClose = state.request == null && !state.preparingImport && !state.renaming && !state.deleting
     fun acquire(kind: PhotoImportKind) {
         sheet = null
         if (home) {
@@ -119,7 +121,7 @@ import kotlinx.coroutines.launch
             PhotoImportKind.FILES -> LibraryEvent.BeginFiles
         })
     }
-    BackHandler(enabled = !home && canClose && sheet == null) { session.accept(LibraryEvent.CloseAlbum) }
+    BackHandler(enabled = !home && canClose && sheet == null && state.deletionReview == null) { session.accept(LibraryEvent.CloseAlbum) }
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             if (!home) AtelierIcon(R.drawable.ic_atelier_back, R.string.atelier_back, "atelier-home-back", canClose) { session.accept(LibraryEvent.CloseAlbum) }
@@ -190,6 +192,21 @@ import kotlinx.coroutines.launch
                 item { Text(stringResource(preferencesState.order.label()), style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 item { LibraryFeedback(state, session) }
+                state.deletedAlbum?.let { retained ->
+                    item {
+                        Column(Modifier.fillMaxWidth().testTag("album-delete-retained"), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(stringResource(R.string.album_delete_done), Modifier.semantics {
+                                heading()
+                                liveRegion = LiveRegionMode.Polite
+                            }, style = MaterialTheme.typography.titleMedium)
+                            Text(stringResource(R.string.album_delete_review_snapshot))
+                            AlbumDeletionRetention(retained)
+                            TextButton(onClick = { session.accept(LibraryEvent.DismissAlbumDeletionNotice) }) {
+                                Text(stringResource(R.string.album_delete_dismiss))
+                            }
+                        }
+                    }
+                }
                 if (state.reconnect) item {
                     Column {
                         Text(stringResource(R.string.library_folder_unavailable))
@@ -251,6 +268,19 @@ import kotlinx.coroutines.launch
                     item(span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             LibraryFeedback(state, session)
+                            state.deletionError?.let { error ->
+                                val message = when (error.safeMessageKey) {
+                                    "album_delete_changed" -> R.string.album_delete_changed
+                                    "album_delete_shared_source" -> R.string.album_delete_shared_owner
+                                    "album_delete_retained_append" -> R.string.album_delete_retained_append
+                                    "album_delete_review_limit" -> R.string.album_delete_review_limit
+                                    "album_delete_review_invalid" -> R.string.album_delete_expired
+                                    "album_delete_work_unresolved" -> R.string.album_delete_blocked
+                                    "album_delete_delivery_unconfirmed", "album_delete_status_unavailable" -> R.string.album_delete_unconfirmed
+                                    else -> R.string.album_delete_failed
+                                }
+                                Text(stringResource(message), Modifier.testTag("album-delete-error"), color = MaterialTheme.colorScheme.error)
+                            }
                             if (batchUndo != null && batchError == null) {
                                 Text(stringResource(R.string.atelier_batch_saved))
                                 TextButton(onClick = undoBatch, enabled = !batchBusy, modifier = Modifier.testTag("atelier-batch-undo-saved")) {
@@ -307,6 +337,12 @@ import kotlinx.coroutines.launch
                 if (state.selectedFolder && overview?.pages?.isNotEmpty() == true) {
                     Text(stringResource(R.string.atelier_batch_selected_library_unavailable), style = MaterialTheme.typography.bodySmall)
                 }
+                if (state.deletionAvailable && overview != null) {
+                    TextButton(onClick = { session.accept(LibraryEvent.ReviewAlbumDeletion) }, enabled = canOpenPage && !batchBusy,
+                        modifier = Modifier.heightIn(min = AtelierStyle.touchTarget).testTag("album-delete-review")) {
+                        Text(stringResource(R.string.album_delete_open), color = MaterialTheme.colorScheme.error)
+                    }
+                }
                 Button(onClick = {
                     val album = overview?.document
                      if (openAtelier != null && album != null) openAtelier(album.title, album) else sheet = "sources"
@@ -343,6 +379,47 @@ import kotlinx.coroutines.launch
             RenameSheet(album, state, session) { stopSheet() }
         }
     }
+    state.deletionReview?.let { review ->
+        AlertDialog(
+            onDismissRequest = { if (!state.deleting) session.accept(LibraryEvent.CancelAlbumDeletion) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // The album title can be long; keep it in the scrollable body so it cannot crowd out the actions.
+                    Text(stringResource(R.string.album_delete_named, review.title), Modifier.semantics { heading() },
+                        style = MaterialTheme.typography.headlineSmall)
+                    Text(stringResource(R.string.saved_page_count, review.pageCount))
+                    Text(stringResource(R.string.album_delete_ends_editing))
+                    AlbumDeletionRetention(review.footprint)
+                    if (review.footprint.blocked) Text(stringResource(R.string.album_delete_blocked), color = MaterialTheme.colorScheme.error)
+                    Text(stringResource(R.string.album_delete_external))
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { session.accept(LibraryEvent.ConfirmAlbumDeletion(review.confirmationId)) },
+                    enabled = !state.deleting && !review.footprint.blocked,
+                    modifier = Modifier.heightIn(min = AtelierStyle.touchTarget).testTag("album-delete-confirm"),
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+                    Text(stringResource(R.string.album_delete_permanent))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { session.accept(LibraryEvent.CancelAlbumDeletion) }, enabled = !state.deleting,
+                    modifier = Modifier.heightIn(min = AtelierStyle.touchTarget)) {
+                    Text(stringResource(R.string.album_delete_cancel))
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun AlbumDeletionRetention(retained: DocumentDeletionFootprint) {
+    Text(stringResource(R.string.album_delete_private_exports, retained.privateExports))
+    Text(stringResource(R.string.album_delete_frozen_jobs, retained.frozenExports))
+    Text(stringResource(R.string.album_delete_active_shares, retained.activeShares))
+    Text(stringResource(R.string.album_delete_unresolved_work, retained.unresolvedWork))
+    if (retained.originalsRetained) Text(stringResource(R.string.album_delete_originals_retained))
+    if (retained.replayMetadataRetained) Text(stringResource(R.string.album_delete_metadata_retained))
 }
 
 @Composable

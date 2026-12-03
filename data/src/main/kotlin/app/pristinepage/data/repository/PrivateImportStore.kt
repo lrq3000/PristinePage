@@ -258,9 +258,9 @@ class PrivateImportStore private constructor(
         /** Compose the same Room ingress and Atelier ports for an already independently admitted private database and byte root. */
         internal fun bindAtelier(
             database: PristineDatabase, files: SourceFiles, owners: FileOperationOwners, provider: SourceInput,
-            inspector: SourceInspector, admission: RecipeAdmission, recoverDefault: Boolean,
+            inspector: SourceInspector, admission: RecipeAdmission, recoverDefault: Boolean, deletionActivation: LibraryActivation? = null,
         ): AtelierPorts {
-            val metadata = RoomMetadataAccess(database)
+            val metadata = RoomMetadataAccess(database, deletionActivation)
             val sessions = RoomImportSessions(database)
             val completion = RoomIngestCompletion(database, files)
             val sources = RoomSourceStore(files, provider, inspector, RoomIngestPreparation(database), RoomIngestLookup(database),
@@ -280,6 +280,10 @@ class PrivateImportStore private constructor(
         @JvmStatic @JvmOverloads suspend fun open(context: Context, provider: SourceInput, inspector: SourceInspector, admission: RecipeAdmission = RecipeAdmission { _, _ -> OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, "renderer_unavailable", null) }): PrivateImportStore =
             openStore(context, provider, inspector, admission, null)
 
+        /** The application holds the issuing Default activation through each deletion command. Selected and detached stores do not install this port. */
+        suspend fun openDefault(context: Context, provider: SourceInput, inspector: SourceInspector, admission: RecipeAdmission,
+            activation: LibraryActivation): PrivateImportStore = openStore(context, provider, inspector, admission, null, activation)
+
         /** Trusted construction only; neither the opened store nor its export facade can replace this pair. No verifier is wired by the import-only entry. */
         @JvmSynthetic
         internal suspend fun openWithTerminalPngVerification(
@@ -289,7 +293,7 @@ class PrivateImportStore private constructor(
 
         private suspend fun openStore(
             context: Context, provider: SourceInput, inspector: SourceInspector, admission: RecipeAdmission,
-            verification: RoomTerminalPngReads.AcquiredSetVerification?,
+            verification: RoomTerminalPngReads.AcquiredSetVerification?, deletionActivation: LibraryActivation? = null,
         ): PrivateImportStore {
             var opened: PristineDatabase? = null
             try {
@@ -307,7 +311,7 @@ class PrivateImportStore private constructor(
                     val files = SourceFiles(root)
                     val owners = FileOperationOwners(root)
                     // Direct/test callers remain fail-closed by default. Application supplies the image-owned structural policy explicitly; data never imports rendering or infers capability from a stored recipe name.
-                    val atelier = bindAtelier(database, files, owners, provider, inspector, admission, recoverDefault = true)
+                    val atelier = bindAtelier(database, files, owners, provider, inspector, admission, recoverDefault = true, deletionActivation = deletionActivation)
                     coroutineContext.ensureActive()
                     PrivateImportStore(context.applicationContext, database, root, privateFiles, RoomDefaultImportHistory(sql, privateFiles, root),
                         owners, verification, atelier.documents, atelier.sessions, atelier.sessions, atelier.sessions, atelier.sources,
