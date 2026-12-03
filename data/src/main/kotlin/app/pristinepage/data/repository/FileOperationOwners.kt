@@ -1,5 +1,6 @@
 package app.pristinepage.data.repository
 
+import app.pristinepage.data.library.DefaultSourceSubordinateLane
 import app.pristinepage.data.model.*
 import java.io.File
 import java.nio.ByteBuffer
@@ -49,7 +50,7 @@ class FileOperationOwners @JvmOverloads constructor(root: File, retainedEnded: I
     internal suspend fun <T : Any> tryOcrExecutionLane(block: suspend () -> T): T? {
         currentCoroutineContext().ensureActive()
         if (!pool.ocrExecution.tryLock()) return null
-        try { return block() } finally { pool.ocrExecution.unlock() }
+        try { return withContext(DefaultSourceSubordinateLane) { block() } } finally { pool.ocrExecution.unlock() }
     }
 
     /** Ordinary render-final participants only. Call outside Room on a file dispatcher. This lane excludes cooperating peers; it neither registers a requester nor proves a lease live. */
@@ -71,7 +72,7 @@ class FileOperationOwners @JvmOverloads constructor(root: File, retainedEnded: I
                 catch (_: Exception) { derivedLockFailed(jobId) }
                 if (lock == null) derivedBusy(jobId)
                 // Do not close on a cancel flag: wait until the callback and all structured children/finally blocks have unwound.
-                coroutineScope { ensureActive(); block() }
+                withContext(DefaultSourceSubordinateLane) { coroutineScope { ensureActive(); block() } }
             }
         } finally {
             pool.ordinaryDerived.unlock()

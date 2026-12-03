@@ -14,6 +14,7 @@ import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.repository.SavedOcrWork
+import app.pristinepage.data.repository.PrivateImportStore.DefaultSourceRead
 import app.pristinepage.image.decode.ImageAllocationBudget
 import app.pristinepage.image.preview.SrgbPreviewBitmap
 import app.pristinepage.image.render.DefaultRenderCoordinator
@@ -27,6 +28,7 @@ class SavedOcrPreparer(
     private val renderer: RenderCoordinator,
     private val budget: ImageAllocationBudget,
     private val sessions: SessionFactory,
+    private val sourceLoan: DefaultSourceRead? = null,
 ) : SavedOcrWork.Preparer {
     fun interface SessionFactory {
         /** Open the exact independently verified installed configuration, not current defaults. Check cancellation during bounded I/O and pixel copying. Borrow the private input until the returned session closes; never recycle or publish it. On failure the factory owns cleanup of any partial session. Neither open nor close may recognize. */
@@ -46,7 +48,7 @@ class SavedOcrPreparer(
         val resources = Resources()
         try {
             val exactRenderer = renderer as? DefaultRenderCoordinator
-            val rendered = try { exactRenderer?.renderForOcrPreparation(request, budget) ?: renderer.render(request) }
+            val rendered = try { exactRenderer?.renderForOcrPreparation(request, budget, sourceLoan) ?: renderer.render(request) }
             catch (failure: RepositoryFailure) {
                 if (exactRenderer?.provedImpossibleIdleLimit(failure, request) == true) throw SavedOcrWork.IdleBudgetRefusal(page)
                 throw failure

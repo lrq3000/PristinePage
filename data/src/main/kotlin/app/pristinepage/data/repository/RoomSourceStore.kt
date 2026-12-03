@@ -14,7 +14,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** One bounded provider copy at a time across store instances in this process. This accounts for the 64KiB copy buffer, not decoder/native allocation: the injected inspector must separately admit full normalization before allocating. Unknown old owners and interrupted files require recovery, never blind CREATE_NEW retries. */
@@ -34,7 +33,7 @@ class RoomSourceStore @JvmOverloads constructor(private val files: SourceFiles, 
                 if (result.recoveryState != FileTransactionState.INTENT && restarts == null) return@withContext result
             }
             val prepared = preparation.prepare(session, boundReference)
-            SourceCopyAdmission.mutex.withLock {
+            SourceCopyAdmission.withLock {
                 coroutineContext.ensureActive()
                 // Another callback may retire/commit the prepared attempt while this one waits for copy admission. Re-read the stable session's current pointer, never replay a now-quarantined stale snapshot.
                 val current = currentReplay(session)

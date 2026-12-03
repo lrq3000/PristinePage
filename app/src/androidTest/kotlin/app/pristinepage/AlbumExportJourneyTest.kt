@@ -109,12 +109,15 @@ class AlbumExportJourneyTest {
             val selected = listOf(overview.pages[0], overview.pages[2])
             val plans = selected.map { ExportPagePlan(graph.store.editablePages.load(document, it.pageId), it.ordinal + 1) }
             val store = graph.store.albumExports
-            val encoder = AlbumArtifactEncoder(File(context.cacheDir.canonicalFile, "album-export-test"), graph.store.committedSources, graph.renderer, graph.budget)
             val zipDimensions = listOf(listOf(1280 to 800, 720 to 1280), listOf(1024 to 640, 576 to 1024), listOf(640 to 400, 360 to 640))
             suspend fun exportZip(size: ExportSize, quality: AlbumJpegQuality): Pair<NamedAlbumExports.Ready, List<Int>> {
                 val settings = ExportSettings(ExportFormat.IMAGE_ZIP, exportOutputs(plans, size), null,
                     quality.settings, emptyList(), AlbumExportScope(title, listOf(1, 3)))
-                val artifact = store.export(document, overview.document.documentRevision, settings, AlbumArtifactEncoder.PROFILE, encoder)
+                val artifact = graph.store.withDefaultSourceRead { loan ->
+                    val encoder = AlbumArtifactEncoder(File(context.cacheDir.canonicalFile, "album-export-test"), loan,
+                        graph.sourceRenderer.usingDefaultSource(loan), graph.budget)
+                    store.export(document, overview.document.documentRevision, settings, AlbumArtifactEncoder.PROFILE, encoder, loan)
+                }
                 assertEquals("$title.zip", artifact.filename)
                 assertEquals("application/zip", artifact.mime)
                 val quantizers = mutableListOf<Int>()

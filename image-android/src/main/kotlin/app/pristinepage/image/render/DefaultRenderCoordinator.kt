@@ -5,6 +5,7 @@ import app.pristinepage.core.pipeline.*
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.SourceBinding
 import app.pristinepage.data.model.*
+import app.pristinepage.data.repository.PrivateImportStore.DefaultSourceRead
 import app.pristinepage.data.repository.ExportSourceBinding
 import app.pristinepage.image.decode.DecodeAdmission
 import app.pristinepage.image.decode.ImageAllocationBudget
@@ -24,24 +25,32 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
 
     override suspend fun render(request: RenderRequest): RenderResult = render(request, null)
 
+    fun usingDefaultSource(loan: DefaultSourceRead): RenderCoordinator = object : RenderCoordinator {
+        override suspend fun render(request: RenderRequest): RenderResult =
+            (this@DefaultRenderCoordinator).render(request, null, sourceDecoder = decoder.withCommittedSources(loan))
+    }
+
     /** Expose the typed preflight refusal only to the OCR preparer using this same image ledger. */
-    internal suspend fun renderForOcrPreparation(request: RenderRequest, ledger: ImageAllocationBudget): RenderResult {
+    internal suspend fun renderForOcrPreparation(request: RenderRequest, ledger: ImageAllocationBudget, loan: DefaultSourceRead? = null): RenderResult {
         require(request.output.purpose == RenderPurpose.OCR)
-        return render(request, null, reportIdleRefusal = ledger === geometry.budget)
+        return render(request, null, reportIdleRefusal = ledger === geometry.budget,
+            sourceDecoder = loan?.let(decoder::withCommittedSources) ?: decoder)
     }
 
     /** Ordinary export only. The binding selects the admitted JOB original, not the frozen consumer's file; the caller retains the job authority. */
-    internal suspend fun renderForProducer(request: RenderRequest, expected: ExportSourceBinding): RenderResult =
-        render(request, expected)
+    internal suspend fun renderForProducer(request: RenderRequest, expected: ExportSourceBinding, loan: DefaultSourceRead? = null): RenderResult =
+        render(request, expected, sourceDecoder = loan?.let(decoder::withCommittedSources) ?: decoder)
 
-    private suspend fun render(request: RenderRequest, expected: ExportSourceBinding?, reportIdleRefusal: Boolean = false): RenderResult {
+    private suspend fun render(request: RenderRequest, expected: ExportSourceBinding?, reportIdleRefusal: Boolean = false,
+        sourceDecoder: SourceDecoder = decoder,
+    ): RenderResult {
         var completed: RenderResult? = null
         try {
             return withContext(dispatcher) {
                 queue.withLock {
                     val context = currentCoroutineContext()
                     context.ensureActive()
-                    val execution = Execution(request, expected)
+                    val execution = Execution(request, expected, sourceDecoder)
                     val result = try { execution.run { context.ensureActive() } }
                     catch (canceled: CancellationException) { throw canceled }
                     catch (refused: ProvenIdleLimit) {
@@ -61,7 +70,7 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
         }
     }
 
-    private inner class Execution(private val request: RenderRequest, private val expected: ExportSourceBinding?) {
+    private inner class Execution(private val request: RenderRequest, private val expected: ExportSourceBinding?, private val decoder: SourceDecoder) {
         private val records = ArrayList<StageRecord>()
         private var active: String? = null
         private var inputSize = request.recipe.geometry.source.sourceSize

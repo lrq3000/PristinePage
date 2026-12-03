@@ -16,7 +16,11 @@ import java.nio.file.Path
 import java.nio.file.StandardOpenOption.READ
 
 /** Only an already borrowed Default Room graph can attest the current saved projection before an unperformed cutover. */
-internal class DefaultEmptyMoveSource(private val app: Context, private val database: PristineDatabase, private val originals: File) {
+internal class DefaultEmptyMoveSource(
+    private val app: Context, private val database: PristineDatabase, private val originals: File,
+    val sourceScope: DefaultSourceScope,
+    val requireUnfinishedWorkClear: suspend () -> Unit,
+) {
     suspend fun prepare(stage: Path, target: RoomLibraryExportInput.Companion.RootGeneration, requireCurrent: () -> Unit): RoomLibraryExportInput =
         RoomLibraryExportInput.prepare(app, RoomLibrarySavedCatalog(database).capture(), originals, stage.toFile(), requireCurrent, target)
 

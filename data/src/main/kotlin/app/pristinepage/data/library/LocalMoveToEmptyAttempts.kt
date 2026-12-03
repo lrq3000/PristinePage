@@ -119,6 +119,8 @@ internal class LocalMoveToEmptyAttempts(
 
     fun pending(current: Selected, requireCurrent: () -> Unit): Receipt? = pending(current, requireCurrent, observeOnly = false)
 
+    fun observePending(current: Selected): Receipt? = pending(current, {}, observeOnly = true)
+
     fun requireInventoryClear(current: Selected, requireCurrent: () -> Unit) {
         if (pending(current, requireCurrent, observeOnly = true) != null) unavailable()
     }

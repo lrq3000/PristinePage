@@ -45,24 +45,28 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
     private val dao = store.database.exportSnapshots()
     private val metadata = RoomMetadataAccess(store.database)
 
-    suspend fun export(documentId: DocumentId, revision: Long, settings: ExportSettings, profile: OrdinaryExportProfile, encoder: Encoder): Ready =
+    suspend fun export(documentId: DocumentId, revision: Long, settings: ExportSettings, profile: OrdinaryExportProfile, encoder: Encoder,
+        sourceLoan: PrivateImportStore.DefaultSourceRead,
+    ): Ready =
         withContext(Dispatchers.IO) {
             storage(documentId.value) {
                 if (settings.albumScope == null || settings.format == ExportFormat.PNG) refuse(documentId.value, OperationErrorCode.INVALID_INPUT, "named_export_scope_required")
                 store.lifetime.retain(documentId.value) {
-                    // Serialize under the same cross-process lane as existing derived-file actors, from freeze through completion.
-                    store.owners.withOrdinaryDerivedLane(JobId(documentId.value)) {
-                        val snapshots = RoomExportSnapshots(store.database, FileExportSourceProof(SourceFiles(store.files.canonicalRoot)),
-                            ExportAdmission(encoder::check), profile.rendererVersion, profile.encodingVersion, profile.backend, profile.precision)
-                        val frozen = snapshots.freezeExport(documentId, revision, settings)
-                        val assembly = RoomFreshExportAssembly.forNamedAlbum(store) { snapshot, _ ->
-                            if (snapshot.snapshotHash != frozen.snapshotHash) OperationError(OperationErrorCode.INTEGRITY_FAILED, false, "named_export_snapshot_mismatch", documentId.value)
-                            else null
-                        }
-                        val admitted = assembly.admit(assembly.prepare(frozen.snapshotId))
-                        store.owners.run { owner ->
-                            val acquired = assembly.acquire(admitted, owner, 600_000)
-                            produce(frozen, acquired, encoder)
+                    sourceLoan.use(store.sourceScope) {
+                        // Serialize under the existing derived-file lane, from freeze through completion.
+                        store.owners.withOrdinaryDerivedLane(JobId(documentId.value)) {
+                            val snapshots = RoomExportSnapshots(store.database, FileExportSourceProof(SourceFiles(store.files.canonicalRoot)),
+                                ExportAdmission(encoder::check), profile.rendererVersion, profile.encodingVersion, profile.backend, profile.precision)
+                            val frozen = snapshots.freezeExport(documentId, revision, settings)
+                            val assembly = RoomFreshExportAssembly.forNamedAlbum(store) { snapshot, _ ->
+                                if (snapshot.snapshotHash != frozen.snapshotHash) OperationError(OperationErrorCode.INTEGRITY_FAILED, false, "named_export_snapshot_mismatch", documentId.value)
+                                else null
+                            }
+                            val admitted = assembly.admit(assembly.prepare(frozen.snapshotId))
+                            store.owners.run { owner ->
+                                val acquired = assembly.acquire(admitted, owner, 600_000)
+                                produce(frozen, acquired, encoder)
+                            }
                         }
                     }
                 }
