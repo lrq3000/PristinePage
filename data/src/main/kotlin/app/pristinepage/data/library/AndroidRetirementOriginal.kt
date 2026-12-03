@@ -5,6 +5,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructStat
+import app.pristinepage.data.files.openAndroidNoFollow
 import app.pristinepage.data.library.LocalDefaultOriginalRetirement.HeldOriginal
 import app.pristinepage.data.library.LocalDefaultOriginalRetirement.Node
 import java.io.IOException
@@ -15,8 +16,7 @@ internal object AndroidRetirementOriginal {
     fun describe(path: Path): Node = filesystemRead { describe(Os.lstat(path.toString())) }
 
     fun open(path: Path): HeldOriginal = filesystemRead {
-        val fd = Os.open(path.toString(), OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or
-            OsConstants.O_NONBLOCK or OsConstants.O_CLOEXEC, 0)
+        val fd = openAndroidNoFollow(path.toString(), OsConstants.O_RDONLY or OsConstants.O_NONBLOCK)
         object : HeldOriginal {
             override fun describe(): Node = filesystemRead { describe(Os.fstat(fd)) }
 

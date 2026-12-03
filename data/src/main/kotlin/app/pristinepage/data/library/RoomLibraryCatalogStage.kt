@@ -9,6 +9,7 @@ import android.system.OsConstants
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import app.pristinepage.core.pipeline.Recipe
+import app.pristinepage.data.files.openAndroidNoFollow
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.data.db.PristineDatabase
 import app.pristinepage.data.db.RecipeRevisionRow
@@ -229,8 +230,8 @@ internal class RoomLibraryCatalogStage(
         val parent = checkNotNull(path.parent)
         val parentOwner = localLibraryRootKey(parent)
         val fd = try {
-            Os.open(file.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC or
-                OsConstants.O_CREAT or OsConstants.O_EXCL, OsConstants.S_IRUSR or OsConstants.S_IWUSR)
+            openAndroidNoFollow(file.path, OsConstants.O_RDONLY or OsConstants.O_CREAT or OsConstants.O_EXCL,
+                OsConstants.S_IRUSR or OsConstants.S_IWUSR)
         } catch (failure: ErrnoException) { throw IOException("The rename catalog could not be reserved", failure) }
         return AutoCloseable { Os.close(fd) }.use {
             val stat = try { Os.fstat(fd) }

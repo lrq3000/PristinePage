@@ -84,8 +84,7 @@ internal class AndroidInventoryTopology(private val anchor: Path) : InventoryTop
     }
 
     private fun open(path: Path): ParcelFileDescriptor = try {
-        val held = Os.open(path.toString(), OsConstants.O_RDONLY or OsConstants.O_NONBLOCK or
-            OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC, 0)
+        val held = openAndroidNoFollow(path.toString(), OsConstants.O_RDONLY or OsConstants.O_NONBLOCK)
         try { ParcelFileDescriptor.dup(held) } finally { Os.close(held) }
     } catch (failure: ErrnoException) {
         throw IOException("The inventory descriptor is unavailable", failure)

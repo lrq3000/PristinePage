@@ -4,6 +4,7 @@ import android.os.ParcelFileDescriptor
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import app.pristinepage.data.files.openAndroidNoFollow
 import app.pristinepage.data.library.LibraryRootSeparation.Identity
 import app.pristinepage.data.library.LibraryRootSeparation.Companion.MAX_CHAIN
 import java.io.File
@@ -115,7 +116,7 @@ internal object AndroidLibraryDescriptorAncestry {
         val path = childPath(parent, name)
         if (!OsConstants.S_ISDIR(Os.lstat(path).st_mode)) unavailable()
         // Android's public OsConstants lacks O_DIRECTORY; observe requires a directory after the no-follow open. Nonblocking prevents a replaced FIFO from hanging the check.
-        val opened = Os.open(path, OsConstants.O_RDONLY or OsConstants.O_NONBLOCK or OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC, 0)
+        val opened = openAndroidNoFollow(path, OsConstants.O_RDONLY or OsConstants.O_NONBLOCK)
         try {
             ParcelFileDescriptor.dup(opened).use {
                 if (observe(it) != seen || observe(parent) != root || observe(held) != seen) unavailable()

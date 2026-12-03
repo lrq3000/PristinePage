@@ -4,6 +4,7 @@ import android.os.ParcelFileDescriptor
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import app.pristinepage.data.files.openAndroidNoFollow
 import java.io.Closeable
 import java.io.FileDescriptor
 import java.io.IOException
@@ -45,8 +46,7 @@ private fun <T> withPrivateNode(path: Path, directory: Boolean, block: (FileDesc
     val initial = Os.lstat(path.toString())
     fun sameType(mode: Int) = if (directory) OsConstants.S_ISDIR(mode) else OsConstants.S_ISREG(mode)
     if (!sameType(initial.st_mode) || path.toRealPath() != path) throw IOException("A private spend node is not canonical")
-    val held = Os.open(path.toString(), OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or
-        OsConstants.O_NONBLOCK or OsConstants.O_CLOEXEC, 0)
+    val held = openAndroidNoFollow(path.toString(), OsConstants.O_RDONLY or OsConstants.O_NONBLOCK)
     return Closeable { Os.close(held) }.use {
         val identity = Os.fstat(held)
         if (!sameType(identity.st_mode) || identity.st_ino <= 0L || identity.st_dev != initial.st_dev || identity.st_ino != initial.st_ino) {

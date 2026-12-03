@@ -7,6 +7,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import app.pristinepage.data.files.PlatformDirectorySync
+import app.pristinepage.data.files.openAndroidNoFollow
 import app.pristinepage.data.library.AndroidLibraryDescriptorAncestry.Observation
 import app.pristinepage.data.library.RoomLibraryCatalogReader.Companion.MAX_PORTABLE_BYTES
 import java.io.File
@@ -133,8 +134,8 @@ internal fun androidEmptyLibraryAttemptNode(path: Path): String =
 /** Reserve the actual file before Room opens its name. A pre-existing valid catalog cannot acquire disposal authority. */
 internal suspend fun <T> withNewEmptyLibraryCatalog(path: Path, use: suspend (String, () -> Unit) -> T): T {
     val handle = try {
-        Os.open(path.toString(), OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_RDONLY or
-            OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC, OsConstants.S_IRUSR or OsConstants.S_IWUSR)
+        openAndroidNoFollow(path.toString(), OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_RDONLY,
+            OsConstants.S_IRUSR or OsConstants.S_IWUSR)
     } catch (_: ErrnoException) { throw IOException("Cannot exclusively create the empty library catalog") }
     try {
         val created = Os.fstat(handle)
