@@ -121,11 +121,17 @@ jobs:
           ./gradlew --no-daemon --dependency-verification=strict \
             :data:testDebugUnitTest :image-android:testDebugUnitTest :app:testDebugUnitTest \
             :data:lintDebug :image-android:lintDebug :app:lintDebug \
-            :app:assembleDebug :app:assembleDebugAndroidTest
+            :app:assembleDebug :app:assembleDebugAndroidTest :data:assembleDebugAndroidTest
+          data_test_apk=data/build/outputs/apk/androidTest/debug/data-debug-androidTest.apk
           for apk in app/build/outputs/apk/debug/app-debug.apk \
-                     app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk; do
+                     app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk \
+                     "$data_test_apk"; do
             "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
           done
+          manifest="$("$ANDROID_HOME/build-tools/36.0.0/aapt2" dump xmltree --file AndroidManifest.xml "$data_test_apk")"
+          grep -F 'A: package="app.pristinepage.debug.test"' <<< "$manifest"
+          grep -E 'android:name(\([^)]*\))?="androidx\.test\.runner\.AndroidJUnitRunner"' <<< "$manifest"
+          grep -E 'android:targetPackage(\([^)]*\))?="app\.pristinepage\.debug\.test"' <<< "$manifest"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
@@ -144,6 +150,12 @@ jobs:
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: data-debug-androidTest
+          path: data/build/outputs/apk/androidTest/debug/data-debug-androidTest.apk
           if-no-files-found: error
           retention-days: 7
 
