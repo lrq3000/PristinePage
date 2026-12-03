@@ -61,6 +61,7 @@ import app.pristinepage.data.repository.SavedOcrWork.TextSaveOutcome
 import app.pristinepage.data.repository.SourceMetadataQuery
 import app.pristinepage.data.repository.ImportInitializationCleanup
 import app.pristinepage.data.repository.NamedAlbumExports
+import app.pristinepage.data.repository.NamedExportRequest
 import app.pristinepage.data.repository.NamedExportTicket
 import app.pristinepage.export.NamedExportWake
 import app.pristinepage.export.ExportPagePlan
@@ -894,10 +895,15 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
         }
 
     internal suspend fun generateDefaultAlbumExport(issuedAt: LibraryActivation, review: AlbumExportReview,
-        settings: ExportSettings, explicitlyCanceled: () -> Boolean = { false },
+        settings: ExportSettings, request: NamedExportRequest,
     ): NamedAlbumExports.Ready = readDefaultHome(issuedAt) { graph ->
         graph.store.albumExports.exportDurably(issuedAt, review.documentId, review.expectedDocumentRevision, settings,
-            AlbumArtifactEncoder.PROFILE, namedEncoder(graph), explicitlyCanceled) { NamedExportWake.offer(context, it) }
+            AlbumArtifactEncoder.PROFILE, namedEncoder(graph), request) { ticket ->
+                // Scheduler delivery cannot turn a committed foreground export into a failed Generate.
+                try { NamedExportWake.offer(context, ticket) }
+                catch (canceled: kotlinx.coroutines.CancellationException) { throw canceled }
+                catch (_: Exception) { /* Exact ticket remains available for the recovery walk. */ }
+            }
     }
 
     internal suspend fun pendingDefaultNamedExports(issuedAt: LibraryActivation, after: Long?, limit: Int): NamedAlbumExports.PendingPage? =
@@ -925,7 +931,7 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
 
     private fun namedEncoder(graph: ApplicationImports) =
         AlbumArtifactEncoder(File(context.cacheDir.canonicalFile, "album-export-scratch"), graph.store.committedSources,
-            graph.renderer, graph.budget)
+            graph.renderer, graph.budget, context.filesDir)
 
     /** Borrow the issuing port through the actual external operation and its cleanup; nothing returns a live port. */
     internal suspend fun <T : Any> useDefaultAlbumExport(issuedAt: LibraryActivation,

@@ -491,6 +491,7 @@ internal data class NamedWakeRow(val position: Long, val jobId: String?)
 
     @Query("""SELECT EXISTS(SELECT 1 FROM Job WHERE jobId=:id AND snapshotId=:snapshot AND kind='ALBUM_ARTIFACT'
         AND state='SUCCEEDED' AND checkpoint=:scope AND attempt=:attempt AND leaseGeneration=:attempt
+        AND typeof(attempt)='integer' AND attempt BETWEEN 1 AND 3
         AND leaseOwner IS NULL AND leaseUntil IS NULL AND errorCode IS NULL)""")
     internal abstract fun scopedNamedCompletionMatches(id: String, snapshot: String, scope: ByteArray, attempt: Long): Boolean
 

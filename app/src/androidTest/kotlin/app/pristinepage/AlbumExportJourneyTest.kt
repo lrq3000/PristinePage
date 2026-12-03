@@ -14,6 +14,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.NamedAlbumExports
+import app.pristinepage.data.repository.NamedExportDisposition
+import app.pristinepage.data.repository.NamedExportRequest
 import app.pristinepage.data.repository.NamedExportTicket
 import app.pristinepage.export.ExportPagePlan
 import app.pristinepage.export.ExportSize
@@ -205,21 +207,46 @@ class AlbumExportJourneyTest {
 
             val settings = ExportSettings(ExportFormat.IMAGE_ZIP, exportOutputs(plans, ExportSize.SMALL), null,
                 AlbumJpegQuality.BALANCED.settings, emptyList(), AlbumExportScope(title, listOf(1, 3)))
-            var canceledTicket: NamedExportTicket? = null
+            val canceledRequest = NamedExportRequest()
             val canceledDelivery = runCatching {
                 store.exportDurably(graph.activation, document, overview.document.documentRevision, settings,
-                    AlbumArtifactEncoder.PROFILE, encoder, explicitlyCanceled = { true }) {
-                    canceledTicket = it
+                    AlbumArtifactEncoder.PROFILE, encoder, canceledRequest) {
+                    canceledRequest.requestCancel()
                     throw CancellationException("Synthetic user cancellation after freeze")
                 }
             }.exceptionOrNull()
             assertTrue(canceledDelivery is CancellationException)
-            val canceled = checkNotNull(canceledTicket)
-            assertTrue(store.cancel(canceled))
+            val canceled = checkNotNull(canceledRequest.ticket)
+            assertEquals(NamedExportDisposition.CANCELED, canceledRequest.cancellation)
             assertTrue(store.retireUnstarted(canceled))
             assertFalse(store.retireUnstarted(canceled))
             assertEquals(OperationErrorCode.SESSION_EXPIRED,
                 (runCatching { store.reopen(canceled) }.exceptionOrNull() as RepositoryFailure).error.code)
+
+            val cancelDuringWrite = NamedExportRequest()
+            val writeFailure = object : NamedAlbumExports.Encoder {
+                override suspend fun check(snapshot: ExportSnapshot): OperationError? = encoder.check(snapshot)
+                override suspend fun prepare(snapshot: ExportSnapshot): NamedAlbumExports.PreparedArtifact =
+                    object : NamedAlbumExports.PreparedArtifact {
+                        override fun write(sink: java.io.OutputStream, checkpoint: () -> Unit) {
+                            cancelDuringWrite.requestCancel()
+                            throw IOException("Synthetic staged write failure after user Cancel")
+                        }
+                        override fun verify(closed: File, checkpoint: () -> Unit) = error("Failed staging cannot verify")
+                        override fun close() = Unit
+                    }
+            }
+            val failedWrite = runCatching {
+                store.exportDurably(graph.activation, document, overview.document.documentRevision, settings,
+                    AlbumArtifactEncoder.PROFILE, writeFailure, cancelDuringWrite) { }
+            }.exceptionOrNull()
+            assertEquals(OperationErrorCode.STORAGE_FAILED, (failedWrite as RepositoryFailure).error.code)
+            val canceledWrite = checkNotNull(cancelDuringWrite.ticket)
+            assertEquals(NamedExportDisposition.CANCELED, cancelDuringWrite.cancellation)
+            assertEquals(NamedExportDisposition.CANCELED, store.status(canceledWrite))
+            store.execute(canceledWrite, encoder)
+            assertEquals(OperationErrorCode.CANCELED,
+                (runCatching { store.reopen(canceledWrite) }.exceptionOrNull() as RepositoryFailure).error.code)
 
             // Stop the foreground adapter after Room returns the committed intent, before an enqueue or encoder entry.
             var missed: NamedExportTicket? = null
@@ -246,7 +273,22 @@ class AlbumExportJourneyTest {
                     .exceptionOrNull() as RepositoryFailure).error.code)
             assertTrue(graph.store.documents.renameDocument(document, overview.document.documentRevision, "$title renamed")
                 is DocumentMutationResult.Applied)
+            val firstOwner = UUID.nameUUIDFromBytes("named-export-owner-v1/${ticket.jobId.value}/1".encodeToByteArray())
+            val marker = File(context.filesDir, "store/ownership/operations/$firstOwner.owner")
+            val lowStorage = object : NamedAlbumExports.Encoder {
+                override suspend fun check(snapshot: ExportSnapshot) =
+                    OperationError(OperationErrorCode.RESOURCE_LIMIT, false, "synthetic_low_storage", ticket.jobId.value)
+                override suspend fun prepare(snapshot: ExportSnapshot): NamedAlbumExports.PreparedArtifact =
+                    error("Resource refusal cannot prepare an encoder")
+            }
+            repeat(3) {
+                val refusal = runCatching { store.execute(ticket, lowStorage) }.exceptionOrNull() as RepositoryFailure
+                assertEquals(OperationErrorCode.RESOURCE_LIMIT, refusal.error.code)
+                assertFalse(refusal.error.retryable)
+                assertFalse(marker.exists())
+            }
             store.execute(ticket, encoder)
+            assertTrue(marker.isFile)
             val resumed = store.reopen(ticket)
             store.execute(ticket, encoder)
             assertEquals(resumed.artifactId, store.reopen(ticket).artifactId)

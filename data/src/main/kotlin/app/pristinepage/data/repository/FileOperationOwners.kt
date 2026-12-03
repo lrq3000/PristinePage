@@ -6,6 +6,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.file.Files
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.NoSuchFileException
 import java.nio.file.StandardOpenOption.CREATE
@@ -89,6 +90,23 @@ class FileOperationOwners @JvmOverloads constructor(root: File, retainedEnded: I
         block(owner)
     }
 
+    /** One exclusive durable marker per named lease generation. An abandoned registration is preserved and blocks this slot rather than reusing its identity. */
+    internal suspend fun <T> runNamedAttempt(job: JobId, attempt: Long, block: suspend CoroutineScope.(String) -> T): T {
+        require(attempt in 1..NAMED_EXPORT_ATTEMPTS)
+        val owner = UUID.nameUUIDFromBytes("named-export-owner-v1/${job.value}/$attempt".encodeToByteArray()).toString()
+        withContext(dispatcher) {
+            try { pool.register(owner, rejectExisting = true) }
+            catch (canceled: CancellationException) { throw canceled }
+            catch (_: FileAlreadyExistsException) {
+                throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT, false, "named_export_owner_slot_spent", job.value))
+            }
+            catch (_: Exception) {
+                throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "owner_registration_failed", job.value))
+            }
+        }
+        return pool.local.runRegistered(owner, block)
+    }
+
     override suspend fun refresh(owner: String): LeaseOwnerState {
         val known = state(owner)
         if (known != LeaseOwnerState.UNKNOWN) return known
@@ -131,11 +149,17 @@ class FileOperationOwners @JvmOverloads constructor(root: File, retainedEnded: I
             return FileChannel.open(path, CREATE, WRITE, NOFOLLOW_LINKS)
         }
 
-        @Synchronized fun register(owner: String) {
+        @Synchronized fun register(owner: String, rejectExisting: Boolean = false) {
             requireOpaqueId(owner)
+            val record = beneath("ownership/operations/$owner.owner")
+            if (rejectExisting) {
+                try {
+                    Files.readAttributes(record.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                    throw FileAlreadyExistsException(record.name)
+                } catch (_: NoSuchFileException) { /* CREATE_NEW still fences the write. */ }
+            }
             val process = lifetime ?: startLifetime().also { lifetime = it }
             check(process.channel.isOpen && process.lock.isValid) { "Process ownership channel lost" }
-            val record = beneath("ownership/operations/$owner.owner")
             Files.createDirectories(checkNotNull(record.parentFile).toPath())
             writeNew(record, operationBytes(owner, process.id))
         }

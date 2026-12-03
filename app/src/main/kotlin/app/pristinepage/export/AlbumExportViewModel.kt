@@ -19,6 +19,8 @@ import app.pristinepage.core.pipeline.RenderPurpose
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.NamedAlbumExports
+import app.pristinepage.data.repository.NamedExportDisposition
+import app.pristinepage.data.repository.NamedExportRequest
 import app.pristinepage.image.export.AlbumArtifactEncoder
 import app.pristinepage.image.export.AlbumJpegQuality
 import app.pristinepage.library.AlbumExportReview
@@ -26,7 +28,6 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,6 +48,7 @@ internal data class AlbumExportState(
     val publicationId: String? = null,
     val error: OperationErrorCode? = null,
     val notice: ExportNotice? = null,
+    val disposition: NamedExportDisposition? = null,
     val shared: Boolean = false,
     val launch: Intent? = null,
 )
@@ -63,13 +65,14 @@ internal class AlbumExportViewModel(application: Application, private val servic
     private var picker: Picker? = null
     private var share: Share? = null
     private var worker: Job? = null
-    private var cancelGeneration: AtomicBoolean? = null
+    private var generating: NamedExportRequest? = null
     private var activation: LibraryActivation? = null
 
     fun show(issuedAt: LibraryActivation?) {
         if (activation == issuedAt) return
         activation = issuedAt
         completed = null
+        generating = null
         picker?.result?.complete(null) // Let the issuing lease finish its own journal, without binding a target.
         share = null
         current.value = AlbumExportState(busy = current.value.busy)
@@ -106,25 +109,59 @@ internal class AlbumExportViewModel(application: Application, private val servic
         val names = state.review ?: return
         val format = state.format ?: return
         if (!mayEdit() || state.pages.size != names.pages.size) return
-        val filename = name(names, format)
-        run(issuedAt) {
-            val explicitlyCanceled = AtomicBoolean()
-            cancelGeneration = explicitlyCanceled
+        val request = NamedExportRequest()
+        generating = request
+        current.value = current.value.copy(disposition = null)
+        run(issuedAt, reportFailure = { completed == null }) {
             try {
                 val dimensions = exportOutputs(state.pages, state.size)
                 val settings = ExportSettings(format, dimensions, AlbumArtifactEncoder.PDF.takeIf { format == ExportFormat.PDF },
                     state.quality.settings.takeIf { format == ExportFormat.JPEG || format == ExportFormat.IMAGE_ZIP }, emptyList(),
                     AlbumExportScope(names.albumTitle, state.pages.map { it.position }))
-                val result = services.generateDefaultAlbumExport(issuedAt, names, settings, explicitlyCanceled::get)
-                check(result.filename == filename)
-                if (activation == issuedAt) {
-                    completed = Completed(issuedAt, result, filename)
-                    current.value = current.value.copy(filename = filename)
-                }
+                deliver(issuedAt, services.generateDefaultAlbumExport(issuedAt, names, settings, request))
             } finally {
-                cancelGeneration = null
+                withContext(NonCancellable) {
+                    if (generating === request) {
+                        if (completed != null || request.ticket == null) generating = null
+                        else refresh(issuedAt, request, retryUnsettled = false)
+                    }
+                }
             }
         }
+    }
+
+    fun checkExport() {
+        val request = generating ?: return
+        val issuedAt = activation ?: return
+        run(issuedAt) { withContext(NonCancellable) { refresh(issuedAt, request, retryUnsettled = true) } }
+    }
+
+    private suspend fun refresh(issuedAt: LibraryActivation, request: NamedExportRequest, retryUnsettled: Boolean) {
+        val ticket = checkNotNull(request.ticket)
+        val observed = try {
+            services.useDefaultAlbumExport(issuedAt) { store, confirm ->
+                confirm()
+                val outcome = request.settle(retryUnsettled, store::settleCancellation) ?: store.status(ticket)
+                // A Cancel may arrive during the status read after a foreground error.
+                request.settle(cancel = store::settleCancellation) ?: outcome
+            }
+        } catch (_: Exception) { NamedExportDisposition.UNSETTLED }
+        if (generating !== request || activation != issuedAt) return
+        current.value = current.value.copy(disposition = observed)
+        when (observed) {
+            NamedExportDisposition.READY -> {
+                deliver(issuedAt, services.reopenDefaultNamedExport(ticket))
+                generating = null
+            }
+            NamedExportDisposition.CANCELED, NamedExportDisposition.FAILED -> generating = null
+            NamedExportDisposition.PENDING, NamedExportDisposition.UNSETTLED -> Unit
+        }
+    }
+
+    private fun deliver(issuedAt: LibraryActivation, ready: NamedAlbumExports.Ready) {
+        if (activation != issuedAt) return
+        completed = Completed(issuedAt, ready, ready.filename)
+        current.value = current.value.copy(filename = ready.filename, disposition = null, error = null)
     }
 
     fun saveAs() {
@@ -344,28 +381,30 @@ internal class AlbumExportViewModel(application: Application, private val servic
 
     fun cancel() {
         if (!current.value.waitingForTarget && completed == null) {
-            cancelGeneration?.set(true)
-            worker?.cancel()
+            val request = generating
+            request?.requestCancel()
+            if (current.value.busy) worker?.cancel()
+            else if (request?.ticket != null) checkExport()
         }
     }
 
     fun dismiss() {
-        if (current.value.busy || current.value.waitingForTarget) return
+        if (current.value.busy || current.value.waitingForTarget || generating != null) return
         completed = null
         share = null // Handed-off copies retain their own expiring read grant.
         current.value = AlbumExportState()
     }
 
-    private fun mayEdit() = !current.value.busy && !current.value.waitingForTarget && completed == null && current.value.review != null
+    private fun mayEdit() = !current.value.busy && !current.value.waitingForTarget && completed == null && generating == null && current.value.review != null
 
-    private fun run(issuedAt: LibraryActivation, work: suspend () -> Unit) {
+    private fun run(issuedAt: LibraryActivation, reportFailure: () -> Boolean = { true }, work: suspend () -> Unit) {
         if (current.value.busy || activation != issuedAt) return
         current.value = current.value.copy(busy = true, error = null, notice = null)
         worker = viewModelScope.launch {
             try { work() }
             catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) {
-                if (activation == issuedAt) current.value = current.value.copy(error = when (failure) {
+                if (activation == issuedAt && reportFailure() && current.value.disposition != NamedExportDisposition.CANCELED) current.value = current.value.copy(error = when (failure) {
                     is RepositoryFailure -> failure.error.code
                     is SecurityException -> OperationErrorCode.PERMISSION_LOST
                     is IllegalArgumentException -> OperationErrorCode.INVALID_INPUT
@@ -376,12 +415,6 @@ internal class AlbumExportViewModel(application: Application, private val servic
         }
     }
 
-    private fun name(review: AlbumExportReview, format: ExportFormat): String = when (format) {
-        ExportFormat.PDF -> review.pdfName
-        ExportFormat.IMAGE_ZIP -> review.zipName
-        ExportFormat.JPEG -> checkNotNull(review.singleJpegName)
-        ExportFormat.PNG -> error("Unsupported named format")
-    }
 }
 
 internal fun exportOutputs(pages: List<ExportPagePlan>, size: ExportSize): List<PageOutputSettings> =

@@ -12,9 +12,12 @@ class LocalOperationOwners @JvmOverloads constructor(private val retainedEnded: 
     private val states = HashMap<String, LeaseOwnerState>()
     private val ended = ArrayDeque<String>()
 
-    override suspend fun <T> run(block: suspend CoroutineScope.(owner: String) -> T): T {
+    override suspend fun <T> run(block: suspend CoroutineScope.(owner: String) -> T): T =
+        runRegistered(null, block)
+
+    internal suspend fun <T> runRegistered(id: String?, block: suspend CoroutineScope.(owner: String) -> T): T {
         currentCoroutineContext().ensureActive()
-        val owner = register()
+        val owner = register(id)
         try {
             // coroutineScope waits for structured children and their finally blocks even when cancellation has already been requested. Native work must stay in this ownership tree until it actually returns/releases its resources.
             return coroutineScope { block(owner) }
@@ -25,7 +28,12 @@ class LocalOperationOwners @JvmOverloads constructor(private val retainedEnded: 
 
     @Synchronized override fun state(owner: String): LeaseOwnerState = states[owner] ?: LeaseOwnerState.UNKNOWN
 
-    @Synchronized private fun register(): String {
+    @Synchronized private fun register(id: String?): String {
+        if (id != null) {
+            check(!states.containsKey(id))
+            states[id] = LeaseOwnerState.ALIVE
+            return id
+        }
         var owner: String
         do { owner = UUID.randomUUID().toString() } while (states.containsKey(owner))
         states[owner] = LeaseOwnerState.ALIVE

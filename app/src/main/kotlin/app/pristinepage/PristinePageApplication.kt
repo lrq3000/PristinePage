@@ -3,6 +3,7 @@ package app.pristinepage
 import android.app.Application
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.design.AtelierPreferences
+import app.pristinepage.export.NamedExportRecovery
 import app.pristinepage.export.NamedExportWake
 import app.pristinepage.image.BundledOcrRuntime
 import app.pristinepage.ocr.SavedOcrAppSignals
@@ -17,7 +18,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.yield
 
 /** Process lifetime owns the service root. No eager camera permission, provider read, database open or background-completion promise is attached to Application.onCreate. */
 class PristinePageApplication : Application() {
@@ -48,7 +48,13 @@ class PristinePageApplication : Application() {
         )
     }
     private val backgroundScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
-    private val namedExportWalk = Mutex()
+    private val namedExportWalk by lazy {
+        NamedExportRecovery(backgroundScope, services::recordedDefaultActivation, { activation, after, limit ->
+            services.pendingDefaultNamedExports(activation, after, limit)?.let {
+                NamedExportRecovery.Window(it.tickets, it.continuation, it.lastScanned)
+            }
+        }, { ticket -> NamedExportWake.offer(this, ticket) })
+    }
     internal val savedOcrSignals by lazy {
         SavedOcrAppSignals(backgroundScope, SavedOcrScheduling.withWorkManager(this, savedOcr::reconciliation))
     }
@@ -65,23 +71,6 @@ class PristinePageApplication : Application() {
     }
 
     internal fun onNamedExportStartup(activation: LibraryActivation) {
-        backgroundScope.launch {
-            try {
-                namedExportWalk.withLock {
-                    if (services.recordedDefaultActivation() != activation) return@withLock
-                    var after: Long? = null
-                    do {
-                        val page = services.pendingDefaultNamedExports(activation, after, 32) ?: return@withLock
-                        for (ticket in page.tickets) NamedExportWake.offer(this@PristinePageApplication, ticket)
-                        after = page.continuation
-                        yield()
-                    } while (after != null)
-                }
-            } catch (canceled: CancellationException) {
-                throw canceled
-            } catch (_: Exception) {
-                // A failed observation leaves all Room work eligible for a later startup/recovery pass.
-            }
-        }
+        if (NamedExportWake.automaticProductionQualified) namedExportWalk.request(activation)
     }
 }

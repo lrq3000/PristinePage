@@ -73,7 +73,7 @@ internal class RoomFreshExportAssembly private constructor(
         Acquired.acquire(this, admitted, owner, durationMillis)
 
     /** Positive old-owner proof is performed without holding Room. The exact observed row must still match in the writer. */
-    suspend fun admitNamed(prepared: Prepared, requester: String, refresh: suspend (String) -> LeaseOwnerState): Admitted =
+    suspend fun admitNamed(prepared: Prepared, refresh: suspend (String) -> LeaseOwnerState): Admitted =
         withContext(dispatcher) {
             val active = { coroutineContext.ensureActive() }
             val scope = checkNotNull(namedScope)
@@ -89,15 +89,19 @@ internal class RoomFreshExportAssembly private constructor(
                         (it.leaseOwner == null) != (it.leaseUntil == null) || (it.state == "RUNNING" && it.leaseOwner == null)
                     ) invalid(id)
                     if (it.state !in namedRetryStates) conflict(id)
-                    if (it.attempt > MAX_NAMED_ATTEMPTS) invalid(id)
+                    if (it.attempt > NAMED_EXPORT_ATTEMPTS) invalid(id)
                     requireNamedPins(prepared.snapshot)
                 }
             }
             val observed = storage(id) { store.transaction { read() } }
             val oldOwner = observed.leaseOwner
-            if (oldOwner != null && (oldOwner == requester || refresh(oldOwner) != LeaseOwnerState.ENDED)) conflict(id)
+            if (oldOwner != null) when (refresh(oldOwner)) {
+                LeaseOwnerState.ENDED -> Unit
+                LeaseOwnerState.ALIVE -> throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT, true, "named_export_owner_active", id))
+                LeaseOwnerState.UNKNOWN -> reject(id, OperationErrorCode.REVISION_CONFLICT, "named_export_owner_unproved")
+            }
             active()
-            val exhausted = observed.attempt == MAX_NAMED_ATTEMPTS
+            val exhausted = observed.attempt == NAMED_EXPORT_ATTEMPTS
             val refusal = if (exhausted) OperationError(OperationErrorCode.SESSION_EXPIRED, false, "named_export_attempt_limit", id)
                 else preflight(prepared.snapshot, prepared.orderedJobIds)
             val next = when {
@@ -110,10 +114,9 @@ internal class RoomFreshExportAssembly private constructor(
                 store.transaction {
                     val row = read()
                     if (!sameRow(observed, row) || (oldOwner != null && liveness.state(oldOwner) != LeaseOwnerState.ENDED)) conflict(id)
-                    if (liveness.state(requester) != LeaseOwnerState.ALIVE) invalid(id)
                     val audit = auditClock()
-                    val retainedOwner = oldOwner.takeIf { exhausted }
-                    val retainedDeadline = row.leaseUntil.takeIf { exhausted }
+                    val retainedOwner = oldOwner.takeIf { refusal != null }
+                    val retainedDeadline = row.leaseUntil.takeIf { refusal != null }
                     active()
                     if (namedDao.transitionNamedJob(id, scope, row.state, row.attempt, oldOwner, row.leaseUntil, row.updatedAt,
                             row.errorCode, next, retainedOwner, retainedDeadline, refusal?.code?.name, audit) != 1
@@ -129,7 +132,7 @@ internal class RoomFreshExportAssembly private constructor(
                 }
             }
             active()
-            refusal?.let { throw RepositoryFailure(it) }
+            refusal?.let { throw RepositoryFailure(if (next == "WAITING_RESOURCE") it.copy(retryable = false) else it) }
             admitted
         }
 
@@ -551,7 +554,6 @@ internal class RoomFreshExportAssembly private constructor(
     catch (_: Exception) { throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "export_assembly_metadata_failed", id)) }
 
     companion object {
-        private const val MAX_NAMED_ATTEMPTS = 3L
         private val namedRetryStates = setOf("PENDING", "ADMITTED", "RUNNING", "INTERRUPTED", "WAITING_RESOURCE", "RETRYABLE")
         internal fun forOrdinaryExport(
             store: PrivateImportStore.ExportComposition, preflight: suspend (ExportSnapshot, List<JobId>) -> OperationError?,

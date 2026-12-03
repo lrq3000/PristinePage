@@ -51,30 +51,27 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
 
     suspend fun exportDurably(
         activation: LibraryActivation, documentId: DocumentId, revision: Long, settings: ExportSettings,
-        profile: OrdinaryExportProfile, encoder: Encoder, explicitlyCanceled: () -> Boolean = { false },
+        profile: OrdinaryExportProfile, encoder: Encoder, request: NamedExportRequest = NamedExportRequest(),
         offer: suspend (NamedExportTicket) -> Unit,
     ): Ready = withContext(Dispatchers.IO) {
         storage(documentId.value) {
             store.lifetime.retain(documentId.value) {
                 store.owners.withOrdinaryDerivedLane(JobId(documentId.value)) {
-                    var committed: NamedExportTicket? = null
-                    try {
-                        val ticket = snapshots(profile, encoder).freezeNamed(documentId, revision, settings, activation) { committed = it }
+                    request.deliver(cancel = ::settleCancellation) {
+                        val ticket = snapshots(profile, encoder).freezeNamed(documentId, revision, settings, activation, request::committed)
+                        if (request.cancelRequested) throw CancellationException("Named export canceled")
                         // Best effort only. The committed scoped Room row remains discoverable if delivery is lost here.
                         offer(ticket)
-                        produceTicket(ticket, encoder, explicitlyCanceled)
-                    } catch (canceled: CancellationException) {
-                        if (explicitlyCanceled()) {
-                            committed?.let { ticket -> withContext(NonCancellable) { runCatching { cancel(ticket) } } }
-                        }
-                        throw canceled
+                        produceTicket(ticket, encoder) { request.cancelRequested }
                     }
                 }
             }
         }
     }
 
-    class PendingPage internal constructor(val tickets: List<NamedExportTicket>, val continuation: Long?)
+    class PendingPage internal constructor(
+        val tickets: List<NamedExportTicket>, val continuation: Long?, val lastScanned: Long?,
+    )
 
     /** One bounded inspection window; the Room continuation is transient and never enters a scheduler payload. */
     suspend fun pending(activation: LibraryActivation, after: Long?, limit: Int): PendingPage =
@@ -83,7 +80,8 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
             store.lifetime.retain(activation.libraryId) {
                 val rows = dao.namedWakeRows(namedExportScope(activation), after, limit)
                 val tickets = rows.mapNotNull { row -> row.jobId?.let { NamedExportTicket(activation, JobId(it)) } }
-                PendingPage(tickets, rows.lastOrNull()?.position.takeIf { rows.size == limit })
+                val last = rows.lastOrNull()?.position
+                PendingPage(tickets, last.takeIf { rows.size == limit }, last)
             }
         }
 
@@ -111,8 +109,19 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
         }
     }
 
+    suspend fun status(ticket: NamedExportTicket): NamedExportDisposition = withContext(Dispatchers.IO) {
+        storage(ticket.jobId.value) {
+            store.lifetime.retain(ticket.jobId.value) {
+                metadata.transaction { terminalDisposition(readScopedJob(ticket)) ?: NamedExportDisposition.PENDING }
+            }
+        }
+    }
+
+    suspend fun cancel(ticket: NamedExportTicket): Boolean =
+        settleCancellation(ticket) == NamedExportDisposition.CANCELED
+
     /** Deliberate cancellation races the readiness transaction; no file/reader lock is held by this command. */
-    suspend fun cancel(ticket: NamedExportTicket): Boolean = withContext(Dispatchers.IO) {
+    suspend fun settleCancellation(ticket: NamedExportTicket): NamedExportDisposition = withContext(Dispatchers.IO) {
         val context = currentCoroutineContext()
         storage(ticket.jobId.value) {
             store.lifetime.retain(ticket.jobId.value) {
@@ -123,13 +132,12 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
                     job to RoomExportSnapshots.SnapshotRead.capture(dao, id, System::currentTimeMillis, freshOnly = true, detach = true)
                 }
                 val (observed, captured) = observation
-                if (captured == null) return@retain observed.state == "CANCELED"
+                if (captured == null) return@retain checkNotNull(terminalDisposition(observed))
                 val frozen = captured.authenticate()
                 val id = frozen.snapshotId
                 metadata.transaction {
                     val job = readScopedJob(ticket)
-                    if (job.state == "CANCELED") return@transaction true
-                    if (job.state in setOf("SUCCEEDED", "FAILED")) return@transaction false
+                    terminalDisposition(job)?.let { return@transaction it }
                     verifyJob(ticket, frozen, job)
                     captured.requireSameContent(RoomExportSnapshots.SnapshotRead.capture(dao, id, System::currentTimeMillis, freshOnly = true))
                     context.ensureActive()
@@ -139,10 +147,17 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
                         dao.failNamedAlbumSnapshot(id.value, captured.record.snapshotSha256, "CANCELED") != 1
                     ) refuse(id.value, OperationErrorCode.REVISION_CONFLICT, "named_export_snapshot_changed")
                     context.ensureActive()
-                    true
+                    NamedExportDisposition.CANCELED
                 }
             }
         }
+    }
+
+    private fun terminalDisposition(job: JobRow): NamedExportDisposition? = when (job.state) {
+        "SUCCEEDED" -> NamedExportDisposition.READY
+        "FAILED" -> NamedExportDisposition.FAILED
+        "CANCELED" -> NamedExportDisposition.CANCELED
+        else -> null
     }
 
     /**
@@ -214,8 +229,8 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
         val assembly = RoomFreshExportAssembly.forNamedAlbum(store, namedExportScope(ticket.activation)) { frozen, _ -> encoder.check(frozen) }
         val prepared = assembly.prepare(snapshot)
         if (prepared.jobId != ticket.jobId) integrity(ticket.jobId.value)
-        return store.owners.run { requester ->
-            val admitted = assembly.admitNamed(prepared, requester, store.owners::refresh)
+        val admitted = assembly.admitNamed(prepared, store.owners::refresh)
+        return store.owners.runNamedAttempt(prepared.jobId, admitted.attempt + 1) { requester ->
             val acquired = assembly.acquire(admitted, requester, 600_000)
             produce(prepared.snapshot, acquired, encoder, ticket, explicitlyCanceled)
         }
@@ -249,7 +264,7 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
             if (snapshot.record.state == "FROZEN" && job.state != "SUCCEEDED") {
                 refuse(id.value, OperationErrorCode.REVISION_CONFLICT, "named_export_not_ready")
             }
-            if (job.state != "SUCCEEDED" || job.attempt <= 0 || job.leaseOwner != null || job.errorCode != null ||
+            if (job.state != "SUCCEEDED" || job.attempt !in 1..NAMED_EXPORT_ATTEMPTS || job.leaseOwner != null || job.errorCode != null ||
                 snapshot.record.state != "PRIVATE_READY") integrity(job.jobId)
             job to snapshot
         }
@@ -324,7 +339,7 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
         return try {
             finish(frozen, acquired, encoder, context, tx, artifactId, owner, stage, final, payload, mime, target, ticket)
         } catch (failure: Throwable) {
-            val code = when (failure) {
+            val code = if (ticket != null && explicitlyCanceled()) OperationErrorCode.CANCELED else when (failure) {
                 is CancellationException -> OperationErrorCode.CANCELED
                 is RepositoryFailure -> failure.error.code
                 is DerivedByteLimitExceeded, is OutOfMemoryError -> OperationErrorCode.RESOURCE_LIMIT
@@ -528,6 +543,9 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
 
     companion object {
         const val MAX_ARTIFACT_BYTES = 256L * 1024L * 1024L
+        /** The scratch and artifact may share a volume. Charge both byte ceilings plus seal/metadata headroom on either volume. */
+        fun jpegDiskAdmitted(scratchUsableBytes: Long, artifactUsableBytes: Long): Boolean =
+            minOf(scratchUsableBytes, artifactUsableBytes) >= 2 * MAX_ARTIFACT_BYTES + 1024 * 1024
         private fun artifactOwner(job: JobId) = "named-album-v1:${job.value}"
         private fun artifactPayload(snapshot: ExportSnapshot, artifact: String) =
             "pristinepage-named-album-v1\u0000${snapshot.snapshotHash}\u0000${snapshot.snapshotId.value}\u0000$artifact".encodeToByteArray()

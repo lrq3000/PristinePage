@@ -127,6 +127,14 @@ class NamedExportDispatchTest(unittest.TestCase):
         self.db.execute("UPDATE Job SET state='FAILED' WHERE jobId=?", (self.job,))
         self.assertIsNone(self.query("namedWakeRows", scope=self.scope, after=None, limit=1).fetchone()[1])
 
+    def test_scoped_completion_rejects_terminal_attempt_outside_production_limit(self):
+        for attempt in (0, 1, 3, 4):
+            with self.subTest(attempt=attempt):
+                self.db.execute("UPDATE Job SET state='SUCCEEDED', attempt=?, leaseGeneration=?", (attempt, attempt))
+                result = self.query("scopedNamedCompletionMatches", id=self.job, snapshot=self.snapshot,
+                                    scope=self.scope, attempt=attempt).fetchone()[0]
+                self.assertEqual(int(1 <= attempt <= 3), result)
+
 
 if __name__ == "__main__":
     unittest.main()
