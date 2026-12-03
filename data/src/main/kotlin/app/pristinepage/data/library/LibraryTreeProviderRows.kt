@@ -12,7 +12,8 @@ internal object LibraryTreeProviderRows {
 
     fun read(cursor: Cursor?, maximum: Int, checkpoint: () -> Unit): List<LibraryTreeReadSource.Entry> {
         checkpoint()
-        cursor ?: throw IOException("The selected folder did not return a document listing")
+        // A persisted grant can survive an unmounted tree. No cursor is an access refusal, never an empty inventory.
+        cursor ?: throw LibraryTreeUnavailable("The selected folder did not return a document listing")
         requireComplete(cursor)
         val id = cursor.getColumnIndex(Document.COLUMN_DOCUMENT_ID)
         val name = cursor.getColumnIndex(Document.COLUMN_DISPLAY_NAME)

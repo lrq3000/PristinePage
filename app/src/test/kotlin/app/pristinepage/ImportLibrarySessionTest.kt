@@ -10,7 +10,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -116,6 +118,84 @@ class ImportLibrarySessionTest {
         advanceUntilIdle()
         assertTrue(session.state.value.reconnect)
         assertFalse(session.state.value.canApplyRecipe(unavailable))
+    }
+
+    @Test fun coldUnavailableSelectedLibraryKeepsItsIdentityUntilTheSameActivationReopens() = runBlocking {
+        val f = Fixture()
+        val activation = LibraryActivation("aaaaaaaa-aaaa-4aaa-8aaa-000000000001", 2)
+        val label = "Synthetic library"
+        var available = false
+        val actions = object : LibraryActions by f {
+            override suspend fun openLibrary() = LibraryStartup(f.startup(), activation, selectedFolder = true,
+                reconnect = !available, selectedRecipeWritable = available, selectedFolderLabel = label)
+
+            override suspend fun list(after: DocumentId?, limit: Int): List<DocumentSummary> {
+                check(available) { "A reconnect-required presentation attempted to load an album list" }
+                return f.list(after, limit)
+            }
+        }
+        val session = ImportLibrarySession(actions, LibraryIdentity(), this)
+        yield()
+
+        val unavailable = session.state.value
+        assertEquals(activation, unavailable.activation)
+        assertEquals(label, unavailable.selectedFolderLabel)
+        assertEquals(activation, unavailable.settingsReconnectAt)
+        assertTrue(unavailable.selectedFolder)
+        assertTrue(unavailable.reconnect)
+        assertFalse(unavailable.loading)
+        assertFalse(unavailable.canApplyRecipe(activation))
+        assertFalse(unavailable.deletionAvailable)
+        assertNull(unavailable.error)
+        assertTrue(unavailable.documents.isEmpty())
+
+        // Model the delivery of a positively verified same-binding Reconnect.
+        available = true
+        session.reloadAfterLibraryChange(activation)
+        yield()
+        assertEquals(activation, session.state.value.activation)
+        assertEquals(label, session.state.value.selectedFolderLabel)
+        assertNull(session.state.value.settingsReconnectAt)
+        assertFalse(session.state.value.reconnect)
+        assertTrue(session.state.value.documents.any { it.documentId == f.first })
+    }
+
+    @Test fun ordinarySelectedReadErrorKeepsTheLibraryIdentityWithoutOfferingReconnect() = runBlocking {
+        val f = Fixture()
+        val activation = LibraryActivation("aaaaaaaa-aaaa-4aaa-8aaa-000000000001", 2)
+        val label = "Synthetic library"
+        val error = OperationError(OperationErrorCode.STORAGE_FAILED, true, "fixture_catalog_read_failed", null)
+        val actions = object : LibraryActions by f {
+            override suspend fun openLibrary() = LibraryStartup(f.startup(), activation, selectedFolder = true,
+                selectedFolderLabel = label)
+
+            override suspend fun list(after: DocumentId?, limit: Int): List<DocumentSummary> = throw RepositoryFailure(error)
+        }
+        val session = ImportLibrarySession(actions, LibraryIdentity(), this)
+        yield()
+
+        assertEquals(activation, session.state.value.activation)
+        assertEquals(label, session.state.value.selectedFolderLabel)
+        assertEquals(error, session.state.value.error)
+        assertNull(session.state.value.settingsReconnectAt)
+        assertFalse(session.state.value.reconnect)
+    }
+
+    @Test fun defaultStartupDoesNotAcquireASelectedReconnectState() = runBlocking {
+        val f = Fixture()
+        val activation = LibraryActivation("aaaaaaaa-aaaa-4aaa-8aaa-000000000001", 1)
+        val actions = object : LibraryActions by f {
+            override suspend fun openLibrary() = LibraryStartup(f.startup(), activation)
+        }
+        val session = ImportLibrarySession(actions, LibraryIdentity(), this)
+        yield()
+
+        assertEquals(activation, session.state.value.activation)
+        assertFalse(session.state.value.selectedFolder)
+        assertFalse(session.state.value.reconnect)
+        assertNull(session.state.value.settingsReconnectAt)
+        assertTrue(session.state.value.canApplyRecipe(activation))
+        assertTrue(session.state.value.documents.any { it.documentId == f.first })
     }
 
     @Test fun aVerifiedCutoverClearsTheOldAlbumAndRefusesItsLateMetadataEvenWithTheSameIds() = runTest {
