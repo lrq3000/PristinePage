@@ -1,0 +1,182 @@
+name: PristinePage debug release
+
+'on':
+  push:
+    tags: ['v*']
+  release:
+    types: [created, published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing binary tag (vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-debug)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+
+jobs:
+  resolve:
+    if: >-
+      github.repository == 'lrq3000/PristinePage'
+      && !endsWith(inputs.tag || github.event.release.tag_name || github.ref_name, '-source')
+      && !contains(fromJSON('["v0.10.2", "v0.10.2-debug"]'), inputs.tag || github.event.release.tag_name || github.ref_name)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.identity.outputs.commit }}
+      tag: ${{ steps.identity.outputs.tag }}
+      version: ${{ steps.identity.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - id: identity
+        run: python -B validation/release/release_ci.py tag "$RELEASE_TAG"
+
+  apk:
+    needs: [resolve]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Install pinned Android SDK packages
+        run: sdkmanager 'platforms;android-37' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
+      - name: Stage reviewed OCR and generate disposable debug signer
+        run: |
+          python -B validation/release/build_source_release.py fetch --kind ocr \
+            --output "$RUNNER_TEMP/source-inputs"
+          python -B validation/release/release_ci.py stage-ocr "$RUNNER_TEMP/source-inputs" "$RUNNER_TEMP/notices"
+          mkdir .local-signing
+          keytool -genkeypair -noprompt -storetype PKCS12 -keyalg RSA -keysize 2048 -validity 3650 \
+            -alias androiddebugkey -storepass android -keypass android \
+            -dname 'CN=PristinePage Release Debug' -keystore .local-signing/debug.keystore
+      - name: Build and verify exact debug APK
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          ./gradlew --no-daemon --dependency-verification=strict :app:assembleDebug
+          python -B validation/release/release_ci.py package-binary "$VERSION" \
+            app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/notices" "$RUNNER_TEMP/binary"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: binary-release
+          path: ${{ runner.temp }}/binary/
+          if-no-files-found: error
+          compression-level: 0
+
+  source:
+    needs: [resolve, apk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: binary-release
+          path: ${{ runner.temp }}/binary
+      - name: Assemble verified source bound to APK digest
+        env:
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          (cd "$RUNNER_TEMP/binary" && sha256sum --strict -c SHA256SUMS)
+          python -B validation/release/build_source_release.py fetch \
+            --output "$RUNNER_TEMP/source-inputs"
+          python -B validation/release/build_source_release.py build --version "$VERSION" --ref "$COMMIT" \
+            --apk "$RUNNER_TEMP/binary/PristinePage-$VERSION-debug-arm64-v8a.apk" \
+            --bundle "$RUNNER_TEMP/source-inputs" --output "$RUNNER_TEMP/source"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: source-release
+          path: ${{ runner.temp }}/source/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish-source:
+    needs: [resolve, apk, source]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: source-release
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: binary-release
+          path: ${{ runner.temp }}/binary
+      - name: Publish and verify the source release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: python -B validation/release/release_ci.py publish source "$TAG" "$COMMIT" "$RUNNER_TEMP/binary" "$RUNNER_TEMP/source"
+
+  publish-binary:
+    needs: [resolve, apk, source, publish-source]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: source-release
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: binary-release
+          path: ${{ runner.temp }}/binary
+      - name: Reverify public source and publish the exact debug binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: python -B validation/release/release_ci.py publish binary "$TAG" "$COMMIT" "$RUNNER_TEMP/binary" "$RUNNER_TEMP/source"

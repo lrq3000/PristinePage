@@ -1,0 +1,82 @@
+import json
+import re
+import shutil
+import subprocess
+import unittest
+
+from test_build_source_release import REPO
+
+
+def workflow(name):
+    path = REPO / f".github/workflows/{name}.yml"
+    if shutil.which("ruby"):
+        # Psych ships with Ruby on the hosted Ubuntu image; no package installation is necessary.
+        return json.loads(subprocess.check_output(
+            ["ruby", "-rjson", "-ryaml", "-e", "puts JSON.generate(YAML.safe_load_file(ARGV.fetch(0)))", path],
+            text=True,
+        ))
+    import yaml  # Use an already installed parser on hosts without Ruby.
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+class Workflows(unittest.TestCase):
+    def test_ci_is_read_only_scoped_and_cross_host(self):
+        ci = workflow("ci")
+        self.assertEqual(set(ci["on"]), {"pull_request", "workflow_dispatch"})
+        self.assertEqual(set(ci["on"]["pull_request"]["types"]), {"opened", "synchronize", "reopened", "ready_for_review"})
+        inputs = ci["on"]["workflow_dispatch"]["inputs"]
+        self.assertTrue(inputs["pr"]["required"])
+        self.assertFalse(inputs["ref"]["required"])
+        self.assertTrue(ci["concurrency"]["cancel-in-progress"])
+        self.assertEqual(ci["permissions"], {"contents": "read"})
+        jobs = ci["jobs"]
+        for job in ("host-jvm", "android", "source-release-tooling"):
+            self.assertEqual(jobs[job]["runs-on"], "ubuntu-latest")
+            self.assertIn("resolve", jobs[job]["needs"])
+        self.assertEqual(jobs["native-ocr"]["runs-on"], "windows-latest")
+        self.assertIn("resolve", jobs["native-ocr"]["needs"])
+        self.assertIn("build_ocr_diagnostic_runtime.py", json.dumps(jobs["native-ocr"]))
+        self.assertNotIn("assembleDebug", json.dumps(jobs["native-ocr"]))
+        self.assertIn(":app:assembleDebugAndroidTest", json.dumps(jobs["android"]))
+        self.assertIn(":app:lintDebug", json.dumps(jobs["android"]))
+        self.assertNotIn("bundle", json.dumps(jobs["source-release-tooling"]).lower())
+        self.assertNotRegex(json.dumps(ci), r"\bsecrets\.|GH_TOKEN|pull_request_target")
+        for job in jobs.values():
+            self.assertNotIn("permissions", job)
+            for step in job.get("steps", []):
+                if step.get("uses", "").startswith("actions/upload-artifact@"):
+                    self.assertEqual(step["with"]["retention-days"], 7)
+
+    def test_release_builds_before_source_and_publishes_source_before_binary(self):
+        release = workflow("release")
+        self.assertEqual(set(release["on"]), {"push", "release", "workflow_dispatch"})
+        self.assertEqual(release["on"]["push"]["tags"], ["v*"])
+        self.assertEqual(set(release["on"]["release"]["types"]), {"created", "published"})
+        self.assertTrue(release["on"]["workflow_dispatch"]["inputs"]["tag"]["required"])
+        self.assertEqual(release["permissions"], {"contents": "read"})
+        self.assertFalse(release["concurrency"]["cancel-in-progress"])
+        jobs = release["jobs"]
+        self.assertEqual(jobs["apk"]["needs"], ["resolve"])
+        self.assertEqual(set(jobs["source"]["needs"]), {"resolve", "apk"})
+        self.assertEqual(set(jobs["publish-source"]["needs"]), {"resolve", "apk", "source"})
+        self.assertEqual(set(jobs["publish-binary"]["needs"]), {"resolve", "apk", "source", "publish-source"})
+        for name, job in jobs.items():
+            self.assertEqual(job["runs-on"], "ubuntu-latest")
+            if name.startswith("publish-"):
+                self.assertEqual(job["permissions"], {"contents": "write"})
+                self.assertEqual(job["environment"], "release")
+            else:
+                self.assertNotIn("permissions", job)
+        self.assertNotIn("--clobber", json.dumps(release))
+        self.assertNotIn("build_ocr_diagnostic_runtime.py", json.dumps(release))
+        self.assertNotIn("pull_request_target", json.dumps(release))
+
+    def test_action_refs_are_full_shas_and_checkout_never_persists_credentials(self):
+        for workflow_name in ("ci", "release"):
+            for job in workflow(workflow_name)["jobs"].values():
+                for step in job.get("steps", []):
+                    if "uses" in step:
+                        self.assertRegex(step["uses"], re.compile(r"^[^@]+@[0-9a-f]{40}$"))
+                    if step.get("uses", "").startswith("actions/checkout@"):
+                        self.assertIs(step["with"]["persist-credentials"], False)
+                    self.assertNotRegex(step.get("uses", ""), r"/cache@")
