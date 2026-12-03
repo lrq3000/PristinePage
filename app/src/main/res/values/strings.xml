@@ -402,4 +402,24 @@
     <string name="atelier_curve_not_replaced">The page changed during analysis. Your adjustments were kept.</string>
     <string name="atelier_curve_resources">Not enough memory to check for a curve. Your frame was kept.</string>
     <string name="atelier_frame_resources">Not enough memory to find the page edges. Your frame was kept.</string>
+    <string name="album_delete_open">Delete album…</string>
+    <string name="album_delete_named">Delete “%1$s”?</string>
+    <string name="album_delete_permanent">Delete album permanently</string>
+    <string name="album_delete_cancel">Cancel</string>
+    <string name="album_delete_dismiss">Dismiss</string>
+    <string name="album_delete_ends_editing">This removes the album from My scans and ends editing and Undo for this album.</string>
+    <string name="album_delete_private_exports">Private exports kept: %1$d</string>
+    <string name="album_delete_frozen_jobs">Exports already queued or running from a saved copy of the album: %1$d. They can still finish.</string>
+    <string name="album_delete_active_shares">Active shares kept: %1$d</string>
+    <string name="album_delete_unresolved_work">Unresolved work at review: %1$d</string>
+    <string name="album_delete_originals_retained">This action keeps the app’s private original files. No space is freed from those files.</string>
+    <string name="album_delete_metadata_retained">Some album records are kept for recovery and to verify past operations.</string>
+    <string name="album_delete_external">This does not remove originals from your Gallery or Files provider, backups, or copies you previously saved or shared.</string>
+    <string name="album_delete_blocked">Finish or abandon the pending import or resolve the outstanding work before deleting this album.</string>
+    <string name="album_delete_changed">The album or what it would retain changed. Review it again before deleting.</string>
+    <string name="album_delete_expired">This confirmation expired. Open a new review to delete the album.</string>
+    <string name="album_delete_shared_owner">Another album or a retained operation uses one of these originals. This album could not be deleted.</string>
+    <string name="album_delete_failed">Could not complete the deletion. Refresh My scans to check the album before confirming again.</string>
+    <string name="album_delete_unconfirmed">The deletion result could not be checked. Reopen this library to see whether the album was removed.</string>
+    <string name="album_delete_done">Album removed from My scans</string>
 </resources>

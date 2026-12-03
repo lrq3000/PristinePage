@@ -1,0 +1,133 @@
+"""Exercise saved-album deletion's writer predicates against exported Room v8 DDL."""
+
+import json
+from pathlib import Path
+import re
+import sqlite3
+import unittest
+from uuid import UUID
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SQL = ROOT / "data/src/main/kotlin/app/pristinepage/data/db/AlbumDeletionQueries.kt"
+INVENTORY_SQL = SQL.with_name("DefaultInventoryQueries.kt")
+SCHEMA = ROOT / "data/schemas/app.pristinepage.data.db.PristineDatabase/8.json"
+
+
+class AlbumDeletionSqlTest(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.execute("PRAGMA foreign_keys=ON")
+        for entity in json.loads(SCHEMA.read_text(encoding="utf-8"))["database"]["entities"]:
+            # The predicates under test do not touch the native FTS virtual table.
+            if entity["tableName"] == "OcrResultFts":
+                continue
+            self.db.execute(entity["createSql"].replace("${TABLE_NAME}", entity["tableName"]))
+            for index in entity.get("indices", []):
+                self.db.execute(index["createSql"].replace("${TABLE_NAME}", entity["tableName"]))
+        self.album, self.other, self.blob, self.source, self.page, self.tx = (
+            str(UUID(int=n)) for n in range(1, 7)
+        )
+        self.db.executemany("INSERT INTO Document VALUES (?, 'Synthetic album', 1, 'ACTIVE', 1, 1, NULL)",
+                            [(self.album,), (self.other,)])
+        self.db.execute("INSERT INTO SourceBlob VALUES (?, ?, 4, 'image/png', 2, 2, ?, 'READY', 1, ?, 0)",
+                        (self.blob, "b" * 64, f"sources/{self.blob}/original.bin", self.tx))
+        self.db.execute("INSERT INTO Source VALUES (?, ?, ?, 2, 2, 1, 'srgb-v1', NULL, 2, 'READY', 0)",
+                        (self.source, self.blob, "c" * 64))
+        self.page_with_recipe(self.album, self.page, self.source)
+        self.db.commit()
+
+    def page_with_recipe(self, album, page, source):
+        self.db.execute("INSERT INTO Page VALUES (?, ?, ?, 1, 'ACTIVE', 0, NULL, 0)", (page, album, source))
+        self.db.execute("INSERT INTO RecipeRevision VALUES (?, 1, ?, 1, x'01', ?, NULL, 0)", (page, source, "d" * 64))
+        self.db.execute("INSERT INTO SourceReference VALUES ('PAGE', ?, ?, 0)", (page, source))
+        self.db.execute("INSERT INTO SourceReference VALUES ('RECIPE_HISTORY', ?, ?, 0)", (f"recipe-v1/{page}/1", source))
+
+    def query(self, name, *arguments):
+        content = SQL.read_text(encoding="utf-8") if SQL.exists() else ""
+        match = re.search(rf'const val {name}\s*=\s*"""(.*?)"""', content, re.S)
+        self.assertIsNotNone(match, f"Missing deletion writer predicate: {name}")
+        return self.db.execute(match[1], arguments)
+
+    def test_compare_and_set_tombstones_only_named_active_revision_once(self):
+        self.assertEqual(0, self.query("TOMBSTONE_ALBUM", 2, 7, 7, self.album, 9).rowcount)
+        self.assertEqual(1, self.query("TOMBSTONE_ALBUM", 2, 7, 7, self.album, 1).rowcount)
+        self.assertEqual(0, self.query("TOMBSTONE_ALBUM", 3, 8, 8, self.album, 2).rowcount)
+        self.assertEqual([(self.album, 2, "TOMBSTONED", 7), (self.other, 1, "ACTIVE", None)],
+                         self.db.execute("SELECT documentId, documentRevision, lifecycle, deletedAt FROM Document ORDER BY documentId").fetchall())
+
+    def test_rejects_another_normalization_on_the_same_blob(self):
+        self.assertEqual((0,), self.query("SHARED_ALBUM_SOURCE", self.album).fetchone())
+        second = str(UUID(int=20))
+        self.db.execute("INSERT INTO Source VALUES (?, ?, ?, 2, 2, 1, 'srgb-v2', NULL, 2, 'READY', 0)",
+                        (second, self.blob, "e" * 64))
+        self.db.execute("UPDATE SourceBlob SET sourceCount=2 WHERE sourceBlobId=?", (self.blob,))
+        self.page_with_recipe(self.other, str(UUID(int=21)), second)
+        self.assertEqual((1,), self.query("SHARED_ALBUM_SOURCE", self.album).fetchone())
+
+    def test_rejects_same_source_owned_by_another_saved_or_hidden_album(self):
+        self.page_with_recipe(self.other, str(UUID(int=21)), self.source)
+        self.assertEqual((1,), self.query("SHARED_ALBUM_SOURCE", self.album).fetchone())
+        self.db.execute("""INSERT INTO AtelierDraft (draftId,stagingDocumentId,state,generation,step,createdAt)
+            VALUES ('synthetic-staging',?,'ABANDONED',1,0,0)""", (self.other,))
+        self.assertEqual((1,), self.query("SHARED_ALBUM_SOURCE", self.album).fetchone())
+
+    def test_correct_refcount_does_not_authorize_an_uncovered_pin(self):
+        self.assertEqual((0,), self.query("UNCOVERED_OWNER", self.album).fetchone())
+        self.db.execute("INSERT INTO SourceReference VALUES ('UNKNOWN', ?, ?, 0)", (self.tx, self.source))
+        self.db.execute("UPDATE Source SET refCount=3 WHERE sourceId=?", (self.source,))
+        self.assertEqual((1,), self.query("UNCOVERED_OWNER", self.album).fetchone())
+
+    def test_new_same_album_artifact_and_share_change_the_actual_bound_projection(self):
+        before = self.query("ALBUM_FACTS", self.album).fetchall()
+        snapshot, artifact, share = (str(UUID(int=n)) for n in (10, 11, 12))
+        self.db.execute("INSERT INTO ExportSnapshot VALUES (?, ?, 1, ?, x'01', 'PRIVATE_READY', 0, 900)",
+                        (snapshot, self.album, "f" * 64))
+        self.db.execute("INSERT INTO ExportArtifact VALUES (?, ?, 0, 'image/jpeg', 'artifact', ?, 5, 1, 'VERIFIED', 'READY', 0)",
+                        (artifact, snapshot, "8" * 64))
+        self.db.execute("INSERT INTO ShareLease VALUES (?, ?, 'share', 'ACTIVE', 0, 800, NULL)", (share, artifact))
+        after = self.query("ALBUM_FACTS", self.album).fetchall()
+        self.assertEqual({
+            ("SNAPSHOT", snapshot, "PRIVATE_READY"),
+            ("ARTIFACT", artifact, "READY"),
+            ("SHARE", share, "ACTIVE/800"),
+        }, set(after) - set(before))
+        self.assertEqual((1,), self.db.execute("SELECT documentRevision FROM Document WHERE documentId=?", (self.album,)).fetchone())
+        self.assertEqual((0,), self.query("UNCOVERED_OWNER", self.album).fetchone())
+
+    def test_recipe_retirement_requires_leaf_first_and_can_commit_with_page_removal(self):
+        self.db.execute("UPDATE Page SET currentRecipeRevision=2 WHERE pageId=?", (self.page,))
+        self.db.execute("INSERT INTO RecipeRevision VALUES (?, 2, ?, 1, x'02', ?, 1, 0)", (self.page, self.source, "d" * 64))
+        self.db.execute("INSERT INTO LibraryScanName VALUES (?, ?, 'Synthetic.jpg', 'synthetic.jpg')", (self.page, self.album))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.query("RETIRE_RECIPE", self.page, self.source, 1)
+        self.assertEqual(1, self.query("RETIRE_RECIPE", self.page, self.source, 2).rowcount)
+        self.assertEqual(1, self.query("RETIRE_RECIPE", self.page, self.source, 1).rowcount)
+        self.assertEqual(1, self.query("RETIRE_PAGE", self.album, self.page, self.source).rowcount)
+        self.db.commit()
+        self.assertEqual([], self.db.execute("PRAGMA foreign_key_check").fetchall())
+        self.assertEqual([], self.db.execute("SELECT pageId FROM LibraryScanName").fetchall())
+        self.assertEqual([(self.blob,)], self.db.execute("SELECT sourceBlobId FROM SourceBlob").fetchall())
+
+    def test_export_text_from_the_same_album_remains_in_the_disclosed_footprint(self):
+        producer, artifact, txn = (str(UUID(int=n)) for n in (10, 11, 12))
+        job_input = "\0".join(("pristinepage-ocr-page-v1", self.album, self.page, self.source, "1")).encode()
+        self.db.execute("""INSERT INTO Job VALUES (?, 'PAGE_OCR', ?, ?, NULL, NULL, ?, 'SUCCEEDED',
+                        1, NULL, NULL, 1, NULL, NULL, 0, 0)""", (producer, f"ocr-page-v1/{self.page}/1", "f" * 64, job_input))
+        payload = "\0".join(("pristinepage-ocr-text-export-v1", txn, artifact, producer, "f" * 64, "e" * 64, "21")).encode()
+        self.db.execute("""INSERT INTO FileTransaction VALUES (?, 'OCR_TEXT', ?, 'COMMITTED',
+                        NULL, NULL, NULL, NULL, NULL, ?, 1, NULL, 0)""", (txn, artifact, payload))
+        self.assertIn(("TEXT_EXPORT", txn, "COMMITTED"), self.query("ALBUM_FACTS", self.album).fetchall())
+        self.assertEqual([], self.query("ALBUM_FACTS", self.other).fetchall())
+
+    def test_inventory_separates_a_metadata_receipt_from_file_authority(self):
+        source = INVENTORY_SQL.read_text(encoding="utf-8")
+        query = re.search(r'const val JOURNAL_PROJECTION\s*=\s*"""(.*?)"""', source, re.S)[1]
+        self.db.execute("INSERT INTO Confirmation VALUES (?, ?, 1, 'DELETE_DOCUMENT', 1, 100, 7)", (self.tx, self.album))
+        self.query("TOMBSTONE_ALBUM", 2, 7, 7, self.album, 1)
+        self.db.execute("""INSERT INTO FileTransaction VALUES (?, 'DELETE_DOCUMENT', ?, 'COMMITTED',
+                        NULL, NULL, NULL, NULL, NULL, zeroblob(90), 1, NULL, 7)""", (self.tx, self.album))
+        self.assertEqual("METADATA_ONLY", self.db.execute(query).fetchone()[12])
+        self.db.execute("UPDATE FileTransaction SET finalPath='synthetic unexpected locator' WHERE transactionId=?", (self.tx,))
+        self.assertIsNone(self.db.execute(query).fetchone()[12])

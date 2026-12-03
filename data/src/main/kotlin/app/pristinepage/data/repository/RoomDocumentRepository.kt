@@ -32,6 +32,44 @@ class RoomDocumentRepository @JvmOverloads constructor(private val metadata: Met
     private data class PublicationProof(val prepared: Prepared, val original: SourceBlobRow)
     // Missing raw-query support is unavailable, never permission to fall back to unsafe generated SELECT-star projections. Keep existing constructors/bridges; real Room exposes both ports through the same DAO.
     private val bounds: EditablePageQueries get() = q as? EditablePageQueries ?: reject(OperationErrorCode.PROVIDER_UNAVAILABLE, "metadata_guards_unavailable")
+    private fun albumDeletion() = (metadata as? RoomMetadataAccess)?.albumDeletion
+        ?: reject(OperationErrorCode.PROVIDER_UNAVAILABLE, "album_delete_default_only")
+
+    override suspend fun prepareDocumentDeletion(documentId: DocumentId, expectedDocumentRevision: Long): DocumentDeletionReview =
+        withContext(dispatcher) {
+            try {
+                albumDeletion().prepare(documentId, expectedDocumentRevision, clock()) { coroutineContext.ensureActive() }
+            } catch (canceled: CancellationException) { throw canceled }
+            catch (refused: RepositoryFailure) { throw refused }
+            catch (_: IllegalArgumentException) { reject(OperationErrorCode.INTEGRITY_FAILED, "album_delete_metadata_invalid", documentId.value) }
+            catch (_: Exception) { reject(OperationErrorCode.STORAGE_FAILED, "album_delete_review_failed", documentId.value, true) }
+        }
+
+    override suspend fun cancelDocumentDeletion(confirmationId: ConfirmationId): Unit = withContext(dispatcher) {
+        try {
+            albumDeletion().cancel(confirmationId)
+        } catch (canceled: CancellationException) { throw canceled }
+        catch (refused: RepositoryFailure) { throw refused }
+        catch (_: Exception) { reject(OperationErrorCode.STORAGE_FAILED, "album_delete_review_cancel_failed", null, true) }
+    }
+
+    override suspend fun deleteDocument(documentId: DocumentId, expectedDocumentRevision: Long, confirmationId: ConfirmationId): DocumentMutationResult =
+        withContext(dispatcher) {
+            documentCommand {
+                albumDeletion().delete(documentId, expectedDocumentRevision, confirmationId, clock) { coroutineContext.ensureActive() }
+            }
+        }
+
+    override suspend fun readDocumentDeletion(documentId: DocumentId, confirmationId: ConfirmationId?): DocumentDeletionReceipt? =
+        withContext(dispatcher) {
+            try {
+                coroutineContext.ensureActive()
+                albumDeletion().read(documentId, confirmationId)
+            } catch (canceled: CancellationException) { throw canceled }
+            catch (refused: RepositoryFailure) { throw refused }
+            catch (_: IllegalArgumentException) { reject(OperationErrorCode.INTEGRITY_FAILED, "album_delete_receipt_invalid", documentId.value) }
+            catch (_: Exception) { reject(OperationErrorCode.STORAGE_FAILED, "album_delete_status_unavailable", documentId.value, true) }
+        }
 
     override suspend fun createDocument(title: String): DocumentId = withContext(dispatcher) {
         try {

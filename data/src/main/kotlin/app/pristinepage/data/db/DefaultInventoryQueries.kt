@@ -158,7 +158,15 @@ private const val JOURNAL_PROJECTION = """
                      typeof(payload) = 'blob' AND length(payload) BETWEEN 1 AND 524288 THEN payload END AS payload,
            CASE WHEN typeof(attempt) = 'integer' AND attempt > 0 THEN attempt END,
            CASE WHEN kind = 'INGEST' AND EXISTS(SELECT 1 FROM ImportSession i JOIN AtelierDraft d ON d.stagingDocumentId = i.documentId WHERE i.sessionId = FileTransaction.ownerId)
-                THEN 'DRAFT' END,
+                THEN 'DRAFT'
+                WHEN kind='DELETE_DOCUMENT' AND state='COMMITTED' AND attempt=1 AND stagingPath IS NULL AND finalPath IS NULL
+                    AND sealSha256 IS NULL AND expectedByteCount IS NULL AND expectedByteSha256 IS NULL AND errorCode IS NULL
+                    AND typeof(payload)='blob' AND length(payload) BETWEEN 33 AND 524288
+                    AND EXISTS(SELECT 1 FROM Confirmation c JOIN Document d ON d.documentId=c.documentId
+                        WHERE c.confirmationId=FileTransaction.transactionId AND c.documentId=FileTransaction.ownerId
+                          AND c.action='DELETE_DOCUMENT' AND c.consumedAt=FileTransaction.updatedAt
+                          AND d.lifecycle='TOMBSTONED' AND d.deletedAt=c.consumedAt AND d.documentRevision=c.documentRevision+1)
+                THEN 'METADATA_ONLY' END,
            (sealSha256 IS NULL OR (typeof(sealSha256) = 'text' AND length(CAST(sealSha256 AS BLOB)) = 64)) AND
            (expectedByteSha256 IS NULL OR (typeof(expectedByteSha256) = 'text' AND length(CAST(expectedByteSha256 AS BLOB)) = 64)) AND
            (expectedByteCount IS NULL OR typeof(expectedByteCount) = 'integer') AS validNullableFields

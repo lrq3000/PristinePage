@@ -78,4 +78,8 @@ interface DocumentRepository {
     suspend fun rotatePage(pageId: PageId, expectedRecipeRevision: Long, clockwiseQuarterTurns: Int): DocumentMutationResult
     suspend fun removePage(pageId: PageId, expectedDocumentRevision: Long): DocumentMutationResult
     suspend fun undoDocumentEdit(undoId: UndoId, expectedDocumentRevision: Long): DocumentMutationResult
+    suspend fun prepareDocumentDeletion(documentId: DocumentId, expectedDocumentRevision: Long): DocumentDeletionReview
+    suspend fun cancelDocumentDeletion(confirmationId: ConfirmationId)
+    suspend fun deleteDocument(documentId: DocumentId, expectedDocumentRevision: Long, confirmationId: ConfirmationId): DocumentMutationResult
+    suspend fun readDocumentDeletion(documentId: DocumentId, confirmationId: ConfirmationId? = null): DocumentDeletionReceipt?
 }

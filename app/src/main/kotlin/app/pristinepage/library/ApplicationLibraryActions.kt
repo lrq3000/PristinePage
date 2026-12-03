@@ -31,7 +31,7 @@ class ApplicationLibraryActions private constructor(
     private val onPagesSaved: ((LibraryActivation, DocumentId, List<PageId>) -> Unit)?,
     private val open: suspend () -> ApplicationImports,
     private val scoped: ApplicationServices?,
-) : LibraryActions, OrderedLibraryActions, SearchableLibraryActions, SearchablePageActions, SelectedAlbumRenameActions {
+) : LibraryActions, OrderedLibraryActions, SearchableLibraryActions, SearchablePageActions, SelectedAlbumRenameActions, DefaultAlbumDeletionActions {
     constructor(context: Context? = null, open: suspend () -> ApplicationImports) : this(context, null, open, null)
     constructor(context: Context?, onPagesSaved: ((LibraryActivation, DocumentId, List<PageId>) -> Unit)?,
         open: suspend () -> ApplicationImports) : this(context, onPagesSaved, open, null)
@@ -80,6 +80,16 @@ class ApplicationLibraryActions private constructor(
     override suspend fun renameSelected(document: DocumentId, revision: Long, title: String, issuedAt: LibraryActivation,
         progress: SelectedAlbumRenameProgress): DocumentMutationResult =
         checkNotNull(scoped).renameSelectedAlbum(issuedAt, document, revision, title, progress)
+
+    override val supportsAlbumDeletion get() = scoped != null
+    override suspend fun reviewDeletion(issuedAt: LibraryActivation, album: DocumentSummary) =
+        checkNotNull(scoped).reviewDefaultAlbumDeletion(issuedAt, album)
+    override suspend fun cancelDeletion(issuedAt: LibraryActivation, confirmation: ConfirmationId) =
+        checkNotNull(scoped).cancelDefaultAlbumDeletion(issuedAt, confirmation)
+    override suspend fun applyDeletion(issuedAt: LibraryActivation, review: DocumentDeletionReview) =
+        checkNotNull(scoped).deleteDefaultAlbum(issuedAt, review)
+    override suspend fun deletionReceipt(issuedAt: LibraryActivation, album: DocumentId, confirmation: ConfirmationId?) =
+        checkNotNull(scoped).readDefaultAlbumDeletion(issuedAt, album, confirmation)
 
     override suspend fun load(id: DocumentId) = open().store.catalog.load(id)
     override suspend fun loadIssued(id: DocumentId, issuedAt: LibraryActivation) =

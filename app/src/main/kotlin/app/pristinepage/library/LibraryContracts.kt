@@ -52,6 +52,14 @@ internal interface SelectedAlbumRenameActions {
         progress: SelectedAlbumRenameProgress): DocumentMutationResult
 }
 
+internal interface DefaultAlbumDeletionActions {
+    val supportsAlbumDeletion: Boolean
+    suspend fun reviewDeletion(issuedAt: LibraryActivation, album: DocumentSummary): DocumentDeletionReview
+    suspend fun cancelDeletion(issuedAt: LibraryActivation, confirmation: ConfirmationId)
+    suspend fun applyDeletion(issuedAt: LibraryActivation, review: DocumentDeletionReview): DocumentMutationResult
+    suspend fun deletionReceipt(issuedAt: LibraryActivation, album: DocumentId, confirmation: ConfirmationId? = null): DocumentDeletionReceipt?
+}
+
 /** Records the last verified writer boundary before the call returns through dispatchers. */
 class SelectedAlbumRenameProgress internal constructor(private val issuedAt: LibraryActivation) {
     private sealed interface Phase {
@@ -163,6 +171,11 @@ data class LibraryState(
     val reconnect: Boolean = false,
     val selectedRecipeWritable: Boolean = false,
     val recipeWriteNeedsReconnect: Boolean = false,
+    val deletionAvailable: Boolean = false,
+    val deleting: Boolean = false,
+    val deletionReview: DocumentDeletionReview? = null,
+    val deletionError: OperationError? = null,
+    val deletedAlbum: DocumentDeletionFootprint? = null,
 ) {
     /** Presentation eligibility only: the selected writer checks the grant, physical root and pointer again at use. */
     internal fun canApplyRecipe(issuedAt: LibraryActivation): Boolean =
@@ -192,6 +205,10 @@ sealed interface LibraryEvent {
     data class RenameAlbum(val documentId: DocumentId, val expectedDocumentRevision: Long, val title: String,
         val issuedAt: LibraryActivation?) : LibraryEvent
     data object ClearRenameResult : LibraryEvent
+    data object ReviewAlbumDeletion : LibraryEvent
+    data object CancelAlbumDeletion : LibraryEvent
+    data class ConfirmAlbumDeletion(val confirmationId: ConfirmationId) : LibraryEvent
+    data object DismissAlbumDeletionNotice : LibraryEvent
     data class NewDocument @JvmOverloads constructor(val title: String, val importAfterCreate: Boolean = false, val kind: PhotoImportKind = PhotoImportKind.GALLERY) : LibraryEvent
     data object More : LibraryEvent
     data object Refresh : LibraryEvent

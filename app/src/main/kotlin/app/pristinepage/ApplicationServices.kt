@@ -27,6 +27,9 @@ import app.pristinepage.data.model.AlbumOrder
 import app.pristinepage.data.model.AlbumPage
 import app.pristinepage.data.model.AlbumPosition
 import app.pristinepage.data.model.BatchRecipeChange
+import app.pristinepage.data.model.ConfirmationId
+import app.pristinepage.data.model.DocumentDeletionReceipt
+import app.pristinepage.data.model.DocumentDeletionReview
 import app.pristinepage.data.model.DocumentId
 import app.pristinepage.data.model.DocumentMutationResult
 import app.pristinepage.data.model.DocumentOverview
@@ -859,6 +862,33 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     internal suspend fun renameDefaultAlbum(issuedAt: LibraryActivation?, album: DocumentId, revision: Long, title: String): DocumentMutationResult =
         withDefaultLibrary(issuedAt ?: activationChanged()) { it.store.documents.renameDocument(album, revision, title) } ?: activationChanged()
 
+    internal suspend fun reviewDefaultAlbumDeletion(issuedAt: LibraryActivation, album: DocumentSummary): DocumentDeletionReview =
+        withSelectedLibraryLane {
+            requireDefaultDeletionLane(issuedAt)
+            readDefaultHome(issuedAt) { it.store.documents.prepareDocumentDeletion(album.documentId, album.documentRevision) }
+        }
+
+    internal suspend fun cancelDefaultAlbumDeletion(issuedAt: LibraryActivation, confirmation: ConfirmationId) {
+        withDefaultLibrary(issuedAt) { it.store.documents.cancelDocumentDeletion(confirmation) }
+    }
+
+    internal suspend fun deleteDefaultAlbum(issuedAt: LibraryActivation, review: DocumentDeletionReview): DocumentMutationResult =
+        withSelectedLibraryLane {
+            requireDefaultDeletionLane(issuedAt)
+            defaultAlbumMutation(issuedAt, "album_delete_delivery_unconfirmed") {
+                it.deleteDocument(review.documentId, review.documentRevision, review.confirmationId)
+            }
+        }
+
+    internal suspend fun readDefaultAlbumDeletion(issuedAt: LibraryActivation, album: DocumentId, confirmation: ConfirmationId?): DocumentDeletionReceipt? =
+        readDefaultHome(issuedAt) { EditorValue(it.store.documents.readDocumentDeletion(album, confirmation)) }.value
+
+    private suspend fun requireDefaultDeletionLane(issuedAt: LibraryActivation) {
+        if (libraryStartup.selectedMoveStatus(issuedAt) != AndroidLibraryStartup.SelectedMoveStatus.Clear) {
+            throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT, true, "album_delete_work_unresolved", null))
+        }
+    }
+
     internal suspend fun renameSelectedAlbum(issuedAt: LibraryActivation, document: DocumentId, revision: Long, title: String,
         progress: SelectedAlbumRenameProgress): DocumentMutationResult = withSelectedLibraryLane {
         val scratch = selectedLibraryScratch()
@@ -989,7 +1019,10 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
 
     internal suspend fun renderDefaultLibraryThumbnail(
         issuedAt: LibraryActivation, album: DocumentSummary, tile: DocumentPage,
-    ): RenderedPreviewBitmap = activationPixels(issuedAt) { graph ->
+    ): RenderedPreviewBitmap = activationPixels(issuedAt, revalidate = { graph ->
+        val current = graph.store.catalog.load(album.documentId)
+        if (current.document.documentRevision != album.documentRevision || tile !in current.pages) activationChanged()
+    }) { graph ->
         AtelierThumbnailLoader(graph.store.editablePages::load, graph.renderer, RenderedPreviewBitmapLoader(graph.budget))
             .load(album, tile)
     }
@@ -1020,12 +1053,13 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     }
 
     internal suspend fun applyDefaultBatch(issuedAt: LibraryActivation, album: DocumentId, revision: Long, changes: List<BatchRecipeChange>) =
-        defaultBatchMutation(issuedAt) { it.applyBatchRecipes(album, revision, changes) }
+        defaultAlbumMutation(issuedAt, "batch_mutation_delivery_unconfirmed") { it.applyBatchRecipes(album, revision, changes) }
 
     internal suspend fun undoDefaultBatch(issuedAt: LibraryActivation, undo: UndoId, revision: Long) =
-        defaultBatchMutation(issuedAt) { it.undoDocumentEdit(undo, revision) }
+        defaultAlbumMutation(issuedAt, "batch_mutation_delivery_unconfirmed") { it.undoDocumentEdit(undo, revision) }
 
-    private suspend fun defaultBatchMutation(issuedAt: LibraryActivation, operation: suspend (DocumentRepository) -> DocumentMutationResult): DocumentMutationResult {
+    private suspend fun defaultAlbumMutation(issuedAt: LibraryActivation, deliveryError: String,
+        operation: suspend (DocumentRepository) -> DocumentMutationResult): DocumentMutationResult {
         var started = false
         try {
             return withDefaultLibrary(issuedAt) { graph ->
@@ -1034,7 +1068,7 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
                 try { requireSameDefault(issuedAt) }
                 catch (failure: RepositoryFailure) {
                     if (applied is DocumentMutationResult.Applied) {
-                        throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, false, "batch_mutation_delivery_unconfirmed", null))
+                        throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, false, deliveryError, null))
                     }
                     // Do not expose obsolete conflict details, but keep a proved no-write result distinct from an uncertain save.
                     return@withDefaultLibrary DocumentMutationResult.Rejected(failure.error)
@@ -1157,8 +1191,11 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
 
     /** Capture the owned, detached pixels before leaving the lease so cancellation/late refusal cannot strand their allocation. */
     private suspend fun <T : AutoCloseable> editorPixels(identity: EditorIdentity, sourceId: String, produce: suspend (ApplicationImports) -> T): T {
-        return activationPixels(identity.issuedAt) { graph ->
+        suspend fun requireSource(graph: ApplicationImports) {
             if (editorPage(graph.store.catalog, identity).sourceId.value != sourceId) editorPageUnavailable(identity)
+        }
+        return activationPixels(identity.issuedAt, revalidate = ::requireSource) { graph ->
+            requireSource(graph)
             produce(graph)
         }
     }
@@ -1225,7 +1262,7 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
             override suspend fun inspectForIngest(file: File, expectedByteSha256: String) =
                 decodeQueue.withLock { normalizer.inspectForIngest(file, expectedByteSha256) }
         }
-        val store = PrivateImportStore.open(context, provider, ingress, ClassicalRecipeAdmission())
+        val store = PrivateImportStore.openDefault(context, provider, ingress, ClassicalRecipeAdmission(), activation)
         try {
             // A verified completed Move may still need its exact source projection. Do not run background startup repairs ahead of the explicit recovery action.
             val report = if (!canReconcile) {

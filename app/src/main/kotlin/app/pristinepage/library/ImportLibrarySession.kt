@@ -152,7 +152,8 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
                 if (value.document?.pages?.any { it.pageId == event.id } == true) current.value = value.copy(selectedPage = event.id)
             }
             LibraryEvent.CloseAlbum -> {
-                if (current.value.request != null || current.value.preparingImport || current.value.renaming) return
+                if (current.value.request != null || current.value.preparingImport || current.value.renaming || current.value.deleting) return
+                cancelDeletion()
                 ++navigation
                 discardSelectionRestore()
                 current.value = current.value.copy(selectedId = null, selectedPage = null, document = null, error = null, renameResult = null)
@@ -184,6 +185,10 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
             }
             is LibraryEvent.RenameAlbum -> rename(event)
             LibraryEvent.ClearRenameResult -> if (!current.value.renaming) current.value = current.value.copy(renameResult = null)
+            LibraryEvent.ReviewAlbumDeletion -> reviewDeletion()
+            LibraryEvent.CancelAlbumDeletion -> if (!current.value.deleting) cancelDeletion()
+            is LibraryEvent.ConfirmAlbumDeletion -> confirmDeletion(event.confirmationId)
+            LibraryEvent.DismissAlbumDeletionNotice -> current.value = current.value.copy(deletedAlbum = null, deletionError = null)
             is LibraryEvent.NewDocument -> if (!current.value.selectedFolder && !current.value.loading &&
                 (!event.importAfterCreate || (!current.value.preparingImport && current.value.request == null))) {
                 val issuing = current.value
@@ -259,6 +264,83 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
         if (pendingSelection == null) return
         pendingSelection = null
         current.value = current.value.copy(restoringSelection = false)
+    }
+
+    private fun reviewDeletion() {
+        val deletion = actions as? DefaultAlbumDeletionActions ?: return
+        val value = current.value
+        val document = value.document?.document ?: return
+        val activation = value.activation ?: return
+        if (!value.deletionAvailable || value.selectedFolder || value.reconnect || value.loading || value.renaming ||
+            value.preparingImport || value.request != null || value.deleting || value.deletionReview != null) return
+        val navigationAtReview = navigation
+        fun currentAlbum() = navigation == navigationAtReview && current.value.activation == activation &&
+            current.value.selectedId == document.documentId
+        current.value = value.copy(deleting = true, deletionError = null)
+        run(initialize = false, onFailure = { error ->
+            if (currentAlbum()) {
+                current.value = current.value.copy(deleting = false, deletionError = error)
+                if (error.safeMessageKey == "album_delete_changed") refresh(true, includeList = false)
+            }
+        }) {
+            val review = deletion.reviewDeletion(activation, document)
+            if (currentAlbum()) current.value = current.value.copy(deleting = false, deletionReview = review)
+            else deletion.cancelDeletion(activation, review.confirmationId)
+        }
+    }
+
+    private fun cancelDeletion() {
+        val deletion = actions as? DefaultAlbumDeletionActions ?: return
+        val value = current.value
+        val review = value.deletionReview ?: return
+        val activation = value.activation ?: return
+        current.value = value.copy(deletionReview = null)
+        run(initialize = false, onFailure = {}) { deletion.cancelDeletion(activation, review.confirmationId) }
+    }
+
+    private fun confirmDeletion(id: ConfirmationId) {
+        val deletion = actions as? DefaultAlbumDeletionActions ?: return
+        val value = current.value
+        val review = value.deletionReview ?: return
+        val activation = value.activation ?: return
+        if (value.deleting || value.selectedFolder || value.reconnect || value.renaming || value.request != null ||
+            value.preparingImport || review.footprint.blocked || review.confirmationId != id || review.documentId != value.selectedId) return
+        current.value = value.copy(deleting = true, deletionError = null)
+        fun matches() = current.value.activation == activation && current.value.selectedId == review.documentId &&
+            current.value.deletionReview?.confirmationId == id
+        run(initialize = false, onFailure = { error ->
+            if (matches()) {
+                current.value = current.value.copy(deleting = false, deletionReview = null, deletionError = error)
+                refresh(true)
+            }
+        }) {
+            val result = deletion.applyDeletion(activation, review)
+            val retained = when (result) {
+                is DocumentMutationResult.Applied -> review.footprint
+                is DocumentMutationResult.Conflict -> null
+                is DocumentMutationResult.Rejected -> if (result.error.code == OperationErrorCode.STORAGE_FAILED) {
+                    // A storage error can arrive after the transaction committed. Inspect the same receipt; never replay an affirmative action.
+                    deletion.deletionReceipt(activation, review.documentId, id)?.footprint
+                } else null
+            }
+            if (!matches()) return@run
+            if (retained != null) {
+                val latest = current.value
+                ++navigation
+                current.value = latest.copy(selectedId = null, selectedPage = null, document = null, deleting = false,
+                    deletionReview = null, deletedAlbum = retained, renameResult = null, error = null,
+                    results = emptyList(), resultBatch = null,
+                    documents = latest.documents.filterNot { it.documentId == review.documentId },
+                    pageMatches = latest.pageMatches.filterNot { it.document == review.documentId })
+                refresh(true)
+            } else {
+                val error = (result as? DocumentMutationResult.Rejected)?.error
+                    ?: OperationError(OperationErrorCode.REVISION_CONFLICT, false, "album_delete_changed", null)
+                current.value = current.value.copy(deleting = false, deletionReview = null, deletionError = error)
+                refresh(true, includeList = false)
+                deletion.cancelDeletion(activation, id)
+            }
+        }
     }
 
     private fun rename(event: LibraryEvent.RenameAlbum) {
@@ -578,7 +660,23 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
         val issuedAt = current.value.activation
         fun stillCurrent() = token == metadataGeneration && nav == navigation &&
             current.value.let { it.selectedId == id && it.activation == issuedAt }
-        val document = id?.let { if (issuedAt != null) actions.loadIssued(it, issuedAt) else actions.load(it) }
+        val document = try {
+            id?.let { if (issuedAt != null) actions.loadIssued(it, issuedAt) else actions.load(it) }
+        } catch (failure: RepositoryFailure) {
+            val deletion = actions as? DefaultAlbumDeletionActions
+            if (!stillCurrent() || id == null || issuedAt == null || !current.value.deletionAvailable || deletion == null ||
+                failure.error.code != OperationErrorCode.SOURCE_UNAVAILABLE) throw failure
+            val receipt = deletion.deletionReceipt(issuedAt, id) ?: throw failure
+            if (stillCurrent()) {
+                ++navigation
+                current.value = current.value.copy(selectedId = null, selectedPage = null, document = null, loading = false,
+                    deletedAlbum = receipt.footprint, documents = current.value.documents.filterNot { it.documentId == id },
+                    pageMatches = current.value.pageMatches.filterNot { it.document == id })
+                // This was an observation of a durable tombstone; it grants no authority to issue or replay a delete.
+                refresh(true)
+            }
+            return
+        }
         if (!stillCurrent()) return
         val discover = id != null && document?.document?.hasPendingImport == true && current.value.request == null && !current.value.preparingImport
         val pending = if (discover) {
@@ -604,6 +702,8 @@ class ImportLibrarySession(private val actions: LibraryActions, restored: Librar
                     val search = actions as? SearchablePageActions
                     var value = current.value.copy(recovery = opened.report, activation = opened.activation, restoringSelection = false,
                          selectedFolder = opened.selectedFolder, reconnect = opened.reconnect, loading = !opened.reconnect,
+                         deletionAvailable = opened.activation != null && !opened.selectedFolder && !opened.reconnect &&
+                             (actions as? DefaultAlbumDeletionActions)?.supportsAlbumDeletion == true,
                          selectedRecipeWritable = opened.selectedRecipeWritable,
                          canSearchPages = !opened.reconnect && search != null &&
                              (!opened.selectedFolder || opened.activation != null && search.supportsSelectedPageSearch))

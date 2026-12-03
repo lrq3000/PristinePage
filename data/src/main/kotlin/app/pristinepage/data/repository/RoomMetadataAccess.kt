@@ -2,10 +2,21 @@ package app.pristinepage.data.repository
 
 import app.pristinepage.data.db.PristineDatabase
 import app.pristinepage.data.db.AtelierDraftDao
+import app.pristinepage.data.db.AlbumDeletionQueries
+import app.pristinepage.data.library.LibraryActivation
 import java.util.concurrent.Callable
 
 /** SQLite/Room owns rollback and writer serialization; this does not pretend that source-file moves are part of the same atomic transaction. */
-class RoomMetadataAccess(private val database: PristineDatabase) : MetadataAccess {
+class RoomMetadataAccess @JvmOverloads constructor(
+    private val database: PristineDatabase,
+    defaultDeletionActivation: LibraryActivation? = null,
+    deletionElapsed: () -> Long = android.os.SystemClock::elapsedRealtime,
+) : MetadataAccess {
+    internal val albumDeletion by lazy {
+        defaultDeletionActivation?.let {
+            RoomAlbumDeletion(this, AlbumDeletionQueries(database.openHelper.writableDatabase), it, deletionElapsed)
+        }
+    }
     internal val libraryScanNames by lazy { RoomLibraryScanNames(database.libraryScanNames()) }
     override val queries: CatalogQueries get() = database.catalog()
     override fun <T> transaction(action: () -> T): T = database.runInTransaction(Callable { action() })

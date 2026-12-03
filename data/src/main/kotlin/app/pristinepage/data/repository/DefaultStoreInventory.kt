@@ -160,7 +160,7 @@ internal class DefaultStoreInventory(
             val row = noteJournal(rows.journalAfter(after) ?: return end())
             entries++
             after = row.key
-            if (row.kind in EXCLUDED_JOURNALS) {
+            if (row.kind in EXCLUDED_JOURNALS || row.kind == "DELETE_DOCUMENT" && row.role == "METADATA_ONLY") {
                 excluded++
                 return emptyList()
             }
