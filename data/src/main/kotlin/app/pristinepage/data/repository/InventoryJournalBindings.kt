@@ -212,8 +212,7 @@ internal class InventoryJournalBindings(
 
     private fun ocr(row: Journal, tx: String, owner: String, attempt: Long, payload: ByteArray): InventoryObject {
         val intent = OcrTextExportIntent.decode(payload)
-        require(intent.transaction.value == tx && (intent.artifact.value == owner || intent.journalOwner == owner) && attempt == 1L &&
-            intent.byteCount == row.count && intent.textSha256 == row.hash)
+        require(intent.matchesJournal(tx, owner, attempt, row.hash, row.count))
         val producerRow = rows.producerById(intent.producer.value)
         checked(InventoryOwnerFamily.OCR_PRODUCERS)
         val producer = requireNotNull(producerRow)

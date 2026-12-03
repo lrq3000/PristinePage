@@ -300,14 +300,30 @@ class RoomAlbumDeletionTest {
     }
 
     @Test fun committedLegacyTextExportIsRetainedWithoutBlockingAlbumDeletion() = runBlocking {
-        assertCommittedTextExportAllowsDeletion(modern = false)
+        checkCommittedTextExportDeletion(modern = false)
     }
 
     @Test fun committedModernTextExportIsRetainedWithoutBlockingAlbumDeletion() = runBlocking {
-        assertCommittedTextExportAllowsDeletion(modern = true)
+        checkCommittedTextExportDeletion(modern = true)
     }
 
-    private suspend fun assertCommittedTextExportAllowsDeletion(modern: Boolean) {
+    @Test fun modernTextExportWithAnUndecodableCountCannotSpendAnIntactReview() = runBlocking {
+        checkCommittedTextExportDeletion(modern = true, damagedCount = "2x")
+    }
+
+    @Test fun modernTextExportWithAContradictoryCountCannotSpendAnIntactReview() = runBlocking {
+        checkCommittedTextExportDeletion(modern = true, damagedCount = "20")
+    }
+
+    @Test fun legacyTextExportWithAnUndecodableCountCannotSpendAnIntactReview() = runBlocking {
+        checkCommittedTextExportDeletion(modern = false, damagedCount = "2x")
+    }
+
+    @Test fun legacyTextExportWithAContradictoryCountCannotSpendAnIntactReview() = runBlocking {
+        checkCommittedTextExportDeletion(modern = false, damagedCount = "20")
+    }
+
+    private suspend fun checkCommittedTextExportDeletion(modern: Boolean, damagedCount: String? = null) {
         val context = InstrumentationRegistry.getInstrumentation().context
         val owned = Files.createTempDirectory(context.cacheDir.toPath(), "room-delete-text-").toFile()
         try {
@@ -362,6 +378,32 @@ class RoomAlbumDeletionTest {
                 assertEquals(1, review.footprint.privateExports)
                 assertEquals(0, review.footprint.unresolvedWork)
                 assertFalse(review.footprint.blocked)
+                if (damagedCount != null) {
+                    assertEquals(21L, intent.byteCount)
+                    val damaged = payload.copyOfRange(0, payload.size - 2) + damagedCount.encodeToByteArray()
+                    sql.execSQL("UPDATE FileTransaction SET payload=? WHERE transactionId=?", arrayOf<Any>(damaged, transaction.value))
+                    val afterDamage = retainedQueries.map(::rows)
+                    assertEquals(before.dropLast(1), afterDamage.dropLast(1))
+                    assertEquals(listOf(listOf("21", "7")), rows(
+                        "SELECT expectedByteCount, updatedAt FROM FileTransaction WHERE kind='OCR_TEXT'"))
+
+                    assertEquals(DocumentMutationResult.Conflict(revision), repo.deleteDocument(f.document, revision, review.confirmationId))
+                    val blocked = repo.prepareDocumentDeletion(f.document, revision)
+                    assertEquals(0, blocked.footprint.privateExports)
+                    assertTrue(blocked.footprint.unresolvedWork > 0)
+                    assertTrue(blocked.footprint.blocked)
+                    val refused = repo.deleteDocument(f.document, revision, blocked.confirmationId) as DocumentMutationResult.Rejected
+                    assertEquals("album_delete_work_unresolved", refused.error.safeMessageKey)
+                    assertEquals(listOf(listOf("ACTIVE", revision.toString(), null)),
+                        rows("SELECT lifecycle, documentRevision, deletedAt FROM Document"))
+                    assertEquals(listOf(listOf("0")), rows("SELECT COUNT(*) FROM Confirmation WHERE action='DELETE_DOCUMENT'"))
+                    assertEquals(listOf(listOf("0")), rows("SELECT COUNT(*) FROM FileTransaction WHERE kind='DELETE_DOCUMENT'"))
+                    assertEquals(afterDamage, retainedQueries.map(::rows))
+                    assertArrayEquals(f.bytes, original.readBytes())
+                    assertArrayEquals(bytes, final.readBytes())
+                    f.assertForeignKeys()
+                    return@use
+                }
                 // A journal update without a document revision change still invalidates the displayed review.
                 sql.execSQL("UPDATE FileTransaction SET updatedAt=8 WHERE transactionId=?", arrayOf<Any>(transaction.value))
                 assertEquals(DocumentMutationResult.Conflict(revision), repo.deleteDocument(f.document, revision, review.confirmationId))
