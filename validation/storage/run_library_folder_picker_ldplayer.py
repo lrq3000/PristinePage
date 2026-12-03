@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from urllib.parse import quote, unquote
 import uuid
 
@@ -1329,6 +1330,46 @@ def read_stable_move_leaf(command, path, maximum, *, text=True):
          (not text or (len(record.encode("ascii")) == int(before[2]) and sha256(record.encode("ascii")).hexdigest() == fields[0])) and
          move_leaf_metadata(command, path, maximum) == before, "The private Move leaf changed during readback")
     return record, {"node": before, "sha256": fields[0]}
+
+
+def cold_reopen_selected_empty_move(private, moved, read_pointer, read_settings, destination_label, cold, *, timeout=60):
+    """Keep the live Settings operation alive through private acknowledgment and foreground delivery."""
+    need(len(moved) == 7 and moved[0] == "pristinepage-active-library-v2" and
+         re.fullmatch(r"[1-9][0-9]*", moved[2]) and moved[3] == moved[4] and re.fullmatch(UUID_TEXT, moved[4]),
+         "The selected pointer does not name this empty Move")
+    activation, operation = moved[2], moved[4]
+    attempt = f"files/library-empty-move-v1/{operation}"
+    deadline = time.monotonic() + timeout
+    while True:
+        need(read_pointer() == moved, "The selected pointer changed while waiting for Move delivery")
+        if "move-empty.ack" in private("ls", "-A", "-1", attempt).splitlines():
+            complete, proof = read_stable_move_leaf(private, f"{attempt}/move-empty.complete", 512)
+            ack, _ = read_stable_move_leaf(private, f"{attempt}/move-empty.ack", 512)
+            need(re.fullmatch(rf"pristinepage-empty-destination-move-complete-v1\n{operation}\n[a-f0-9]{{64}}\n", complete)
+                 and ack == f"pristinepage-empty-destination-move-adopted-v1\n{operation}\n{proof['sha256']}\n{activation}\n",
+                 "The empty Move acknowledgment differs")
+            if selected_empty_move_settings_ready(read_settings(), destination_label):
+                need(read_pointer() == moved, "The selected pointer changed before cold reopen")
+                return cold()
+        remaining = deadline - time.monotonic()
+        need(remaining > 0, "The selected empty Move was not acknowledged and delivered; do not cold-reopen or Apply")
+        time.sleep(min(0.5, remaining))
+
+
+def selected_empty_move_settings_ready(hierarchy, destination_label):
+    nodes = [node for node in hierarchy.iter("node") if node.get("package") == APP]
+    labels = {node.get("text") for node in nodes}
+    if destination_label not in labels or "The library folder is unavailable or could not be verified." in labels:
+        return False
+    parents = {child: node for node in nodes for child in node}
+    for node in nodes:
+        if node.get("text") != "Change library folder":
+            continue
+        while node is not None and node.get("clickable") != "true":
+            node = parents.get(node)
+        if node is not None and node.get("enabled") == "true":
+            return True
+    return False
 
 
 def observe_move_private(private, folder, operation, source_generation, payloads, *, settings_move=False, interlock=False,

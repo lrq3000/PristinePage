@@ -23,6 +23,70 @@ from run_local_ocr_guest import read_boot_serial
 
 
 class LibraryFolderPickerRunnerTest(unittest.TestCase):
+    def test_selected_empty_move_waits_for_acknowledgment_and_ui_before_cold_reopen(self):
+        from xml.etree import ElementTree
+        from run_library_folder_picker_ldplayer import cold_reopen_selected_empty_move
+
+        operation = "ab4f3c96-1172-4232-a8a7-15c137d4301c"
+        moved = ["pristinepage-active-library-v2", "6f3a90d9-724f-4799-a0d3-f7fb7f5aa46e", "4", operation, operation,
+                 "b" * 64, "c" * 64]
+        attempt = f"files/library-empty-move-v1/{operation}"
+        complete = f"pristinepage-empty-destination-move-complete-v1\n{operation}\n{'a' * 64}\n"
+        ack = f"pristinepage-empty-destination-move-adopted-v1\n{operation}\n{sha256(complete.encode()).hexdigest()}\n4\n"
+        events = []
+        leaves = {"move-empty.complete": complete, ".pristinepage-123.part": ack}
+
+        def private(command, *args):
+            path = args[-1]
+            if command == "ls":
+                self.assertEqual(("-A", "-1", attempt), args)
+                events.append("inventory")
+                return "\n".join(leaves)
+            self.assertTrue(path.startswith(attempt + "/"))
+            contents = leaves[path.removeprefix(attempt + "/")]
+            if command == "stat":
+                return f"regular file:10:11:{len(contents)}:100:100\n"
+            if command == "sha256sum":
+                return f"{sha256(contents.encode()).hexdigest()}  {path}\n"
+            self.assertEqual("head", command)
+            return contents
+
+        destination = "Moved scans"
+
+        def settings(enabled):
+            events.append("settings read")
+            return ElementTree.fromstring(f"""
+                <hierarchy>
+                  <node package="app.pristinepage.debug" text="{destination}" />
+                  <node package="app.pristinepage.debug" clickable="true" enabled="{enabled}">
+                    <node package="app.pristinepage.debug" text="Change library folder" enabled="true" />
+                  </node>
+                </hierarchy>
+            """)
+
+        cold = Mock(side_effect=lambda: events.append("cold reopen") or "new process")
+        # A visible pointer and even the exact acknowledgment bytes in a private stage do not complete the Move.
+        with self.assertRaisesRegex(RuntimeError, "Move was not acknowledged and delivered"):
+            cold_reopen_selected_empty_move(private, moved, lambda: moved, lambda: settings("true"), destination, cold, timeout=0)
+        self.assertEqual(["inventory"], events)
+
+        leaves["move-empty.ack"] = leaves.pop(".pristinepage-123.part")
+        events.clear()
+        with self.assertRaisesRegex(RuntimeError, "Move was not acknowledged and delivered"):
+            cold_reopen_selected_empty_move(private, moved, lambda: moved, lambda: settings("false"), destination, cold, timeout=0)
+        cold.assert_not_called()
+
+        events.clear()
+        self.assertEqual("new process",
+                         cold_reopen_selected_empty_move(private, moved, lambda: moved, lambda: settings("true"), destination, cold))
+        self.assertEqual(["inventory", "settings read", "cold reopen"], events)
+        cold.assert_called_once()
+
+        leaves["move-empty.ack"] = ack.replace("\n4\n", "\n5\n")
+        with self.assertRaisesRegex(RuntimeError, "The empty Move acknowledgment differs"):
+            cold_reopen_selected_empty_move(private, moved, lambda: moved, lambda: settings("true"), destination, cold, timeout=0)
+        cold.assert_called_once()
+
     def test_recipe_death_admits_only_the_exact_armed_writer_and_its_cold_bindings(self):
         from run_library_folder_picker_ldplayer import read_recipe_writer_death
 
