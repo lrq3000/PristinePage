@@ -6,7 +6,7 @@ import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.RepositoryFailure
 
-internal data class AlbumDeletionFact(val kind: String, val id: String, val binding: String)
+internal data class AlbumDeletionFact(val kind: String, val id: String, val binding: String, val journalState: String?)
 internal data class AlbumDeletionRecord(val id: String, val revision: Long, val pageCount: Int, val title: String, val intent: ByteArray)
 
 /** Uses the same writable Room connection as the command. No paths, provider URIs, job inputs, recipe bytes or OCR text enter this projection. */
@@ -27,7 +27,8 @@ internal class AlbumDeletionQueries(private val db: SupportSQLiteDatabase) {
                     throw RepositoryFailure(OperationError(OperationErrorCode.RESOURCE_LIMIT, false, "album_delete_review_limit", album))
                 }
                 require(!rows.isNull(1) && !rows.isNull(2))
-                add(AlbumDeletionFact(rows.getString(0), rows.getString(1), rows.getString(2)))
+                val journalState = if (rows.isNull(3)) null else rows.getString(3)
+                add(AlbumDeletionFact(rows.getString(0), rows.getString(1), rows.getString(2), journalState))
             }
         }.sortedWith(compareBy(AlbumDeletionFact::kind, AlbumDeletionFact::id, AlbumDeletionFact::binding))
     }
@@ -263,10 +264,19 @@ internal const val ALBUM_FACTS = """
                  FROM OcrPageWork w JOIN pages p ON p.pageId=w.pageId
             UNION ALL SELECT 'OCR_PRODUCER',p.pageId,w.resultJobId || '/' || COALESCE(w.projectionVersion,0)
                 FROM OcrPageWork w JOIN pages p ON p.pageId=w.pageId WHERE w.resultJobId IS NOT NULL
-           UNION ALL SELECT 'OCR_RESULT',p.pageId, r.recipeRevision || '/' || r.sourcePixelSha256
-               FROM OcrResult r JOIN pages p ON p.pageId=r.pageId
+            UNION ALL SELECT 'OCR_RESULT',p.pageId, r.recipeRevision || '/' || r.sourcePixelSha256
+                FROM OcrResult r JOIN pages p ON p.pageId=r.pageId
             UNION ALL SELECT 'RENDER',r.renderId,r.state FROM renders r
-            UNION ALL SELECT CASE
+             UNION ALL SELECT 'ASSET_PIN',o.locator,p.ownerType || '/' || p.assetSha256
+                 FROM AssetPin p JOIN assetOwners o ON o.ownerId=p.ownerId
+            UNION ALL SELECT 'JOB_PIN',x.ownerId,x.sourceId || '/' || COALESCE(j.state,'')
+                FROM SourceReference x JOIN sources s ON s.sourceId=x.sourceId LEFT JOIN Job j ON j.jobId=x.ownerId WHERE x.ownerType='JOB'
+            UNION ALL SELECT 'PIN',s.sourceId,x.ownerType || '/' || x.ownerId
+                FROM SourceReference x JOIN sources s ON s.sourceId=x.sourceId
+          ),
+          factsWithJournalState(kind,id,binding,journalState) AS (
+             SELECT kind,id,binding,NULL FROM facts
+             UNION ALL SELECT CASE
                 WHEN (t.kind='INGEST' AND t.ownerId IN (SELECT sessionId FROM imports))
                   OR (t.kind='RENDER' AND EXISTS(SELECT 1 FROM Job j
                     WHERE j.jobId=t.ownerId AND j.kind='PAGE_RENDER' AND j.jobId IN (SELECT id FROM jobIds)))
@@ -274,17 +284,14 @@ internal const val ALBUM_FACTS = """
                     AND t.ownerId='named-album-v1:' || j.jobId AND j.kind='ALBUM_ARTIFACT' AND j.jobId IN (SELECT id FROM jobIds)))
                    OR t.transactionId IN (SELECT transactionId FROM textExports WHERE verified=1)
                 THEN 'JOURNAL' ELSE 'UNKNOWN_JOURNAL' END,
-                t.transactionId,t.ownerId || '/' || t.kind || '/' || t.state || '/' || t.attempt || '/' || t.updatedAt
-                 FROM FileTransaction t
-                 WHERE t.ownerId IN (SELECT id FROM owners) OR t.transactionId IN (SELECT transactionId FROM textExports)
-            UNION ALL SELECT 'ASSET_PIN',o.locator,p.ownerType || '/' || p.assetSha256
-                 FROM AssetPin p JOIN assetOwners o ON o.ownerId=p.ownerId
-           UNION ALL SELECT 'JOB_PIN',x.ownerId,x.sourceId || '/' || COALESCE(j.state,'')
-               FROM SourceReference x JOIN sources s ON s.sourceId=x.sourceId LEFT JOIN Job j ON j.jobId=x.ownerId WHERE x.ownerType='JOB'
-           UNION ALL SELECT 'PIN',s.sourceId,x.ownerType || '/' || x.ownerId
-               FROM SourceReference x JOIN sources s ON s.sourceId=x.sourceId
-         )
-    SELECT kind, CASE WHEN (typeof(id)='text' AND length(CAST(id AS BLOB))=36) THEN id END,
-         CASE WHEN (typeof(binding)='text' AND length(CAST(binding AS BLOB)) BETWEEN 1 AND 192) THEN binding END
-      FROM facts LIMIT 2049
+                 t.transactionId,t.ownerId || '/' || t.kind || '/' || t.state || '/' || t.attempt || '/' || t.updatedAt,
+                 CASE WHEN typeof(t.state)='text' THEN t.state END
+                  FROM FileTransaction t
+                  WHERE t.ownerId IN (SELECT id FROM owners) OR t.transactionId IN (SELECT transactionId FROM textExports)
+          )
+     SELECT kind, CASE WHEN (typeof(id)='text' AND length(CAST(id AS BLOB))=36) THEN id END,
+          CASE WHEN (typeof(binding)='text' AND length(CAST(binding AS BLOB)) BETWEEN 1 AND 192)
+               THEN binding END,
+          CASE WHEN length(CAST(journalState AS BLOB)) BETWEEN 1 AND 192 THEN journalState END
+       FROM factsWithJournalState LIMIT 2049
 """

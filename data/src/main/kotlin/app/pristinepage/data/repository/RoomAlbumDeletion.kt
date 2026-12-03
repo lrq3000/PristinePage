@@ -161,7 +161,9 @@ internal class RoomAlbumDeletion(
             count("UNDO") { it !in setOf("AVAILABLE", "APPLIED", "EXPIRED") } +
             count("SHARE") { it.substringBefore('/') !in setOf("ACTIVE", "REVOKED", "EXPIRED") || (it.substringAfter('/').toLongOrNull() ?: -1) < 0 } +
             count("PUBLICATION") { it !in UNRESOLVED_PUBLICATION && it !in TERMINAL_PUBLICATION } +
-            count("TEXT_EXPORT") { it !in JOURNAL_STATES } + count("JOURNAL") { it.split('/').getOrNull(2) !in JOURNAL_STATES } +
+            count("TEXT_EXPORT") { it !in JOURNAL_STATES } +
+            // The full receipt binding is retained for comparison; an OCR journal owner can itself contain a slash.
+            groups["JOURNAL"].orEmpty().count { it.journalState !in JOURNAL_STATES } +
             groups["UNKNOWN_JOURNAL"].orEmpty().size + groups["ASSET_PIN"].orEmpty().size
         val runningOcr = historicalOcr.values.count { it.state == "RUNNING" }
         // A newer authenticated pointer on the same page excludes the old job from the guarded publisher, even while its recorded lease survives.

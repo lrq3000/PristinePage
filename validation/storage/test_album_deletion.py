@@ -59,6 +59,9 @@ class AlbumDeletionSqlTest(unittest.TestCase):
     def query(self, name, *arguments):
         return self.db.execute(self.statement(name), arguments)
 
+    def facts(self, album):
+        return [row[:3] for row in self.query("ALBUM_FACTS", album)]
+
     def test_compare_and_set_tombstones_only_named_active_revision_once(self):
         self.assertEqual(0, self.query("TOMBSTONE_ALBUM", 2, 7, 7, self.album, 9).rowcount)
         self.assertEqual(1, self.query("TOMBSTONE_ALBUM", 2, 7, 7, self.album, 1).rowcount)
@@ -89,14 +92,14 @@ class AlbumDeletionSqlTest(unittest.TestCase):
         self.assertEqual((1,), self.query("UNCOVERED_OWNER", self.album).fetchone())
 
     def test_new_same_album_artifact_and_share_change_the_actual_bound_projection(self):
-        before = self.query("ALBUM_FACTS", self.album).fetchall()
+        before = self.facts(self.album)
         snapshot, artifact, share = (str(UUID(int=n)) for n in (10, 11, 12))
         self.db.execute("INSERT INTO ExportSnapshot VALUES (?, ?, 1, ?, x'01', 'PRIVATE_READY', 0, 900)",
                         (snapshot, self.album, "f" * 64))
         self.db.execute("INSERT INTO ExportArtifact VALUES (?, ?, 0, 'image/jpeg', 'artifact', ?, 5, 1, 'VERIFIED', 'READY', 0)",
                         (artifact, snapshot, "8" * 64))
         self.db.execute("INSERT INTO ShareLease VALUES (?, ?, 'share', 'ACTIVE', 0, 800, NULL)", (share, artifact))
-        after = self.query("ALBUM_FACTS", self.album).fetchall()
+        after = self.facts(self.album)
         self.assertEqual({
             ("SNAPSHOT", snapshot, "PRIVATE_READY"),
             ("ARTIFACT", artifact, "READY"),
@@ -125,9 +128,9 @@ class AlbumDeletionSqlTest(unittest.TestCase):
                         NULL, NULL, NULL, NULL, NULL, zeroblob(90), 1, NULL, 7)""", (self.tx, self.album))
         self.db.execute("INSERT INTO AssetPin VALUES ('DOCUMENT', ?, ?, 'fixture', x'01')", (self.album, "a" * 64))
         self.assertIn(("UNKNOWN_JOURNAL", self.tx, f"{self.album}/FUTURE_OPERATION/INTENT/1/7"),
-                      self.query("ALBUM_FACTS", self.album).fetchall())
-        self.assertIn(("ASSET_PIN", self.album, f"DOCUMENT/{'a' * 64}"), self.query("ALBUM_FACTS", self.album).fetchall())
-        self.assertEqual([], self.query("ALBUM_FACTS", self.other).fetchall())
+                      self.facts(self.album))
+        self.assertIn(("ASSET_PIN", self.album, f"DOCUMENT/{'a' * 64}"), self.facts(self.album))
+        self.assertEqual([], self.facts(self.other))
 
     def test_journal_inventory_limits_only_count_album_owned_rows(self):
         self.db.executemany("""INSERT INTO FileTransaction VALUES (?, 'FUTURE_OPERATION', ?, 'INTENT',
@@ -149,14 +152,14 @@ class AlbumDeletionSqlTest(unittest.TestCase):
         self.db.executemany("INSERT INTO SourceReference VALUES ('JOB', ?, ?, 0)", [(ocr, self.source), (render, self.source)])
         self.db.execute("""INSERT INTO FileTransaction VALUES (?, 'RENDER', ?, 'INTENT',
                         NULL, NULL, NULL, NULL, NULL, x'01', 1, NULL, 7)""", (journal, render))
-        before = self.query("ALBUM_FACTS", self.album).fetchall()
+        before = self.facts(self.album)
         self.assertIn(("OCR_JOB", ocr, f"{self.page}/{self.source}/RUNNING/{digest}/1/1"), before)
         self.assertIn(("OCR_JOB", current, f"{self.page}/{self.source}/PENDING/{digest}/2/1"), before)
         self.assertIn(("OCR", self.page, f"{current}/2/{digest}/1"), before)
         self.assertIn(("JOURNAL", journal, f"{render}/RENDER/INTENT/1/7"), before)
         self.db.execute("UPDATE FileTransaction SET state='SEALED' WHERE transactionId=?", (journal,))
-        self.assertIn(("JOURNAL", journal, f"{render}/RENDER/SEALED/1/7"), self.query("ALBUM_FACTS", self.album).fetchall())
-        self.assertEqual([], self.query("ALBUM_FACTS", self.other).fetchall())
+        self.assertIn(("JOURNAL", journal, f"{render}/RENDER/SEALED/1/7"), self.facts(self.album))
+        self.assertEqual([], self.facts(self.other))
 
     def test_export_text_from_the_same_album_remains_in_the_disclosed_footprint(self):
         producer, artifact, txn = (str(UUID(int=n)) for n in (10, 11, 12))
@@ -166,12 +169,16 @@ class AlbumDeletionSqlTest(unittest.TestCase):
         payload = "\0".join(("pristinepage-ocr-text-export-v1", txn, artifact, producer, "f" * 64, "e" * 64, "21")).encode()
         self.db.execute("""INSERT INTO FileTransaction VALUES (?, 'OCR_TEXT', ?, 'COMMITTED',
                         NULL, NULL, NULL, NULL, NULL, ?, 1, NULL, 0)""", (txn, artifact, payload))
-        self.assertIn(("TEXT_EXPORT", txn, "COMMITTED"), self.query("ALBUM_FACTS", self.album).fetchall())
-        self.db.execute("UPDATE FileTransaction SET ownerId=? WHERE transactionId=?", (f"ocr:{producer}/{artifact}", txn))
-        self.assertIn(("TEXT_EXPORT", txn, "COMMITTED"), self.query("ALBUM_FACTS", self.album).fetchall())
-        self.assertEqual([], self.query("ALBUM_FACTS", self.other).fetchall())
+        for owner in (artifact, f"ocr:{producer}/{artifact}"):
+            with self.subTest(owner=owner):
+                self.db.execute("UPDATE FileTransaction SET ownerId=? WHERE transactionId=?", (owner, txn))
+                rows = self.query("ALBUM_FACTS", self.album).fetchall()
+                self.assertIn(("TEXT_EXPORT", txn, "COMMITTED"), [row[:3] for row in rows])
+                self.assertIn(("JOURNAL", txn, f"{owner}/OCR_TEXT/COMMITTED/1/0", "COMMITTED"), rows)
+                self.assertFalse(any(row[0] == "UNKNOWN_JOURNAL" for row in rows))
+        self.assertEqual([], self.facts(self.other))
         self.db.execute("UPDATE FileTransaction SET payload=? WHERE transactionId=?", (payload.replace(b"f" * 64, b"a" * 64), txn))
-        self.assertIn(("TEXT_EXPORT", txn, "UNVERIFIED"), self.query("ALBUM_FACTS", self.album).fetchall())
+        self.assertIn(("TEXT_EXPORT", txn, "UNVERIFIED"), self.facts(self.album))
         plan = [step[3] for step in self.db.execute("EXPLAIN QUERY PLAN " + self.statement("ALBUM_FACTS"), (self.album,))]
         self.assertTrue(any("SEARCH modern" in step and "kind=? AND ownerId>? AND ownerId<?" in step for step in plan), plan)
 
@@ -195,8 +202,9 @@ class AlbumDeletionSqlTest(unittest.TestCase):
         owner = f"ocr:{producer}/{artifact}" if modern else artifact
         self.db.execute("""INSERT INTO FileTransaction VALUES (?, 'OCR_TEXT', ?, 'COMMITTED',
                         NULL, NULL, NULL, NULL, NULL, ?, 1, NULL, 0)""", (txn, owner, payload))
-        self.assertIn(("TEXT_EXPORT", txn, "UNVERIFIED"), self.query("ALBUM_FACTS", self.album).fetchall())
-        self.assertEqual([], self.query("ALBUM_FACTS", self.other).fetchall())
+        self.assertIn(("TEXT_EXPORT", txn, "UNVERIFIED"), self.facts(self.album))
+        self.assertIn(("UNKNOWN_JOURNAL", txn, f"{owner}/OCR_TEXT/COMMITTED/1/0"), self.facts(self.album))
+        self.assertEqual([], self.facts(self.other))
 
     def test_inventory_separates_a_metadata_receipt_from_file_authority(self):
         source = INVENTORY_SQL.read_text(encoding="utf-8")

@@ -1,5 +1,6 @@
 package app.pristinepage.data
 
+import android.database.Cursor
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.pristinepage.core.ocr.OcrConfiguration
@@ -12,6 +13,10 @@ import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.RenderPurpose
 import app.pristinepage.data.db.ALBUM_FACTS
 import app.pristinepage.data.db.OcrResultRow
+import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.files.DerivedFiles
+import app.pristinepage.data.files.DerivedFileTarget
+import app.pristinepage.data.files.DerivedKind
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.*
@@ -294,6 +299,91 @@ class RoomAlbumDeletionTest {
         }
     }
 
+    @Test fun committedLegacyTextExportIsRetainedWithoutBlockingAlbumDeletion() = runBlocking {
+        assertCommittedTextExportAllowsDeletion(modern = false)
+    }
+
+    @Test fun committedModernTextExportIsRetainedWithoutBlockingAlbumDeletion() = runBlocking {
+        assertCommittedTextExportAllowsDeletion(modern = true)
+    }
+
+    private suspend fun assertCommittedTextExportAllowsDeletion(modern: Boolean) {
+        val context = InstrumentationRegistry.getInstrumentation().context
+        val owned = Files.createTempDirectory(context.cacheDir.toPath(), "room-delete-text-").toFile()
+        try {
+            RoomSourceIngestIntegrationTest.Fixture(ownedRoot = owned).use { f ->
+                val child = f.reserve().single()
+                val committed = f.store.ingest(f.reference, child) as IngestResult.Committed
+                val revision = committed.documentRevision
+                val db = f.database
+                val sql = db.openHelper.writableDatabase
+                val metadata = RoomMetadataAccess(db, activation)
+                val repo = RoomDocumentRepository(metadata, RecipeAdmission { _, _ -> null })
+                val page = RoomEditablePages(metadata, db.catalog()).load(f.document, committed.pageId)
+                val configuration = OcrConfiguration("fixture-ocr", 1, OcrLayout.AUTOMATIC,
+                    OcrLanguagePacks(listOf(OcrLanguagePack("eng", "d".repeat(64)))))
+                val job = RoomOcrQueue(db).enqueue(page, configuration, rerun = false)
+                val binding = metadata.transaction { checkNotNull(RoomOcrCurrentWork(db).readInTransaction(page.pageId)).intent }
+                val text = "Synthetic text export"
+                publishText(db, job, binding, text)
+                assertEquals("SUCCEEDED", db.jobLeases().job(job.value)?.state)
+
+                val bytes = text.encodeToByteArray()
+                val transaction = TransactionId(UUID.randomUUID().toString())
+                val artifact = ArtifactId(UUID.randomUUID().toString())
+                val intent = OcrTextExportIntent(transaction, artifact, job, binding.digest, ExportAssemblyInput.digest(bytes), bytes.size.toLong())
+                val payload = intent.encode()
+                val owner = if (modern) intent.journalOwner else artifact.value
+                val files = DerivedFiles(f.root)
+                val staged = files.stage(transaction.value, DerivedFileTarget(DerivedKind.OCR_TEXT, artifact.value),
+                    intent.byteCount, { it.write(bytes) })
+                val sealed = files.seal(staged, payload)
+                val final = files.move(sealed)
+                sql.execSQL("""INSERT INTO FileTransaction VALUES (?, 'OCR_TEXT', ?, 'COMMITTED', ?, ?, ?, ?, ?, ?, 1, NULL, 7)""",
+                    arrayOf<Any>(transaction.value, owner, "staging/${transaction.value}/derived.part",
+                        "ocr-text-exports/${artifact.value}/text.bin", sealed.sealSha256, intent.textSha256, intent.byteCount, payload))
+                val original = f.files.finalFile(checkNotNull(db.catalog().source(committed.sourceId.value)).sourceBlobId)
+                fun rows(query: String): List<List<Any?>> = sql.query(query).use { cursor ->
+                    buildList {
+                        while (cursor.moveToNext()) add((0 until cursor.columnCount).map { column ->
+                            if (cursor.getType(column) == Cursor.FIELD_TYPE_BLOB) cursor.getBlob(column).toList()
+                            else cursor.getString(column)
+                        })
+                    }
+                }
+                val retainedQueries = listOf("SELECT * FROM Page", "SELECT * FROM Source", "SELECT * FROM SourceBlob",
+                    "SELECT * FROM RecipeRevision", "SELECT * FROM SourceReference ORDER BY ownerType, ownerId",
+                    "SELECT * FROM FileTransaction WHERE kind='OCR_TEXT'")
+                val before = retainedQueries.map(::rows)
+                assertArrayEquals(f.bytes, original.readBytes())
+                assertArrayEquals(bytes, final.readBytes())
+
+                val review = repo.prepareDocumentDeletion(f.document, revision)
+                assertEquals(1, review.footprint.privateExports)
+                assertEquals(0, review.footprint.unresolvedWork)
+                assertFalse(review.footprint.blocked)
+                // A journal update without a document revision change still invalidates the displayed review.
+                sql.execSQL("UPDATE FileTransaction SET updatedAt=8 WHERE transactionId=?", arrayOf<Any>(transaction.value))
+                assertEquals(DocumentMutationResult.Conflict(revision), repo.deleteDocument(f.document, revision, review.confirmationId))
+                sql.execSQL("UPDATE FileTransaction SET updatedAt=7 WHERE transactionId=?", arrayOf<Any>(transaction.value))
+                val fresh = repo.prepareDocumentDeletion(f.document, revision)
+                val applied = repo.deleteDocument(f.document, revision, fresh.confirmationId) as DocumentMutationResult.Applied
+                assertEquals(revision + 1, applied.documentRevision)
+                assertEquals(listOf(committed.pageId), applied.affectedPageIds)
+                assertEquals(fresh.footprint, repo.readDocumentDeletion(f.document, fresh.confirmationId)?.footprint)
+                assertTrue(repo.deleteDocument(f.document, revision, fresh.confirmationId) is DocumentMutationResult.Rejected)
+                assertEquals(listOf(listOf("TOMBSTONED")), rows("SELECT lifecycle FROM Document"))
+                assertEquals(listOf(listOf("1")), rows("SELECT COUNT(*) FROM Confirmation WHERE action='DELETE_DOCUMENT'"))
+                assertEquals(before, retainedQueries.map(::rows))
+                assertArrayEquals(f.bytes, original.readBytes())
+                assertArrayEquals(bytes, final.readBytes())
+                f.assertForeignKeys()
+            }
+        } finally {
+            check(owned.deleteRecursively() && !owned.exists())
+        }
+    }
+
     @Test fun pendingProducerCannotAuthorizeACommittedTextExportAtDeletionReview() = runBlocking {
         assertContradictoryTextExportBlocksDeletion(modern = true)
     }
@@ -311,14 +401,7 @@ class RoomAlbumDeletionTest {
         val job = RoomOcrQueue(database).enqueue(page, configuration, rerun = false)
         val binding = metadata.transaction { checkNotNull(RoomOcrCurrentWork(database).readInTransaction(page.pageId)).intent }
         val bytes = "Synthetic text export".encodeToByteArray()
-        if (!modern) {
-            val owners = LeaseOwnerLiveness { LeaseOwnerState.ALIVE }
-            val attempts = RoomOcrAttempts(database, owners, leaseClock = { 0L })
-            val request = RoomOcrAttempts.Request(job, binding)
-            assertTrue(attempts.admit(request))
-            val lease = (attempts.start(request, UUID.randomUUID().toString(), 500) as AcquireLeaseResult.Granted).lease
-            RoomOcrResults(database, owners, leaseClock = { 0L }).publish(request, lease, OcrText(bytes.decodeToString()))
-        }
+        if (!modern) publishText(database, job, binding, bytes.decodeToString())
         val transaction = TransactionId(UUID.randomUUID().toString())
         val artifact = ArtifactId(UUID.randomUUID().toString())
         val intent = OcrTextExportIntent(transaction, artifact, job, binding.digest, ExportAssemblyInput.digest(bytes), bytes.size.toLong())
@@ -343,6 +426,15 @@ class RoomAlbumDeletionTest {
             assertArrayEquals(payload, it.getBlob(0))
         }
         f.assertForeignKeys()
+    }
+
+    private suspend fun publishText(database: PristineDatabase, job: JobId, binding: OcrJobInput, text: String) {
+        val owners = LeaseOwnerLiveness { LeaseOwnerState.ALIVE }
+        val attempts = RoomOcrAttempts(database, owners, leaseClock = { 0L })
+        val request = RoomOcrAttempts.Request(job, binding)
+        assertTrue(attempts.admit(request))
+        val lease = (attempts.start(request, UUID.randomUUID().toString(), 500) as AcquireLeaseResult.Granted).lease
+        RoomOcrResults(database, owners, leaseClock = { 0L }).publish(request, lease, OcrText(text))
     }
 
     @Test fun frozenExportAndCommittedIngestReplaySurviveWithoutAdmittingANewFreeze() = runBlocking {
