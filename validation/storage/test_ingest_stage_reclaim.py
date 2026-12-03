@@ -61,8 +61,8 @@ def ledger_sql(name):
         raise AssertionError("Private reclaim CAS SQL is missing")
     sql = source.read_text(encoding="utf-8")
     def resolve(key):
-        multi, single = re.search(rf'const val {key} = (?:"""(.*?)"""|"([^"\n]*)")', sql, re.S).groups()
-        body = multi if multi is not None else single
+        multi, single, integer = re.search(rf'const val {key} = (?:"""(.*?)"""|"([^"\n]*)"|(\d+))', sql, re.S).groups()
+        body = multi or single or integer
         return re.sub(r'\$([A-Z_]+)', lambda match: resolve(match[1]), body)
     return resolve(name)
 
@@ -112,6 +112,51 @@ def structure(db):
 
 
 class IngestStageReclaimSqlTest(unittest.TestCase):
+    def test_reserve_never_grows_the_ledger_past_readable_capacity(self):
+        insert = ledger_sql("INSERT_INTENT")
+
+        def id_(number):
+            return f"aaaaaaaa-aaaa-4aaa-8aaa-{number:012d}"
+
+        def slot(number):
+            return (id_(number), 1, id_(1), 1, "a" * 64, id_(2000 + number), 1, id_(4000 + number), DOC, ROLE,
+                    b"binding", "b" * 64, 10)
+
+        def reserve(db, row):
+            return db.execute(insert, (*row, row[5], row[7], row[6])).rowcount
+
+        def seed(db, row):
+            db.execute("INSERT INTO IngestStageReclaim VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (*row[:12], "INTENT", 1, row[12], None, None, None))
+
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            initialize(db, 9)
+            for number in range(1, 1027):
+                row = slot(number)
+                ingest(db, row[5], row[7], row[6], "COMMITTED", b"\x00\xff")
+                if number < 1024:
+                    seed(db, row)
+            self.assertEqual((1023,), db.execute("SELECT COUNT(*) FROM IngestStageReclaim").fetchone())
+            last = slot(1024)
+            self.assertEqual(1, reserve(db, last))
+            self.assertEqual(0, reserve(db, slot(1025)))
+            self.assertEqual((1024,), db.execute("SELECT COUNT(*) FROM IngestStageReclaim").fetchone())
+
+            self.assertEqual((1024,), db.execute(ledger_sql("KEY_COVERAGE")).fetchone())
+            keys = {"transaction": last[5], "item": last[7], "attempt": last[6], "id": last[0]}
+            selected = "SELECT state,generation FROM IngestStageReclaim WHERE " + ledger_sql("KEY_LOOKUP")
+            self.assertEqual([("INTENT", 1)], db.execute(selected, keys).fetchall())
+            self.assertEqual(1, db.execute(ledger_sql("AUTHORIZE_MOVE"), (11, b"witness", *last)).rowcount)
+            self.assertEqual([("MOVED", 2)], db.execute(selected, keys).fetchall())
+            self.assertEqual(1, db.execute(ledger_sql("ACKNOWLEDGE"), (12, *last, 11, b"witness")).rowcount)
+            self.assertEqual([("COMMITTED", 3)], db.execute(selected, keys).fetchall())
+
+            seed(db, slot(1025))
+            self.assertEqual((1025,), db.execute(ledger_sql("KEY_COVERAGE")).fetchone())
+            self.assertEqual(0, reserve(db, slot(1026)))
+            self.assertEqual((1025,), db.execute("SELECT COUNT(*) FROM IngestStageReclaim").fetchone())
+
     def test_private_schema_query_includes_every_fts_trigger_and_detects_a_changed_tail(self):
         source = DB.parent / "library/RoomDefaultRetirementCatalog.kt"
         reader = DB.parent / "library/RoomLibraryCatalogReader.kt"

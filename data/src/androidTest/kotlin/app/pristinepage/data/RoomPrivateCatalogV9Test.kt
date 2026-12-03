@@ -163,6 +163,57 @@ class RoomPrivateCatalogV9Test {
         }
     }
 
+    @Test fun theLastReservationCanBeReadAndAdvanceAtLedgerCapacity() = runBlocking(Dispatchers.IO) {
+        withScratch { root ->
+            privateRoom(File(root, "full-ledger.db")).useRoom { db ->
+                val sql = db.openHelper.writableDatabase
+                val (binding, receipt) = binding()
+                val ingest = binding.ingest
+                sql.execSQL("INSERT INTO Document VALUES (?, 'Synthetic album', 1, 'ACTIVE', 0, 0, NULL)", arrayOf(ingest.documentId))
+                seedIngest(sql, binding, receipt)
+                fun seedSpentSlot(number: Int) {
+                    val transaction = id(2000 + number)
+                    val item = id(4000 + number)
+                    sql.execSQL("""INSERT INTO FileTransaction(transactionId,kind,ownerId,state,payload,attempt,updatedAt)
+                        VALUES (?,'INGEST',?,'COMMITTED',X'',1,0)""", arrayOf(transaction, item))
+                    sql.execSQL("""INSERT INTO IngestStageReclaim(reclaimId,formatVersion,libraryId,activation,storeRootKey,ingestTransactionId,
+                        ingestAttempt,itemId,documentId,stageRole,binding,bindingSha256,state,generation,reservedAt)
+                        VALUES (?,1,?,1,?,?,1,?,?,'COMMITTED_INGEST_ORIGINAL_PART',X'00',?,'INTENT',1,0)""",
+                        arrayOf(id(number + 100), binding.issuer.pair.libraryId, binding.issuer.storeRootKey, transaction, item,
+                            ingest.documentId, "f".repeat(64)))
+                }
+                // Fill the ledger with disjoint canonical keys. The candidate itself has an authenticated ingest receipt.
+                db.runInTransaction { repeat(1024, ::seedSpentSlot) }
+                val ledger = RoomIngestStageReclaim(db)
+                val keys = RoomIngestStageReclaim.Keys(ingest.transactionId, ingest.itemId, ingest.attempt)
+                assertEquals(Status.Clear, ledger.status(keys))
+                assertFalse(ledger.reserve(binding))
+                assertEquals("1024", sql.scalar("SELECT count(*) FROM IngestStageReclaim"))
+
+                sql.execSQL("DELETE FROM IngestStageReclaim WHERE reclaimId=?", arrayOf(id(1123)))
+                assertEquals("1023", sql.scalar("SELECT count(*) FROM IngestStageReclaim"))
+                assertTrue(ledger.reserve(binding))
+                assertEquals("1024", sql.scalar("SELECT count(*) FROM IngestStageReclaim"))
+                val intent = ReclaimRecord.Intent(binding)
+                assertEquals(RoomIngestStageReclaim.Lookup.Found(intent), ledger.read(keys, binding.id))
+                val witness = ReclaimMoveWitness(binding.id, IngestStageReclaimCodec.digest(IngestStageReclaimCodec.encode(binding)),
+                    binding.files.stageParent, node(14), binding.files.stage)
+                assertTrue(ledger.markMoved(intent, 22, witness))
+                val moved = ReclaimRecord.Moved(binding, 22, witness)
+                assertEquals(RoomIngestStageReclaim.Lookup.Found(moved), ledger.read(keys, binding.id))
+                assertTrue(ledger.acknowledge(moved, 23))
+                assertEquals(Status.Observed(binding.id, ReclaimPhase.COMMITTED), ledger.status(keys))
+
+                // An over-limit catalog can only be manufactured by bypassing reserve in the fixture.
+                seedSpentSlot(1024)
+                assertEquals("1025", sql.scalar("SELECT count(*) FROM IngestStageReclaim"))
+                assertEquals(Status.Conflict, ledger.status(keys))
+                assertFalse(ledger.reserve(binding))
+                assertEquals("1025", sql.scalar("SELECT count(*) FROM IngestStageReclaim"))
+            }
+        }
+    }
+
     @Test fun retirementLedgerRefusesAllOccupiedPhasesOfTheClosedPrivateCatalog() = runBlocking(Dispatchers.IO) {
         withScratch { root ->
             val (binding, receipt) = binding()
@@ -232,7 +283,7 @@ class RoomPrivateCatalogV9Test {
             val selected = authority.chooseFolder(old, next, grant, generation)
             val issuing = authority.read() as Folder
             val activation = LibraryActivation(selected.identity.libraryId, selected.identity.activation)
-            val digest = (selected.location as ActiveLibraryFence.Location.Folder).verificationSha256
+            val digest = checkNotNull((selected.location as ActiveLibraryFence.Location.Folder).verificationSha256)
             val owner = "pristinepage-selected-atelier-private-v1\n${activation.number}\n$digest\n".toByteArray(Charsets.US_ASCII) +
                 generation.encode()
             val original = byteArrayOf(40, 41, 42)
@@ -258,14 +309,17 @@ class RoomPrivateCatalogV9Test {
                     val files = SourceFiles(slot.originals.toFile())
                     val ports = PrivateImportStore.bindAtelier(v8, files, FileOperationOwners(slot.originals.toFile()),
                         provider, inspector, admission, recoverDefault = false)
-                    val draftId = slot.bindings.create(null) { ports.acquisition.create("Retained Selected", null, null).id }
-                    val draft = checkNotNull(ports.acquisition.pending())
-                    assertEquals(draftId, draft.id)
+                    // This v1 owner predates per-draft binding files. Seed its new-album draft directly in the retained v8 database.
+                    val draft = ports.acquisition.create("Retained Selected", null, null)
                     val parent = ports.acquisition.begin(draft)
                     val reference = "content://synthetic/retained"
                     val item = ports.sessions.prepareSelection(parent, listOf(reference)).childIds.single()
                     assertTrue(ports.boundIngress.ingestBoundProvider(reference, item) is IngestResult.Committed)
-                    ports.acquisition.finish(ports.acquisition.refresh(draft))
+                    ports.acquisition.finish(ports.acquisition.refresh(draft)).also {
+                        Files.newDirectoryStream(slot.database.parent, "draft-binding-*").use { bindings ->
+                            assertFalse(bindings.iterator().hasNext())
+                        }
+                    }
                 } finally { v8.close() }
             })
             assertTrue(initial.editing)
@@ -281,15 +335,27 @@ class RoomPrivateCatalogV9Test {
                         emptyList(), emptyList())
                 }
             }
-            val published = File(files, "published.sqlite")
+            val publicationDirectory = Files.createDirectory(files.toPath().resolve("acquisition-stage"))
+            val published = publicationDirectory.resolve("published.sqlite").toFile()
             val staged = checkNotNull(drafts.withFrozenDraft(issuing, initial, listOf(page), { renderer }) { frozen ->
                 val blob = frozen.snapshot.originals.single()
                 frozen.openOriginal(blob.sourceBlobId).use { assertArrayEquals(original, it.readBytes()) }
-                RoomSelectedAtelierAcquisitionStage(context).stage(TransactionId(id(34)), empty, frozen.snapshot, null, published, {},
+                val stage = RoomSelectedAtelierAcquisitionStage(context)
+                val operation = TransactionId(id(34))
+                val forbidden = File(files, published.name)
+                val refusal = runCatching {
+                    stage.stage(operation, empty, frozen.snapshot, null, forbidden, {},
+                        openSelectedOriginal = { error("Root refusal must precede original access") },
+                        openDraftOriginal = { error("Root refusal must precede original access") })
+                }.exceptionOrNull() as? RepositoryFailure
+                assertEquals("selected_acquisition_stage_not_isolated", refusal?.error?.safeMessageKey)
+                assertFalse(forbidden.exists())
+                stage.stage(operation, empty, frozen.snapshot, null, published, {},
                     openSelectedOriginal = { error("The empty predecessor has no original") },
                     openDraftOriginal = { frozen.openOriginal(it.value) })
             })
             assertEquals(8, staged.schema)
+            assertEquals(staged.catalog, fingerprintClosedLibraryCatalog(published) {})
             assertEquals(generation.catalog, fingerprintClosedLibraryCatalog(predecessor) {})
             reader.read(published) { sql ->
                 val result = LibraryPortableCatalogProjection(sql) {}.snapshot()

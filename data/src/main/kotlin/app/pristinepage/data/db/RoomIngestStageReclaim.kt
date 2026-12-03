@@ -16,15 +16,17 @@ private const val HEX_DIGIT = "[0-9a-f]"
 private const val UUID_GROUP = "$HEX_DIGIT$HEX_DIGIT$HEX_DIGIT$HEX_DIGIT"
 private const val UUID_GLOB = "$UUID_GROUP$UUID_GROUP-$UUID_GROUP-$UUID_GROUP-$UUID_GROUP-$UUID_GROUP$UUID_GROUP$UUID_GROUP"
 
-// An invalid key might alias any requested slot. Admit only complete coverage of the key columns; never cast a malformed key into a match or skip it.
-private const val UNCERTAIN_KEYS = """
-    SELECT count(*) > 1024 OR coalesce(max(badKey), 0) != 0 FROM (
+private const val RECLAIM_KEY_LIMIT = 1024
+
+// An invalid key might alias any requested slot. Return -1 for malformed keys, or the row count capped at one overflow witness.
+private const val KEY_COVERAGE = """
+    SELECT CASE WHEN coalesce(max(badKey), 0) != 0 THEN -1 ELSE count(*) END FROM (
         SELECT CASE WHEN
             (typeof(reclaimId) = 'text' AND length(CAST(reclaimId AS BLOB)) = 36 AND reclaimId GLOB '$UUID_GLOB')
             AND (typeof(ingestTransactionId) = 'text' AND length(CAST(ingestTransactionId AS BLOB)) = 36 AND ingestTransactionId GLOB '$UUID_GLOB')
             AND (typeof(itemId) = 'text' AND length(CAST(itemId AS BLOB)) = 36 AND itemId GLOB '$UUID_GLOB')
             AND (typeof(ingestAttempt) = 'integer' AND ingestAttempt BETWEEN 1 AND 2147483647)
-            THEN 0 ELSE 1 END AS badKey FROM IngestStageReclaim LIMIT 1025
+            THEN 0 ELSE 1 END AS badKey FROM IngestStageReclaim LIMIT $RECLAIM_KEY_LIMIT + 1
     )
 """
 
@@ -52,8 +54,8 @@ private const val ROW_SHAPE = """
 
 @Dao
 internal interface IngestStageReclaimDao {
-    @Query(UNCERTAIN_KEYS)
-    fun uncertainKeys(): Boolean
+    @Query(KEY_COVERAGE)
+    fun keyCoverage(): Int
 
     // The ITEM prefix also exposes an unsupported role at the same ITEM attempt. LIMIT 2 is sufficient to detect conflicting rows.
     @Query("""SELECT CASE WHEN (typeof(formatVersion) = 'integer' AND formatVersion > 1) THEN 2
@@ -86,7 +88,7 @@ private const val INSERT_INTENT = """
     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INTENT', 1
     WHERE NOT EXISTS (SELECT 1 FROM IngestStageReclaim WHERE ingestTransactionId = ?)
       AND NOT EXISTS (SELECT 1 FROM IngestStageReclaim WHERE itemId = ? AND ingestAttempt = ?)
-      AND NOT ($UNCERTAIN_KEYS)
+      AND ($KEY_COVERAGE) BETWEEN 0 AND $RECLAIM_KEY_LIMIT - 1
 """
 
 private const val IMMUTABLE_MATCH = """
@@ -178,7 +180,8 @@ internal class RoomIngestStageReclaim(private val database: PristineDatabase) {
     }
 
     private fun lookup(keys: Keys, id: String? = null): Lookup {
-        if (dao.uncertainKeys()) return Lookup.Conflict
+        // Existing records at capacity must remain readable and able to advance. Only admission of a new row needs a free slot.
+        if (dao.keyCoverage() !in 0..RECLAIM_KEY_LIMIT) return Lookup.Conflict
         val shapes = dao.candidateShapes(keys.transaction, keys.item, keys.attempt, id)
         if (shapes.isEmpty()) return Lookup.Clear
         when (shapes.singleOrNull()) {
