@@ -23,14 +23,14 @@ class NamedAlbumExportSqlTest(unittest.TestCase):
         self.db.execute("INSERT INTO ExportSnapshot VALUES (?,?,1,?,?, 'FROZEN',0,999)", (self.snapshot, doc[0], "a" * 64, b"v2"))
         self.args = dict(id=self.tx, owner="named-album-v1:" + uid(77), stage=f"staging/{self.tx}/derived.part",
                          final=f"exports/{self.snapshot}/{self.artifact}.bin", payload=b"frozen", audit=1,
-                         seal="b" * 64, hash="c" * 64, size=42)
+                          seal="b" * 64, hash="c" * 64, size=42, attempt=1)
         a = self.args
         self.db.execute("INSERT INTO FileTransaction VALUES (?,'EXPORT',?,'COPYING',?,?,NULL,NULL,NULL,?,1,NULL,0)",
                         (a["id"], a["owner"], a["stage"], a["final"], a["payload"]))
 
     def test_altering_exact_binding_or_replaying_an_old_phase_is_rejected(self):
         seal = self.args | dict(previous="COPYING", next="SEALED", previousSeal=None, previousHash=None, previousSize=None)
-        for drift in (dict(payload=b"other"), dict(final="other"), dict(owner="other"), dict(previous="MOVED")):
+        for drift in (dict(payload=b"other"), dict(final="other"), dict(owner="other"), dict(previous="MOVED"), dict(attempt=2)):
             self.assertEqual(0, self.query("advanceNamedAlbumArtifact", seal | drift).rowcount)
         self.assertEqual(1, self.query("advanceNamedAlbumArtifact", seal).rowcount)
         self.assertEqual(0, self.query("advanceNamedAlbumArtifact", seal).rowcount)
@@ -82,7 +82,7 @@ class NamedAlbumExportSqlTest(unittest.TestCase):
     def test_failure_terminalizes_only_the_exact_incomplete_attempt_and_preserves_file_identity(self):
         a = self.args
         request = dict(id=a["id"], owner=a["owner"], stage=a["stage"], final=a["final"],
-                       payload=a["payload"], now=10, error="CANCELED")
+                       payload=a["payload"], now=10, error="CANCELED", attempt=1, next="FAILED")
         self.db.execute("UPDATE FileTransaction SET state='MOVED', sealSha256=?, expectedByteSha256=?, expectedByteCount=42 WHERE transactionId=?",
                         (a["seal"], a["hash"], a["id"]))
         self.assertEqual(0, self.query("failNamedAlbumIntent", request | dict(payload=b"other")).rowcount)

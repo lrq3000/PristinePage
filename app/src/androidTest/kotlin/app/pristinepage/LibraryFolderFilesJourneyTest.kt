@@ -94,6 +94,7 @@ import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.PageOutputSettings
 import app.pristinepage.data.model.RepositoryFailure
+import app.pristinepage.data.repository.NamedExportRequest
 import app.pristinepage.data.repository.RecipeAdmission
 import app.pristinepage.data.model.SaveRecipeResult
 import app.pristinepage.data.model.SourceBlobId
@@ -1349,7 +1350,7 @@ class LibraryFolderFilesJourneyTest {
             // The saturated 3×2 fixture aliases under JPEG 4:2:0. The admitted one-pixel derivative still freezes the same exact saved recipe/source.
             app.services.generateDefaultAlbumExport(expected, review, ExportSettings(ExportFormat.JPEG,
                 listOf(PageOutputSettings(page, OutputSpec(PixelSize(1, 1), RenderPurpose.EXPORT))), null,
-                AlbumJpegQuality.BALANCED.settings, emptyList(), AlbumExportScope(album.document.title, listOf(1))))
+                AlbumJpegQuality.BALANCED.settings, emptyList(), AlbumExportScope(album.document.title, listOf(1))), NamedExportRequest())
         }
         fun privateProof() = observeMatchedRoom(database) { db ->
             val frozen = db.rawQuery("""
@@ -4069,7 +4070,7 @@ class LibraryFolderFilesJourneyTest {
                     val review = checkNotNull(AlbumExportReview.prepare(overview, null))
                     storage.generateDefaultAlbumExport(issuing, review, ExportSettings(ExportFormat.JPEG,
                         listOf(PageOutputSettings(page.pageId, OutputSpec(PixelSize(1, 1), RenderPurpose.EXPORT))), null,
-                        AlbumJpegQuality.BALANCED.settings, emptyList(), AlbumExportScope(overview.document.title, listOf(1))))
+                        AlbumJpegQuality.BALANCED.settings, emptyList(), AlbumExportScope(overview.document.title, listOf(1))), NamedExportRequest())
                     observeMatchedRoom(database) { db ->
                         db.rawQuery("SELECT ownerType FROM SourceReference WHERE sourceId=? AND ownerType='EXPORT_PAGE'",
                             arrayOf(page.sourceId.value)).use { cursor -> assertTrue(cursor.moveToFirst()) }

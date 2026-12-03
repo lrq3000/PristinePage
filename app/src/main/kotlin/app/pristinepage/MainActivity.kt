@@ -190,7 +190,10 @@ class MainActivity : ComponentActivity() {
                 launch {
                     try {
                         // Only the library owner initiates Room startup. The foreground OCR hint observes its verified default selection afterward.
-                        retained.state.first { it.recovery != null }.activation?.let(app.savedOcrSignals::onStartup)
+                        retained.state.first { it.recovery != null }.activation?.let {
+                            app.savedOcrSignals.onStartup(it)
+                            app.onNamedExportStartup(it)
+                        }
                     }
                     catch (canceled: CancellationException) { throw canceled }
                     catch (_: Exception) { /* Library startup owns the unavailable state. */ }
