@@ -22,6 +22,7 @@ import kotlinx.coroutines.ensureActive
 /** Never opens or replaces the Default database; the application lends the exact issuing graph exclusively. */
 internal class DefaultPopulatedMoveSource(
     private val app: Context, private val database: PristineDatabase, private val originals: File,
+    val sourceScope: DefaultSourceScope,
 ) {
     private val reader = RoomLibraryCatalogReader(app, MAX_PORTABLE_BYTES)
     private val files = SourceFiles(originals)

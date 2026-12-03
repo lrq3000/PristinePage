@@ -45,15 +45,16 @@ internal inline fun <T> withSelectedLibraryWriteLane(files: Path, block: (Select
 }
 
 /** Inventory may borrow the already-established interlock; it must never bootstrap it or bypass a writer. */
-internal fun <T> withExistingSelectedLibraryReadLane(files: Path, block: (SelectedLibraryWriteLease) -> T): T {
+internal inline fun <T> withExistingSelectedLibraryReadLane(files: Path, block: (SelectedLibraryWriteLease) -> T): T {
     if (!selectedLibraryProcessLane.tryLock()) throw SelectedLibraryWriteLaneBusy("Another selected library publication owns the write lane")
     try {
         requireSelectedPrivateWriteRoot(files)
         val path = files.resolve(SELECTED_LIBRARY_WRITE_LOCK)
-        fun lockIdentity(): BasicFileAttributes =
+        val lockIdentity = {
             Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS).also {
                 if (!it.isRegularFile || it.isSymbolicLink) throw IOException("The private selected library lock is unavailable")
             }
+        }
         val before = lockIdentity()
         FileChannel.open(path, READ, NOFOLLOW_LINKS).use { channel ->
             val lock = try { channel.tryLock(0, Long.MAX_VALUE, true) } catch (_: OverlappingFileLockException) { null }

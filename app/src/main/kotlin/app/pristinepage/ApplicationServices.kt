@@ -643,7 +643,14 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
         issuedAt: LibraryActivation, target: SavedOcrWork.Target, sessions: SavedOcrPreparer.SessionFactory,
     ): SavedOcrWork.Outcome = withDefaultLibrary(issuedAt) { graph ->
         if (canRunDefaultAutomaticWork(issuedAt)) {
-            graph.store.savedOcr.execute(target, SavedOcrPreparer(graph.renderer, graph.budget, sessions))
+            try {
+                graph.store.withDefaultSourceRead { loan ->
+                    graph.store.savedOcr.execute(target, SavedOcrPreparer(graph.sourceRenderer, graph.budget, sessions, loan))
+                }
+            } catch (failure: RepositoryFailure) {
+                if (failure.error.safeMessageKey != "default_source_unavailable") throw failure
+                SavedOcrWork.Outcome.BUSY
+            }
         } else SavedOcrWork.Outcome.BUSY
     } ?: if (libraryStartup.recordedDefaultActivation() == issuedAt) SavedOcrWork.Outcome.BUSY else SavedOcrWork.Outcome.OBSOLETE
 
@@ -894,9 +901,11 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     internal suspend fun generateDefaultAlbumExport(issuedAt: LibraryActivation, review: AlbumExportReview,
         settings: ExportSettings): NamedAlbumExports.Ready = readDefaultHome(issuedAt) { graph ->
         // The renderer and original store stay paired for the entire private artifact transaction.
-        val encoder = AlbumArtifactEncoder(File(context.cacheDir.canonicalFile, "album-export-scratch"), graph.store.committedSources,
-            graph.renderer, graph.budget)
-        graph.store.albumExports.export(review.documentId, review.expectedDocumentRevision, settings, AlbumArtifactEncoder.PROFILE, encoder)
+        graph.store.withDefaultSourceRead { loan ->
+            val encoder = AlbumArtifactEncoder(File(context.cacheDir.canonicalFile, "album-export-scratch"), loan,
+                graph.sourceRenderer.usingDefaultSource(loan), graph.budget)
+            graph.store.albumExports.export(review.documentId, review.expectedDocumentRevision, settings, AlbumArtifactEncoder.PROFILE, encoder, loan)
+        }
     }
 
     /** Borrow the issuing port through the actual external operation and its cleanup; nothing returns a live port. */
@@ -1232,7 +1241,7 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
                 RecoveryReport(0, 0, 0, 0, 0, emptyList())
             } else store.documents.reconcile()
             currentCoroutineContext().ensureActive()
-            return ApplicationImports(store, PhotoImportController(store.selections, store.sources), SourceDecoder(store.committedSources, normalizer),
+            return ApplicationImports(store, PhotoImportController(store.selections, store.sources), SourceDecoder(store.scopedDefaultOriginals(), normalizer),
                 budget, report, activation, decodeQueue, startupDeferred = !canReconcile)
                 .also {
                     defaultOperations = DefaultLibraryOperations(activation, it)
@@ -1268,22 +1277,34 @@ class ApplicationImports internal constructor(val store: PrivateImportStore, val
     private val startupRecoveryLane = Mutex()
 
     internal suspend fun reconcileStartupIfDeferred(admit: suspend () -> Boolean) {
-        if (!startupDeferred) return
+        if (!startupDeferred || !admit()) return
         startupRecoveryLane.withLock {
-            if (startupDeferred && admit()) {
+            if (startupDeferred) {
                 startupRecovery = store.documents.reconcile()
                 startupDeferred = false
             }
         }
     }
 
-    private val originals = OriginalPreviewBitmapLoader(OriginalPreviewLoader(store.committedSources, decoder, budget), budget)
+    internal val sourceRenderer = DefaultRenderCoordinator(decoder, GeometryEngine(budget), AppearanceEngine(budget), queue = decodeQueue)
     /** One queue per initialized Application graph, sharing the SAME decoded/intermediate/retained-output allowance. A val, not a factory/getter: Activity/editor consumers must not create independent processing slots or budgets. Construction opens no files and starts no work. */
-    val renderer: RenderCoordinator = DefaultRenderCoordinator(decoder, GeometryEngine(budget), AppearanceEngine(budget), queue = decodeQueue)
+    val renderer: RenderCoordinator = object : RenderCoordinator {
+        override suspend fun render(request: RenderRequest): RenderResult = try {
+            store.withDefaultSourceRead { sourceRenderer.usingDefaultSource(it).render(request) }
+        } catch (failure: RepositoryFailure) {
+            if (failure.error.safeMessageKey != "default_source_unavailable") throw failure
+            RenderResult(request, RenderStatus.STORAGE_FAILED, null, emptyList(), listOf(failure.error.safeMessageKey))
+        }
+    }
 
     /** Source overlays and recipe results can be requested together, but cannot both hold a full-source decode. */
     internal suspend fun originalPreview(sourceId: String, longEdge: Int = 1024): OriginalPreviewBitmap =
-        decodeQueue.withLock { originals.load(sourceId, longEdge) }
+        store.withDefaultSourceRead { loan ->
+            decodeQueue.withLock {
+                OriginalPreviewBitmapLoader(OriginalPreviewLoader(loan, decoder.withCommittedSources(loan), budget), budget)
+                    .load(sourceId, longEdge)
+            }
+        }
 
     override fun close() = store.close()
 }

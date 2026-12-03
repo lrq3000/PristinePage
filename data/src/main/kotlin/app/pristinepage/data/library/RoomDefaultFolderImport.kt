@@ -71,58 +71,68 @@ internal class RoomDefaultFolderImport(context: Context, private val database: P
     }
 
     /** No replay on failure: the one-use review is consumed before filesystem intent, and completed or unresolved disk state cannot renew it. */
-    suspend fun confirm(preview: DefaultFolderImportPreview, beforeIntent: () -> Unit): Unit = withContext(Dispatchers.IO) {
+    suspend fun confirm(preview: DefaultFolderImportPreview, sourceScope: DefaultSourceScope? = null, beforeIntent: () -> Unit): Unit = withContext(Dispatchers.IO) {
         val files = app.filesDir.toPath().toRealPath()
         val checkpoint = { coroutineContext.ensureActive() }
         withSelectedLibraryWriteLane(files) { lease ->
-            var privateKey: String? = null
-            fun current() {
-                checkpoint()
-                lease.requireCurrent(files)
-                requireDefault(preview.issuedAt)
-                privateKey?.let {
-                    if (localLibraryRootKey(root.toPath()) != it) throw IOException("The Default import store changed")
-                }
+            if (sourceScope == null) confirmInLane(preview, beforeIntent, files, lease, checkpoint) {}
+            else sourceScope.read { loan -> confirmInLane(preview, beforeIntent, files, lease, checkpoint, loan::requireCurrent) }
+        }
+    }
+
+    private suspend fun confirmInLane(
+        preview: DefaultFolderImportPreview, beforeIntent: () -> Unit, files: Path,
+        lease: SelectedLibraryWriteLease, checkpoint: () -> Unit, requireSource: () -> Unit,
+    ) {
+        var privateKey: String? = null
+        fun current() {
+            checkpoint()
+            lease.requireCurrent(files)
+            requireDefault(preview.issuedAt)
+            privateKey?.let {
+                if (localLibraryRootKey(root.toPath()) != it) throw IOException("The Default import store changed")
             }
-            current()
-            startup.requireNoDefaultMoveOnIo(files, preview.issuedAt, ::current)
-            if (!preview.claim()) throw IOException("The confirmed library import was already used")
-            val origin = startup.observeDefaultImportOrigin(files, preview.issuedAt)
-            // Settings' detached status may predate this confirmation. Recheck under the writer lane without forcing for every historical read.
-            val capacity = history.requireNewAttemptOnIo(preview.issuedAt, preview.operation, origin, checkpoint) {
-                checkpoint()
-                lease.requireCurrent(files)
-                if (startup.observeDefaultImportOrigin(files, preview.issuedAt) != origin) throw IOException("The Default library history owner changed")
-            }
-            current()
-            withStage(preview, ::current) { stage, binding, requireStage ->
-                capacity.requireCandidate(binding.candidate.byteCount)
-                rooms.requireFreshFileAdmission(binding, preview.baseline, preview.candidate, stage, preview.ocrReview, requireStage)
-                val originals = validateOriginals(preview, binding.candidate.byteCount, requireStage)
-                val compared = reader.usePortableSource(preview.incoming, requireStage) { source, incoming, open ->
-                    if (Files.notExists(root.toPath(), NOFOLLOW_LINKS)) {
-                        requireStage()
-                        if (root.toPath().parent != files) throw IOException("Unavailable Default storage")
-                        Files.createDirectory(root.toPath())
-                        if (!PlatformDirectorySync.sync(files.toFile())) throw IOException("Default storage durability is unavailable")
-                    }
-                    privateKey = localLibraryRootKey(canonicalLibraryDirectory(root, files))
-                    val proof = compareMatches(preview, incoming, requireStage, checkpoint, open)
-                    val sourceKey = selectedMergeRootKey(source.tree, checkNotNull(source.root))
-                    LocalDefaultImportPayloads(root).copy(binding, sourceKey, originals, requireStage, open, beforeIntent = {
-                        beforeIntent()
-                        LocalLibraryDirectory(root).retainDefaultImportCatalog(binding.operationId, stage.toPath(), requireStage)
-                    })
-                    proof
-                }
-                // Provider scope closes before Room writes. A refused close or lost source grant withholds the commit.
-                fun requireCommitAuthority() {
+        }
+        current()
+        startup.requireNoDefaultMoveOnIo(files, preview.issuedAt, ::current)
+        if (!preview.claim()) throw IOException("The confirmed library import was already used")
+        val origin = startup.observeDefaultImportOrigin(files, preview.issuedAt)
+        // Settings' detached status may predate this confirmation. Recheck under the writer lane without forcing for every historical read.
+        val capacity = history.requireNewAttemptOnIo(preview.issuedAt, preview.operation, origin, checkpoint) {
+            checkpoint()
+            lease.requireCurrent(files)
+            if (startup.observeDefaultImportOrigin(files, preview.issuedAt) != origin) throw IOException("The Default library history owner changed")
+        }
+        current()
+        withStage(preview, ::current) { stage, binding, requireStage ->
+            capacity.requireCandidate(binding.candidate.byteCount)
+            rooms.requireFreshFileAdmission(binding, preview.baseline, preview.candidate, stage, preview.ocrReview, requireStage)
+            val originals = validateOriginals(preview, binding.candidate.byteCount, requireStage)
+            val compared = reader.usePortableSource(preview.incoming, requireStage) { source, incoming, open ->
+                requireSource()
+                if (Files.notExists(root.toPath(), NOFOLLOW_LINKS)) {
                     requireStage()
-                    if (!reader.hasPortableSourceReadAccess(preview.incoming.tree)) throw IOException("The source library read grant changed")
+                    if (root.toPath().parent != files) throw IOException("Unavailable Default storage")
+                    Files.createDirectory(root.toPath())
+                    if (!PlatformDirectorySync.sync(files.toFile())) throw IOException("Default storage durability is unavailable")
                 }
-                if (!rooms.commit(binding, preview.baseline, preview.candidate, stage, compared, preview.ocrReview, ::requireCommitAuthority)) {
-                    throw IOException("The private library import was already completed")
-                }
+                privateKey = localLibraryRootKey(canonicalLibraryDirectory(root, files))
+                val proof = compareMatches(preview, incoming, requireStage, checkpoint, open)
+                val sourceKey = selectedMergeRootKey(source.tree, checkNotNull(source.root))
+                LocalDefaultImportPayloads(root).copy(binding, sourceKey, originals, requireStage, open, beforeIntent = {
+                    beforeIntent()
+                    LocalLibraryDirectory(root).retainDefaultImportCatalog(binding.operationId, stage.toPath(), requireStage)
+                })
+                proof
+            }
+            // Provider scope closes before Room writes. A refused close or lost source grant withholds the commit.
+            fun requireCommitAuthority() {
+                requireStage()
+                if (!reader.hasPortableSourceReadAccess(preview.incoming.tree)) throw IOException("The source library read grant changed")
+            }
+            requireSource()
+            if (!rooms.commit(binding, preview.baseline, preview.candidate, stage, compared, preview.ocrReview, ::requireCommitAuthority)) {
+                throw IOException("The private library import was already completed")
             }
         }
     }

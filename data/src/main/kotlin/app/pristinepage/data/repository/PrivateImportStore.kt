@@ -20,6 +20,8 @@ import app.pristinepage.data.files.SourceFiles
 import app.pristinepage.data.files.SourceInspector
 import app.pristinepage.data.library.AndroidLibraryBackupHistory
 import app.pristinepage.data.library.AndroidLibraryStartup
+import app.pristinepage.data.library.AndroidDefaultSourceScope
+import app.pristinepage.data.library.DefaultSourceScope
 import app.pristinepage.data.library.DefaultImportStatus
 import app.pristinepage.data.library.LibraryFolderExportReceipt
 import app.pristinepage.data.library.RoomDefaultImportHistory
@@ -32,14 +34,19 @@ import app.pristinepage.data.library.androidPrivateLibraryNode
 import app.pristinepage.data.library.requireDefaultNotRetired
 import app.pristinepage.data.library.withDefaultInventoryAdmission
 import app.pristinepage.data.model.ExportSnapshot
+import app.pristinepage.data.model.ImportSessionId
+import app.pristinepage.data.model.IngestResult
 import app.pristinepage.data.model.JobId
 import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.OrdinaryExportProfile
 import app.pristinepage.data.model.RepositoryFailure
+import app.pristinepage.data.model.SourceId
 import app.pristinepage.data.model.TransactionId
 import java.io.File
 import java.io.IOException
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.Files
 import java.nio.file.Path
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -52,6 +59,7 @@ class PrivateImportStore private constructor(
     private val database: PristineDatabase,
     private val root: File,
     private val privateFiles: Path,
+    private val sourceScope: DefaultSourceScope,
     private val defaultImportHistory: RoomDefaultImportHistory,
     private val owners: FileOperationOwners,
     private val terminalPngVerification: RoomTerminalPngReads.AcquiredSetVerification?,
@@ -75,6 +83,43 @@ class PrivateImportStore private constructor(
 
     override fun close() = exportLifetime.close()
 
+    /** Take before a decode/execution queue. Pass the loan to every nested original reader; it expires before return. */
+    suspend fun <T> withDefaultSourceRead(read: suspend (DefaultSourceRead) -> T): T {
+        var result: T? = null
+        try {
+            return sourceScope.read { lease -> read(DefaultSourceRead(sourceScope, lease, committedSources)).also { result = it } }
+        } catch (failure: Throwable) {
+            // A cancellation can prevent delivery after a renderer transferred an owned raster to this boundary.
+            try { (result as? AutoCloseable)?.close() }
+            catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
+            if (failure is IOException) {
+                throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "default_source_unavailable", null))
+            }
+            throw failure
+        }
+    }
+
+    class DefaultSourceRead internal constructor(
+        private val scope: DefaultSourceScope,
+        private val lease: DefaultSourceScope.Lease,
+        private val sources: CommittedSources,
+    ) : CommittedSources, ProducerCommittedSources {
+        override suspend fun load(sourceId: SourceId) = scope.read(lease) { sources.load(sourceId) }
+        override suspend fun loadForProducer(sourceId: SourceId, expected: ExportSourceBinding) =
+            scope.read(lease) { (sources as ProducerCommittedSources).loadForProducer(sourceId, expected) }
+
+        internal suspend fun <T> use(expected: DefaultSourceScope, read: suspend () -> T): T =
+            expected.read(lease) { read() }
+    }
+
+    /** For standalone decode callers which have not entered a render, OCR or export queue. */
+    fun scopedDefaultOriginals(): ScopedCommittedOriginals = ScopedCommittedOriginals { id, expected, read ->
+        withDefaultSourceRead { loan ->
+            val source = if (expected == null) loan.load(id) else loan.loadForProducer(id, expected)
+            read(source.binding(), source.file)
+        }
+    }
+
     /** Caller holds the exact issuing Default graph through this scope. The session owns only bounded in-process cursors and cannot reopen or recover the store. */
     internal suspend fun withDefaultInventory(
         activation: LibraryActivation, inspect: suspend (DefaultInventorySession) -> Unit,
@@ -89,7 +134,7 @@ class PrivateImportStore private constructor(
                     try {
                         val page = withContext(Dispatchers.IO) {
                             val active = { coroutineContext.ensureActive() }
-                            withDefaultInventoryAdmission(privateFiles, activation, ::androidPrivateLibraryNode, active) {
+                            withDefaultInventoryAdmission(privateFiles, activation, ::androidPrivateLibraryNode, active, sourceScope) {
                                 inventory.read(ticket, budget, active)
                             }
                         }
@@ -124,7 +169,7 @@ class PrivateImportStore private constructor(
                 if (!database.isOpen || root.toPath() != privateFiles.resolve("store")) inventoryUnavailable()
                 val checkpoint = { coroutineContext.ensureActive() }
                 try {
-                    withDefaultInventoryAdmission(privateFiles, activation, ::androidPrivateLibraryNode, checkpoint) {
+                    withDefaultInventoryAdmission(privateFiles, activation, ::androidPrivateLibraryNode, checkpoint, sourceScope) {
                         InventoryDirectories(root.toPath(), { androidPrivateLibraryNode(it).first }, ::androidPrivateLibraryNode,
                             requireSecureStreams = true, androidTopology = AndroidInventoryTopology(privateFiles)).use { directories ->
                             RoomCommittedIngestStageInspection(database, directories).inspect(transaction, checkpoint)
@@ -166,34 +211,37 @@ class PrivateImportStore private constructor(
         retainDestination: () -> Unit, beforePointerReplace: () -> Unit = {},
     ): app.pristinepage.data.library.LibraryActivation =
         app.pristinepage.data.library.AndroidLibraryStartup(context).confirmEmptyMove(scratch, preview, retainDestination, beforePointerReplace,
-            app.pristinepage.data.library.DefaultEmptyMoveSource(context, database, root))
+            app.pristinepage.data.library.DefaultEmptyMoveSource(context, database, root, sourceScope))
 
     suspend fun recoverDefaultMoveToEmptyFolder(scratch: File, activation: app.pristinepage.data.library.LibraryActivation, operation: String):
         app.pristinepage.data.library.LibraryActivation? =
         app.pristinepage.data.library.AndroidLibraryStartup(context).recoverEmptyMove(scratch, activation, operation,
-            app.pristinepage.data.library.DefaultEmptyMoveSource(context, database, root))
+            app.pristinepage.data.library.DefaultEmptyMoveSource(context, database, root, sourceScope))
 
     /** The application must keep the exact Default graph exclusively borrowed throughout this live cutover. */
     suspend fun moveDefaultToPopulatedFolder(scratch: File, preview: AndroidLibraryStartup.DefaultPopulatedMovePreview,
         retainDestination: () -> Unit, beforePointerReplace: () -> Unit = {},
     ): app.pristinepage.data.library.LibraryActivation =
         AndroidLibraryStartup(context).confirmDefaultPopulatedMove(scratch, preview,
-            app.pristinepage.data.library.DefaultPopulatedMoveSource(context, database, root), retainDestination, beforePointerReplace)
+            app.pristinepage.data.library.DefaultPopulatedMoveSource(context, database, root, sourceScope), retainDestination, beforePointerReplace)
 
     suspend fun recoverDefaultMoveToPopulatedFolder(scratch: File, activation: app.pristinepage.data.library.LibraryActivation, operation: String):
         app.pristinepage.data.library.LibraryActivation? =
         AndroidLibraryStartup(context).recoverDefaultPopulatedMove(scratch, activation, operation,
-            app.pristinepage.data.library.DefaultPopulatedMoveSource(context, database, root))
+            app.pristinepage.data.library.DefaultPopulatedMoveSource(context, database, root, sourceScope))
 
     /** A detached review of the current Default graph and the exact read-only Files source. */
     suspend fun inspectDefaultFolderImport(activation: app.pristinepage.data.library.LibraryActivation, source: android.net.Uri, scratch: File):
         app.pristinepage.data.library.DefaultFolderImportPreview =
-        app.pristinepage.data.library.RoomDefaultFolderImport(context, database, root, scratch, defaultImportHistory).prepare(activation, source)
+        sourceScope.read {
+            app.pristinepage.data.library.RoomDefaultFolderImport(context, database, root, scratch, defaultImportHistory).prepare(activation, source)
+        }
 
     /** Application retains the exclusive Default graph loan; this does not replace or close that graph. */
     suspend fun importIntoDefaultFolder(preview: app.pristinepage.data.library.DefaultFolderImportPreview, scratch: File,
         beforeIntent: () -> Unit,
-    ) = app.pristinepage.data.library.RoomDefaultFolderImport(context, database, root, scratch, defaultImportHistory).confirm(preview, beforeIntent)
+    ) = app.pristinepage.data.library.RoomDefaultFolderImport(context, database, root, scratch, defaultImportHistory)
+        .confirm(preview, sourceScope, beforeIntent)
 
     /** Caller must have obtained the exact writable Files capability for an explicit backup. Does not change the active location. */
     suspend fun exportLibraryTo(request: LibraryFolderExportRequest): LibraryFolderExportReceipt =
@@ -204,9 +252,11 @@ class PrivateImportStore private constructor(
     internal suspend fun exportLibraryTo(request: LibraryFolderExportRequest,
         beforeMarker: ((String, String) -> Nothing)?,
     ): LibraryFolderExportReceipt = exportLifetime.retainLibraryBackup {
-        RoomLibraryFolderExport(context, database, root).write(request, beforeMarker?.let { observer ->
-            { generation -> observer(generation.libraryId, generation.id) }
-        })
+        sourceScope.read {
+            RoomLibraryFolderExport(context, database, root).write(request, beforeMarker?.let { observer ->
+                { generation -> observer(generation.libraryId, generation.id) }
+            })
+        }
     }
 
     /** Recovery observes only the private result of the exact operation; never reopens the provider for a write. */
@@ -254,6 +304,7 @@ class PrivateImportStore private constructor(
         internal val owners = store.owners
         internal val files = DerivedFiles(store.root)
         internal val lifetime = store.exportLifetime
+        internal val sourceScope = store.sourceScope
         internal val terminalPngVerification = store.terminalPngVerification
 
         companion object {
@@ -281,15 +332,32 @@ class PrivateImportStore private constructor(
         internal fun bindAtelier(
             database: PristineDatabase, files: SourceFiles, owners: FileOperationOwners, provider: SourceInput,
             inspector: SourceInspector, admission: RecipeAdmission, recoverDefault: Boolean,
+            sourceScope: DefaultSourceScope? = null,
         ): AtelierPorts {
             val metadata = RoomMetadataAccess(database)
             val sessions = RoomImportSessions(database)
             val completion = RoomIngestCompletion(database, files)
-            val sources = RoomSourceStore(files, provider, inspector, RoomIngestPreparation(database), RoomIngestLookup(database),
+            val ingress = RoomSourceStore(files, provider, inspector, RoomIngestPreparation(database), RoomIngestLookup(database),
                 completion, completion, RoomIngestPhases(database), RoomJobLeases(database, owners), owners,
                 restarts = if (recoverDefault) RoomIngestRestarts(database, files, owners) else null)
             // A temporary provider reference is not a retained read grant. Selected drafts do not run the Default recovery pass.
-            val recovery = if (recoverDefault) RoomStoreRecovery(database, RoomRecoveryCoordinator(database, files, owners)) else null
+            val sources = if (sourceScope == null) ingress else object : BoundSourceIngest {
+                override suspend fun ingestBoundProvider(boundReference: String, session: ImportSessionId): IngestResult =
+                    try {
+                        // Includes initial replay, staging-inspector use, restart, completion and their descriptor cleanup.
+                        sourceScope.read { ingress.ingestBoundProvider(boundReference, session) }
+                    } catch (_: IOException) {
+                        IngestResult.Rejected(session, OperationError(OperationErrorCode.STORAGE_FAILED, true, "default_source_busy", session.value))
+                    }
+            }
+            val coordinator = if (recoverDefault) RoomStoreRecovery(database, RoomRecoveryCoordinator(database, files, owners)) else null
+            val recovery = if (coordinator == null || sourceScope == null) coordinator else object : RecoveryCoordinator {
+                override suspend fun reconcile() = try {
+                    sourceScope.read { coordinator.reconcile() }
+                } catch (_: IOException) {
+                    throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "store_recovery_failed", null))
+                }
+            }
             val documents = RoomDocumentRepository(metadata, admission, recovery = recovery)
             val draftRows = database.atelierDrafts()
             val drafts = RoomAtelierDrafts(metadata, draftRows, sessions)
@@ -325,13 +393,17 @@ class PrivateImportStore private constructor(
                             OcrTextPublicationMigration, OcrTextPublicationRetryMigration, LibraryScanNameMigration).build()
                     opened = database
                     val sql = database.openHelper.writableDatabase
-                    val root = privateFiles.resolve("store").toFile().canonicalFile
+                    val storeDirectory = privateFiles.resolve("store")
+                    try { Files.createDirectory(storeDirectory) } catch (_: FileAlreadyExistsException) { /* Validate the actual held directory below. */ }
+                    val sourceScope = AndroidDefaultSourceScope(privateFiles).scope
+                    sourceScope.read { requireDefaultNotRetired(privateFiles) }
+                    val root = storeDirectory.toFile()
                     val files = SourceFiles(root)
                     val owners = FileOperationOwners(root)
                     // Direct/test callers remain fail-closed by default. Application supplies the image-owned structural policy explicitly; data never imports rendering or infers capability from a stored recipe name.
-                    val atelier = bindAtelier(database, files, owners, provider, inspector, admission, recoverDefault = true)
+                    val atelier = bindAtelier(database, files, owners, provider, inspector, admission, recoverDefault = true, sourceScope = sourceScope)
                     coroutineContext.ensureActive()
-                    PrivateImportStore(context.applicationContext, database, root, privateFiles, RoomDefaultImportHistory(sql, privateFiles, root),
+                    PrivateImportStore(context.applicationContext, database, root, privateFiles, sourceScope, RoomDefaultImportHistory(sql, privateFiles, root),
                         owners, verification, atelier.documents, atelier.sessions, atelier.sessions, atelier.sessions, atelier.sources,
                         atelier.originals, RoomDocumentCatalog(atelier.metadata, database.catalog()),
                         atelier.editable, atelier.drafts, atelier.acquisition)

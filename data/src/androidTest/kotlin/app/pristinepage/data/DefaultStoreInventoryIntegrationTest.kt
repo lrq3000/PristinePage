@@ -22,6 +22,7 @@ import app.pristinepage.data.files.SourceInspector
 import app.pristinepage.data.journal.IngestJournalCodec
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.ActiveLibraryFence
+import app.pristinepage.data.library.AndroidDefaultSourceScope
 import app.pristinepage.data.library.LocalActiveLibrarySelection
 import app.pristinepage.data.library.LocalLibraryDirectory
 import app.pristinepage.data.library.LocalLibrarySettingsBootstrap
@@ -71,6 +72,31 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class DefaultStoreInventoryIntegrationTest {
+    @Test fun defaultNativeSourceMarkerCoalescesAndRefusesAnAliasedOrReplacedMarker() = runBlocking(Dispatchers.IO) {
+        withFixture { fixture, _, _, _ ->
+            val privateFiles = fixture.resolve("files").toRealPath()
+            val first = AndroidDefaultSourceScope(privateFiles).scope
+            val second = AndroidDefaultSourceScope(privateFiles).scope
+            val marker = privateFiles.resolve("store/.default-source-v1.lock")
+            first.read { lease ->
+                second.read(lease) { assertSame(lease, it) }
+                val extra = Files.createLink(marker.resolveSibling("extra-marker-link"), marker)
+                try { expect<IOException> { lease.requireCurrent() } } finally { Files.delete(extra) }
+                lease.requireCurrent()
+                val parked = Files.move(marker, marker.resolveSibling("parked-marker"))
+                try {
+                    Files.createFile(marker)
+                    expect<IOException> { lease.requireCurrent() }
+                } finally {
+                    Files.deleteIfExists(marker)
+                    Files.move(parked, marker)
+                }
+                lease.requireCurrent()
+            }
+            second.exclusive { lease -> lease.requireCurrent() }
+        }
+    }
+
     @Test fun committedIngestDuplicateIsProvedButRetainedAcrossReopenRecoveryAndReplay() = runBlocking(Dispatchers.IO) {
         withIsolatedFixture { _, isolated, privateFiles, activation ->
             val root = privateFiles.resolve("store")
