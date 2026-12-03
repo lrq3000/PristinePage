@@ -63,7 +63,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install pinned Android SDK packages
-        run: sdkmanager 'platforms;android-37' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
+        run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
       - name: Stage reviewed OCR and generate disposable debug signer
         run: |
           python -B validation/release/build_source_release.py fetch --kind ocr \

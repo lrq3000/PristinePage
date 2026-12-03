@@ -21,6 +21,14 @@ def workflow(name):
 
 
 class Workflows(unittest.TestCase):
+    def test_android_jobs_use_the_published_api_37_sdk_package(self):
+        ci = workflow("ci")["jobs"]
+        release = workflow("release")["jobs"]
+        for job in (ci["host-jvm"], ci["android"], release["apk"]):
+            setup = " ".join(step.get("run", "") for step in job["steps"] if "sdkmanager" in step.get("run", ""))
+            self.assertIn("'platforms;android-37.0'", setup)
+            self.assertIn("'build-tools;36.0.0'", setup)
+
     def test_strict_verification_admits_linux_and_windows_aapt2_for_the_existing_agp(self):
         metadata = ET.parse(REPO / "gradle/verification-metadata.xml")
         query = ".//{*}component[@group='com.android.tools.build'][@name='aapt2'][@version='9.1.1-14792394']"

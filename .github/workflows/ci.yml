@@ -65,7 +65,7 @@ jobs:
           distribution: temurin
           java-version: '21'
       - name: Install SDK for Android project configuration
-        run: sdkmanager 'platforms;android-37' 'build-tools;36.0.0'
+        run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0'
       - name: Host JVM tests
         run: ./gradlew --no-daemon --dependency-verification=strict :core:test :test-fixtures:test
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -94,7 +94,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install pinned Android SDK packages
-        run: sdkmanager 'platforms;android-37' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
+        run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
       - name: Stage reviewed OCR and generate disposable debug signer
         run: |
           python -B validation/release/build_source_release.py fetch --kind ocr \
