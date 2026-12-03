@@ -10,7 +10,7 @@ import app.pristinepage.data.db.DocumentRow
 import app.pristinepage.data.db.LibraryScanNameRow
 import app.pristinepage.data.db.OcrPageWorkRow
 import app.pristinepage.data.db.PageRow
-import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.db.CatalogRoomDatabase
 import app.pristinepage.data.db.RecipeRevisionRow
 import app.pristinepage.data.db.SourceBlobRow
 import app.pristinepage.data.db.SourceCaptureDayRow
@@ -25,7 +25,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /** App-private saved metadata projection only. No input file is opened, and a scratch database written here is not a backup until its objects and closed catalog are verified. */
-internal class RoomLibrarySavedCatalog(private val database: PristineDatabase) {
+internal class RoomLibrarySavedCatalog(private val database: CatalogRoomDatabase) {
     private val metadata = RoomMetadataAccess(database)
     private val catalog = database.catalog()
     private val names = database.libraryScanNames()

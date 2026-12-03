@@ -207,14 +207,17 @@ def empty_default_move_evidence(library, activation, *, destination, tree, opera
             lines("pristinepage-empty-destination-move-adopted-v1", operation, digest(complete), str(activation + 1)))
 
 
-def read_synthetic_move_history(path, recipe_counts, error):
+def read_synthetic_move_history(path, recipe_counts, error, *, expected_version=8, expected_identity=None):
     path = Path(path).resolve(strict=True)
     checks.need(0 < path.stat().st_size <= 2 * 1024 * 1024 and
                 not any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")), error)
     document_count = len(recipe_counts)
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-        checks.need(db.execute("PRAGMA user_version").fetchone() == (8,) and
-                    db.execute("PRAGMA foreign_key_check").fetchone() is None and
+        checks.need(db.execute("PRAGMA user_version").fetchone() == (expected_version,), error)
+        if expected_identity is not None:
+            checks.need(db.execute("SELECT identity_hash FROM room_master_table WHERE id=42").fetchone() ==
+                        (expected_identity,), error)
+        checks.need(db.execute("PRAGMA foreign_key_check").fetchone() is None and
                     db.execute("SELECT count(*) FROM Document").fetchone() == (document_count,) and
                     db.execute("SELECT count(*) FROM Page").fetchone() == (document_count,) and
                     db.execute("SELECT count(*) FROM RecipeRevision").fetchone() == (sum(recipe_counts),), error)

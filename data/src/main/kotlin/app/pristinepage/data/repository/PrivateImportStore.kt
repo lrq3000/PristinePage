@@ -7,13 +7,8 @@ import androidx.room.Room
 import app.pristinepage.data.db.DefaultInventoryQueries
 import app.pristinepage.data.db.PristineDatabase
 import app.pristinepage.data.db.RetainingRoomOpenHelper
-import app.pristinepage.data.db.AtelierDraftMigration
-import app.pristinepage.data.db.OcrIndexMigration
-import app.pristinepage.data.db.OcrWorkMigration
-import app.pristinepage.data.db.SourceCaptureDayMigration
-import app.pristinepage.data.db.OcrTextPublicationMigration
-import app.pristinepage.data.db.OcrTextPublicationRetryMigration
-import app.pristinepage.data.db.LibraryScanNameMigration
+import app.pristinepage.data.db.CatalogRoomDatabase
+import app.pristinepage.data.db.privateCatalogMigrations
 import app.pristinepage.data.files.DerivedFiles
 import app.pristinepage.data.files.AndroidInventoryTopology
 import app.pristinepage.data.files.InventoryDirectories
@@ -384,17 +379,18 @@ class PrivateImportStore private constructor(
     companion object {
         /** Compose the same Room ingress and Atelier ports for an already independently admitted private database and byte root. */
         internal fun bindAtelier(
-            database: PristineDatabase, files: SourceFiles, owners: FileOperationOwners, provider: SourceInput,
+            database: CatalogRoomDatabase, files: SourceFiles, owners: FileOperationOwners, provider: SourceInput,
             inspector: SourceInspector, admission: RecipeAdmission, recoverDefault: Boolean,
             deletionActivation: LibraryActivation? = null,
             sourceScope: DefaultSourceScope? = null,
         ): AtelierPorts {
             val metadata = RoomMetadataAccess(database, deletionActivation)
+            val defaultDatabase = if (recoverDefault) requireNotNull(database as? PristineDatabase) else null
             val sessions = RoomImportSessions(database)
             val completion = RoomIngestCompletion(database, files)
             val ingress = RoomSourceStore(files, provider, inspector, RoomIngestPreparation(database), RoomIngestLookup(database),
                 completion, completion, RoomIngestPhases(database), RoomJobLeases(database, owners), owners,
-                restarts = if (recoverDefault) RoomIngestRestarts(database, files, owners) else null)
+                restarts = defaultDatabase?.let { RoomIngestRestarts(it, files, owners) })
             // A temporary provider reference is not a retained read grant. Selected drafts do not run the Default recovery pass.
             val sources = if (sourceScope == null) ingress else object : BoundSourceIngest {
                 override suspend fun ingestBoundProvider(boundReference: String, session: ImportSessionId): IngestResult =
@@ -405,7 +401,7 @@ class PrivateImportStore private constructor(
                         IngestResult.Rejected(session, OperationError(OperationErrorCode.STORAGE_FAILED, true, "default_source_busy", session.value))
                     }
             }
-            val coordinator = if (recoverDefault) RoomStoreRecovery(database, RoomRecoveryCoordinator(database, files, owners)) else null
+            val coordinator = defaultDatabase?.let { RoomStoreRecovery(it, RoomRecoveryCoordinator(it, files, owners)) }
             val scopedRecovery = if (coordinator == null || sourceScope == null) null else DefaultSourceRecovery(sourceScope, coordinator)
             val documents = RoomDocumentRepository(metadata, admission, recovery = scopedRecovery ?: coordinator)
             val draftRows = database.atelierDrafts()
@@ -451,8 +447,7 @@ class PrivateImportStore private constructor(
                     val physicalSourceScope = AndroidDefaultSourceScope(privateFiles).scope
                     val database = Room.databaseBuilder(context.applicationContext, PristineDatabase::class.java, "pristinepage.db")
                         .openHelperFactory(RetainingRoomOpenHelper())
-                        .addMigrations(AtelierDraftMigration, OcrIndexMigration, OcrWorkMigration, SourceCaptureDayMigration,
-                            OcrTextPublicationMigration, OcrTextPublicationRetryMigration, LibraryScanNameMigration).build()
+                         .addMigrations(*privateCatalogMigrations()).build()
                     opened = database
                     val databasePath = context.applicationContext.getDatabasePath("pristinepage.db").toPath()
                     val (sql, databaseNode) = physicalSourceScope.read {

@@ -4,7 +4,7 @@ import app.pristinepage.core.ocr.OcrText
 import app.pristinepage.data.db.JobRow
 import app.pristinepage.data.db.OcrPageWorkRow
 import app.pristinepage.data.db.OcrResultRow
-import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.db.CatalogRoomDatabase
 import app.pristinepage.data.model.JobId
 import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
@@ -21,7 +21,7 @@ internal class LibrarySavedOcr(
 )
 
 /** Restore one saved result. Page/revision/source and the current-store generation remap must already be applied by the enclosing writer. */
-internal class RoomLibrarySavedOcr(private val database: PristineDatabase) {
+internal class RoomLibrarySavedOcr(private val database: CatalogRoomDatabase) {
     fun restoreInTransaction(saved: LibrarySavedOcr) = replaceInTransaction(saved, expected = null)
 
     /** The expected live pointer was authenticated before writing the new page revision. Preserve both prior jobs and their pins. */

@@ -1,6 +1,6 @@
 package app.pristinepage.data.repository
 
-import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.db.CatalogRoomDatabase
 import app.pristinepage.data.journal.IngestJournalCodec
 import app.pristinepage.data.model.*
 import java.util.UUID
@@ -8,7 +8,7 @@ import kotlinx.coroutines.CancellationException
 
 /** Records only the operation's private ownership before any file/provider action. A PENDING RECONCILE job is a durable intent, not resource admission or permission to start copying. The SourceStore/recovery consumer must acquire admission and its fenced owner separately. */
 class RoomIngestPreparation @JvmOverloads constructor(private val metadata: MetadataAccess, private val sessions: ImportSessionQueries, private val ingest: IngestPreparationQueries, private val jobs: JobLeaseQueries, private val auditClock: () -> Long = System::currentTimeMillis) : IngestPreparation {
-    constructor(database: PristineDatabase) : this(RoomMetadataAccess(database), database.importSessions(), database.ingestPreparation(), database.jobLeases())
+    constructor(database: CatalogRoomDatabase) : this(RoomMetadataAccess(database), database.importSessions(), database.ingestPreparation(), database.jobLeases())
 
     override fun prepare(sessionId: ImportSessionId, boundUriText: String): IngestJournalIntent {
         try {

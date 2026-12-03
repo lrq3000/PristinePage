@@ -6,7 +6,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import app.pristinepage.core.io.transferExactBytes
-import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.db.CatalogRoomDatabase
 import app.pristinepage.data.files.PlatformDirectorySync
 import app.pristinepage.data.files.SourceFiles
 import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
@@ -36,8 +36,9 @@ internal class AndroidDefaultOriginalRetirement(private val app: Context, privat
 
     suspend fun verify(
         selected: Selected.Folder, lease: SelectedLibraryWriteLease, sourceLoan: DefaultSourceScope.Lease,
-        requireCurrent: () -> Unit, confirmed: Proof? = null,
+        requireCurrent: () -> Unit, confirmed: Proof? = null, claimConfirmation: (() -> Boolean)? = null,
     ): Proof {
+        require((confirmed == null) == (claimConfirmation == null))
         if (confirmed == null) sourceLoan.requireCurrent() else sourceLoan.requireExclusive()
         requireDefaultNotRetired(files)
         val attempts = LocalMoveToEmptyAttempts(files, identity = ::androidPrivateLibraryNode)
@@ -60,10 +61,9 @@ internal class AndroidDefaultOriginalRetirement(private val app: Context, privat
                 transferExactBytes(it, output, fingerprint.byteCount, fingerprint.sha256, ::requireSource)
             }
         }) { clone ->
-            val room = RoomLibraryCatalogStage(app).database(clone)
-            try {
+            if (fingerprintClosedLibraryCatalog(clone, fingerprint.byteCount, ::requireSource) != fingerprint) unavailable()
+            RoomDefaultRetirementCatalog(app).useClone(clone) { room ->
                 val sql = room.openHelper.writableDatabase
-                if (sql.path != clone.path || sql.version != catalogReader.schemaVersion) unavailable()
                 sql.query("PRAGMA journal_mode=DELETE").use {
                     if (!it.moveToFirst() || it.getString(0) != "delete") unavailable()
                 }
@@ -73,6 +73,8 @@ internal class AndroidDefaultOriginalRetirement(private val app: Context, privat
                 sql.query("PRAGMA foreign_key_check").use {
                     if (it.moveToFirst()) unavailable()
                 }
+                // This fingerprint-verified clone belongs to the old Default root under the source loan. Check it before either comparing the review fingerprint or spending confirmation.
+                requireClearDefaultRetirementLedger(sql)
                 val projection = RoomLibrarySavedCatalog(room).capture()
                 val blob = projection.originals.singleOrNull() ?: unavailable()
                 val source = projection.sources.singleOrNull() ?: unavailable()
@@ -92,8 +94,7 @@ internal class AndroidDefaultOriginalRetirement(private val app: Context, privat
                 val pointer = selected.selection.location as ActiveLibraryFence.Location.Folder
                 bound = LocalDefaultOriginalRetirement.Binding(intent.generation.id, backupSha256(intent.acknowledgment()),
                     checkNotNull(pointer.verificationSha256), blob.sourceBlobId, ObjectId(blob.byteSha256, blob.byteCount))
-            } finally {
-                room.close()
+                Unit
             }
         }
         requireSource()
@@ -156,6 +157,7 @@ internal class AndroidDefaultOriginalRetirement(private val app: Context, privat
                         if (destinationNode(anchor, binding.payload) != selectedNode) unavailable()
                         forceCopy(selectedNode)
                     }
+                    if (!checkNotNull(claimConfirmation).invoke()) throw IOException("This retirement confirmation was already used")
                     custody.reclaim(binding, lease, ::requireLive, ::requireCopy, ::openBoundCopy)
                 }
             }
@@ -171,7 +173,7 @@ internal class AndroidDefaultOriginalRetirement(private val app: Context, privat
         if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_ino <= 0 || stat.st_nlink <= 0L || stat.st_size != payload.byteCount) unavailable()
         return stat.st_dev to stat.st_ino
     }
-    private fun assertNoPins(room: PristineDatabase, job: String, source: String, blob: String, recipes: Int) {
+    private fun assertNoPins(room: CatalogRoomDatabase, job: String, source: String, blob: String, recipes: Int) {
         val sql = room.openHelper.readableDatabase
         // A live/frozen owner is independent even when it references the same already copied page or original.
         sql.query("""SELECT EXISTS (

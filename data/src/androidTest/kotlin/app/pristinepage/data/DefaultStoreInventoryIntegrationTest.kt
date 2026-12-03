@@ -428,7 +428,7 @@ class DefaultStoreInventoryIntegrationTest {
     @Test fun populatedV8InventoryIsBoundedAndLeavesEveryRowAndByteUnchanged() = runBlocking(Dispatchers.IO) {
         withFixture { fixture, store, sql, activation ->
             val root = Files.createDirectories(fixture.resolve("files/store"))
-            assertEquals(8, sql.version)
+            assertEquals(9, sql.version)
             populate(sql, root)
             val excluded = listOf("files/shared-exports/share", "cache/capture-staging/capture",
                 "cache/preview/preview", "cache/album-export-scratch/export", "files/store/ownership/lock",
@@ -620,7 +620,7 @@ class DefaultStoreInventoryIntegrationTest {
         withIsolatedFixture { fixture, isolated, _, _ ->
             val database = fixture.resolve("pristinepage.db")
             PrivateImportStore.open(isolated, { error("No provider reads") }, { _, _ -> error("No inspection") }).use { store ->
-                assertEquals(8, PrivateImportStore.OcrComposition.from(store).database.openHelper.writableDatabase.version)
+                assertEquals(9, PrivateImportStore.OcrComposition.from(store).database.openHelper.writableDatabase.version)
             }
             assertTrue(Files.exists(database, NOFOLLOW_LINKS))
             RandomAccessFile(database.toFile(), "rw").use { file ->
@@ -643,7 +643,7 @@ class DefaultStoreInventoryIntegrationTest {
             var blobs = 0L
             PrivateImportStore.open(isolated, { error("No provider reads") }, { _, _ -> error("No inspection") }).use { store ->
                 val sql = PrivateImportStore.OcrComposition.from(store).database.openHelper.writableDatabase
-                assertEquals(8, sql.version)
+                assertEquals(9, sql.version)
                 populate(sql, root)
                 blobs = sql.query("SELECT count(*) FROM SourceBlob").use { it.moveToFirst(); it.getLong(0) }
                 assertTrue(blobs > 0)
@@ -653,7 +653,7 @@ class DefaultStoreInventoryIntegrationTest {
             }
             PrivateImportStore.open(isolated, { error("No provider reads") }, { _, _ -> error("No inspection") }).use { store ->
                 val sql = PrivateImportStore.OcrComposition.from(store).database.openHelper.writableDatabase
-                assertEquals(8, sql.version)
+                assertEquals(9, sql.version)
                 assertEquals(blobs, sql.query("SELECT count(*) FROM SourceBlob").use { it.moveToFirst(); it.getLong(0) })
                 store.withDefaultInventory(activation) { inventory ->
                     inventory.read(inventory.start, 4) { page -> assertTrue(page.observations.isNotEmpty()) }

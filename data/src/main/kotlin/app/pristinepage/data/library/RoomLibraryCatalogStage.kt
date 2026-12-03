@@ -11,7 +11,8 @@ import androidx.room.RoomDatabase
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.data.files.openAndroidNoFollow
 import app.pristinepage.core.recipe.RecipeCodec
-import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.db.PortableV8Database
+import app.pristinepage.data.db.RetainingRoomOpenHelper
 import app.pristinepage.data.db.RecipeRevisionRow
 import app.pristinepage.data.model.DocumentId
 import app.pristinepage.data.model.DocumentMutationResult
@@ -260,11 +261,11 @@ internal class RoomLibraryCatalogStage(
     private suspend fun <T : Any> withFreshStage(
         snapshot: RoomLibrarySavedCatalog.Snapshot, file: File, acknowledgeClose: () -> Unit,
         requireOwned: (() -> Unit)? = null,
-        block: suspend (PristineDatabase, Int) -> T,
+        block: suspend (PortableV8Database, Int) -> T,
     ): T {
         if (requireOwned != null) requireOwned()
         else if (!Files.notExists(file.toPath(), NOFOLLOW_LINKS)) throw IOException("Library staging catalog already exists")
-        val stage = database(file)
+        val stage = database(file, create = true)
         var primary: Throwable? = null
         try {
             val sql = stage.openHelper.writableDatabase
@@ -292,7 +293,8 @@ internal class RoomLibraryCatalogStage(
         file: File, access: LibraryWorkingCatalogAccess, acknowledgeClose: () -> Unit,
         block: suspend CoroutineScope.(DocumentCatalog, EditablePages) -> T,
     ): T {
-        val stage = database(file)
+        if (!Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS)) throw IOException("Working catalog is unavailable")
+        val stage = database(file, create = false)
         var primary: Throwable? = null
         try {
             if (stage.openHelper.readableDatabase.path != file.path) throw IOException("Working catalog path mismatch")
@@ -367,7 +369,7 @@ internal class RoomLibraryCatalogStage(
     private fun matchingPage(album: DocumentOverview, hit: RoomOcrSearch.Hit): DocumentPage? =
         album.pages.firstOrNull { it.pageId == hit.page && it.sourceId == hit.source && it.recipeRevision == hit.recipeRevision }
 
-    private fun close(stage: PristineDatabase, primary: Throwable?, acknowledgeClose: () -> Unit) {
+    private fun close(stage: PortableV8Database, primary: Throwable?, acknowledgeClose: () -> Unit) {
         try { stage.close() }
         catch (failure: Exception) {
             if (primary == null) throw failure
@@ -377,14 +379,15 @@ internal class RoomLibraryCatalogStage(
         acknowledgeClose()
     }
 
-    internal fun database(file: File): PristineDatabase {
+    private fun database(file: File, create: Boolean): PortableV8Database {
         val stagingContext = object : ContextWrapper(application) {
             override fun getDatabasePath(name: String): File {
                 check(name == file.name)
                 return file
             }
         }
-        return Room.databaseBuilder(stagingContext, PristineDatabase::class.java, file.name)
+        return Room.databaseBuilder(stagingContext, PortableV8Database::class.java, file.name)
+            .openHelperFactory(RetainingRoomOpenHelper(create))
             .setJournalMode(RoomDatabase.JournalMode.TRUNCATE).build()
     }
 }

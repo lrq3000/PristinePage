@@ -169,6 +169,22 @@ class SelectedAtelierDraftNamespaceTest {
         assertEquals(mapOf(draft to null), reopened)
     }
 
+    @Test fun aLegacyOwnerWithAPerDraftBindingIsRefusedBeforeTheDatabaseIsLent() = inPrivateFiles { files ->
+        val legacy = seal("legacy")
+        val database = checkNotNull(namespace(files).use(7, legacy, true, ::initialize) { slot ->
+            slot.bindings.create(null) { draft }
+            slot.database
+        })
+        val failure = runCatching {
+            namespace(files).use(7, seal("current"), false, ::unexpectedInit, legacySeal = legacy) {
+                error("A legacy owner with a current binding lent its database")
+            }
+        }.exceptionOrNull()
+        assertTrue(failure is IOException)
+        assertEquals("The Selected Atelier draft binding is incomplete or changed", failure?.message)
+        assertEquals("retained", Files.readString(database))
+    }
+
     @Test fun settledSlotMakesRoomForAFifthWithoutForgivingItsPayloadCharge() = inPrivateFiles { files ->
         val retained = (7L..10L).map { activation ->
             namespace(files).use(activation, seal("$activation"), true, ::initialize) { it.database }!!

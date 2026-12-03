@@ -2,7 +2,7 @@ package app.pristinepage.data.repository
 
 import android.os.SystemClock
 import app.pristinepage.data.db.FileTransactionRow
-import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.db.CatalogRoomDatabase
 import app.pristinepage.data.db.ImportSessionRow
 import app.pristinepage.data.files.SealedSource
 import app.pristinepage.data.journal.IngestJournalCodec
@@ -11,7 +11,7 @@ import kotlinx.coroutines.CancellationException
 
 /** Same-database journal participant. The caller holds copy admission outside Room; every execution write additionally checks the monotonic job fence. These methods never open/hash/move files, invoke a provider or decode pixels. */
 class RoomIngestPhases @JvmOverloads constructor(private val metadata: MetadataAccess, private val sessions: ImportSessionQueries, private val journal: IngestPreparationQueries, private val jobs: JobLeaseQueries, private val phases: IngestPhaseQueries, private val auditClock: () -> Long = System::currentTimeMillis, private val leaseClock: () -> Long = SystemClock::elapsedRealtime) : IngestPhases {
-    constructor(database: PristineDatabase) : this(RoomMetadataAccess(database), database.importSessions(), database.ingestPreparation(), database.jobLeases(), database.ingestPhases())
+    constructor(database: CatalogRoomDatabase) : this(RoomMetadataAccess(database), database.importSessions(), database.ingestPreparation(), database.jobLeases(), database.ingestPhases())
 
     override fun state(intent: IngestJournalIntent): FileTransactionState = guarded(intent) { metadata.transaction { FileTransactionState.valueOf(read(intent).state) } }
 

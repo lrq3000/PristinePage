@@ -20,15 +20,9 @@ import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.core.recipe.SourceBinding
-import app.pristinepage.data.db.AtelierDraftMigration
-import app.pristinepage.data.db.OcrIndexMigration
 import app.pristinepage.data.db.OcrResultRow
-import app.pristinepage.data.db.OcrWorkMigration
-import app.pristinepage.data.db.SourceCaptureDayMigration
-import app.pristinepage.data.db.OcrTextPublicationMigration
-import app.pristinepage.data.db.OcrTextPublicationRetryMigration
-import app.pristinepage.data.db.LibraryScanNameMigration
 import app.pristinepage.data.db.PristineDatabase
+import app.pristinepage.data.db.privateCatalogMigrations
 import app.pristinepage.data.files.SourceInspector
 import app.pristinepage.data.model.DocumentId
 import app.pristinepage.data.model.EditablePage
@@ -92,13 +86,12 @@ class RoomOcrIndexIntegrationTest {
     private val context = instrumentation.targetContext
     @get:Rule val migration = MigrationTestHelper(instrumentation, PristineDatabase::class.java)
 
-    @Test fun populatedV1ToV7MigrateWithoutInventingWorkDatesConsentOrNamesAndRetainTheIndexOnReopen() {
-        for (version in 1..7) {
+    @Test fun populatedV1ToV8MigrateWithoutInventingWorkDatesConsentNamesOrReclaimsAndRetainTheIndexOnReopen() {
+        for (version in 1..8) {
             val name = "ocr-migration-${UUID.randomUUID()}"
             assertFalse(context.getDatabasePath(name).exists())
             fun open() = Room.databaseBuilder(context, PristineDatabase::class.java, name)
-                .addMigrations(AtelierDraftMigration, OcrIndexMigration, OcrWorkMigration, SourceCaptureDayMigration,
-                    OcrTextPublicationMigration, OcrTextPublicationRetryMigration, LibraryScanNameMigration).build()
+                .addMigrations(*privateCatalogMigrations()).build()
             migration.createDatabase(name, version).use { sql ->
                 seed(sql)
                 if (version >= 3) insertText(sql)
@@ -106,7 +99,7 @@ class RoomOcrIndexIntegrationTest {
             val database = open()
             try {
                 val sql = database.openHelper.writableDatabase
-                assertEquals(8, sql.version)
+                assertEquals(9, sql.version)
                 assertEquals("010203", sql.scalar("SELECT hex(canonicalRecipe) FROM RecipeRevision"))
                 assertEquals("Existing album", sql.scalar("SELECT title FROM Document"))
                 assertEquals("0", sql.scalar("SELECT COUNT(*) FROM OcrPageWork"))
@@ -115,6 +108,7 @@ class RoomOcrIndexIntegrationTest {
                 assertEquals("0", sql.scalar("SELECT COUNT(*) FROM SourceCaptureDay"))
                 assertEquals("0", sql.scalar("SELECT COUNT(*) FROM OcrTextPublication"))
                 assertEquals("0", sql.scalar("SELECT COUNT(*) FROM LibraryScanName"))
+                assertEquals("0", sql.scalar("SELECT COUNT(*) FROM IngestStageReclaim"))
                 assertEquals("1", sql.scalar("SELECT COUNT(*) FROM SourceBlob"))
                 if (version < 3) insertText(sql)
                 assertEquals("1", sql.scalar("SELECT COUNT(*) FROM OcrResultFts WHERE OcrResultFts MATCH 'ecole'"))

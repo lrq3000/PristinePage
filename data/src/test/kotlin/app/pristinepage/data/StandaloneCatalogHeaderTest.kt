@@ -3,10 +3,33 @@ package app.pristinepage.data
 import app.pristinepage.data.library.StandaloneCatalogHeader
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.nio.file.Files
 import org.junit.Assert.assertThrows
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class StandaloneCatalogHeaderTest {
+    @get:Rule val scratch = TemporaryFolder.builder().assureDeletion().build()
+
+    @Test fun onlyPrivateCloneAdmissionAcceptsACheckpointedWalHeaderAndStillRefusesSidecars() {
+        val clone = scratch.newFile("clone.db").toPath()
+        val bytes = ByteArray(102_400)
+        val walHeader = header(4096, 25).apply { this[18] = 2; this[19] = 2 }
+        walHeader.copyInto(bytes)
+        Files.write(clone, bytes)
+        StandaloneCatalogHeader.requirePrivateClone(clone, bytes.size.toLong())
+        assertThrows(IOException::class.java) { StandaloneCatalogHeader.verify(walHeader, bytes.size.toLong()) }
+        for (suffix in listOf("-wal", "-shm", "-journal")) {
+            val sidecar = Files.createFile(clone.resolveSibling("clone.db$suffix"))
+            assertThrows(IOException::class.java) { StandaloneCatalogHeader.requirePrivateClone(clone, bytes.size.toLong()) }
+            Files.delete(sidecar)
+        }
+        bytes[19] = 1
+        Files.write(clone, bytes)
+        assertThrows(IOException::class.java) { StandaloneCatalogHeader.requirePrivateClone(clone, bytes.size.toLong()) }
+    }
+
     @Test fun aClosedCatalogUsesTheExactSizeAndCommittedPageCount() {
         StandaloneCatalogHeader.verify(header(encodedPageSize = 4096, pages = 25), 102_400)
         StandaloneCatalogHeader.verify(header(encodedPageSize = 1, pages = 2), 131_072)
