@@ -35,8 +35,10 @@ internal class AndroidDefaultOriginalRetirement(private val app: Context, privat
     )
 
     suspend fun verify(
-        selected: Selected.Folder, lease: SelectedLibraryWriteLease, requireCurrent: () -> Unit, confirmed: Proof? = null,
+        selected: Selected.Folder, lease: SelectedLibraryWriteLease, sourceLoan: DefaultSourceScope.Lease,
+        requireCurrent: () -> Unit, confirmed: Proof? = null,
     ): Proof {
+        if (confirmed == null) sourceLoan.requireCurrent() else sourceLoan.requireExclusive()
         requireDefaultNotRetired(files)
         val attempts = LocalMoveToEmptyAttempts(files, identity = ::androidPrivateLibraryNode)
         val move = attempts.acknowledgedDefaultMove(selected, requireCurrent = requireCurrent) ?: unavailable()
@@ -82,6 +84,7 @@ internal class AndroidDefaultOriginalRetirement(private val app: Context, privat
                     ingest.pageId.value != page.row.pageId
                 ) unavailable()
                 assertNoPins(room, ingest.jobId.value, source.sourceId, blob.sourceBlobId, page.revisionCount)
+                sourceLoan.requireCurrent()
                 if (RoomIngestCompletion(room, originals).replay(ingest) !is IngestResult.Committed) unavailable()
                 attempts.withCatalog(move, ::requireSource) { staged ->
                     catalogReader.verifyStagedProjection(staged, projection, ::requireSource)

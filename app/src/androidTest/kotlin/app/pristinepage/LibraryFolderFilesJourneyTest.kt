@@ -94,6 +94,7 @@ import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.PageOutputSettings
 import app.pristinepage.data.model.RepositoryFailure
+import app.pristinepage.data.repository.NamedExportRequest
 import app.pristinepage.data.repository.RecipeAdmission
 import app.pristinepage.data.model.SaveRecipeResult
 import app.pristinepage.data.model.SourceBlobId
@@ -1349,7 +1350,7 @@ class LibraryFolderFilesJourneyTest {
             // The saturated 3×2 fixture aliases under JPEG 4:2:0. The admitted one-pixel derivative still freezes the same exact saved recipe/source.
             app.services.generateDefaultAlbumExport(expected, review, ExportSettings(ExportFormat.JPEG,
                 listOf(PageOutputSettings(page, OutputSpec(PixelSize(1, 1), RenderPurpose.EXPORT))), null,
-                AlbumJpegQuality.BALANCED.settings, emptyList(), AlbumExportScope(album.document.title, listOf(1))))
+                AlbumJpegQuality.BALANCED.settings, emptyList(), AlbumExportScope(album.document.title, listOf(1))), NamedExportRequest())
         }
         fun privateProof() = observeMatchedRoom(database) { db ->
             val frozen = db.rawQuery("""
@@ -4069,7 +4070,7 @@ class LibraryFolderFilesJourneyTest {
                     val review = checkNotNull(AlbumExportReview.prepare(overview, null))
                     storage.generateDefaultAlbumExport(issuing, review, ExportSettings(ExportFormat.JPEG,
                         listOf(PageOutputSettings(page.pageId, OutputSpec(PixelSize(1, 1), RenderPurpose.EXPORT))), null,
-                        AlbumJpegQuality.BALANCED.settings, emptyList(), AlbumExportScope(overview.document.title, listOf(1))))
+                        AlbumJpegQuality.BALANCED.settings, emptyList(), AlbumExportScope(overview.document.title, listOf(1))), NamedExportRequest())
                     observeMatchedRoom(database) { db ->
                         db.rawQuery("SELECT ownerType FROM SourceReference WHERE sourceId=? AND ownerType='EXPORT_PAGE'",
                             arrayOf(page.sourceId.value)).use { cursor -> assertTrue(cursor.moveToFirst()) }
@@ -4199,6 +4200,14 @@ class LibraryFolderFilesJourneyTest {
         val startup = AndroidLibraryStartup(context)
         val services = ApplicationServices(context, ApplicationImageBudget.create(64), SourceInput { error("Recovery must never reopen the ingest input") })
         val pointer = File(context.filesDir, "library-settings/active-library")
+        val absentLegacySource = args.getString("libraryEmptyMoveLegacyAbsentRoot") == "true"
+        val storeRoot = File(context.filesDir, "store").toPath()
+        val attempt = File(context.filesDir, "library-empty-move-v1/$operation")
+        val retained = if (absentLegacySource) {
+            assertEquals("The legacy fixture must recover on its issuing boot", writtenBoot, boot)
+            assertTrue(Files.notExists(storeRoot, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            listOf("move-empty.intent", "move-empty.complete", "catalog.sqlite").associateWith { sha256(File(attempt, it).readBytes()) }
+        } else emptyMap()
         val issuing = LibraryActivation(library, 1)
         val grants = LibraryIndependentRootGrants.inventory(app)
         LibraryIndependentRootGrants.spellings(LibraryIndependentRootGrants.paths(folder).first())
@@ -4215,6 +4224,10 @@ class LibraryFolderFilesJourneyTest {
                 assertEquals(operation, pointer.readLines()[4])
                 assertEquals(AndroidLibraryStartup.SelectedMoveStatus.Clear, startup.selectedMoveStatus(adopted))
                 assertTrue(provider.readAttemptCount() > 0)
+                if (absentLegacySource) {
+                    assertTrue(Files.notExists(storeRoot, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                    for ((leaf, digest) in retained) assertEquals(digest, sha256(File(attempt, leaf).readBytes()))
+                }
             } else {
                 assertEquals(AndroidLibraryStartup.SelectedMoveStatus.DefaultRetained(operation), startup.selectedMoveStatus(issuing))
                 val refusal = runCatching { services.recoverSelectedMove(issuing, operation) }.exceptionOrNull()

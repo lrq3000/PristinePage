@@ -11,6 +11,8 @@ import app.pristinepage.data.repository.FrozenRenderJobIdentityRow
 import app.pristinepage.data.repository.RenderCompletionQueries
 import app.pristinepage.data.repository.RenderIntentQueries
 
+internal data class NamedWakeRow(val position: Long, val jobId: String?)
+
 @Dao abstract class ExportSnapshotDao : ExportSnapshotQueries, RenderIntentQueries {
     // Return only a scalar before Room extracts any settings bytes. SQLite length(BLOB) reads its byte count, not a Kotlin ByteArray; type checks prevent coercion of corrupt storage classes.
     // Both queries match the caller's canonical snapshotId by exact key. Other projected IDs and hashes need both extents because length(TEXT) stops at NUL.
@@ -403,6 +405,100 @@ import app.pristinepage.data.repository.RenderIntentQueries
     @Insert(onConflict = OnConflictStrategy.ABORT)
     internal abstract fun insertNamedAlbumArtifact(row: ExportArtifactRow)
 
+    @Query("SELECT MAX(rowid) FROM Job")
+    internal abstract fun namedWakeCeiling(): Long?
+
+    // Limit the rowid window before testing eligibility. A malformed or unrelated row still advances the cursor, but nothing from it is sent to WorkManager.
+    @Query("""SELECT j.position, CASE WHEN j.kind='ALBUM_ARTIFACT' AND j.checkpoint=:scope
+            AND j.state IN ('PENDING','ADMITTED','RUNNING','INTERRUPTED','WAITING_RESOURCE','RETRYABLE')
+            AND typeof(j.attempt)='integer' AND j.attempt BETWEEN 0 AND 3
+            AND typeof(j.jobId)='text' AND length(CAST(j.jobId AS BLOB))=36
+            AND j.jobId GLOB '????????-????-????-????-????????????'
+            AND j.jobId NOT GLOB '*[^0-9a-f-]*' AND length(replace(j.jobId,'-',''))=32
+            AND EXISTS(SELECT 1 FROM ExportSnapshot s WHERE s.snapshotId=j.snapshotId AND s.state='FROZEN'
+                AND typeof(s.retainedUntil)='integer' AND s.retainedUntil > CAST(strftime('%s','now') AS INTEGER)*1000)
+        THEN j.jobId ELSE NULL END AS jobId FROM (
+            SELECT rowid AS position, jobId, kind, checkpoint, state, attempt, snapshotId FROM Job
+             WHERE rowid>=COALESCE(:after,-9223372036854775808) AND (:after IS NULL OR rowid>:after)
+                 AND rowid<=:through
+            ORDER BY rowid LIMIT CASE WHEN :limit BETWEEN 1 AND 32 THEN :limit ELSE 0 END
+        ) j ORDER BY j.position""")
+    internal abstract fun namedWakeRows(scope: ByteArray, after: Long?, through: Long, limit: Int): List<NamedWakeRow>
+
+    @Query("""UPDATE Job SET state=:next, leaseOwner=:nextOwner, leaseUntil=:nextDeadline, errorCode=:error, updatedAt=:audit
+        WHERE jobId=:jobId AND kind='ALBUM_ARTIFACT' AND checkpoint=:scope
+            AND state=:previous AND attempt=:attempt AND leaseGeneration=:attempt
+            AND leaseOwner IS :owner AND leaseUntil IS :deadline AND updatedAt=:previousAudit AND errorCode IS :previousError
+            AND state IN ('PENDING','ADMITTED','RUNNING','INTERRUPTED','WAITING_RESOURCE','RETRYABLE')""")
+    internal abstract fun transitionNamedJob(jobId: String, scope: ByteArray, previous: String, attempt: Long,
+        owner: String?, deadline: Long?, previousAudit: Long, previousError: String?, next: String,
+        nextOwner: String?, nextDeadline: Long?, error: String?, audit: Long): Int
+
+    @Query("""SELECT CASE WHEN (typeof(snapshotId)='text' AND length(CAST(snapshotId AS BLOB))=36)
+        THEN snapshotId ELSE '' END FROM Job WHERE jobId=:id AND kind='ALBUM_ARTIFACT' AND checkpoint=:scope""")
+    internal abstract fun scopedNamedSnapshot(id: String, scope: ByteArray): String?
+
+    @Query("""SELECT EXISTS(SELECT 1 FROM SourceReference WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner AND sourceId=:source)
+        AND (SELECT COUNT(*) FROM SourceReference WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner)=1""")
+    internal abstract fun exactNamedExportPin(owner: String, source: String): Boolean
+
+    // Narrow metadata-only retirement: a virgin named job never held a writer lease or entered the private file protocol.
+    @Query("""SELECT EXISTS(SELECT 1 FROM Job j JOIN ExportSnapshot s ON s.snapshotId=j.snapshotId
+        WHERE j.jobId=:jobId AND s.snapshotId=:snapshot AND j.kind='ALBUM_ARTIFACT' AND j.checkpoint=:scope
+            AND j.state='CANCELED' AND j.errorCode='CANCELED' AND j.attempt=0 AND j.leaseGeneration=0
+            AND j.leaseOwner IS NULL AND j.leaseUntil IS NULL AND s.state='CANCELED')
+        AND NOT EXISTS(SELECT 1 FROM Job WHERE snapshotId=:snapshot AND jobId<>:jobId)
+        AND NOT EXISTS(SELECT 1 FROM FileTransaction WHERE kind='EXPORT' AND ownerId=:owner)
+        AND NOT EXISTS(SELECT 1 FROM ExportArtifact WHERE snapshotId=:snapshot)
+        AND NOT EXISTS(SELECT 1 FROM RenderedPage WHERE jobId=:jobId)
+        AND NOT EXISTS(SELECT 1 FROM SourceReference WHERE ownerType='JOB' AND ownerId=:jobId)""")
+    internal abstract fun unstartedNamedRetirementAllowed(jobId: String, snapshot: String, owner: String, scope: ByteArray): Boolean
+
+    @Query("""SELECT EXISTS(SELECT 1 FROM MaskReference WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner)
+        OR EXISTS(SELECT 1 FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner)
+        OR EXISTS(SELECT 1 FROM RenderReference WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner)""")
+    internal abstract fun namedRetirementHasOtherPin(owner: String): Boolean
+
+    @Query("""SELECT refCount FROM Source WHERE sourceId=:id AND state='READY' AND typeof(refCount)='integer'""")
+    internal abstract fun namedSourceCounter(id: String): Long?
+
+    @Query("""DELETE FROM SourceReference WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner AND sourceId=:source""")
+    internal abstract fun releaseNamedExportPin(owner: String, source: String): Int
+
+    @Query("""DELETE FROM ExportPage WHERE snapshotId=:snapshot""")
+    internal abstract fun deleteRetiredNamedPages(snapshot: String): Int
+
+    @Query("""UPDATE ExportSnapshot SET state='EXPIRED' WHERE snapshotId=:snapshot AND state='CANCELED' AND snapshotSha256=:hash""")
+    internal abstract fun expireCanceledNamedSnapshot(snapshot: String, hash: String): Int
+
+    // Guard every variable-width field and the raw page count before a generated Room adapter materializes this row.
+    @Query("""SELECT * FROM ExportArtifact WHERE artifactId=:artifact AND snapshotId=:snapshot
+        AND ordinal=0 AND state='READY' AND verification='NAMED_ALBUM_READBACK_V1'
+        AND (typeof(mime)='text' AND mime=:mime AND relativePath=:path)
+        AND (typeof(byteSha256)='text' AND length(CAST(byteSha256 AS BLOB))=64 AND byteSha256 NOT GLOB '*[^0-9a-f]*')
+        AND (typeof(byteCount)='integer' AND byteCount BETWEEN 1 AND 268435456)
+        AND (typeof(pageCount)='integer' AND pageCount=:pages AND typeof(createdAt)='integer')""")
+    internal abstract fun namedReadyArtifact(artifact: String, snapshot: String, mime: String, path: String, pages: Int): ExportArtifactRow?
+
+    @Query("""SELECT * FROM FileTransaction WHERE kind='EXPORT' AND ownerId=:owner AND attempt=:attempt AND state='COMMITTED'
+        AND (typeof(transactionId)='text' AND length(CAST(transactionId AS BLOB))=36)
+        AND (stagingPath='staging/' || transactionId || '/derived.part' AND finalPath=:path)
+        AND (typeof(payload)='blob' AND payload=:payload AND length(payload)=length(:payload))
+        AND (typeof(sealSha256)='text' AND length(CAST(sealSha256 AS BLOB))=64 AND sealSha256 NOT GLOB '*[^0-9a-f]*')
+        AND (expectedByteSha256=:hash AND typeof(expectedByteCount)='integer' AND expectedByteCount=:size)
+        AND (errorCode IS NULL AND typeof(updatedAt)='integer')""")
+    internal abstract fun namedReadyJournal(owner: String, attempt: Long, path: String, payload: ByteArray,
+        hash: String, size: Long): FileTransactionRow?
+
+    @Query("SELECT COUNT(*) FROM FileTransaction WHERE kind='EXPORT' AND ownerId=:owner AND state='COMMITTED'")
+    internal abstract fun namedCommittedJournalCount(owner: String): Long
+
+    @Query("""SELECT EXISTS(SELECT 1 FROM Job WHERE jobId=:id AND snapshotId=:snapshot AND kind='ALBUM_ARTIFACT'
+        AND state='SUCCEEDED' AND checkpoint=:scope AND attempt=:attempt AND leaseGeneration=:attempt
+        AND typeof(attempt)='integer' AND attempt BETWEEN 1 AND 3
+        AND leaseOwner IS NULL AND leaseUntil IS NULL AND errorCode IS NULL)""")
+    internal abstract fun scopedNamedCompletionMatches(id: String, snapshot: String, scope: ByteArray, attempt: Long): Boolean
+
     @Query("""SELECT EXISTS(SELECT 1 FROM ExportArtifact WHERE artifactId=:id AND snapshotId=:snapshot AND ordinal=0
         AND state='READY' AND verification='NAMED_ALBUM_READBACK_V1' AND relativePath=:path AND mime=:mime
         AND typeof(byteCount)='integer' AND byteCount=:size AND byteSha256=:hash AND pageCount=:pages
@@ -412,17 +508,17 @@ import app.pristinepage.data.repository.RenderIntentQueries
 
     @Query("""UPDATE FileTransaction SET state=:next, updatedAt=:audit, sealSha256=:seal,
         expectedByteSha256=:hash, expectedByteCount=:size
-        WHERE transactionId=:id AND kind='EXPORT' AND ownerId=:owner AND attempt=1 AND state=:previous
+        WHERE transactionId=:id AND kind='EXPORT' AND ownerId=:owner AND attempt=:attempt AND state=:previous
         AND stagingPath=:stage AND finalPath=:final AND payload=:payload AND errorCode IS NULL
         AND sealSha256 IS :previousSeal AND expectedByteSha256 IS :previousHash AND expectedByteCount IS :previousSize""")
-    internal abstract fun advanceNamedAlbumArtifact(id: String, owner: String, stage: String, final: String, payload: ByteArray,
+    internal abstract fun advanceNamedAlbumArtifact(id: String, owner: String, attempt: Long, stage: String, final: String, payload: ByteArray,
         previous: String, next: String, audit: Long, previousSeal: String?, previousHash: String?, previousSize: Long?,
         seal: String?, hash: String?, size: Long?): Int
 
     @Query("""SELECT EXISTS(SELECT 1 FROM FileTransaction WHERE transactionId=:id AND kind='EXPORT' AND ownerId=:owner
-        AND attempt=1 AND state='COMMITTED' AND stagingPath=:stage AND finalPath=:final AND payload=:payload
+        AND attempt=:attempt AND state='COMMITTED' AND stagingPath=:stage AND finalPath=:final AND payload=:payload
         AND sealSha256=:seal AND expectedByteSha256=:hash AND expectedByteCount=:size AND errorCode IS NULL)""")
-    internal abstract fun namedAlbumJournalMatches(id: String, owner: String, stage: String, final: String, payload: ByteArray,
+    internal abstract fun namedAlbumJournalMatches(id: String, owner: String, attempt: Long, stage: String, final: String, payload: ByteArray,
         seal: String, hash: String, size: Long): Boolean
 
     // The caller supplies an already canonical OCR intent. Raw journal fields never leave SQLite for this read.
@@ -452,11 +548,11 @@ import app.pristinepage.data.repository.RenderIntentQueries
     internal abstract fun advanceOcrTextJournal(id: String, owner: String, stage: String, final: String, payload: ByteArray,
         previous: String, next: String, audit: Long, previousSeal: String?, seal: String?, hash: String, size: Long): Int
 
-    @Query("""UPDATE FileTransaction SET state='FAILED', errorCode=:error, updatedAt=:now
-        WHERE transactionId=:id AND kind='EXPORT' AND ownerId=:owner AND attempt=1 AND errorCode IS NULL
+    @Query("""UPDATE FileTransaction SET state=:next, errorCode=:error, updatedAt=:now
+        WHERE transactionId=:id AND kind='EXPORT' AND ownerId=:owner AND attempt=:attempt AND errorCode IS NULL
         AND state IN ('INTENT','COPYING','SEALED','MOVED') AND stagingPath=:stage AND finalPath=:final AND payload=:payload""")
-    internal abstract fun failNamedAlbumIntent(id: String, owner: String, stage: String, final: String, payload: ByteArray,
-        now: Long, error: String): Int
+    internal abstract fun failNamedAlbumIntent(id: String, owner: String, attempt: Long, stage: String, final: String, payload: ByteArray,
+        next: String, now: Long, error: String): Int
 
     @Query("""UPDATE ExportSnapshot SET state=:next WHERE snapshotId=:id AND snapshotSha256=:hash AND state='FROZEN'""")
     internal abstract fun failNamedAlbumSnapshot(id: String, hash: String, next: String): Int

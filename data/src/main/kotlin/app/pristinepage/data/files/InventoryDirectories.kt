@@ -1,6 +1,7 @@
 package app.pristinepage.data.files
 
 import app.pristinepage.data.model.requireOpaqueId
+import java.io.DataInputStream
 import java.io.IOException
 import java.nio.channels.Channels
 import java.nio.file.DirectoryStream
@@ -98,6 +99,78 @@ internal class InventoryDirectories(
             val secondPath = memberPath(second) ?: return@checked false
             !Files.isSameFile(firstPath, secondPath)
         } else true
+    }
+
+    /** Observe only the two canonical ingest names. Both descriptors stay open through exact comparison and the caller's final metadata check. This read does not exclude other users of either file. */
+    fun proveIngestDuplicate(
+        transaction: String, blob: String, length: Long, hash: String, singleLinkIdentity: (Path) -> Any?,
+        checkpoint: () -> Unit, rebind: () -> Boolean,
+    ): Boolean = checked(orElse = { false }) {
+        if (length !in 1..MAX_HASH_BYTES) return@checked false
+        checkpoint()
+        val base = currentRoot() ?: return@checked false
+        val stage = InventoryObject(InventoryNamespace.STAGING, transaction, InventoryLeaf.ORIGINAL_PART)
+        val final = InventoryObject(InventoryNamespace.SOURCES, blob, InventoryLeaf.ORIGINAL)
+        val staged = singleLinkMember(base, stage, length, singleLinkIdentity) ?: return@checked false
+        val original = singleLinkMember(base, final, length, singleLinkIdentity) ?: return@checked false
+        if (staged.identity == original.identity || (androidTopology == null && Files.isSameFile(staged.path, original.path))) {
+            return@checked false
+        }
+        openSingleLink(staged, checkpoint).use { left ->
+            openSingleLink(original, checkpoint).use { right ->
+                if (!sameBytes(DataInputStream(left.input), DataInputStream(right.input), length, hash, checkpoint) || !rebind()) {
+                    return@checked false
+                }
+                checkpoint()
+                left.requireCurrent()
+                right.requireCurrent()
+                currentRoot() == base &&
+                    singleLinkMember(base, stage, length, singleLinkIdentity)?.stamp == staged.stamp &&
+                    singleLinkMember(base, final, length, singleLinkIdentity)?.stamp == original.stamp
+            }
+        }
+    }
+
+    private fun openSingleLink(member: SingleLinkMember, checkpoint: () -> Unit): InventoryPayload {
+        checkpoint()
+        return androidTopology?.openSingleLinkFile(member.path, member.parent.mount ?: throw IOException(), member.identity,
+            member.attributes.size()) ?: InventoryPayload(openExact(member.path, member.parent, member.attributes, checkpoint)) {}
+    }
+
+    private data class SingleLinkStamp(val namespace: Stamp, val parent: Stamp, val fingerprint: Fingerprint, val identity: Any)
+    private class SingleLinkMember(val path: Path, val attributes: BasicFileAttributes, val stamp: SingleLinkStamp) {
+        val identity get() = stamp.identity
+        val parent get() = stamp.parent
+    }
+
+    private fun singleLinkMember(base: Stamp, member: InventoryObject, length: Long, identity: (Path) -> Any?): SingleLinkMember? {
+        val namespacePath = root.resolve(member.namespace.directory)
+        val namespace = directory(namespacePath, base.volume) ?: return null
+        val parentPath = namespacePath.resolve(member.parent)
+        val parent = directory(parentPath, base.volume) ?: return null
+        val path = parentPath.resolve(member.file)
+        val attrs = attributes(path) ?: return null
+        if (!attrs.isRegularFile || attrs.size() != length || volume(path) != base.volume) return null
+        val key = identity(path) ?: return null
+        return SingleLinkMember(path, attrs, SingleLinkStamp(namespace, parent, fingerprint(attrs), key))
+    }
+
+    private fun sameBytes(left: DataInputStream, right: DataInputStream, count: Long, hash: String, checkpoint: () -> Unit): Boolean {
+        val a = ByteArray(64 * 1024)
+        val b = ByteArray(a.size)
+        val digest = MessageDigest.getInstance("SHA-256")
+        var remaining = count
+        while (remaining > 0) {
+            checkpoint()
+            val size = minOf(remaining, a.size.toLong()).toInt()
+            left.readFully(a, 0, size)
+            right.readFully(b, 0, size)
+            if (!a.contentEquals(b)) return false
+            // Equal prior chunks leave equal trailing buffer bytes on a short final chunk.
+            digest.update(a, 0, size)
+            remaining -= size
+        }
+        return left.read() == -1 && right.read() == -1 && digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) } == hash
     }
 
     private fun memberKey(member: InventoryObject): Any? {
@@ -207,8 +280,10 @@ internal class InventoryDirectories(
         val mount: InventoryTopologyToken?,
     )
 
-    private fun openExact(path: Path, parent: Stamp, before: BasicFileAttributes, checkpoint: () -> Unit): java.io.InputStream {
-        val fileKey = node?.invoke(path)
+    private fun openExact(
+        path: Path, parent: Stamp, before: BasicFileAttributes, checkpoint: () -> Unit,
+        fileKey: Any? = node?.invoke(path),
+    ): java.io.InputStream {
         checkpoint()
         return if (androidTopology != null) {
             androidTopology.openFile(path, parent.mount ?: throw IOException(), fileKey, before.size())

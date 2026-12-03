@@ -1,11 +1,13 @@
 package app.pristinepage.data.repository
 
+import app.pristinepage.data.library.DefaultSourceSubordinateLane
 import app.pristinepage.data.model.*
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.file.Files
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.NoSuchFileException
 import java.nio.file.StandardOpenOption.CREATE
@@ -49,7 +51,7 @@ class FileOperationOwners @JvmOverloads constructor(root: File, retainedEnded: I
     internal suspend fun <T : Any> tryOcrExecutionLane(block: suspend () -> T): T? {
         currentCoroutineContext().ensureActive()
         if (!pool.ocrExecution.tryLock()) return null
-        try { return block() } finally { pool.ocrExecution.unlock() }
+        try { return withContext(DefaultSourceSubordinateLane) { block() } } finally { pool.ocrExecution.unlock() }
     }
 
     /** Ordinary render-final participants only. Call outside Room on a file dispatcher. This lane excludes cooperating peers; it neither registers a requester nor proves a lease live. */
@@ -71,7 +73,7 @@ class FileOperationOwners @JvmOverloads constructor(root: File, retainedEnded: I
                 catch (_: Exception) { derivedLockFailed(jobId) }
                 if (lock == null) derivedBusy(jobId)
                 // Do not close on a cancel flag: wait until the callback and all structured children/finally blocks have unwound.
-                coroutineScope { ensureActive(); block() }
+                withContext(DefaultSourceSubordinateLane) { coroutineScope { ensureActive(); block() } }
             }
         } finally {
             pool.ordinaryDerived.unlock()
@@ -87,6 +89,32 @@ class FileOperationOwners @JvmOverloads constructor(root: File, retainedEnded: I
         }
         // The local scope waits for all children/finally cleanup before marking ENDED. No operation can reach job acquisition before its immutable process registration is closed/forced.
         block(owner)
+    }
+
+    /** One exclusive durable marker per named lease generation. An abandoned registration is preserved and blocks this slot rather than reusing its identity. */
+    internal suspend fun <T> runNamedAttempt(job: JobId, attempt: Long, block: suspend CoroutineScope.(String) -> T): T {
+        val owner = namedAttemptOwner(job, attempt)
+        withContext(dispatcher) {
+            try { pool.register(owner, rejectExisting = true) }
+            catch (canceled: CancellationException) { throw canceled }
+            catch (_: FileAlreadyExistsException) { spentNamedAttempt(job) }
+            catch (_: Exception) {
+                throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "owner_registration_failed", job.value))
+            }
+        }
+        return pool.local.runRegistered(owner, block)
+    }
+
+    /** Observe under the ordinary-derived lane and outside Room. Presence alone blocks reuse; it grants no writer or termination authority. */
+    internal fun namedAttemptOccupied(job: JobId, attempt: Long): Boolean =
+        pool.operationRecordExists(pool.operationRecord(namedAttemptOwner(job, attempt)))
+
+    internal fun spentNamedAttempt(job: JobId): Nothing =
+        throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT, false, "named_export_owner_slot_spent", job.value))
+
+    private fun namedAttemptOwner(job: JobId, attempt: Long): String {
+        require(attempt in 1..NAMED_EXPORT_ATTEMPTS)
+        return UUID.nameUUIDFromBytes("named-export-owner-v1/${job.value}/$attempt".encodeToByteArray()).toString()
     }
 
     override suspend fun refresh(owner: String): LeaseOwnerState {
@@ -131,11 +159,19 @@ class FileOperationOwners @JvmOverloads constructor(root: File, retainedEnded: I
             return FileChannel.open(path, CREATE, WRITE, NOFOLLOW_LINKS)
         }
 
-        @Synchronized fun register(owner: String) {
+        fun operationRecord(owner: String): File = beneath("ownership/operations/$owner.owner")
+
+        fun operationRecordExists(record: File): Boolean = try {
+            Files.readAttributes(record.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+            true
+        } catch (_: NoSuchFileException) { false }
+
+        @Synchronized fun register(owner: String, rejectExisting: Boolean = false) {
             requireOpaqueId(owner)
+            val record = operationRecord(owner)
+            if (rejectExisting && operationRecordExists(record)) throw FileAlreadyExistsException(record.name)
             val process = lifetime ?: startLifetime().also { lifetime = it }
             check(process.channel.isOpen && process.lock.isValid) { "Process ownership channel lost" }
-            val record = beneath("ownership/operations/$owner.owner")
             Files.createDirectories(checkNotNull(record.parentFile).toPath())
             writeNew(record, operationBytes(owner, process.id))
         }

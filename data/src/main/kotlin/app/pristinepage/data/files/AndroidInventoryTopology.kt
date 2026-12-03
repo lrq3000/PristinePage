@@ -21,6 +21,21 @@ internal interface InventoryTopology {
     fun observe(path: Path): InventoryTopologyToken
     fun openListing(path: Path, token: InventoryTopologyToken): DirectoryStream<Path>
     fun openFile(path: Path, token: InventoryTopologyToken, key: Any?, extent: Long): InputStream
+    fun openSingleLinkFile(path: Path, token: InventoryTopologyToken, key: Any, extent: Long): InventoryPayload =
+        throw IOException("The inventory topology cannot authenticate a single-link descriptor")
+}
+
+internal class InventoryPayload(val input: InputStream, private val revalidate: () -> Unit) : AutoCloseable {
+    fun requireCurrent() = revalidate()
+    override fun close() = input.close()
+}
+
+/** A distinct pathname is insufficient: an additional hard link to either payload keeps this observation unproven. */
+internal fun androidSingleLinkIdentity(path: Path): Pair<Long, Long>? = try {
+    val stat = Os.lstat(path.toString())
+    if (OsConstants.S_ISREG(stat.st_mode) && stat.st_nlink == 1L && stat.st_ino > 0L) stat.st_dev to stat.st_ino else null
+} catch (failure: ErrnoException) {
+    throw IOException("The inventory file identity is unavailable", failure)
 }
 
 /** Reopen only the fixed app-private chain, proving kernel mount and direct parent at every hop. Never enumerate through a pathname that was merely checked earlier. */
@@ -46,12 +61,20 @@ internal class AndroidInventoryTopology(private val anchor: Path) : InventoryTop
         }
 
     override fun openFile(path: Path, token: InventoryTopologyToken, key: Any?, extent: Long): InputStream =
+        openPayload(path, token, key, extent, singleLink = false).input
+
+    override fun openSingleLinkFile(path: Path, token: InventoryTopologyToken, key: Any, extent: Long): InventoryPayload =
+        openPayload(path, token, key, extent, singleLink = true)
+
+    private fun openPayload(path: Path, token: InventoryTopologyToken, key: Any?, extent: Long, singleLink: Boolean): InventoryPayload =
         withDirectory(path.parent) { parent, observed ->
             if (expected(token) != observed) unavailable()
             val leaf = open(descriptorPath(parent).resolve(path.fileName))
             try {
-                AndroidLibraryDescriptorAncestry.requireRegularFileOnMount(leaf, observed.observation, key, extent)
-                ParcelFileDescriptor.AutoCloseInputStream(leaf)
+                fun requireCurrent() =
+                    AndroidLibraryDescriptorAncestry.requireRegularFileOnMount(leaf, observed.observation, key, extent, singleLink)
+                requireCurrent()
+                InventoryPayload(ParcelFileDescriptor.AutoCloseInputStream(leaf), ::requireCurrent)
             } catch (failure: Throwable) {
                 leaf.close()
                 throw failure

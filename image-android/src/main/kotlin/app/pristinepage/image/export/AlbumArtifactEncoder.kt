@@ -3,8 +3,8 @@ package app.pristinepage.image.export
 import android.os.Build
 import app.pristinepage.core.pipeline.RenderCoordinator
 import app.pristinepage.data.model.*
-import app.pristinepage.data.repository.CommittedSources
 import app.pristinepage.data.repository.NamedAlbumExports
+import app.pristinepage.data.repository.ScopedCommittedOriginals
 import app.pristinepage.image.decode.ImageAllocationBudget
 import java.io.File
 import java.io.OutputStream
@@ -14,7 +14,8 @@ import kotlinx.coroutines.ensureActive
 
 /** Consume only the already frozen pages through the shared renderer. The data owner journals and publishes the complete artifact. */
 class AlbumArtifactEncoder(
-    private val scratch: File, sources: CommittedSources, renderer: RenderCoordinator, private val budget: ImageAllocationBudget,
+    private val scratch: File, sources: ScopedCommittedOriginals, renderer: RenderCoordinator, private val budget: ImageAllocationBudget,
+    private val artifactVolume: File? = null,
 ) : NamedAlbumExports.Encoder {
     private val render = FrozenPageRenderer(sources, renderer, PROFILE.rendererVersion, PROFILE.encodingVersion, PROFILE.backend, PROFILE.precision)
     private val jpeg = AlbumJpeg(budget)
@@ -27,6 +28,10 @@ class AlbumArtifactEncoder(
             ExportFormat.JPEG, ExportFormat.IMAGE_ZIP -> {
                 require(AlbumJpegQuality.supports(snapshot.settings.jpeg))
                 if (Build.VERSION.SDK_INT < 28) refuse(OperationErrorCode.UNSUPPORTED_VERSION, "export_jpeg_readback_api")
+                if (artifactVolume != null && !NamedAlbumExports.jpegDiskAdmitted(
+                        checkNotNull(scratch.parentFile).usableSpace, artifactVolume.usableSpace,
+                    )
+                ) refuse(OperationErrorCode.RESOURCE_LIMIT, "named_export_disk_capacity")
                 snapshot.pages.forEach {
                     val size = it.output.size
                     if (pngNativeBytes(size.width, size.height) + 3L * size.width * size.height > budget.capacityBytes - budget.usedBytes) {

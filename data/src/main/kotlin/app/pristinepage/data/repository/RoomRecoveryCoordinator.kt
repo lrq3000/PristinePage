@@ -46,7 +46,7 @@ class RoomRecoveryCoordinator @JvmOverloads constructor(private val metadata: Me
                 for (row in batch) {
                     coroutineContext.ensureActive()
                     after = row.transactionId; inspected++
-                    var outcome = SourceCopyAdmission.mutex.withLock { recover(row) }
+                    var outcome = SourceCopyAdmission.withLock { recover(row) }
                     val plan = outcome.provider
                     // SourceStore acquires this same non-reentrant permit. Never invoke it inside recovery's copy/file-proof critical section, even when its dispatcher happens to execute inline.
                     if (plan != null && providerSessions.size < 16 && providerSessions.add(plan.session)) {

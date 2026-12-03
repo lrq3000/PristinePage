@@ -303,6 +303,48 @@ class DerivedFiles internal constructor(
         return observed.target
     }
 
+    /** A fresh named artifact uses an exclusive same-filesystem link and retires the stage only after a checked target barrier. ATOMIC_MOVE alone may replace an existing target. */
+    @Synchronized
+    internal fun moveExclusive(sealed: SealedDerived, checkpoint: () -> Unit, authorize: () -> Unit) {
+        val staged = sealed.staged
+        staged.requireStore(paths.root)
+        val observed = checkNotNull(inspect(staged.transactionId, sealed.sealSha256, checkpoint,
+            durable = true, expected = sealed.observation)) { "Derived seal is missing" }
+        require(!observed.finalPresent) { "Fresh derived target already exists" }
+        val stage = observed.stage
+        val final = observed.target
+        val stageParent = checkNotNull(stage.parentFile)
+        val finalParent = checkNotNull(final.parentFile)
+        val key = attributes(stage)?.fileKey() ?: throw IOException("Derived file identity unavailable")
+        authorize()
+        paths.createDirectories(finalParent, ::requireDirectoryBarrier)
+        requireDirectoryBarrier(stageParent)
+        requireDirectoryBarrier(checkNotNull(stageParent.parentFile))
+        requireDirectoryBarrier(finalParent)
+        requireDirectoryBarrier(checkNotNull(finalParent.parentFile))
+        requireDirectoryBarrier(paths.root)
+        requireDirectoryBarrier(checkNotNull(paths.root.parentFile))
+        checkpoint()
+        require(attributes(stage)?.fileKey() == key) { "Derived stage identity changed" }
+        authorize()
+        checkpoint()
+        Files.createLink(final.toPath(), stage.toPath())
+        requireDirectoryBarrier(finalParent)
+        verifyPayload(final, attributes(final), staged, checkpoint)
+        require(attributes(stage)?.fileKey() == key && attributes(final)?.fileKey() == key) { "Derived link identity changed" }
+        authorize()
+        checkpoint()
+        Files.delete(stage.toPath())
+        requireDirectoryBarrier(stageParent)
+        verifyPayload(final, attributes(final), staged, checkpoint)
+        require(attributes(stage) == null && attributes(final)?.fileKey() == key) { "Derived move identity changed" }
+        checkpoint()
+    }
+
+    private fun requireDirectoryBarrier(directory: File) {
+        if (!directorySync.sync(directory)) throw IOException("Required derived directory sync unavailable")
+    }
+
     /** Private readback location only; not evidence of file existence, integrity, an ownership pin or readiness. */
     fun finalFile(target: DerivedFileTarget): File = paths.beneath(when (target.kind) {
         DerivedKind.RENDER -> "renders/${target.objectId}/page.bin"

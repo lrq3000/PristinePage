@@ -29,8 +29,12 @@ internal class DefaultInventoryQueries(private val db: SupportSQLiteDatabase) {
 
     data class Producer(
         val id: String?, val kind: String?, val state: String?, val snapshot: String?,
-        val digest: String?, val input: ByteArray?, val attempt: Long?, val unleased: Boolean, val detached: Boolean,
+        val digest: String?, val input: ByteArray?, val executionAttempt: Long?, val unleased: Boolean, val detached: Boolean,
+        val leaseGeneration: Long?,
     )
+
+    data class CurrentIngestOwner(val batchId: String?, val itemKey: Long, val batchKey: Long)
+    data class CommittedIngestSource(val blobKey: Long, val sourceKey: Long, val pageKey: Long, val sourceCount: Long?)
 
     fun memberAfter(kind: Catalog, after: Long?): Member? = next(kind.projection, after, ::member)
 
@@ -60,14 +64,16 @@ internal class DefaultInventoryQueries(private val db: SupportSQLiteDatabase) {
     private fun producer(key: String, value: String): Producer? =
         one("$PRODUCER_PROJECTION WHERE $key = ?", arrayOf(value)) {
             Producer(it.getString(0), it.getString(1), it.getString(2), it.getString(3), it.getString(4),
-                it.getBlob(5), it.nullableLong(6), it.getLong(7) == 1L, it.getLong(8) == 1L)
+                it.getBlob(5), it.nullableLong(6), it.getLong(7) == 1L, it.getLong(8) == 1L, it.nullableLong(9))
         }
 
-    /** One point join for the exact ITEM, parent BATCH, and document; a superseded attempt stays protected but never appears current. */
-    fun ingestOwner(session: String, document: String, page: String, transaction: String, state: String): Boolean =
-        one(INGEST_OWNER_PROJECTION, arrayOf(session, document, page, transaction, state)) { true } ?: false
+    /** One point join for the addressed ITEM and its current parent BATCH; v8 does not record its historical parent. */
+    fun ingestOwner(session: String, document: String, page: String, transaction: String, state: String): CurrentIngestOwner? =
+        one(INGEST_OWNER_PROJECTION, arrayOf(session, document, page, transaction, state)) {
+            CurrentIngestOwner(it.getString(0), it.getLong(1), it.getLong(2))
+        }
 
-    fun committedIngest(receipt: IngestJournalCommit, path: String): Boolean {
+    fun committedIngest(receipt: IngestJournalCommit, path: String): CommittedIngestSource? {
         val seal = receipt.seal
         val intent = seal.intent
         val inspection = seal.inspection
@@ -79,7 +85,7 @@ internal class DefaultInventoryQueries(private val db: SupportSQLiteDatabase) {
             inspection.profileSha256, inspection.sourcePixelHash, path, seal.captureDate?.epochDay,
             receipt.libraryFilename, receipt.libraryFilename?.let(LibraryScanName::comparisonKey),
             if (seal.captureDate != null) 1 else 0,
-        )) { true } ?: false
+        )) { CommittedIngestSource(it.getLong(0), it.getLong(1), it.getLong(2), it.nullableLong(3)) }
     }
 
     fun namedSnapshot(id: String, hash: String): Boolean =
@@ -185,13 +191,16 @@ private const val PRODUCER_PROJECTION = """
            CASE WHEN typeof(snapshotId) = 'text' AND length(CAST(snapshotId AS BLOB)) = 36 THEN snapshotId END,
            CASE WHEN typeof(canonicalInputSha256) = 'text' AND length(CAST(canonicalInputSha256 AS BLOB)) = 64 THEN canonicalInputSha256 END,
            CASE WHEN typeof(input) = 'blob' AND length(input) BETWEEN 1 AND 524288 THEN input END,
-           CASE WHEN typeof(attempt) = 'integer' THEN attempt END,
-           leaseOwner IS NULL AND leaseUntil IS NULL, snapshotId IS NULL AND pageOrdinal IS NULL
+           CASE WHEN typeof(attempt) = 'integer' THEN attempt END AS executionAttempt,
+           leaseOwner IS NULL AND leaseUntil IS NULL, snapshotId IS NULL AND pageOrdinal IS NULL,
+           CASE WHEN typeof(leaseGeneration) = 'integer' THEN leaseGeneration END AS leaseGeneration
       FROM Job
 """
 
 private const val INGEST_OWNER_PROJECTION = """
-    SELECT 1 FROM ImportSession i
+    SELECT CASE WHEN typeof(b.sessionId) = 'text' AND length(CAST(b.sessionId AS BLOB)) = 36 THEN b.sessionId END,
+           i.rowid, b.rowid
+      FROM ImportSession i
      JOIN ImportSession b ON b.sessionId = i.parentSessionId
      JOIN Document d ON d.documentId = i.documentId
      WHERE i.sessionId = ? AND i.documentId = ? AND i.plannedPageId = ? AND i.kind = 'ITEM'
@@ -204,11 +213,13 @@ private const val INGEST_OWNER_PROJECTION = """
 """
 
 private const val COMMITTED_INGEST_PROJECTION = """
-    SELECT 1 FROM SourceBlob b
+    SELECT b.rowid, s.rowid, p.rowid, CASE WHEN typeof(b.sourceCount) = 'integer' THEN b.sourceCount END
+      FROM SourceBlob b
      JOIN Source s ON s.sourceBlobId = b.sourceBlobId
      JOIN Page p ON p.sourceId = s.sourceId
      WHERE b.sourceBlobId = ? AND b.ingestTransactionId = ? AND b.byteSha256 = ? AND b.byteCount = ?
-       AND b.state = 'READY' AND s.sourceId = ? AND p.pageId = ? AND p.documentId = ?
+        AND b.state = 'READY' AND typeof(b.sourceCount) = 'integer' AND b.sourceCount > 0
+        AND s.sourceId = ? AND p.pageId = ? AND p.documentId = ?
        AND b.mime = ? AND b.encodedWidth = ? AND b.encodedHeight = ?
        AND s.width = ? AND s.height = ? AND s.exifOrientation = ? AND s.conversionFingerprint = ?
        AND s.profileSha256 IS ? AND s.pixelSha256 = ? AND s.state = 'READY' AND b.relativePath = ?

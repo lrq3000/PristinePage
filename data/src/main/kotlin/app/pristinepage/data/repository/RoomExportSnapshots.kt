@@ -105,17 +105,22 @@ class RoomExportSnapshots private constructor(
 
         companion object {
             /** Call only inside the transaction of the supplied same-store queries. */
-            fun capture(queries: ExportSnapshotQueries, id: ExportSnapshotId, clock: () -> Long, freshOnly: Boolean = false, detach: Boolean = false): SnapshotRead {
+            fun capture(queries: ExportSnapshotQueries, id: ExportSnapshotId, clock: () -> Long,
+                freshOnly: Boolean = false, detach: Boolean = false, canceledRetirement: Boolean = false,
+            ): SnapshotRead {
                 val bounded = queries.snapshotMetadataIsBounded(id.value) ?: reject(id, OperationErrorCode.SOURCE_UNAVAILABLE, "export_snapshot_unavailable")
                 if (!bounded) invalidMetadata(id)
                 val row = queries.snapshot(id.value) ?: reject(id, OperationErrorCode.SOURCE_UNAVAILABLE, "export_snapshot_unavailable")
                 if (row.snapshotId != id.value) reject(id, OperationErrorCode.INTEGRITY_FAILED, "export_snapshot_identity_mismatch")
                 when (row.state) {
                     "FROZEN", "RENDERING", "ASSEMBLING", "PRIVATE_READY" -> Unit
-                    "CANCELED" -> reject(id, OperationErrorCode.CANCELED, "export_snapshot_canceled")
+                    "CANCELED" -> if (!canceledRetirement) reject(id, OperationErrorCode.CANCELED, "export_snapshot_canceled")
                     "FAILED" -> reject(id, OperationErrorCode.PROCESSING_FAILED, "export_snapshot_failed")
                     "EXPIRED" -> expired(id)
                     else -> reject(id, OperationErrorCode.UNSUPPORTED_VERSION, "export_snapshot_state_unsupported")
+                }
+                if (canceledRetirement && row.state != "CANCELED") {
+                    reject(id, OperationErrorCode.REVISION_CONFLICT, "named_export_retirement_refused")
                 }
                 if (row.retainedUntil <= clock()) expired(id)
                 if (freshOnly && row.state != "FROZEN") reject(id, OperationErrorCode.REVISION_CONFLICT, "export_snapshot_not_fresh")
@@ -138,7 +143,24 @@ class RoomExportSnapshots private constructor(
         }
     }
 
-    override suspend fun freezeExport(documentId: DocumentId, expectedDocumentRevision: Long, settings: ExportSettings): ExportSnapshot = withContext(dispatcher) {
+    override suspend fun freezeExport(documentId: DocumentId, expectedDocumentRevision: Long, settings: ExportSettings): ExportSnapshot =
+        freeze(documentId, expectedDocumentRevision, settings, null).first
+
+    internal suspend fun freezeNamed(documentId: DocumentId, revision: Long, settings: ExportSettings,
+        activation: app.pristinepage.data.library.LibraryActivation,
+        committed: (NamedExportTicket) -> Unit,
+    ): NamedExportTicket {
+        require(settings.albumScope != null && settings.format != ExportFormat.PNG)
+        val (_, jobId) = freeze(documentId, revision, settings, namedExportScope(activation)) { (_, id) ->
+            committed(NamedExportTicket(activation, id))
+        }
+        return NamedExportTicket(activation, jobId)
+    }
+
+    private suspend fun freeze(documentId: DocumentId, expectedDocumentRevision: Long, settings: ExportSettings,
+        scope: ByteArray?,
+        committed: (Pair<ExportSnapshot, JobId>) -> Unit = {},
+    ): Pair<ExportSnapshot, JobId> = withContext(dispatcher) {
         try {
             requireOpaqueId(documentId.value)
             if (expectedDocumentRevision < 1) reject(OperationErrorCode.INVALID_INPUT, "invalid_document_revision", documentId.value)
@@ -182,9 +204,11 @@ class RoomExportSnapshots private constructor(
                 val input = if (named) NamedAlbumJobInput.encode(snapshot) else ExportAssemblyInput.encode(snapshotId, prepared.identity.snapshotHash, jobIds)
                 val kind = if (named) NamedAlbumJobInput.KIND else "EXPORT_ASSEMBLY"
                 val key = if (named) NamedAlbumJobInput.key(snapshotId) else ExportAssemblyInput.key(snapshotId)
-                queries.insertExportJob(job(uuid(), kind, key, ExportAssemblyInput.digest(input), input, snapshotId.value, now))
-                snapshot
-            }
+                val assemblyId = JobId(uuid())
+                queries.insertExportJob(job(assemblyId.value, kind, key, ExportAssemblyInput.digest(input), input, snapshotId.value, now)
+                    .copy(checkpoint = scope))
+                snapshot to assemblyId
+            }.also(committed)
         } catch (canceled: CancellationException) { throw canceled }
         catch (failure: RepositoryFailure) { throw failure }
         catch (_: Exception) { reject(OperationErrorCode.STORAGE_FAILED, "export_freeze_failed", retryable = true) }

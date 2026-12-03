@@ -14,6 +14,10 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.NamedAlbumExports
+import app.pristinepage.data.repository.NamedExportDisposition
+import app.pristinepage.data.repository.NamedExportRequest
+import app.pristinepage.data.repository.NamedExportTicket
+import app.pristinepage.data.repository.PrivateImportStore
 import app.pristinepage.export.ExportPagePlan
 import app.pristinepage.export.ExportSize
 import app.pristinepage.export.exportOutputs
@@ -23,10 +27,13 @@ import app.pristinepage.library.ImportLibraryViewModel
 import app.pristinepage.library.LibraryEvent
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
 import java.io.ByteArrayInputStream
 import java.io.DataInputStream
+import java.nio.file.Files
 import java.util.UUID
 import java.util.zip.ZipInputStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule
@@ -41,11 +48,13 @@ class AlbumExportJourneyTest {
     @Test fun longPressExportsOnlyOneOfThreePagesAndOffersTheTwoSinglePageFormats() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val title = "Invoices ${UUID.randomUUID()}"
-        val graph = (context.applicationContext as PristinePageApplication).services.imports()
+        val services = (context.applicationContext as PristinePageApplication).services
+        val graph = services.imports()
         val root = File(context.cacheDir, "editor-journey-fixtures")
         check(root.isDirectory || root.mkdirs())
         val ids = List(3) { UUID.randomUUID().toString() }
         val files = ids.map { File(root, "$it.png") }
+        val scratch = File(context.cacheDir.canonicalFile, "album-export-test-${UUID.randomUUID()}")
         val dimensions = listOf(1280 to 800, 90 to 70, 720 to 1280)
         try {
             for ((index, file) in files.withIndex()) {
@@ -109,12 +118,29 @@ class AlbumExportJourneyTest {
             val selected = listOf(overview.pages[0], overview.pages[2])
             val plans = selected.map { ExportPagePlan(graph.store.editablePages.load(document, it.pageId), it.ordinal + 1) }
             val store = graph.store.albumExports
-            val encoder = AlbumArtifactEncoder(File(context.cacheDir.canonicalFile, "album-export-test"), graph.store.committedSources, graph.renderer, graph.budget)
             val zipDimensions = listOf(listOf(1280 to 800, 720 to 1280), listOf(1024 to 640, 576 to 1024), listOf(640 to 400, 360 to 640))
+            suspend fun <T> withEncoder(use: suspend (AlbumArtifactEncoder, PrivateImportStore.DefaultSourceRead) -> T): T =
+                graph.store.withDefaultSourceRead { loan ->
+                    val encoder = AlbumArtifactEncoder(scratch, loan, graph.sourceRenderer.usingDefaultSource(loan),
+                        graph.budget, artifactVolume = context.filesDir)
+                    use(encoder, loan)
+                }
             suspend fun exportZip(size: ExportSize, quality: AlbumJpegQuality): Pair<NamedAlbumExports.Ready, List<Int>> {
                 val settings = ExportSettings(ExportFormat.IMAGE_ZIP, exportOutputs(plans, size), null,
                     quality.settings, emptyList(), AlbumExportScope(title, listOf(1, 3)))
-                val artifact = store.export(document, overview.document.documentRevision, settings, AlbumArtifactEncoder.PROFILE, encoder)
+                val produced = withEncoder { encoder, loan ->
+                    // Model an absent scheduler; foreground completion still owns the same Room job.
+                    store.exportDurably(graph.activation, document, overview.document.documentRevision, settings,
+                        AlbumArtifactEncoder.PROFILE, encoder, loan) { }
+                }
+                val ticket = checkNotNull(produced.ticket)
+                val artifact = services.reopenDefaultNamedExport(ticket)
+                assertEquals(ticket, artifact.ticket)
+                assertEquals(produced.artifactId, artifact.artifactId)
+                assertEquals(produced.sha256, artifact.sha256)
+                assertEquals(produced.byteCount, artifact.byteCount)
+                assertFalse(store.cancel(ticket))
+                assertFalse(store.retireUnstarted(ticket))
                 assertEquals("$title.zip", artifact.filename)
                 assertEquals("application/zip", artifact.mime)
                 val quantizers = mutableListOf<Int>()
@@ -178,6 +204,7 @@ class AlbumExportJourneyTest {
                         assertNull(zip.nextEntry)
                     }
                 }
+                assertFalse(store.retireUnstarted(checkNotNull(result.ticket)))
                 assertThrows(FileNotFoundException::class.java) { context.contentResolver.openFileDescriptor(uri, "rw")?.close() }
                 val foreign = Uri.withAppendedPath(checkNotNull(uri.buildUpon().path("/finished_exports/$shareId").build()), "Unrelated.zip")
                 assertThrows(FileNotFoundException::class.java) { context.contentResolver.openFileDescriptor(foreign, "r")?.close() }
@@ -190,7 +217,122 @@ class AlbumExportJourneyTest {
                 share.delete()
                 folder.delete()
             }
-        } finally { files.forEach { it.delete() } }
+
+            val settings = ExportSettings(ExportFormat.IMAGE_ZIP, exportOutputs(plans, ExportSize.SMALL), null,
+                AlbumJpegQuality.BALANCED.settings, emptyList(), AlbumExportScope(title, listOf(1, 3)))
+            val canceledRequest = NamedExportRequest()
+            val canceledDelivery = runCatching {
+                withEncoder { encoder, loan ->
+                    store.exportDurably(graph.activation, document, overview.document.documentRevision, settings,
+                        AlbumArtifactEncoder.PROFILE, encoder, loan, canceledRequest) {
+                        canceledRequest.requestCancel()
+                        throw CancellationException("Synthetic user cancellation after freeze")
+                    }
+                }
+            }.exceptionOrNull()
+            assertTrue(canceledDelivery is CancellationException)
+            val canceled = checkNotNull(canceledRequest.ticket)
+            assertEquals(NamedExportDisposition.CANCELED, canceledRequest.cancellation)
+            assertTrue(store.retireUnstarted(canceled))
+            assertFalse(store.retireUnstarted(canceled))
+            assertEquals(OperationErrorCode.SESSION_EXPIRED,
+                (runCatching { store.reopen(canceled) }.exceptionOrNull() as RepositoryFailure).error.code)
+
+            val cancelDuringWrite = NamedExportRequest()
+            val failedWrite = runCatching {
+                withEncoder { encoder, loan ->
+                    val writeFailure = object : NamedAlbumExports.Encoder {
+                        override suspend fun check(snapshot: ExportSnapshot): OperationError? = encoder.check(snapshot)
+                        override suspend fun prepare(snapshot: ExportSnapshot): NamedAlbumExports.PreparedArtifact =
+                            object : NamedAlbumExports.PreparedArtifact {
+                                override fun write(sink: java.io.OutputStream, checkpoint: () -> Unit) {
+                                    cancelDuringWrite.requestCancel()
+                                    throw IOException("Synthetic staged write failure after user Cancel")
+                                }
+                                override fun verify(closed: File, checkpoint: () -> Unit) = error("Failed staging cannot verify")
+                                override fun close() = Unit
+                            }
+                    }
+                    store.exportDurably(graph.activation, document, overview.document.documentRevision, settings,
+                        AlbumArtifactEncoder.PROFILE, writeFailure, loan, cancelDuringWrite) { }
+                }
+            }.exceptionOrNull()
+            assertEquals(OperationErrorCode.STORAGE_FAILED, (failedWrite as RepositoryFailure).error.code)
+            val canceledWrite = checkNotNull(cancelDuringWrite.ticket)
+            assertEquals(NamedExportDisposition.CANCELED, cancelDuringWrite.cancellation)
+            assertEquals(NamedExportDisposition.CANCELED, store.status(canceledWrite))
+            withEncoder { encoder, loan -> store.execute(canceledWrite, encoder, loan) }
+            assertEquals(OperationErrorCode.CANCELED,
+                (runCatching { store.reopen(canceledWrite) }.exceptionOrNull() as RepositoryFailure).error.code)
+
+            // Stop the foreground adapter after Room returns the committed intent, before an enqueue or encoder entry.
+            var missed: NamedExportTicket? = null
+            val refusedDelivery = runCatching {
+                withEncoder { encoder, loan ->
+                    store.exportDurably(graph.activation, document, overview.document.documentRevision, settings,
+                        AlbumArtifactEncoder.PROFILE, encoder, loan) { ticket ->
+                        missed = ticket
+                        throw IOException("Synthetic lost enqueue")
+                    }
+                }
+            }.exceptionOrNull() as RepositoryFailure
+            assertEquals(OperationErrorCode.STORAGE_FAILED, refusedDelivery.error.code)
+            val ticket = checkNotNull(missed)
+            var cursor: Long? = null
+            var through: Long? = null
+            var rediscovered = false
+            do {
+                val batch = store.pending(graph.activation, cursor, through, 32)
+                rediscovered = ticket in batch.tickets
+                cursor = batch.continuation
+                through = batch.through
+            } while (!rediscovered && cursor != null)
+            assertTrue(rediscovered)
+            assertEquals(OperationErrorCode.REVISION_CONFLICT,
+                (runCatching { store.reopen(ticket) }.exceptionOrNull() as RepositoryFailure).error.code)
+
+            val foreignActivation = graph.activation.copy(number = graph.activation.number + 1)
+            assertEquals(OperationErrorCode.SOURCE_UNAVAILABLE,
+                (runCatching {
+                    withEncoder { encoder, loan -> store.execute(ticket.copy(activation = foreignActivation), encoder, loan) }
+                }.exceptionOrNull() as RepositoryFailure).error.code)
+            assertTrue(graph.store.documents.renameDocument(document, overview.document.documentRevision, "$title renamed")
+                is DocumentMutationResult.Applied)
+            val firstOwner = UUID.nameUUIDFromBytes("named-export-owner-v1/${ticket.jobId.value}/1".encodeToByteArray())
+            val marker = File(context.filesDir, "store/ownership/operations/$firstOwner.owner")
+            val lowStorage = object : NamedAlbumExports.Encoder {
+                override suspend fun check(snapshot: ExportSnapshot) =
+                    OperationError(OperationErrorCode.RESOURCE_LIMIT, false, "synthetic_low_storage", ticket.jobId.value)
+                override suspend fun prepare(snapshot: ExportSnapshot): NamedAlbumExports.PreparedArtifact =
+                    error("Resource refusal cannot prepare an encoder")
+            }
+            repeat(3) {
+                val refusal = runCatching {
+                    graph.store.withDefaultSourceRead { loan -> store.execute(ticket, lowStorage, loan) }
+                }.exceptionOrNull() as RepositoryFailure
+                assertEquals(OperationErrorCode.RESOURCE_LIMIT, refusal.error.code)
+                assertFalse(refusal.error.retryable)
+                assertFalse(marker.exists())
+            }
+            withEncoder { encoder, loan -> store.execute(ticket, encoder, loan) }
+            assertTrue(marker.isFile)
+            val resumed = store.reopen(ticket)
+            withEncoder { encoder, loan -> store.execute(ticket, encoder, loan) }
+            assertEquals(resumed.artifactId, store.reopen(ticket).artifactId)
+            assertEquals("$title.zip", resumed.filename)
+            store.copy(resumed) { source, _ ->
+                ZipInputStream(source).use { zip ->
+                    assertEquals("${title}_1.jpg", zip.nextEntry.name)
+                    zip.closeEntry()
+                    assertEquals("${title}_3.jpg", zip.nextEntry.name)
+                    zip.closeEntry()
+                    assertNull(zip.nextEntry)
+                }
+            }
+        } finally {
+            files.forEach { it.delete() }
+            Files.deleteIfExists(scratch.toPath())
+        }
     }
 
     /** Read only the one just-created private UI artifact of this synthetic album; no provider or share target is involved. */

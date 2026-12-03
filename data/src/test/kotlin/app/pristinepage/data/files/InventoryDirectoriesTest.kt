@@ -86,6 +86,62 @@ class InventoryDirectoriesTest {
         }
     }
 
+    @Test fun `one distinct stage matches the durable original byte for byte`() {
+        val (root, stage, original) = duplicateFixture()
+        InventoryDirectories(root).use { files ->
+            assertTrue(files.proveIngestDuplicate(ID, ID, 1, ONE_HASH, { it }, {}) { true })
+            Files.write(stage, byteArrayOf(2))
+            assertFalse(files.proveIngestDuplicate(ID, ID, 1, ONE_HASH, { it }, {}) { true })
+            assertArrayEquals(byteArrayOf(2), Files.readAllBytes(stage))
+            assertArrayEquals(byteArrayOf(1), Files.readAllBytes(original))
+        }
+    }
+
+    @Test fun `a byte-identical replacement after file proof fails the final identity check`() {
+        val (root, stage, original) = duplicateFixture()
+        val parked = stage.resolveSibling("parked")
+        val ready = Files.write(stage.resolveSibling("replacement"), byteArrayOf(1))
+        // Keep both identities live so an inode slot cannot be reused by the fixture.
+        val oldStage = Files.createLink(stage.resolveSibling("old-identity"), stage)
+        var rebound = false
+        InventoryDirectories(root).use { files ->
+            val matched = files.proveIngestDuplicate(ID, ID, 1, ONE_HASH,
+                { path -> if (Files.isSameFile(path, oldStage)) oldStage else path }, {}) {
+                Files.move(stage, parked)
+                Files.move(ready, stage)
+                rebound = true
+                true
+            }
+            assertTrue("The changed-name check must run after a successful byte comparison", rebound)
+            assertFalse(matched)
+            assertFalse(Files.isSameFile(stage, parked))
+            assertArrayEquals(byteArrayOf(1), Files.readAllBytes(stage))
+            assertArrayEquals(byteArrayOf(1), Files.readAllBytes(parked))
+            assertArrayEquals(byteArrayOf(1), Files.readAllBytes(original))
+        }
+    }
+
+    @Test fun `negative alias or metadata evidence cannot be promoted to proof`() {
+        val (root, stage, original) = duplicateFixture()
+        InventoryDirectories(root).use { files ->
+            assertFalse(files.proveIngestDuplicate(ID, ID, 1, ONE_HASH, { if (it == stage) null else it }, {}) {
+                fail("An unproven stage reached the metadata rebind")
+                true
+            })
+            assertFalse(files.proveIngestDuplicate(ID, ID, 1, ONE_HASH, { it }, {}) { false })
+            Files.delete(stage)
+            Files.createLink(stage, original)
+            assertFalse(files.proveIngestDuplicate(ID, ID, 1, ONE_HASH, { it }, {}) { true })
+        }
+    }
+
+    private fun duplicateFixture(): Triple<Path, Path, Path> {
+        val root = scratch.root.canonicalFile.toPath().resolve("store")
+        val stage = Files.write(Files.createDirectories(root.resolve("staging/$ID")).resolve("original.part"), byteArrayOf(1))
+        val original = Files.write(Files.createDirectories(root.resolve("sources/$ID")).resolve("original.bin"), byteArrayOf(1))
+        return Triple(root, stage, original)
+    }
+
     @Test fun `parent replaced after pathname admission is blocked before hashing`() {
         val root = scratch.root.toPath().resolve("store")
         val parent = Files.createDirectories(root.resolve("sources/$ID"))

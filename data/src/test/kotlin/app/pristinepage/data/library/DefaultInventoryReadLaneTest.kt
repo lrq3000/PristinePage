@@ -1,9 +1,15 @@
 package app.pristinepage.data.library
 
 import app.pristinepage.data.files.DirectorySync
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption.CREATE
+import java.nio.file.StandardOpenOption.READ
+import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -42,14 +48,19 @@ class DefaultInventoryReadLaneTest {
             Files.readAttributes(it, BasicFileAttributes::class.java, NOFOLLOW_LINKS).creationTime()
         }
         val pointer = LocalActiveLibrarySelection(files.resolve("library-settings").toFile(), DirectorySync { true })
+        val sourceScope = sourceScope(files)
         var replaced = false
         val failure = assertThrows(java.io.IOException::class.java) {
-            withDefaultInventoryAdmission(files, LibraryActivation(issued.libraryId, issued.activation), identity, {}) {
-                val previous = checkNotNull(pointer.observe())
-                assertTrue(pointer.replace(previous, ActiveLibraryFence.Selection(
-                    ActiveLibraryFence.Location.Default, previous.identity.copy(activation = issued.activation + 1))))
-                replaced = true
-                42
+            runBlocking {
+                withDefaultInventoryAdmission(files, LibraryActivation(issued.libraryId, issued.activation), identity, {},
+                    sourceScope = sourceScope,
+                ) {
+                    val previous = checkNotNull(pointer.observe())
+                    assertTrue(pointer.replace(previous, ActiveLibraryFence.Selection(
+                        ActiveLibraryFence.Location.Default, previous.identity.copy(activation = issued.activation + 1))))
+                    replaced = true
+                    42
+                }
             }
         }
         assertTrue("The callback must reach the pointer replacement before refusal: ${failure::class.java.name}: ${failure.message}", replaced)
@@ -67,13 +78,25 @@ class DefaultInventoryReadLaneTest {
         val identity: (java.nio.file.Path) -> Any = {
             Files.readAttributes(it, BasicFileAttributes::class.java, NOFOLLOW_LINKS).creationTime()
         }
+        val sourceScope = sourceScope(files)
         assertThrows(java.io.IOException::class.java) {
-            withDefaultInventoryAdmission(files, LibraryActivation(issued.libraryId, issued.activation + 1), identity, {}) {
-                fail("A stale activation must not receive inventory")
+            runBlocking {
+                withDefaultInventoryAdmission(files, LibraryActivation(issued.libraryId, issued.activation + 1), identity, {},
+                    sourceScope = sourceScope,
+                ) { fail("A stale activation must not receive inventory") }
             }
         }
-        assertEquals(42,
-            withDefaultInventoryAdmission(files, LibraryActivation(issued.libraryId, issued.activation), identity, {}) { 42 })
+        assertEquals(42, runBlocking {
+            withDefaultInventoryAdmission(files, LibraryActivation(issued.libraryId, issued.activation), identity, {},
+                sourceScope = sourceScope,
+            ) { 42 }
+        })
         assertArrayEquals(byteArrayOf(21, 54), Files.readAllBytes(lock))
     }
+
+    private fun sourceScope(files: Path) = DefaultSourceScope(files, { files }, {
+        val marker = files.resolve("source-marker")
+        val channel = FileChannel.open(marker, CREATE, READ, WRITE, NOFOLLOW_LINKS)
+        DefaultSourceScope.Marker(channel, marker) { check(channel.isOpen) }
+    })
 }

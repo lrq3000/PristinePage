@@ -143,10 +143,15 @@ class DefaultInventorySqlTest(unittest.TestCase):
         def verify():
             return self.db.execute(projection, bindings if "LibraryScanName" in projection else core).fetchone()
 
-        self.assertIsNotNone(verify())
+        before = tuple(verify())
+        self.assertEqual((1, 1, 1, 1), before)
+        self.db.execute("UPDATE SourceBlob SET sourceCount = 2")
+        self.assertNotEqual(before, tuple(verify()))
         for update in (
             "UPDATE Source SET exifOrientation = 1",
             "UPDATE SourceBlob SET relativePath = 'other'",
+            "UPDATE SourceBlob SET sourceCount = 0",
+            "UPDATE SourceBlob SET sourceCount = -1",
             "UPDATE SourceCaptureDay SET epochDay = 999",
             "UPDATE SourceCaptureDay SET byteSha256 = 'different'",
             "UPDATE LibraryScanName SET comparisonKey = 'wrong.png'",
@@ -178,3 +183,30 @@ class DefaultInventorySqlTest(unittest.TestCase):
         for name in ("SOURCE_PROJECTION", "RENDER_PROJECTION", "EXPORT_PROJECTION", "MASK_PROJECTION", "JOURNAL_PROJECTION"):
             self.db.execute(load_projection(name) + "ORDER BY rowid LIMIT 1").fetchone()
         self.assertEqual(before, (list(self.db.iterdump()), hashlib.sha256(self.database_file.read_bytes()).digest()))
+
+    def test_committed_ingest_projects_current_batch_and_refuses_a_superseded_transaction(self):
+        first = "00000000-0000-0000-0000-000000000001"
+        second = "00000000-0000-0000-0000-000000000002"
+        self.db.execute("INSERT INTO Document VALUES('album', 'Synthetic', 2, 'ACTIVE', 1, 1, NULL)")
+        for batch in (first, second):
+            self.db.execute("""INSERT INTO ImportSession VALUES(?, NULL, 'BATCH', 'album', NULL, NULL, NULL, NULL,
+                             'COMMITTED', 'token', NULL, 1, 2, NULL)""", (batch,))
+        self.db.execute("""INSERT INTO ImportSession VALUES('item', ?, 'ITEM', 'album', NULL, 0, 'page', NULL,
+                         'COMMITTED', 'token', 'tx', 1, 2, NULL)""", (first,))
+        query = load_projection("INGEST_OWNER_PROJECTION")
+        args = ("item", "album", "page", "tx", "COMMITTED")
+        self.assertEqual(first, self.db.execute(query, args).fetchone()[0])
+        self.db.execute("UPDATE ImportSession SET parentSessionId = ? WHERE sessionId = 'item'", (second,))
+        self.assertEqual(second, self.db.execute(query, args).fetchone()[0])
+        self.db.execute("UPDATE ImportSession SET transactionId = 'successor' WHERE sessionId = 'item'")
+        self.assertIsNone(self.db.execute(query, args).fetchone())
+
+    def test_terminal_producer_execution_attempt_and_generation_are_independent(self):
+        key = "ingest-v1:item:1"
+        self.db.execute("""INSERT INTO Job VALUES('job', 'RECONCILE', ?, ?, NULL, NULL, X'01',
+                         'SUCCEEDED', 3, NULL, NULL, 7, NULL, NULL, 1, 2)""", (key, "a" * 64))
+        query = load_projection("PRODUCER_PROJECTION") + " WHERE idempotenceKey = ?"
+        witness = self.db.execute(query, (key,)).fetchone()
+        self.assertEqual((3, 7), (witness["executionAttempt"], witness["leaseGeneration"]))
+        self.db.execute("UPDATE Job SET leaseGeneration = 8 WHERE idempotenceKey = ?", (key,))
+        self.assertEqual(8, self.db.execute(query, (key,)).fetchone()["leaseGeneration"])

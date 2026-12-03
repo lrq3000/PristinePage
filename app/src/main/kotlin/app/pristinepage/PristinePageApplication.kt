@@ -3,6 +3,8 @@ package app.pristinepage
 import android.app.Application
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.design.AtelierPreferences
+import app.pristinepage.export.NamedExportRecovery
+import app.pristinepage.export.NamedExportWake
 import app.pristinepage.image.BundledOcrRuntime
 import app.pristinepage.ocr.SavedOcrAppSignals
 import app.pristinepage.ocr.SavedOcrApplication
@@ -46,6 +48,13 @@ class PristinePageApplication : Application() {
         )
     }
     private val backgroundScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
+    private val namedExportWalk by lazy {
+        NamedExportRecovery(backgroundScope, services::recordedDefaultActivation, { activation, after, through, limit ->
+            services.pendingDefaultNamedExports(activation, after, through, limit)?.let {
+                NamedExportRecovery.Window(it.tickets, it.continuation, it.through)
+            }
+        }, services::offerPendingDefaultNamedExport)
+    }
     internal val savedOcrSignals by lazy {
         SavedOcrAppSignals(backgroundScope, SavedOcrScheduling.withWorkManager(this, savedOcr::reconciliation))
     }
@@ -58,5 +67,10 @@ class PristinePageApplication : Application() {
         }
         savedOcrSignals.requireStartupReconciliation(activation)
         savedOcrSignals.onStartup(activation)
+        onNamedExportStartup(activation)
+    }
+
+    internal fun onNamedExportStartup(activation: LibraryActivation) {
+        if (NamedExportWake.automaticProductionQualified) namedExportWalk.request(activation)
     }
 }

@@ -64,6 +64,9 @@ import app.pristinepage.data.repository.SavedOcrWork.TextSaveOutcome
 import app.pristinepage.data.repository.SourceMetadataQuery
 import app.pristinepage.data.repository.ImportInitializationCleanup
 import app.pristinepage.data.repository.NamedAlbumExports
+import app.pristinepage.data.repository.NamedExportRequest
+import app.pristinepage.data.repository.NamedExportTicket
+import app.pristinepage.export.NamedExportWake
 import app.pristinepage.export.ExportPagePlan
 import app.pristinepage.image.decode.AndroidSourceInspector
 import app.pristinepage.image.decode.ImageAllocationBudget
@@ -349,12 +352,14 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
             val old = storageLocation()
             if (old.activation != activation) activationChanged()
             val scratch = selectedLibraryScratch()
-            suspend fun adopt() = when (preview) {
-                is AndroidLibraryStartup.FolderPreview.Existing -> libraryStartup.openVerifiedExistingFolder(scratch, preview.token, beforePointerReplace)
-                is AndroidLibraryStartup.FolderPreview.Empty -> libraryStartup.startVerifiedEmptyFolder(scratch, preview, beforePointerReplace)
+            suspend fun adopt(beforeDefaultDeparture: (suspend () -> Unit)? = null) = when (preview) {
+                is AndroidLibraryStartup.FolderPreview.Existing ->
+                    libraryStartup.openVerifiedExistingFolder(scratch, preview.token, beforeDefaultDeparture, beforePointerReplace)
+                is AndroidLibraryStartup.FolderPreview.Empty ->
+                    libraryStartup.startVerifiedEmptyFolder(scratch, preview, beforeDefaultDeparture, beforePointerReplace)
             }
             if (old.folderLabel != null) return@withSelectedLibraryLane adopt()
-            departDefault(activation) { adopt() }
+            departDefault(activation) { graph -> adopt(graph.store::requireNoUnfinishedLibraryWork) }
         }
 
     private suspend fun <T : Any> departDefault(activation: LibraryActivation, change: suspend (ApplicationImports) -> T): T =
@@ -646,7 +651,14 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
         issuedAt: LibraryActivation, target: SavedOcrWork.Target, sessions: SavedOcrPreparer.SessionFactory,
     ): SavedOcrWork.Outcome = withDefaultLibrary(issuedAt) { graph ->
         if (canRunDefaultAutomaticWork(issuedAt)) {
-            graph.store.savedOcr.execute(target, SavedOcrPreparer(graph.renderer, graph.budget, sessions))
+            try {
+                graph.store.withDefaultSourceRead { loan ->
+                    graph.store.savedOcr.execute(target, SavedOcrPreparer(graph.sourceRenderer, graph.budget, sessions, loan))
+                }
+            } catch (failure: RepositoryFailure) {
+                if (failure.error.safeMessageKey != "default_source_unavailable") throw failure
+                SavedOcrWork.Outcome.BUSY
+            }
         } else SavedOcrWork.Outcome.BUSY
     } ?: if (libraryStartup.recordedDefaultActivation() == issuedAt) SavedOcrWork.Outcome.BUSY else SavedOcrWork.Outcome.OBSOLETE
 
@@ -779,12 +791,14 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     /** The wizard and its retained editor receive only detached values; raw ports stay within the lease. */
     private suspend fun <T : Any> useDefaultAtelier(issuedAt: LibraryActivation, operation: suspend (AtelierAcquisition, RenderCoordinator) -> T): T =
         withDefaultLibrary(issuedAt) { graph ->
-            val value = operation(graph.store.atelier, graph.renderer)
-            try { requireSameDefault(issuedAt) } catch (failure: RepositoryFailure) {
-                if (value !is AtelierSavedPages) throw failure
-                throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, false, "atelier_save_delivery_unconfirmed", null))
+            graph.store.withDefaultSourceRead { loan ->
+                val value = operation(graph.store.atelier, graph.sourceRenderer.usingDefaultSource(loan))
+                try { requireSameDefault(issuedAt) } catch (failure: RepositoryFailure) {
+                    if (value !is AtelierSavedPages) throw failure
+                    throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, false, "atelier_save_delivery_unconfirmed", null))
+                }
+                value
             }
-            value
         } ?: activationChanged()
 
     internal suspend fun useDefaultAtelierPhoto(issuedAt: LibraryActivation, draft: AtelierDraftView, request: PhotoImportRequest,
@@ -922,12 +936,56 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
         }
 
     internal suspend fun generateDefaultAlbumExport(issuedAt: LibraryActivation, review: AlbumExportReview,
-        settings: ExportSettings): NamedAlbumExports.Ready = readDefaultHome(issuedAt) { graph ->
-        // The renderer and original store stay paired for the entire private artifact transaction.
-        val encoder = AlbumArtifactEncoder(File(context.cacheDir.canonicalFile, "album-export-scratch"), graph.store.committedSources,
-            graph.renderer, graph.budget)
-        graph.store.albumExports.export(review.documentId, review.expectedDocumentRevision, settings, AlbumArtifactEncoder.PROFILE, encoder)
+        settings: ExportSettings, request: NamedExportRequest,
+    ): NamedAlbumExports.Ready = readDefaultHome(issuedAt) { graph ->
+        graph.store.withDefaultSourceRead { loan ->
+            graph.store.albumExports.exportDurably(issuedAt, review.documentId, review.expectedDocumentRevision, settings,
+                AlbumArtifactEncoder.PROFILE, namedEncoder(graph, loan), loan, request) { ticket ->
+                // Scheduler delivery cannot turn a committed foreground export into a failed Generate.
+                try { NamedExportWake.offer(context, ticket) }
+                catch (canceled: kotlinx.coroutines.CancellationException) { throw canceled }
+                catch (_: Exception) { /* Exact ticket remains available for the recovery walk. */ }
+            }
+        }
     }
+
+    internal suspend fun pendingDefaultNamedExports(
+        issuedAt: LibraryActivation, after: Long?, through: Long?, limit: Int,
+    ): NamedAlbumExports.PendingPage? =
+        withDefaultLibrary(issuedAt) { graph ->
+            OperationDelivery(if (canRunDefaultAutomaticWork(issuedAt)) {
+                graph.store.albumExports.pending(issuedAt, after, through, limit).also { requireSameDefault(issuedAt) }
+            } else null)
+        }?.value
+
+    internal suspend fun offerPendingDefaultNamedExport(ticket: NamedExportTicket): Unit =
+        useDefaultAlbumExport(ticket.activation) { store, confirm ->
+            val eligible = store.shouldOfferWake(ticket)
+            confirm()
+            if (eligible) NamedExportWake.offer(context, ticket)
+        }
+
+    /** Return false only for a temporarily blocked exact Default graph; stale deliveries are inert. */
+    internal suspend fun executeDefaultNamedExport(ticket: NamedExportTicket): Boolean {
+        if (recordedDefaultActivation() != ticket.activation) return true
+        return withDefaultLibrary(ticket.activation) { graph ->
+            if (!canRunDefaultAutomaticWork(ticket.activation)) false
+            else {
+                graph.store.withDefaultSourceRead { loan ->
+                    graph.store.albumExports.execute(ticket, namedEncoder(graph, loan), loan)
+                    true
+                }
+            }
+        } ?: (recordedDefaultActivation() != ticket.activation)
+    }
+
+    /** One exact private-ready re-entry; still no chooser, external replay or file path in the result. */
+    internal suspend fun reopenDefaultNamedExport(ticket: NamedExportTicket): NamedAlbumExports.Ready =
+        readDefaultHome(ticket.activation) { it.store.albumExports.reopen(ticket) }
+
+    private fun namedEncoder(graph: ApplicationImports, loan: PrivateImportStore.DefaultSourceRead) =
+        AlbumArtifactEncoder(File(context.cacheDir.canonicalFile, "album-export-scratch"), loan,
+            graph.sourceRenderer.usingDefaultSource(loan), graph.budget, artifactVolume = context.filesDir)
 
     /** Borrow the issuing port through the actual external operation and its cleanup; nothing returns a live port. */
     internal suspend fun <T : Any> useDefaultAlbumExport(issuedAt: LibraryActivation,
@@ -1269,7 +1327,7 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
                 RecoveryReport(0, 0, 0, 0, 0, emptyList())
             } else store.documents.reconcile()
             currentCoroutineContext().ensureActive()
-            return ApplicationImports(store, PhotoImportController(store.selections, store.sources), SourceDecoder(store.committedSources, normalizer),
+            return ApplicationImports(store, PhotoImportController(store.selections, store.sources, store), SourceDecoder(store.scopedDefaultOriginals(), normalizer),
                 budget, report, activation, decodeQueue, startupDeferred = !canReconcile)
                 .also {
                     defaultOperations = DefaultLibraryOperations(activation, it)
@@ -1305,22 +1363,36 @@ class ApplicationImports internal constructor(val store: PrivateImportStore, val
     private val startupRecoveryLane = Mutex()
 
     internal suspend fun reconcileStartupIfDeferred(admit: suspend () -> Boolean) {
-        if (!startupDeferred) return
-        startupRecoveryLane.withLock {
-            if (startupDeferred && admit()) {
-                startupRecovery = store.documents.reconcile()
-                startupDeferred = false
+        if (!startupDeferred || !admit()) return
+        store.withDefaultRecovery { reconcile ->
+            startupRecoveryLane.withLock {
+                if (startupDeferred) {
+                    startupRecovery = reconcile()
+                    startupDeferred = false
+                }
             }
         }
     }
 
-    private val originals = OriginalPreviewBitmapLoader(OriginalPreviewLoader(store.committedSources, decoder, budget), budget)
+    internal val sourceRenderer = DefaultRenderCoordinator(decoder, GeometryEngine(budget), AppearanceEngine(budget), queue = decodeQueue)
     /** One queue per initialized Application graph, sharing the SAME decoded/intermediate/retained-output allowance. A val, not a factory/getter: Activity/editor consumers must not create independent processing slots or budgets. Construction opens no files and starts no work. */
-    val renderer: RenderCoordinator = DefaultRenderCoordinator(decoder, GeometryEngine(budget), AppearanceEngine(budget), queue = decodeQueue)
+    val renderer: RenderCoordinator = object : RenderCoordinator {
+        override suspend fun render(request: RenderRequest): RenderResult = try {
+            store.withDefaultSourceRead { sourceRenderer.usingDefaultSource(it).render(request) }
+        } catch (failure: RepositoryFailure) {
+            if (failure.error.safeMessageKey != "default_source_unavailable") throw failure
+            RenderResult(request, RenderStatus.STORAGE_FAILED, null, emptyList(), listOf(failure.error.safeMessageKey))
+        }
+    }
 
     /** Source overlays and recipe results can be requested together, but cannot both hold a full-source decode. */
     internal suspend fun originalPreview(sourceId: String, longEdge: Int = 1024): OriginalPreviewBitmap =
-        decodeQueue.withLock { originals.load(sourceId, longEdge) }
+        store.withDefaultSourceRead { loan ->
+            decodeQueue.withLock {
+                OriginalPreviewBitmapLoader(OriginalPreviewLoader(decoder.withCommittedSources(loan), budget), budget)
+                    .load(sourceId, longEdge)
+            }
+        }
 
     override fun close() = store.close()
 }

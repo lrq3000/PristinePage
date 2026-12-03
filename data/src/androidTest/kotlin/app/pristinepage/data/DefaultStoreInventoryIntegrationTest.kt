@@ -9,20 +9,47 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.pristinepage.core.pipeline.PixelSize
+import app.pristinepage.data.files.AndroidInventoryTopology
 import app.pristinepage.data.files.DirectorySync
+import app.pristinepage.data.files.InventoryDirectories
 import app.pristinepage.data.files.InventoryNamespace
+import app.pristinepage.data.files.InventoryPayload
+import app.pristinepage.data.files.InventoryTopology
+import app.pristinepage.data.files.InventoryTopologyToken
+import app.pristinepage.data.files.InspectedSourceForIngest
 import app.pristinepage.data.files.SourceFiles
 import app.pristinepage.data.files.SourceInspector
 import app.pristinepage.data.journal.IngestJournalCodec
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.ActiveLibraryFence
+import app.pristinepage.data.library.AndroidDefaultSourceScope
+import app.pristinepage.data.library.DefaultEmptyMoveSource
+import app.pristinepage.data.library.LibraryFolderGrantRecord
+import app.pristinepage.data.library.LibraryGeneration
+import app.pristinepage.data.library.LibraryMoveToEmptyIntent
+import app.pristinepage.data.library.LibraryObjectTransfer.ObjectId
 import app.pristinepage.data.library.LocalActiveLibrarySelection
 import app.pristinepage.data.library.LocalLibraryDirectory
 import app.pristinepage.data.library.LocalLibrarySettingsBootstrap
+import app.pristinepage.data.library.LocalMoveToEmptyAttempts
+import app.pristinepage.data.library.LocalSelectedLibraryAuthority.Selected
+import app.pristinepage.data.library.RoomLibraryCatalogStage
+import app.pristinepage.data.library.RoomLibrarySavedCatalog
 import app.pristinepage.data.library.SelectedAtelierDraftStore
+import app.pristinepage.data.library.androidPrivateLibraryNode
+import app.pristinepage.data.library.defaultMoveSourceRootKey
 import app.pristinepage.data.library.withSelectedLibraryWriteLane
 import app.pristinepage.data.model.*
+import app.pristinepage.data.repository.CommittedIngestStageInspection
 import app.pristinepage.data.repository.IngestJobIdentity
+import app.pristinepage.data.repository.LocalOperationOwners
+import app.pristinepage.data.repository.RoomCommittedIngestStageInspection
+import app.pristinepage.data.repository.RoomIngestCompletion
+import app.pristinepage.data.repository.RoomIngestLookup
+import app.pristinepage.data.repository.RoomIngestPhases
+import app.pristinepage.data.repository.RoomIngestPreparation
+import app.pristinepage.data.repository.RoomJobLeases
+import app.pristinepage.data.repository.RoomSourceStore
 import app.pristinepage.data.repository.RecipeAdmission
 import app.pristinepage.data.repository.SourceInput
 import app.pristinepage.data.repository.InventoryClassification
@@ -33,17 +60,21 @@ import app.pristinepage.data.repository.OcrTextExportIntent
 import app.pristinepage.data.repository.PrivateImportStore
 import app.pristinepage.data.repository.InventoryContinuation
 import java.io.File
+import java.io.FilterInputStream
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.CoroutineContext
@@ -53,6 +84,347 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class DefaultStoreInventoryIntegrationTest {
+    @Test fun reopeningDefaultKeepsTheAbsentSourceOfARetainedCompletedEmptyMove() = runBlocking(Dispatchers.IO) {
+        withIsolatedFixture(moveDatabasePath = true) { _, isolated, privateFiles, activation ->
+            val databasePath = isolated.getDatabasePath("pristinepage.db").toPath()
+            val storePath = privateFiles.resolve("store")
+            // Seed Room and the v1 journal the way the pre-fence writer could, without creating an originals directory.
+            RoomLibraryCatalogStage(isolated).write(
+                RoomLibrarySavedCatalog.Snapshot(emptyList(), emptyList(), emptyList(), emptyList()), databasePath.toFile())
+            assertTrue(Files.notExists(storePath, NOFOLLOW_LINKS))
+            val beforeKey = defaultMoveSourceRootKey(isolated, privateFiles)
+            val issuer = Selected.Default(ActiveLibraryFence.Selection(ActiveLibraryFence.Location.Default,
+                ActiveLibraryFence.Identity(activation.libraryId, activation.number)))
+            val operation = id(193)
+            val journal = LocalMoveToEmptyAttempts(privateFiles, identity = ::androidPrivateLibraryNode)
+            val boot = 17
+            withSelectedLibraryWriteLane(privateFiles) { lane ->
+                val stage = journal.allocate(operation)
+                Files.copy(databasePath, stage.catalog)
+                val generation = LibraryGeneration(activation.libraryId, operation, null, 8,
+                    ObjectId(digest(Files.readAllBytes(stage.catalog)), Files.size(stage.catalog)))
+                val intent = LibraryMoveToEmptyIntent.capture(issuer, beforeKey,
+                    LibraryFolderGrantRecord(operation, "content://com.android.externalstorage.documents/tree/primary%3AMove", 3),
+                    "b".repeat(64), generation, boot)
+                val checkLane = { lane.requireCurrent(privateFiles) }
+                stage.recordIntent(intent, checkLane).complete(checkLane)
+            }
+            val retained = fileFacts(privateFiles.resolve("library-empty-move-v1"))
+
+            openWithoutProvider(isolated).use { upgraded ->
+                withSelectedLibraryWriteLane(privateFiles) { lane ->
+                    val scope = AndroidDefaultSourceScope(privateFiles).scope
+                    scope.exclusive { lease ->
+                        fun checkpoint() {
+                            lane.requireCurrent(privateFiles)
+                            lease.requireExclusive()
+                            assertEquals(beforeKey, defaultMoveSourceRootKey(isolated, privateFiles))
+                        }
+                        checkpoint()
+                        val receipt = checkNotNull(journal.pending(issuer, ::checkpoint))
+                        assertEquals(LibraryMoveToEmptyIntent.Recovery.Adopt, receipt.recovery(issuer, boot))
+                        val source = DefaultEmptyMoveSource(isolated, PrivateImportStore.OcrComposition.from(upgraded).database,
+                            storePath.toFile(), scope, upgraded::requireNoUnfinishedLibraryWork)
+                        source.requireRootIs(storePath)
+                        journal.withCatalog(receipt, ::checkpoint) { source.verify(it, ::checkpoint) }
+                        assertEquals(retained, fileFacts(privateFiles.resolve("library-empty-move-v1")))
+                        assertTrue(Files.notExists(storePath, NOFOLLOW_LINKS))
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun defaultPhotoSelectionAndDeferredRecoveryRefuseExclusiveAndStaleActivation() = runBlocking(Dispatchers.IO) {
+        withFixture { fixture, store, sql, activation ->
+            val files = fixture.resolve("files").toRealPath()
+            val document = store.documents.createDocument("Synthetic admission race")
+            val batch = store.imports.beginImport(document, 1, null)
+            val snapshot = rows(sql)
+            val physical = AndroidDefaultSourceScope(files).scope
+            coroutineScope {
+                val held = CompletableDeferred<Unit>()
+                val advance = CompletableDeferred<Unit>()
+                val move = launch {
+                    physical.exclusive {
+                        held.complete(Unit)
+                        advance.await()
+                        // Drive a real durable selection change without a provider or a production Move writer.
+                        val pointer = LocalActiveLibrarySelection(files.resolve("library-settings").toFile())
+                        val before = checkNotNull(pointer.observe())
+                        assertEquals(activation.number, before.identity.activation)
+                        assertTrue(pointer.replace(before, before.copy(identity = before.identity.copy(activation = activation.number + 1))))
+                    }
+                }
+                held.await()
+                try {
+                    expect<RepositoryFailure> {
+                        store.withDefaultPhotoImport { selections, _ -> selections.prepareSelection(batch.parentId, listOf("fixture:busy")) }
+                    }
+                    expect<RepositoryFailure> { store.withDefaultRecovery { fail("Recovery entered while Move held exclusive") } }
+                    assertEquals(snapshot, rows(sql))
+                } finally {
+                    advance.complete(Unit)
+                }
+                move.join()
+                expect<RepositoryFailure> {
+                    store.withDefaultPhotoImport { selections, _ -> selections.prepareSelection(batch.parentId, listOf("fixture:stale")) }
+                }
+                expect<RepositoryFailure> { store.withDefaultRecovery { fail("Recovery entered on an obsolete activation") } }
+                assertEquals(snapshot, rows(sql))
+            }
+        }
+    }
+
+    @Test fun defaultNativeSourceMarkerCoalescesAndRefusesAnAliasedOrReplacedMarker() = runBlocking(Dispatchers.IO) {
+        withFixture { fixture, _, _, _ ->
+            val privateFiles = fixture.resolve("files").toRealPath()
+            val first = AndroidDefaultSourceScope(privateFiles).scope
+            val second = AndroidDefaultSourceScope(privateFiles).scope
+            val marker = privateFiles.resolve(AndroidDefaultSourceScope.MARKER)
+            first.read { lease ->
+                expect<IOException> { second.read(lease) { fail("A different scope accepted the token") } }
+                val extra = Files.createLink(marker.resolveSibling("extra-marker-link"), marker)
+                try { expect<IOException> { lease.requireCurrent() } } finally { Files.delete(extra) }
+                lease.requireCurrent()
+                val parked = Files.move(marker, marker.resolveSibling("parked-marker"))
+                try {
+                    Files.createFile(marker)
+                    expect<IOException> { lease.requireCurrent() }
+                } finally {
+                    Files.deleteIfExists(marker)
+                    Files.move(parked, marker)
+                }
+                lease.requireCurrent()
+            }
+            second.exclusive { lease -> lease.requireCurrent() }
+        }
+    }
+
+    @Test fun committedIngestDuplicateIsProvedButRetainedAcrossReopenRecoveryAndReplay() = runBlocking(Dispatchers.IO) {
+        withIsolatedFixture { _, isolated, privateFiles, activation ->
+            val root = privateFiles.resolve("store")
+            val (commit, filesBefore, rowsBefore) = openWithoutProvider(isolated).use { store ->
+                val (receipt, intent) = commitOrdinaryIngest(store, root)
+                val transaction = intent.transactionId
+                val stage = root.resolve("staging/${transaction.value}/original.part")
+                val final = root.resolve("sources/${intent.sourceBlobId.value}/original.bin")
+                assertArrayEquals(Files.readAllBytes(final), Files.readAllBytes(stage))
+                assertFalse(Files.isSameFile(stage, final))
+                write(root.resolve("staging/${transaction.value}/capture.part"), byteArrayOf(7))
+                write(root.resolve("quarantine/${id(27)}/original.part"), Files.readAllBytes(final))
+                val beforeFiles = fileFacts(root)
+                val sql = PrivateImportStore.OcrComposition.from(store).database.openHelper.readableDatabase
+                val beforeRows = rows(sql)
+                assertEquals(CommittedIngestStageInspection.DUPLICATE_REQUIRES_RECLAIM_AUTHORITY,
+                    store.inspectCommittedIngestStage(activation, transaction))
+                assertEquals(beforeFiles, fileFacts(root))
+                assertEquals(beforeRows, rows(sql))
+                Triple(receipt to transaction, beforeFiles, beforeRows)
+            }
+            val (committed, transaction) = commit
+            openWithoutProvider(isolated).use { reopened ->
+                repeat(2) { pass ->
+                    if (pass == 0) reopened.documents.reconcile()
+                    else reopened.withDefaultRecovery { reconcile -> reconcile() }
+                    assertEquals(CommittedIngestStageInspection.DUPLICATE_REQUIRES_RECLAIM_AUTHORITY,
+                        reopened.inspectCommittedIngestStage(activation, transaction))
+                }
+                assertEquals(committed, reopened.sources.ingestBoundProvider("provider-is-unavailable", committed.sessionId))
+                val sql = PrivateImportStore.OcrComposition.from(reopened).database.openHelper.readableDatabase
+                assertEquals(rowsBefore, rows(sql))
+                assertEquals(filesBefore, fileFacts(root))
+                sql.query("PRAGMA foreign_key_check").use { assertFalse(it.moveToFirst()) }
+            }
+        }
+    }
+
+    @Test fun stageProofRefusesAnAliasedStageAndAnAtelierOwnedCommit() = runBlocking(Dispatchers.IO) {
+        withFixture { fixture, store, sql, activation ->
+            val root = fixture.resolve("files/store")
+            val (_, intent) = commitOrdinaryIngest(store, root)
+            val stage = root.resolve("staging/${intent.transactionId.value}/original.part")
+            val otherOwner = Files.createLink(root.resolve("staging/${intent.transactionId.value}/capture.part"), stage)
+            val aliased = fileFacts(root)
+            assertEquals(CommittedIngestStageInspection.UNPROVEN, store.inspectCommittedIngestStage(activation, intent.transactionId))
+            assertEquals(aliased, fileFacts(root))
+            Files.delete(otherOwner)
+            sql.execSQL("INSERT INTO AtelierDraft(draftId, stagingDocumentId, state, generation, step, createdAt) VALUES(?, ?, 'ACQUIRING', 1, 0, 1)",
+                arrayOf(id(99), intent.documentId.value))
+            val protected = rows(sql)
+            val separated = fileFacts(root)
+            assertEquals(CommittedIngestStageInspection.UNPROVEN, store.inspectCommittedIngestStage(activation, intent.transactionId))
+            assertEquals(protected, rows(sql))
+            assertEquals(separated, fileFacts(root))
+        }
+    }
+
+    @Test fun stageProofRebindsTheCurrentBatchAndTerminalProducer() = runBlocking(Dispatchers.IO) {
+        withFixture { fixture, store, sql, activation ->
+            val root = fixture.resolve("files/store")
+            val (_, intent) = commitOrdinaryIngest(store, root)
+            val sibling = id(95)
+            sql.execSQL("""INSERT INTO ImportSession VALUES(?, NULL, 'BATCH', ?, NULL, NULL, NULL, NULL,
+                'COMMITTED', ?, NULL, 1, 2, NULL)""", arrayOf(sibling, intent.documentId.value, "0".repeat(64)))
+            assertPreservedAfterLateChange(store, sql, root, intent) {
+                sql.execSQL("UPDATE ImportSession SET parentSessionId = ? WHERE sessionId = ?", arrayOf(sibling, intent.sessionId.value))
+            }
+            // Version 8 does not record the historical parent. A new observation can authenticate only this current binding.
+            assertEquals(CommittedIngestStageInspection.DUPLICATE_REQUIRES_RECLAIM_AUTHORITY,
+                store.inspectCommittedIngestStage(activation, intent.transactionId))
+            assertPreservedAfterLateChange(store, sql, root, intent) {
+                sql.execSQL("UPDATE Job SET attempt = attempt + 2, leaseGeneration = leaseGeneration + 6 WHERE jobId = ?", arrayOf(intent.jobId.value))
+            }
+            assertEquals(CommittedIngestStageInspection.DUPLICATE_REQUIRES_RECLAIM_AUTHORITY,
+                store.inspectCommittedIngestStage(activation, intent.transactionId))
+            assertPreservedAfterLateChange(store, sql, root, intent) {
+                sql.execSQL("UPDATE ImportSession SET transactionId = ? WHERE sessionId = ?", arrayOf(id(96), intent.sessionId.value))
+            }
+            assertEquals(CommittedIngestStageInspection.UNPROVEN, store.inspectCommittedIngestStage(activation, TransactionId(id(96))))
+        }
+    }
+
+    @Test fun stageProofRefusesChangedReceiptSealAndReadyProjections() = runBlocking(Dispatchers.IO) {
+        withFixture { fixture, store, sql, _ ->
+            val root = fixture.resolve("files/store")
+            val (_, intent) = commitOrdinaryIngest(store, root)
+            val tx = intent.transactionId.value
+            val payload = sql.query("SELECT payload FROM FileTransaction WHERE transactionId = ?", arrayOf(tx)).use {
+                assertTrue(it.moveToFirst())
+                it.getBlob(0)
+            }
+            val commit = IngestJournalCodec.decodeCommit(payload, intent)
+            val changed = IngestJournalCodec.encodeCommit(commit.copy(documentRevision = commit.documentRevision + 1))
+            assertPreservedAfterLateChange(store, sql, root, intent) {
+                sql.execSQL("UPDATE FileTransaction SET payload = ? WHERE transactionId = ?", arrayOf<Any>(changed, tx))
+            }
+            sql.execSQL("UPDATE FileTransaction SET payload = ? WHERE transactionId = ?", arrayOf<Any>(payload, tx))
+            for ((change, restore) in listOf(
+                "UPDATE SourceBlob SET sourceCount = 2" to "UPDATE SourceBlob SET sourceCount = 1",
+                "UPDATE SourceBlob SET state = 'DELETING'" to "UPDATE SourceBlob SET state = 'READY'",
+                "UPDATE SourceCaptureDay SET epochDay = 222" to "UPDATE SourceCaptureDay SET epochDay = 123",
+                "UPDATE LibraryScanName SET filename = 'Other.png'" to "UPDATE LibraryScanName SET filename = '${checkNotNull(commit.libraryFilename)}'",
+                "UPDATE Job SET state = 'RUNNING'" to "UPDATE Job SET state = 'SUCCEEDED'",
+            )) {
+                assertPreservedAfterLateChange(store, sql, root, intent) { sql.execSQL(change) }
+                sql.execSQL(restore)
+            }
+            assertPreservedAfterLateChange(store, sql, root, intent) {
+                Files.write(root.resolve("staging/$tx/seal.json"), byteArrayOf(21))
+            }
+        }
+    }
+
+    @Test fun payloadDescriptorsRequireOneLinkAtOpenAndReadbackAndRefuseReplacementAtEitherName() = runBlocking(Dispatchers.IO) {
+        withFixture { fixture, store, sql, _ ->
+            val root = fixture.resolve("files/store")
+            val (_, intent) = commitOrdinaryIngest(store, root)
+            val payloads = listOf(root.resolve("staging/${intent.transactionId.value}/original.part"),
+                root.resolve("sources/${intent.sourceBlobId.value}/original.bin"))
+            for (file in payloads) {
+                val topology = AndroidInventoryTopology(root.parent)
+                val parent = topology.observe(file.parent)
+                val key = androidPrivateLibraryNode(file)
+                val alias = file.resolveSibling("extra-link")
+                val extent = Files.size(file)
+                Files.createLink(alias, file)
+                expect<IOException> { topology.openSingleLinkFile(file, parent, key, extent).close() }
+                Files.delete(alias)
+                topology.openSingleLinkFile(file, parent, key, extent).use { held ->
+                    Files.createLink(alias, file)
+                    expect<IOException> { held.requireCurrent() }
+                    Files.delete(alias)
+                }
+                val parked = file.resolveSibling("parked")
+                val before = fileFacts(root).getValue(root.relativize(file).toString())
+                assertPreservedAfterLateChange(store, sql, root, intent) {
+                    Files.move(file, parked)
+                    Files.copy(parked, file)
+                }
+                val after = fileFacts(root).getValue(root.relativize(file).toString())
+                assertEquals(before.digest, after.digest)
+                assertEquals(before.extent, after.extent)
+                assertEquals(before.links, after.links)
+                assertNotEquals(before.inode, after.inode)
+                Files.delete(file)
+                Files.move(parked, file)
+            }
+        }
+    }
+
+    private fun assertPreservedAfterLateChange(
+        store: PrivateImportStore, sql: SupportSQLiteDatabase, root: Path, intent: IngestJournalIntent, change: () -> Unit,
+    ) {
+        var afterChange: Pair<Map<String, List<List<Any?>>>, Map<String, FileFacts>>? = null
+        val topology = AndroidInventoryTopology(root.parent)
+        val observed = object : InventoryTopology by topology {
+            override fun openSingleLinkFile(path: Path, token: InventoryTopologyToken, key: Any, extent: Long): InventoryPayload {
+                val payload = topology.openSingleLinkFile(path, token, key, extent)
+                if (path.fileName.toString() != "original.bin") return payload
+                val stream = object : FilterInputStream(payload.input) {
+                    override fun read(): Int {
+                        val read = super.read()
+                        if (read == -1) {
+                            check(afterChange == null)
+                            change()
+                            afterChange = rows(sql) to fileFacts(root)
+                        }
+                        return read
+                    }
+                }
+                return InventoryPayload(stream, payload::requireCurrent)
+            }
+        }
+        val database = PrivateImportStore.OcrComposition.from(store).database
+        InventoryDirectories(root, { androidPrivateLibraryNode(it).first }, ::androidPrivateLibraryNode,
+            requireSecureStreams = true, androidTopology = observed).use { files ->
+            assertEquals(CommittedIngestStageInspection.UNPROVEN, RoomCommittedIngestStageInspection(database, files).inspect(intent.transactionId) {})
+        }
+        val (expectedRows, expectedFiles) = checkNotNull(afterChange) { "The fixture must reach the post-comparison boundary" }
+        assertEquals(expectedRows, rows(sql))
+        assertEquals(expectedFiles, fileFacts(root))
+    }
+
+    private data class FileFacts(val digest: String, val device: Long, val inode: Long, val extent: Long, val links: Long)
+
+    private fun fileFacts(root: Path): Map<String, FileFacts> = files(root).mapValues { (relative, value) ->
+        val stat = Os.lstat(root.resolve(relative).toString())
+        FileFacts(value, stat.st_dev, stat.st_ino, stat.st_size, stat.st_nlink)
+    }
+
+    private suspend fun openWithoutProvider(context: Context) =
+        PrivateImportStore.open(context, { error("No provider reads") }, { _, _ -> error("No inspection") })
+
+    private suspend fun commitOrdinaryIngest(store: PrivateImportStore, root: Path): Pair<IngestResult.Committed, IngestJournalIntent> {
+        val database = PrivateImportStore.OcrComposition.from(store).database
+        val files = SourceFiles(root.toFile())
+        val owners = LocalOperationOwners()
+        val completion = RoomIngestCompletion(database, files)
+        val lookup = RoomIngestLookup(database)
+        val preparation = RoomIngestPreparation(database)
+        val document = store.documents.createDocument("Synthetic ordinary album")
+        val batch = store.imports.beginImport(document, 1, null)
+        val reference = "content://fixture.documents/synthetic-source"
+        val item = store.selections.prepareSelection(batch.parentId, listOf(reference)).childIds.single()
+        val prepared = preparation.prepare(item, reference)
+        val final = files.finalFile(prepared.sourceBlobId.value).toPath()
+        // Model the supported already-present final path. The real move retains the real staged inode on this path.
+        val inspector = object : SourceInspector {
+            override suspend fun inspect(file: File, expectedByteSha256: String): SourceInspection {
+                Files.createDirectories(final.parent)
+                Files.copy(file.toPath(), final)
+                return SourceInspection("image/png", PixelSize(2, 2), PixelSize(2, 2), 1, null, "fixture", "7".repeat(64))
+            }
+
+            override suspend fun inspectForIngest(file: File, expectedByteSha256: String) =
+                InspectedSourceForIngest(inspect(file, expectedByteSha256), SourceCaptureDate(123))
+        }
+        val ingress = RoomSourceStore(files, { byteArrayOf(12, 34, 56).inputStream() }, inspector, preparation, lookup,
+            completion, completion, RoomIngestPhases(database), RoomJobLeases(database, owners), owners)
+        val committed = store.withDefaultSourceRead { ingress.ingestBoundProvider(reference, item) } as IngestResult.Committed
+        return committed to checkNotNull(lookup.find(item))
+    }
+
     @Test fun populatedV8InventoryIsBoundedAndLeavesEveryRowAndByteUnchanged() = runBlocking(Dispatchers.IO) {
         withFixture { fixture, store, sql, activation ->
             val root = Files.createDirectories(fixture.resolve("files/store"))
@@ -330,18 +702,20 @@ class DefaultStoreInventoryIntegrationTest {
     }
 
     private suspend fun withIsolatedFixture(
+        moveDatabasePath: Boolean = false,
         block: suspend (Path, Context, Path, LibraryActivation) -> Unit,
     ) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val fixture = Files.createTempDirectory(context.cacheDir.toPath(), "default-inventory-")
         try {
             val privateFiles = Files.createDirectory(fixture.resolve("files")).toRealPath()
+            val databases = if (moveDatabasePath) Files.createDirectory(fixture.resolve("databases")) else fixture
             val isolated = object : ContextWrapper(context) {
                 override fun getApplicationContext(): Context = this
                 override fun getFilesDir(): File = privateFiles.toFile()
                 override fun getDatabasePath(name: String): File {
                     check(name == "pristinepage.db")
-                    return fixture.resolve(name).toFile()
+                    return databases.resolve(name).toFile()
                 }
             }
             val settings = LocalLibrarySettingsBootstrap(isolated.filesDir)

@@ -164,10 +164,13 @@ internal object AndroidLibraryDescriptorAncestry {
         Observation(mountId(descriptor), Identity(stat.st_dev, stat.st_ino))
     }
 
-    fun requireRegularFileOnMount(descriptor: ParcelFileDescriptor, directory: Observation, key: Any?, extent: Long) = descriptorIo {
+    fun requireRegularFileOnMount(
+        descriptor: ParcelFileDescriptor, directory: Observation, key: Any?, extent: Long, singleLink: Boolean = false,
+    ) = descriptorIo {
         val stat = Os.fstat(descriptor.fileDescriptor)
         if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_nlink <= 0L || stat.st_ino <= 0L || stat.st_size != extent ||
-            key != (stat.st_dev to stat.st_ino) || stat.st_dev != directory.identity.device || mountId(descriptor) != directory.mount
+            (singleLink && stat.st_nlink != 1L) || key != (stat.st_dev to stat.st_ino) ||
+            stat.st_dev != directory.identity.device || mountId(descriptor) != directory.mount
         ) unavailable()
     }
 
