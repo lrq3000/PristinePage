@@ -4,11 +4,12 @@ import app.pristinepage.data.db.DefaultInventoryQueries
 import app.pristinepage.data.db.PristineDatabase
 import app.pristinepage.data.files.InventoryDirectories
 import app.pristinepage.data.files.androidSingleLinkIdentity
+import app.pristinepage.data.files.inventoryId
 import app.pristinepage.data.model.TransactionId
 
 internal enum class CommittedIngestStageInspection { UNPROVEN, DUPLICATE_REQUIRES_RECLAIM_AUTHORITY }
 
-/** Rebind only one known transaction, without scanning or using stored path text as a locator. The result is a detached observation; it cannot reserve a reclaim, exclude stage readers or authorize a write. */
+/** Rebind one known transaction to the current ITEM/BATCH, producer and READY source. The detached result cannot establish historical parentage, reserve a reclaim or authorize a write. */
 internal class RoomCommittedIngestStageInspection(
     database: PristineDatabase, private val files: InventoryDirectories,
 ) {
@@ -44,7 +45,11 @@ internal class RoomCommittedIngestStageInspection(
             return@transaction null
         }
         try {
-            Bound(row, bindings.bind(row))
+            val binding = bindings.bind(row)
+            val current = binding.currentIngest ?: return@transaction null
+            if (inventoryId(current.owner.batchId) == null || current.executionAttempt <= 0 ||
+                current.leaseGeneration <= 0 || current.source.sourceCount == null) return@transaction null
+            Bound(row, binding)
         } catch (_: IllegalArgumentException) {
             null
         }

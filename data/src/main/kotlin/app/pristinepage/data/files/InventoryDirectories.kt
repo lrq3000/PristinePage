@@ -116,17 +116,25 @@ internal class InventoryDirectories(
         if (staged.identity == original.identity || (androidTopology == null && Files.isSameFile(staged.path, original.path))) {
             return@checked false
         }
-        openExact(staged.path, staged.parent, staged.attributes, checkpoint, staged.identity).use { left ->
-            openExact(original.path, original.parent, original.attributes, checkpoint, original.identity).use { right ->
-                if (!sameBytes(DataInputStream(left), DataInputStream(right), length, hash, checkpoint) || !rebind()) {
+        openSingleLink(staged, checkpoint).use { left ->
+            openSingleLink(original, checkpoint).use { right ->
+                if (!sameBytes(DataInputStream(left.input), DataInputStream(right.input), length, hash, checkpoint) || !rebind()) {
                     return@checked false
                 }
                 checkpoint()
+                left.requireCurrent()
+                right.requireCurrent()
                 currentRoot() == base &&
                     singleLinkMember(base, stage, length, singleLinkIdentity)?.stamp == staged.stamp &&
                     singleLinkMember(base, final, length, singleLinkIdentity)?.stamp == original.stamp
             }
         }
+    }
+
+    private fun openSingleLink(member: SingleLinkMember, checkpoint: () -> Unit): InventoryPayload {
+        checkpoint()
+        return androidTopology?.openSingleLinkFile(member.path, member.parent.mount ?: throw IOException(), member.identity,
+            member.attributes.size()) ?: InventoryPayload(openExact(member.path, member.parent, member.attributes, checkpoint)) {}
     }
 
     private data class SingleLinkStamp(val namespace: Stamp, val parent: Stamp, val fingerprint: Fingerprint, val identity: Any)

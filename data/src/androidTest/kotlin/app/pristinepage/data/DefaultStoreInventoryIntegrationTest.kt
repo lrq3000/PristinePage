@@ -9,8 +9,14 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.pristinepage.core.pipeline.PixelSize
+import app.pristinepage.data.files.AndroidInventoryTopology
 import app.pristinepage.data.files.DirectorySync
+import app.pristinepage.data.files.InventoryDirectories
 import app.pristinepage.data.files.InventoryNamespace
+import app.pristinepage.data.files.InventoryPayload
+import app.pristinepage.data.files.InventoryTopology
+import app.pristinepage.data.files.InventoryTopologyToken
+import app.pristinepage.data.files.InspectedSourceForIngest
 import app.pristinepage.data.files.SourceFiles
 import app.pristinepage.data.files.SourceInspector
 import app.pristinepage.data.journal.IngestJournalCodec
@@ -20,11 +26,13 @@ import app.pristinepage.data.library.LocalActiveLibrarySelection
 import app.pristinepage.data.library.LocalLibraryDirectory
 import app.pristinepage.data.library.LocalLibrarySettingsBootstrap
 import app.pristinepage.data.library.SelectedAtelierDraftStore
+import app.pristinepage.data.library.androidPrivateLibraryNode
 import app.pristinepage.data.library.withSelectedLibraryWriteLane
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.CommittedIngestStageInspection
 import app.pristinepage.data.repository.IngestJobIdentity
 import app.pristinepage.data.repository.LocalOperationOwners
+import app.pristinepage.data.repository.RoomCommittedIngestStageInspection
 import app.pristinepage.data.repository.RoomIngestCompletion
 import app.pristinepage.data.repository.RoomIngestLookup
 import app.pristinepage.data.repository.RoomIngestPhases
@@ -41,6 +49,8 @@ import app.pristinepage.data.repository.OcrTextExportIntent
 import app.pristinepage.data.repository.PrivateImportStore
 import app.pristinepage.data.repository.InventoryContinuation
 import java.io.File
+import java.io.FilterInputStream
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -73,12 +83,12 @@ class DefaultStoreInventoryIntegrationTest {
                 assertFalse(Files.isSameFile(stage, final))
                 write(root.resolve("staging/${transaction.value}/capture.part"), byteArrayOf(7))
                 write(root.resolve("quarantine/${id(27)}/original.part"), Files.readAllBytes(final))
-                val beforeFiles = files(root)
+                val beforeFiles = fileFacts(root)
                 val sql = PrivateImportStore.OcrComposition.from(store).database.openHelper.readableDatabase
                 val beforeRows = rows(sql)
                 assertEquals(CommittedIngestStageInspection.DUPLICATE_REQUIRES_RECLAIM_AUTHORITY,
                     store.inspectCommittedIngestStage(activation, transaction))
-                assertEquals(beforeFiles, files(root))
+                assertEquals(beforeFiles, fileFacts(root))
                 assertEquals(beforeRows, rows(sql))
                 Triple(receipt to transaction, beforeFiles, beforeRows)
             }
@@ -92,7 +102,7 @@ class DefaultStoreInventoryIntegrationTest {
                 assertEquals(committed, reopened.sources.ingestBoundProvider("provider-is-unavailable", committed.sessionId))
                 val sql = PrivateImportStore.OcrComposition.from(reopened).database.openHelper.readableDatabase
                 assertEquals(rowsBefore, rows(sql))
-                assertEquals(filesBefore, files(root))
+                assertEquals(filesBefore, fileFacts(root))
                 sql.query("PRAGMA foreign_key_check").use { assertFalse(it.moveToFirst()) }
             }
         }
@@ -104,18 +114,151 @@ class DefaultStoreInventoryIntegrationTest {
             val (_, intent) = commitOrdinaryIngest(store, root)
             val stage = root.resolve("staging/${intent.transactionId.value}/original.part")
             val otherOwner = Files.createLink(root.resolve("staging/${intent.transactionId.value}/capture.part"), stage)
-            val aliased = files(root)
+            val aliased = fileFacts(root)
             assertEquals(CommittedIngestStageInspection.UNPROVEN, store.inspectCommittedIngestStage(activation, intent.transactionId))
-            assertEquals(aliased, files(root))
+            assertEquals(aliased, fileFacts(root))
             Files.delete(otherOwner)
             sql.execSQL("INSERT INTO AtelierDraft(draftId, stagingDocumentId, state, generation, step, createdAt) VALUES(?, ?, 'ACQUIRING', 1, 0, 1)",
                 arrayOf(id(99), intent.documentId.value))
             val protected = rows(sql)
-            val separated = files(root)
+            val separated = fileFacts(root)
             assertEquals(CommittedIngestStageInspection.UNPROVEN, store.inspectCommittedIngestStage(activation, intent.transactionId))
             assertEquals(protected, rows(sql))
-            assertEquals(separated, files(root))
+            assertEquals(separated, fileFacts(root))
         }
+    }
+
+    @Test fun stageProofRebindsTheCurrentBatchAndTerminalProducer() = runBlocking(Dispatchers.IO) {
+        withFixture { fixture, store, sql, activation ->
+            val root = fixture.resolve("files/store")
+            val (_, intent) = commitOrdinaryIngest(store, root)
+            val sibling = id(95)
+            sql.execSQL("""INSERT INTO ImportSession VALUES(?, NULL, 'BATCH', ?, NULL, NULL, NULL, NULL,
+                'COMMITTED', ?, NULL, 1, 2, NULL)""", arrayOf(sibling, intent.documentId.value, "0".repeat(64)))
+            assertPreservedAfterLateChange(store, sql, root, intent) {
+                sql.execSQL("UPDATE ImportSession SET parentSessionId = ? WHERE sessionId = ?", arrayOf(sibling, intent.sessionId.value))
+            }
+            // Version 8 does not record the historical parent. A new observation can authenticate only this current binding.
+            assertEquals(CommittedIngestStageInspection.DUPLICATE_REQUIRES_RECLAIM_AUTHORITY,
+                store.inspectCommittedIngestStage(activation, intent.transactionId))
+            assertPreservedAfterLateChange(store, sql, root, intent) {
+                sql.execSQL("UPDATE Job SET attempt = attempt + 2, leaseGeneration = leaseGeneration + 6 WHERE jobId = ?", arrayOf(intent.jobId.value))
+            }
+            assertEquals(CommittedIngestStageInspection.DUPLICATE_REQUIRES_RECLAIM_AUTHORITY,
+                store.inspectCommittedIngestStage(activation, intent.transactionId))
+            assertPreservedAfterLateChange(store, sql, root, intent) {
+                sql.execSQL("UPDATE ImportSession SET transactionId = ? WHERE sessionId = ?", arrayOf(id(96), intent.sessionId.value))
+            }
+            assertEquals(CommittedIngestStageInspection.UNPROVEN, store.inspectCommittedIngestStage(activation, TransactionId(id(96))))
+        }
+    }
+
+    @Test fun stageProofRefusesChangedReceiptSealAndReadyProjections() = runBlocking(Dispatchers.IO) {
+        withFixture { fixture, store, sql, _ ->
+            val root = fixture.resolve("files/store")
+            val (_, intent) = commitOrdinaryIngest(store, root)
+            val tx = intent.transactionId.value
+            val payload = sql.query("SELECT payload FROM FileTransaction WHERE transactionId = ?", arrayOf(tx)).use {
+                assertTrue(it.moveToFirst())
+                it.getBlob(0)
+            }
+            val commit = IngestJournalCodec.decodeCommit(payload, intent)
+            val changed = IngestJournalCodec.encodeCommit(commit.copy(documentRevision = commit.documentRevision + 1))
+            assertPreservedAfterLateChange(store, sql, root, intent) {
+                sql.execSQL("UPDATE FileTransaction SET payload = ? WHERE transactionId = ?", arrayOf<Any>(changed, tx))
+            }
+            sql.execSQL("UPDATE FileTransaction SET payload = ? WHERE transactionId = ?", arrayOf<Any>(payload, tx))
+            for ((change, restore) in listOf(
+                "UPDATE SourceBlob SET sourceCount = 2" to "UPDATE SourceBlob SET sourceCount = 1",
+                "UPDATE SourceBlob SET state = 'DELETING'" to "UPDATE SourceBlob SET state = 'READY'",
+                "UPDATE SourceCaptureDay SET epochDay = 222" to "UPDATE SourceCaptureDay SET epochDay = 123",
+                "UPDATE LibraryScanName SET filename = 'Other.png'" to "UPDATE LibraryScanName SET filename = '${checkNotNull(commit.libraryFilename)}'",
+                "UPDATE Job SET state = 'RUNNING'" to "UPDATE Job SET state = 'SUCCEEDED'",
+            )) {
+                assertPreservedAfterLateChange(store, sql, root, intent) { sql.execSQL(change) }
+                sql.execSQL(restore)
+            }
+            assertPreservedAfterLateChange(store, sql, root, intent) {
+                Files.write(root.resolve("staging/$tx/seal.json"), byteArrayOf(21))
+            }
+        }
+    }
+
+    @Test fun payloadDescriptorsRequireOneLinkAtOpenAndReadbackAndRefuseReplacementAtEitherName() = runBlocking(Dispatchers.IO) {
+        withFixture { fixture, store, sql, _ ->
+            val root = fixture.resolve("files/store")
+            val (_, intent) = commitOrdinaryIngest(store, root)
+            val payloads = listOf(root.resolve("staging/${intent.transactionId.value}/original.part"),
+                root.resolve("sources/${intent.sourceBlobId.value}/original.bin"))
+            for (file in payloads) {
+                val topology = AndroidInventoryTopology(root.parent)
+                val parent = topology.observe(file.parent)
+                val key = androidPrivateLibraryNode(file)
+                val alias = file.resolveSibling("extra-link")
+                val extent = Files.size(file)
+                Files.createLink(alias, file)
+                expect<IOException> { topology.openSingleLinkFile(file, parent, key, extent).close() }
+                Files.delete(alias)
+                topology.openSingleLinkFile(file, parent, key, extent).use { held ->
+                    Files.createLink(alias, file)
+                    expect<IOException> { held.requireCurrent() }
+                    Files.delete(alias)
+                }
+                val parked = file.resolveSibling("parked")
+                val before = fileFacts(root).getValue(root.relativize(file).toString())
+                assertPreservedAfterLateChange(store, sql, root, intent) {
+                    Files.move(file, parked)
+                    Files.copy(parked, file)
+                }
+                val after = fileFacts(root).getValue(root.relativize(file).toString())
+                assertEquals(before.digest, after.digest)
+                assertEquals(before.extent, after.extent)
+                assertEquals(before.links, after.links)
+                assertNotEquals(before.inode, after.inode)
+                Files.delete(file)
+                Files.move(parked, file)
+            }
+        }
+    }
+
+    private fun assertPreservedAfterLateChange(
+        store: PrivateImportStore, sql: SupportSQLiteDatabase, root: Path, intent: IngestJournalIntent, change: () -> Unit,
+    ) {
+        var afterChange: Pair<Map<String, List<List<Any?>>>, Map<String, FileFacts>>? = null
+        val topology = AndroidInventoryTopology(root.parent)
+        val observed = object : InventoryTopology by topology {
+            override fun openSingleLinkFile(path: Path, token: InventoryTopologyToken, key: Any, extent: Long): InventoryPayload {
+                val payload = topology.openSingleLinkFile(path, token, key, extent)
+                if (path.fileName.toString() != "original.bin") return payload
+                val stream = object : FilterInputStream(payload.input) {
+                    override fun read(): Int {
+                        val read = super.read()
+                        if (read == -1) {
+                            check(afterChange == null)
+                            change()
+                            afterChange = rows(sql) to fileFacts(root)
+                        }
+                        return read
+                    }
+                }
+                return InventoryPayload(stream, payload::requireCurrent)
+            }
+        }
+        val database = PrivateImportStore.OcrComposition.from(store).database
+        InventoryDirectories(root, { androidPrivateLibraryNode(it).first }, ::androidPrivateLibraryNode,
+            requireSecureStreams = true, androidTopology = observed).use { files ->
+            assertEquals(CommittedIngestStageInspection.UNPROVEN, RoomCommittedIngestStageInspection(database, files).inspect(intent.transactionId) {})
+        }
+        val (expectedRows, expectedFiles) = checkNotNull(afterChange) { "The fixture must reach the post-comparison boundary" }
+        assertEquals(expectedRows, rows(sql))
+        assertEquals(expectedFiles, fileFacts(root))
+    }
+
+    private data class FileFacts(val digest: String, val device: Long, val inode: Long, val extent: Long, val links: Long)
+
+    private fun fileFacts(root: Path): Map<String, FileFacts> = files(root).mapValues { (relative, value) ->
+        val stat = Os.lstat(root.resolve(relative).toString())
+        FileFacts(value, stat.st_dev, stat.st_ino, stat.st_size, stat.st_nlink)
     }
 
     private suspend fun openWithoutProvider(context: Context) =
@@ -135,11 +278,18 @@ class DefaultStoreInventoryIntegrationTest {
         val prepared = preparation.prepare(item, reference)
         val final = files.finalFile(prepared.sourceBlobId.value).toPath()
         // Model the supported already-present final path. The real move retains the real staged inode on this path.
-        val ingress = RoomSourceStore(files, { byteArrayOf(12, 34, 56).inputStream() }, { staged, _ ->
-            Files.createDirectories(final.parent)
-            Files.copy(staged.toPath(), final)
-            SourceInspection("image/png", PixelSize(2, 2), PixelSize(2, 2), 1, null, "fixture", "7".repeat(64))
-        }, preparation, lookup, completion, completion, RoomIngestPhases(database), RoomJobLeases(database, owners), owners)
+        val inspector = object : SourceInspector {
+            override suspend fun inspect(file: File, expectedByteSha256: String): SourceInspection {
+                Files.createDirectories(final.parent)
+                Files.copy(file.toPath(), final)
+                return SourceInspection("image/png", PixelSize(2, 2), PixelSize(2, 2), 1, null, "fixture", "7".repeat(64))
+            }
+
+            override suspend fun inspectForIngest(file: File, expectedByteSha256: String) =
+                InspectedSourceForIngest(inspect(file, expectedByteSha256), SourceCaptureDate(123))
+        }
+        val ingress = RoomSourceStore(files, { byteArrayOf(12, 34, 56).inputStream() }, inspector, preparation, lookup,
+            completion, completion, RoomIngestPhases(database), RoomJobLeases(database, owners), owners)
         val committed = ingress.ingestBoundProvider(reference, item) as IngestResult.Committed
         return committed to checkNotNull(lookup.find(item))
     }
