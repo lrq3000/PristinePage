@@ -2,6 +2,7 @@ package app.pristinepage.data.library
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
 import androidx.room.Room
 import androidx.room.RoomDatabase
@@ -123,6 +124,12 @@ class SelectedAtelierDraftStore(
                 } ?: return@withSlot null
                 // Room is closed; only the exact metadata and a read-only original loan cross into the writer.
                 frozen.use {
+                    if (renderer != null) {
+                        try { slot.requireArchiveSpace() }
+                        catch (_: SelectedAtelierDraftNamespace.Full) {
+                            refuse(OperationErrorCode.RESOURCE_LIMIT, false, "selected_atelier_retention_limit")
+                        }
+                    }
                     it.verifyOriginals()
                     coroutineScope { consume(it) }.also { frozen.requireClosedStreams() }
                 }
@@ -194,13 +201,15 @@ class SelectedAtelierDraftStore(
         val ports = PrivateImportStore.bindAtelier(room, sourceFiles, FileOperationOwners(root),
             guardedProvider, inspector, admission, recoverDefault = false)
         val otherAttempts by lazy {
-            slot.otherRetainedAttempts { catalog ->
+            val files = app.filesDir.canonicalFile
+            slot.otherRetainedAttempts { catalog, archive ->
                 if (catalog in unacknowledgedRoomClosures) throw IOException("A Selected Atelier database close is still unconfirmed")
                 closedCatalogs.read(catalog.toFile()) { database ->
-                    database.rawQuery(SELECTED_ATELIER_CHARGED_COPIES_SQL, null).use {
+                    val total = database.rawQuery(SELECTED_ATELIER_CHARGED_COPIES_SQL, null).use {
                         if (!it.moveToFirst() || it.isNull(0)) throw IOException("The Selected Atelier copy count is unavailable")
                         it.getInt(0)
                     }
+                    if (archive == null) total else archivedCharges(files, database, archive, total, requireOwned)
                 }
             }
         }
@@ -213,6 +222,28 @@ class SelectedAtelierDraftStore(
             scope.retire()
         }
     }.also { requireOwned() }
+
+    private fun archivedCharges(
+        files: File, database: SQLiteDatabase, archive: SelectedAtelierDraftNamespace.ArchivedSlot,
+        total: Int, requireOwned: () -> Unit,
+    ): Int = try {
+        val authority = LocalLibrarySettingsBootstrap(files).openExisting() ?: throw IOException("Missing Selected authority")
+        val id = readSelectedAtelierCommittedDraftId(database)
+        val attempts = androidRecipeAttempts(files.toPath(), requireOwned)
+        val operation = attempts.find(id) ?: throw IOException("Missing Selected acquisition receipt")
+        val intent = androidRecipeEditJournal(operation.toFile(), requireOwned).readArchivedIntent(authority::readArchivedRecipePredecessor)
+        if (intent.binding.activation().number != archive.activation || intent.acquisition?.draftId != id) {
+            throw IOException("The Selected acquisition receipt belongs to a different draft")
+        }
+        // The archived acknowledgment already binds the independently reopened publication. Accounting does not need the old grant to be readable today.
+        val adopted = intent.adoptedSelection()
+        val proof = attempts.requireTerminalAcquisition(intent, adopted, requireOwned)
+        val slot = archive.match(intent.binding.seal(2), intent.binding.seal(1), settlementBytes(proof, adopted))
+            ?: throw IOException("The Selected acquisition receipt does not match the archive")
+        countSelectedAtelierTerminalCharges(database, slot, proof, total)
+    } catch (_: IOException) { total }
+    catch (_: DirectoryIteratorException) { total }
+    catch (_: IllegalArgumentException) { total }
 
     /** Only a live reservation is a delivery capability. Reopening an existing draft reveals its pending batch for explicit abandonment, not a token to ingest its old URI. */
     class IssuedAcquisition internal constructor(
@@ -564,8 +595,7 @@ class SelectedAtelierDraftStore(
                 if (currentFolder(files, adopted.activation()) != adopted) changed()
             }
             requireAdoption()
-            val header = "pristinepage-selected-atelier-settlement-v1\n${proof.draftId}\n${proof.draftGeneration}\n${proof.reviewSha256}\n"
-            val terminal = header.toByteArray(Charsets.US_ASCII) + adopted.seal(2)
+            val terminal = settlementBytes(proof, adopted)
             val catalog = RoomLibraryCatalogReader(app, RoomLibraryCatalogReader.MAX_PORTABLE_BYTES)
             namespace(files).archive(issuing.activation().number, issuing.seal(2), terminal, ::requireAdoption, issuing.seal(1),
                 archivedOnly = archivedOnly) { slot ->
@@ -573,6 +603,10 @@ class SelectedAtelierDraftStore(
                 verifySelectedAtelierTerminalSlot(slot, catalog, proof) { ensureActive() }
             }
         }
+
+        private fun settlementBytes(proof: SelectedAtelierDraftTerminalProof, adopted: Folder): ByteArray =
+            "pristinepage-selected-atelier-settlement-v1\n${proof.draftId}\n${proof.draftGeneration}\n${proof.reviewSha256}\n"
+                .toByteArray(Charsets.US_ASCII) + adopted.seal(2)
 
         private fun currentFolder(files: File, activation: LibraryActivation): Folder {
             val selected = try { LocalLibrarySettingsBootstrap(files).openExisting()?.read() }

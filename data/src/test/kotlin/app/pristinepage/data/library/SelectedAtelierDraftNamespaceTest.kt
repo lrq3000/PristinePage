@@ -6,6 +6,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -185,15 +186,17 @@ class SelectedAtelierDraftNamespaceTest {
         assertEquals("retained", Files.readString(database))
     }
 
-    @Test fun settledSlotMakesRoomForAFifthWithoutForgivingItsPayloadCharge() = inPrivateFiles { files ->
+    @Test fun legacyArchiveMakesRoomForAFifthWithoutForgivingItsPayloadCharge() = inPrivateFiles { files ->
+        val owner = SelectedAtelierDraftNamespace(files, key = { null }) { true }
         val retained = (7L..10L).map { activation ->
-            namespace(files).use(activation, seal("$activation"), true, ::initialize) { it.database }!!
+            owner.use(activation, seal("$activation"), true, ::initialize) { it.database }!!
         }
-        val archived = settleFixture(files, 7)
+        val archived = settleFixture(files, 7, owner)
         assertFalse(Files.exists(retained[0]))
         assertEquals("retained", Files.readString(archived.resolve(retained[0].fileName)))
-        namespace(files).use(11, seal("11"), true, ::initialize) { slot ->
-            val charges = slot.otherRetainedAttempts { catalog ->
+        owner.use(11, seal("11"), true, ::initialize) { slot ->
+            val charges = slot.otherRetainedAttempts { catalog, proof ->
+                assertNull(proof)
                 assertEquals("retained", Files.readString(catalog))
                 1
             }
@@ -202,6 +205,55 @@ class SelectedAtelierDraftNamespaceTest {
             expectIo { checkSelectedAtelierCopies(charges, 13) }
         }
         assertTrue(retained.drop(1).all(Files::isRegularFile))
+    }
+
+    @Test fun theSeventeenthSaveCanArchiveWithoutDroppingEarlierReceipts() = inPrivateFiles { files ->
+        val owner = recoverableNamespace(files) { true }
+        val archives = (1L..17L).map { activation ->
+            owner.use(activation, seal("$activation"), true, ::initialize) { }
+            settleFixture(files, activation, owner, "terminal-$activation\n".toByteArray())
+        }
+        for (archive in archives) {
+            assertEquals("retained", Files.readString(archive.resolve("atelier.sqlite")))
+            assertTrue(Files.isRegularFile(archive.resolve("draft-settlement.seal")))
+        }
+    }
+
+    @Test fun sixteenExactArchivesReleaseCopyCapacityButStillRequireTheirTerminalReceipt() = inPrivateFiles { files ->
+        val owner = recoverableNamespace(files) { true }
+        val terminal = "terminal\n".toByteArray()
+        val history = (1L..16L).map { activation ->
+            owner.use(activation, seal("$activation"), true, ::initialize) {}
+            settleFixture(files, activation, owner, terminal)
+        }
+        owner.use(17, seal("17"), true, ::initialize) { slot ->
+            fun charges(receipt: ByteArray) = slot.otherRetainedAttempts { catalog, archive ->
+                val matched = archive?.match?.invoke(seal("${archive.activation}"), null, receipt)
+                if (matched == null) 1 else {
+                    assertEquals(catalog, matched.database)
+                    0
+                }
+            }
+            assertEquals(0, charges(terminal))
+            checkSelectedAtelierCopies(charges(terminal), 1)
+            assertEquals(16, charges("different\n".toByteArray()))
+            expectIo { checkSelectedAtelierCopies(charges("different\n".toByteArray()), 1) }
+            val changed = history.first().resolve("atelier.sqlite")
+            Files.setLastModifiedTime(changed, FileTime.fromMillis(Files.getLastModifiedTime(changed).toMillis() - 10_000))
+            assertEquals(1, charges(terminal))
+        }
+        assertTrue(history.all { Files.readString(it.resolve("atelier.sqlite")) == "retained" })
+    }
+
+    @Test fun byteBudgetRefusesBeforeWritingASettlementSeal() = inPrivateFiles { files ->
+        val owner = SelectedAtelierDraftNamespace(files, archiveByteLimit = 1024) { true }
+        val active = owner.use(7, seal("7"), true, ::initialize) { slot ->
+            expectIo { slot.requireArchiveSpace() }
+            slot.database
+        }!!
+        expectIo { settleFixture(files, 7, owner) }
+        assertEquals("retained", Files.readString(active))
+        assertFalse(Files.exists(active.resolveSibling("draft-settlement.seal")))
     }
 
     @Test fun refusedOrUnknownTerminalEvidenceLeavesTheActiveSlotIntact() = inPrivateFiles { files ->
