@@ -38,18 +38,25 @@ class SelectedAtelierArchiveAccountingTest {
             createArchive(files, namespace, activation, bytes)
         }
         var recordChecks = 0
-        var ownerChecks = 0
+        var receiptOwnerChecks = 0
         var fileChecks = 0
         var chunkChecks = 0
-        val reader = attempts(files) { recordChecks++ }
+        fun verifyReceipt(activation: Long, requireOwner: () -> Unit, checkpoint: () -> Unit): Pair<Intent, SelectedAtelierDraftTerminalProof> {
+            val intent = fixture.getValue(activation).first
+            return requireArchivedSelectedAtelierAcquisition(
+                files, activation, intent.successor.id,
+                resolve = { number, grantId, predecessor ->
+                    intent.binding.takeIf { number == activation && grantId == grant.grantId && predecessor == it.expectedGeneration }
+                },
+                requireOwner = requireOwner, checkpoint = checkpoint, sync = sync, nodeIdentity = ::nodeIdentity,
+            )
+        }
         val current = namespace.use(17, seal(17), true, ::initialize) { slot ->
             assertEquals(0, slot.otherRetainedAttempts { _, archive ->
                 val receipt = checkNotNull(archive)
                 assertTrue(receipt.hasCheckpoint)
-                val (intent, imported) = fixture.getValue(receipt.activation)
-                val journal = journal(checkNotNull(reader.find(intent.successor.id))) { recordChecks++ }
-                val observed = journal.readArchivedIntent { _, _, _ -> intent.binding }
-                val proof = reader.requireTerminalAcquisition(observed, intent.adoptedSelection()) { ownerChecks++ }
+                val imported = fixture.getValue(receipt.activation).second
+                val (intent, proof) = verifyReceipt(receipt.activation, { receiptOwnerChecks++ }, { recordChecks++ })
                 val archived = checkNotNull(receipt.match(seal(receipt.activation), null, terminal(intent)))
                 assertEquals(intent.successor.id, proof.draftId)
                 requireExactSelectedAtelierSlotFiles(archived, listOf(imported), requireOwner = {
@@ -58,23 +65,27 @@ class SelectedAtelierArchiveAccountingTest {
                 }, checkpoint = { chunkChecks++ })
                 0
             })
-            assertEquals(32, ownerChecks)
             assertEquals(64, fileChecks)
             assertTrue("Expected chunk checkpoints for the full 8 MiB original, saw $chunkChecks", chunkChecks >= 258)
             slot.database
         }
         assertTrue(Files.isRegularFile(checkNotNull(current)))
-        println("16 archives: $recordChecks record checkpoints, $ownerChecks terminal ownership checks, $fileChecks file ownership checks")
-        assertTrue("16 archived receipts used $recordChecks record checkpoints; expected at most 8,192", recordChecks <= 8_192)
+        println("16 archives: $receiptOwnerChecks receipt ownership checks, $recordChecks record checkpoints, $fileChecks file ownership checks, $chunkChecks file checkpoints")
+        assertEquals("Two ownership checks per terminal receipt", 32, receiptOwnerChecks)
+        assertTrue("16 archived receipts used $recordChecks record checkpoints; expected 1 to 8,192", recordChecks in 1..8_192)
 
-        val changedReceipt = checkNotNull(reader.find(fixture.getValue(16L).first.successor.id)).resolve("recipe-edit.adopted")
-        val bytes = Files.readAllBytes(changedReceipt)
-        bytes[bytes.lastIndex - 1] = 'x'.code.toByte()
-        Files.write(changedReceipt, bytes)
-        val changed = fixture.getValue(16L).first
-        assertThrows(IOException::class.java) {
-            reader.requireTerminalAcquisition(changed, changed.adoptedSelection()) {}
+        val before = verifyReceipt(16L, {}, {})
+        val acknowledgment = checkNotNull(attempts(files).find(before.first.successor.id)).resolve("recipe-edit.adopted")
+        val original = Files.readAllBytes(acknowledgment)
+        val changed = original.copyOf().also { it[it.lastIndex - 1] = 'x'.code.toByte() }
+        try {
+            Files.write(acknowledgment, changed)
+            val failure = assertThrows(IOException::class.java) { verifyReceipt(16L, {}, {}) }
+            assertEquals("The selected recipe edit evidence is not exact", failure.message)
+        } finally {
+            Files.write(acknowledgment, original)
         }
+        assertEquals(before, verifyReceipt(16L, {}, {}))
     }
 
     private suspend fun createArchive(
@@ -132,11 +143,11 @@ class SelectedAtelierArchiveAccountingTest {
         return intent to imported
     }
 
-    private fun attempts(files: Path, checkpoint: () -> Unit = {}) =
-        LocalSelectedRecipeAttempts(files, sync, checkpoint, ::nodeIdentity)
+    private fun attempts(files: Path) =
+        LocalSelectedRecipeAttempts(files, sync, nodeIdentity = ::nodeIdentity)
 
-    private fun journal(path: Path, checkpoint: () -> Unit = {}) =
-        LocalLibraryRecipeEditJournal(path.toFile(), sync, checkpoint, ::nodeIdentity)
+    private fun journal(path: Path) =
+        LocalLibraryRecipeEditJournal(path.toFile(), sync, nodeIdentity = ::nodeIdentity)
 
     private fun nodeIdentity(@Suppress("UNUSED_PARAMETER") path: Path, attrs: BasicFileAttributes): Any =
         attrs.fileKey() ?: (attrs.creationTime() to attrs.isDirectory)

@@ -247,16 +247,11 @@ class SelectedAtelierDraftStore internal constructor(
         requireOwned()
         val authority = LocalLibrarySettingsBootstrap(files).openExisting() ?: throw IOException("Missing Selected authority")
         val id = readSelectedAtelierCommittedDraftId(database)
-        // Keep ownership at the terminal proof boundaries; record I/O only checks cancellation.
-        val attempts = androidRecipeAttempts(files.toPath(), checkpoint)
-        val operation = attempts.find(id) ?: throw IOException("Missing Selected acquisition receipt")
-        val intent = androidRecipeEditJournal(operation.toFile(), checkpoint).readArchivedIntent(authority::readArchivedRecipePredecessor)
-        if (intent.binding.activation().number != archive.activation || intent.acquisition?.draftId != id) {
-            throw IOException("The Selected acquisition receipt belongs to a different draft")
-        }
         // The archived acknowledgment already binds the independently reopened publication. Accounting does not need the old grant to be readable today.
+        val (intent, proof) = requireArchivedSelectedAtelierAcquisition(
+            files.toPath(), archive.activation, id, authority::readArchivedRecipePredecessor, requireOwned, checkpoint,
+        )
         val adopted = intent.adoptedSelection()
-        val proof = attempts.requireTerminalAcquisition(intent, adopted, requireOwned)
         val slot = archive.match(intent.binding.seal(2), intent.binding.seal(1), settlementBytes(proof, adopted))
             ?: throw IOException("The Selected acquisition receipt does not match the archive")
         val unpublished = countSelectedAtelierTerminalCharges(database, slot, proof, total, requireOwned, checkpoint)
