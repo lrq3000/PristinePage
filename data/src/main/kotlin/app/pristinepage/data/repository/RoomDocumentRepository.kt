@@ -28,6 +28,7 @@ class RoomDocumentRepository @JvmOverloads constructor(private val metadata: Met
     private data class Prepared(val page: PageRow, val current: RecipeRevisionRow, val recipe: Recipe, val bytes: ByteArray, val hash: String, val masks: MaskState, val restored: RecipeRevisionRow?, val sourceBlob: String)
     private data class PreparationSnapshot(val page: PageRow, val current: RecipeRevisionRow, val source: SourceRow, val masks: MaskState, val restored: RecipeRevisionRow?)
     private data class DraftEdit(val id: String, val generation: Long)
+    private data class BatchRevision(val document: DocumentId, val expected: Long)
     private data class DraftPublication(val row: AtelierDraftRow, val staged: DocumentRow, val target: DocumentRow?, val pages: List<PageRow>, val targetPageCount: Int)
     private data class PublicationProof(val prepared: Prepared, val original: SourceBlobRow)
     // Missing raw-query support is unavailable, never permission to fall back to unsafe generated SELECT-star projections. Keep existing constructors/bridges; real Room exposes both ports through the same DAO.
@@ -116,9 +117,7 @@ class RoomDocumentRepository @JvmOverloads constructor(private val metadata: Met
                 coroutineContext.ensureActive()
                 val after = append(page, prepared.bytes, prepared.hash, prepared.masks.links, now)
                 addUndo(doc.documentId, "RECIPE_EDIT", listOf(pointer(page)), listOf(pointer(after)), prepared.masks.links, nextDoc, now)
-                if (q.advanceDocumentRevision(doc.documentId, doc.documentRevision, nextDoc, now) != 1) {
-                    reject(OperationErrorCode.INTEGRITY_FAILED, "document_unavailable", doc.documentId)
-                }
+                advanceRecipeDocument(doc, nextDoc, now)
                 SaveRecipeResult.Saved(pageId, after.currentRecipeRevision, nextDoc, prepared.hash)
             }
         }
@@ -454,12 +453,10 @@ class RoomDocumentRepository @JvmOverloads constructor(private val metadata: Met
     override suspend fun applyBatchRecipes(documentId: DocumentId, expectedDocumentRevision: Long, changes: List<BatchRecipeChange>): DocumentMutationResult = withContext(dispatcher) {
         documentCommand {
             if (expectedDocumentRevision < 1 || changes.isEmpty() || changes.size > 100 || changes.map { it.pageId }.toSet().size != changes.size || changes.any { it.expectedRecipeRevision < 1 }) reject(OperationErrorCode.INVALID_INPUT, "invalid_recipe_batch", documentId.value)
-            val prepared = changes.map { change ->
-                prepare(change.pageId.value, change.recipe).also { if (it.page.documentId != documentId.value) reject(OperationErrorCode.INVALID_INPUT, "foreign_batch_page", change.pageId.value) }
-            }
+            val baseline = BatchRevision(documentId, expectedDocumentRevision)
+            val prepared = changes.map { change -> prepare(change.pageId.value, change.recipe, batch = baseline) }
             metadata.transaction {
-                val doc = activeDocument(documentId.value)
-                if (doc.documentRevision != expectedDocumentRevision) throw Conflict(doc.documentRevision)
+                val doc = requireBatchRevision(baseline)
                 // Validate every page before the first write. No loop of separately committed saveRecipe calls can satisfy this aggregate command.
                 val live = prepared.mapIndexed { index, item -> verifyLive(item, changes[index].expectedRecipeRevision) { doc.documentRevision } }
                 val changed = prepared.indices.filter { !prepared[it].bytes.contentEquals(prepared[it].current.canonicalRecipe) }
@@ -469,7 +466,7 @@ class RoomDocumentRepository @JvmOverloads constructor(private val metadata: Met
                 coroutineContext.ensureActive()
                 val after = changed.map { index -> val item = prepared[index]; pointer(append(live[index], item.bytes, item.hash, item.masks.links, now)) }
                 val undo = addUndo(doc.documentId, "BATCH_RECIPE_EDIT", before, after, changed.flatMap { prepared[it].masks.links }, nextDoc, now)
-                updateDocument(doc.copy(documentRevision = nextDoc, updatedAt = now))
+                advanceRecipeDocument(doc, nextDoc, now)
                 DocumentMutationResult.Applied(nextDoc, after.map { PageId(it.pageId) }, undo)
             }
         }
@@ -549,7 +546,7 @@ class RoomDocumentRepository @JvmOverloads constructor(private val metadata: Met
                 coroutineContext.ensureActive()
                 for (index in targets.indices) { val target = targets[index]; append(live[index], target.bytes, target.hash, target.masks.links, now) }
                 if (q.updateUndo(liveEntry.copy(state = "APPLIED")) != 1) reject(OperationErrorCode.INTEGRITY_FAILED, "undo_unavailable", undoId.value)
-                updateDocument(doc.copy(documentRevision = nextDoc, updatedAt = now))
+                advanceRecipeDocument(doc, nextDoc, now)
                 DocumentMutationResult.Applied(nextDoc, live.map { PageId(it.pageId) }, null)
             }
         }
@@ -624,12 +621,21 @@ class RoomDocumentRepository @JvmOverloads constructor(private val metadata: Met
     private fun decodeMembership(bytes: ByteArray): MembershipState = try { LibraryUndoCodec.decodeMembership(bytes) }
     catch (_: IllegalArgumentException) { reject(OperationErrorCode.INTEGRITY_FAILED, "invalid_undo_metadata") }
 
-    private fun prepare(pageId: String, recipe: Recipe, restoreRevision: Long? = null, draft: DraftEdit? = null): Prepared {
+    private fun prepare(
+        pageId: String,
+        recipe: Recipe,
+        restoreRevision: Long? = null,
+        draft: DraftEdit? = null,
+        batch: BatchRevision? = null,
+    ): Prepared {
         // Raw scalar checks and their typed reads share a short snapshot. The recipe BLOB is bounded BEFORE Room's getBlob/getLong.toInt and detached before codec/capability work outside the lock.
         val snapshot = metadata.transaction {
+            // Read the album revision in the same snapshot as page membership, including between per-page preflights.
+            if (batch != null) requireBatchRevision(batch)
             val page = boundedPage(pageId)
+            if (batch != null && page.documentId != batch.document.value) reject(OperationErrorCode.INVALID_INPUT, "foreign_batch_page", pageId)
             if (page.state != "ACTIVE") reject(OperationErrorCode.INVALID_INPUT, "page_not_active", pageId)
-            activeDocument(page.documentId, draft)
+            if (batch == null) activeDocument(page.documentId, draft)
             val source = boundedSource(page.sourceId)
             val current = boundedRecipe(page, page.currentRecipeRevision)
             val restored = restoreRevision?.let { boundedRecipe(page, it) }
@@ -794,6 +800,19 @@ class RoomDocumentRepository @JvmOverloads constructor(private val metadata: Met
         if (document.lifecycle != "ACTIVE" || document.documentRevision < 1) reject(OperationErrorCode.SOURCE_UNAVAILABLE, "document_not_active", id)
         return document
     }
+    private fun requireBatchRevision(baseline: BatchRevision): DocumentRow {
+        val document = activeDocument(baseline.document.value)
+        if (document.documentRevision != baseline.expected) throw Conflict(document.documentRevision)
+        return document
+    }
+
+    private fun advanceRecipeDocument(document: DocumentRow, revision: Long, now: Long) {
+        // A recipe change has no title operand. Android's UTF-16 TEXT binder can consume a legitimate leading U+FEFF.
+        if (q.advanceDocumentRevision(document.documentId, document.documentRevision, revision, now) != 1) {
+            reject(OperationErrorCode.INTEGRITY_FAILED, "document_unavailable", document.documentId)
+        }
+    }
+
     private fun updatePage(row: PageRow) { if (q.updatePage(row) != 1) reject(OperationErrorCode.INTEGRITY_FAILED, "page_unavailable", row.pageId) }
     private fun updateDocument(row: DocumentRow) { if (q.updateDocument(row) != 1) reject(OperationErrorCode.INTEGRITY_FAILED, "document_unavailable", row.documentId) }
     private fun pointer(page: PageRow) = UndoPointer(page.pageId, page.sourceId, page.currentRecipeRevision)
