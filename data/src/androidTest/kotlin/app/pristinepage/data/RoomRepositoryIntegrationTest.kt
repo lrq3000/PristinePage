@@ -14,7 +14,11 @@ import app.pristinepage.data.db.*
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.*
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -88,6 +92,123 @@ class RoomRepositoryIntegrationTest {
         }
     }
 
+    @Test fun batchDoneAndSavedUndoPreserveExactRenamedTitleBytes() = runBlocking {
+        Fixture(disposable = true).use { f ->
+            val title = "\uFEFF\uFEFFAlbum"
+            val renamed = f.repository.renameDocument(f.document, 1, title) as DocumentMutationResult.Applied
+            assertEquals(2L, renamed.documentRevision)
+            val baseline = f.titleHex()
+            assertEquals("EFBBBFEFBBBF416C62756D", baseline)
+
+            val saved = f.repository.applyBatchRecipes(f.document, 2, f.pages.map { f.change(it, 1) }) as DocumentMutationResult.Applied
+            assertEquals(3L, saved.documentRevision)
+            assertEquals(baseline, f.titleHex())
+            f.assertBatchState(documentRevision = 3, recipeRevision = 2, turns = 1)
+
+            val undone = f.repository.undoDocumentEdit(checkNotNull(saved.undoId), 3) as DocumentMutationResult.Applied
+            assertEquals(4L, undone.documentRevision)
+            assertEquals(baseline, f.titleHex())
+            f.assertBatchState(documentRevision = 4, recipeRevision = 3, turns = 0)
+
+            f.reopen()
+            assertEquals(baseline, f.titleHex())
+            f.assertBatchState(documentRevision = 4, recipeRevision = 3, turns = 0)
+        }
+    }
+
+    @Test fun removedBatchMemberConflictsWithoutCreatingBatchHistoryOnRoom() = runBlocking {
+        Fixture(disposable = true).use { f ->
+            val changes = f.pages.map { f.change(it, 1) }
+            val removed = f.repository.removePage(f.pages[1], 1) as DocumentMutationResult.Applied
+            assertEquals(2L, removed.documentRevision)
+
+            assertEquals(DocumentMutationResult.Conflict(2), f.repository.applyBatchRecipes(f.document, 1, changes))
+            f.reopen()
+            f.assertBatchState(documentRevision = 2, recipeRevision = 1, turns = 0)
+            assertEquals(listOf(f.pages.first().value), f.database.catalog().activePages(f.document.value).map { it.pageId })
+            assertEquals(2L, f.count("RecipeRevision"))
+            assertEquals(1L, f.count("UndoEntry"))
+            assertEquals("PAGE_REMOVE", f.database.catalog().undo(checkNotNull(removed.undoId).value)!!.action)
+        }
+    }
+
+    @Test fun canceledDoneAfterRoomCommitReopensWithEveryEditedPageAndOneUndo() = runBlocking {
+        Fixture(disposable = true).use { f ->
+            val changes = f.pages.map { f.change(it, 1) }
+            val saved = f.cancelAcrossRoomBoundary(afterCommit = true) { it.applyBatchRecipes(f.document, 1, changes) }
+            val token = checkNotNull(checkNotNull(saved).undoId)
+            f.reopen()
+            f.assertBatchState(documentRevision = 2, recipeRevision = 2, turns = 1)
+            assertEquals(4L, f.count("RecipeRevision"))
+            assertEquals(1L, f.count("UndoEntry"))
+            assertEquals("AVAILABLE", f.database.catalog().undo(token.value)!!.state)
+        }
+    }
+
+    @Test fun canceledSavedUndoAfterRoomCommitReopensWithRestoredPagesAndConsumedToken() = runBlocking {
+        Fixture(disposable = true).use { f ->
+            val saved = f.repository.applyBatchRecipes(f.document, 1, f.pages.map { f.change(it, 1) }) as DocumentMutationResult.Applied
+            val token = checkNotNull(saved.undoId)
+            f.cancelAcrossRoomBoundary(afterCommit = true) { it.undoDocumentEdit(token, 2) }
+            f.reopen()
+            f.assertBatchState(documentRevision = 3, recipeRevision = 3, turns = 0)
+            assertEquals("APPLIED", f.database.catalog().undo(token.value)!!.state)
+            assertTrue(f.repository.undoDocumentEdit(token, 3) is DocumentMutationResult.Rejected)
+            f.assertBatchState(documentRevision = 3, recipeRevision = 3, turns = 0)
+            assertEquals(6L, f.count("RecipeRevision"))
+            assertEquals(1L, f.count("UndoEntry"))
+        }
+    }
+
+    @Test fun cancellationBeforeEitherRecipeMutationLeavesRoomRowsUnchanged() = runBlocking {
+        Fixture(disposable = true).use { f ->
+            val changes = f.pages.map { f.change(it, 1) }
+            val beforeDone = f.metadataState()
+            f.cancelAcrossRoomBoundary(afterCommit = false) { it.applyBatchRecipes(f.document, 1, changes) }
+            assertEquals(beforeDone, f.metadataState())
+
+            val saved = f.repository.applyBatchRecipes(f.document, 1, changes) as DocumentMutationResult.Applied
+            val token = checkNotNull(saved.undoId)
+            val beforeUndo = f.metadataState()
+            f.cancelAcrossRoomBoundary(afterCommit = false) { it.undoDocumentEdit(token, 2) }
+            f.reopen()
+            assertEquals(beforeUndo, f.metadataState())
+        }
+    }
+
+    private suspend fun Fixture.cancelAcrossRoomBoundary(
+        afterCommit: Boolean,
+        command: suspend (DocumentRepository) -> DocumentMutationResult,
+    ): DocumentMutationResult.Applied? {
+        val job = Job()
+        val room = RoomMetadataAccess(database)
+        var committed: DocumentMutationResult.Applied? = null
+        val metadata = object : MetadataAccess by room {
+            override fun <T> transaction(action: () -> T): T {
+                val result = room.transaction(action)
+                // Room has finished the actual commit before the repository dispatches its result back.
+                if (result is DocumentMutationResult.Applied) {
+                    committed = result
+                    if (afterCommit) job.cancel()
+                }
+                return result
+            }
+        }
+        val repository = RoomDocumentRepository(metadata, RecipeAdmission { _, _ ->
+            if (!afterCommit) job.cancel()
+            null
+        }, dispatcher = Dispatchers.IO)
+        try {
+            withContext(job + Dispatchers.Default) { command(repository) }
+            fail("The canceled owner received a mutation result")
+        } catch (_: CancellationException) {
+            assertEquals(afterCommit, committed != null)
+        } finally {
+            job.cancel()
+        }
+        return committed
+    }
+
     @Test fun unsupportedFutureDatabaseIsNotDestructivelyReset() = runBlocking {
         Fixture().use { f ->
             val database = f.database.openHelper.writableDatabase
@@ -105,7 +226,7 @@ class RoomRepositoryIntegrationTest {
         }
     }
 
-    internal class Fixture(count: Int = 2) : AutoCloseable {
+    internal class Fixture(count: Int = 2, private val disposable: Boolean = false) : AutoCloseable {
         val context: Context = InstrumentationRegistry.getInstrumentation().context
         val name = "t03-room-${UUID.randomUUID()}.db"
         val source = UUID.randomUUID().toString()
@@ -139,6 +260,17 @@ class RoomRepositoryIntegrationTest {
         private fun open(): PristineDatabase = Room.databaseBuilder(context, PristineDatabase::class.java, name).build()
         private fun repository() = RoomDocumentRepository(RoomMetadataAccess(database), RecipeAdmission { _, _ -> null })
         fun reopen() { database.close(); database = open(); repository = repository() }
+        fun titleHex(): String = database.openHelper.readableDatabase
+            .query("SELECT hex(CAST(title AS BLOB)) FROM Document WHERE documentId = ?", arrayOf(document.value))
+            .use { check(it.moveToFirst()); it.getString(0) }
+        fun assertBatchState(documentRevision: Long, recipeRevision: Long, turns: Int) {
+            val q = database.catalog()
+            assertEquals(documentRevision, q.document(document.value)!!.documentRevision)
+            for (page in pages) {
+                assertEquals(recipeRevision, q.page(page.value)!!.currentRecipeRevision)
+                assertEquals(turns, RecipeCodec.decode(q.recipe(page.value, recipeRevision)!!.canonicalRecipe).geometry.outputQuarterTurns)
+            }
+        }
         fun count(table: String): Long {
             require(table in setOf("RecipeRevision", "UndoEntry", "SourceReference", "LibraryScanName"))
             return database.openHelper.readableDatabase.query("SELECT COUNT(*) FROM $table").use { cursor -> check(cursor.moveToFirst()); cursor.getLong(0) }
@@ -159,6 +291,9 @@ class RoomRepositoryIntegrationTest {
             }
         }
         fun assertForeignKeys() { database.openHelper.readableDatabase.query("PRAGMA foreign_key_check").use { cursor -> assertFalse(cursor.moveToFirst()) } }
-        override fun close() { database.close() }
+        override fun close() {
+            database.close()
+            if (disposable) check(context.deleteDatabase(name) && !context.getDatabasePath(name).exists())
+        }
     }
 }

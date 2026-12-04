@@ -26,25 +26,50 @@ internal data class BatchHost(
     val savedDocument: DocumentId? = null,
     val savedRevision: Long? = null,
     val issuingActivation: LibraryActivation? = null,
-)
+) {
+    fun undoFor(activation: LibraryActivation?, document: DocumentSummary?): UndoId? =
+        undo?.takeIf {
+            document != null && issuingActivation == activation && savedDocument == document.documentId &&
+                savedRevision == document.documentRevision
+        }
+}
 
 internal class BatchEditViewModel(
-    private val services: ApplicationServices,
+    private val loadAlbum: suspend (LibraryActivation, DocumentId) -> DocumentOverview,
+    private val loadPages: suspend (LibraryActivation, DocumentOverview) -> List<EditablePage>,
+    private val applyBatch: suspend (LibraryActivation, DocumentId, Long, List<BatchRecipeChange>) -> DocumentMutationResult,
+    private val undoBatch: suspend (LibraryActivation, UndoId, Long) -> DocumentMutationResult,
     private val onPagesSaved: (LibraryActivation, DocumentId, List<PageId>) -> Unit,
     private val onUnconfirmedMutation: (LibraryActivation) -> Unit,
+    private val scope: CoroutineScope? = null,
 ) : ViewModel() {
+    constructor(
+        services: ApplicationServices,
+        onPagesSaved: (LibraryActivation, DocumentId, List<PageId>) -> Unit,
+        onUnconfirmedMutation: (LibraryActivation) -> Unit,
+    ) : this(services::loadDefaultAlbum, services::loadDefaultBatchPages, services::applyDefaultBatch,
+        services::undoDefaultBatch, onPagesSaved, onUnconfirmedMutation)
+
+    private val commands get() = scope ?: viewModelScope
     private val mutable = MutableStateFlow(BatchHost())
     val state = mutable.asStateFlow()
     val draft get() = mutable.value.draft
     private var opening: Job? = null
 
     fun open(issuedAt: LibraryActivation, album: DocumentOverview, firstSelected: PageId? = null) {
-        if (mutable.value.album != null || mutable.value.saving) return
+        val previous = mutable.value
+        if (previous.album != null || previous.saving) return
         if (firstSelected != null && album.pages.none { it.pageId == firstSelected }) return
-        mutable.value = BatchHost(album = album, issuingActivation = issuedAt)
-        opening = viewModelScope.launch {
+        // The album can still be presenting an older overview while the confirmed save's refresh is pending.
+        val priorUndo = previous.undo?.takeIf {
+            previous.issuingActivation == issuedAt && previous.savedDocument == album.document.documentId
+        }
+        mutable.value = BatchHost(album = album, issuingActivation = issuedAt, undo = priorUndo,
+            savedDocument = previous.savedDocument.takeIf { priorUndo != null },
+            savedRevision = previous.savedRevision.takeIf { priorUndo != null })
+        opening = commands.launch {
             try {
-                val pages = services.loadDefaultBatchPages(issuedAt, album)
+                val pages = loadPages(issuedAt, album)
                 currentCoroutineContext().ensureActive()
                 mutable.value = mutable.value.copy(pages = pages, draft = startDraft(issuedAt, pages, setOfNotNull(firstSelected)))
             } catch (canceled: CancellationException) { throw canceled }
@@ -64,13 +89,13 @@ internal class BatchEditViewModel(
     fun done() {
         val session = draft ?: return
         if (mutable.value.saving || !session.canDone) return
+        val activation = checkNotNull(mutable.value.issuingActivation)
         mutable.value = mutable.value.copy(saving = true, error = null, rejection = null, readback = null)
-        viewModelScope.launch {
+        commands.launch {
             try {
                 when (val result = session.done()) {
                     is BatchEditOutcome.Saved -> {
                         val document = checkNotNull(mutable.value.album).document
-                        val activation = checkNotNull(mutable.value.issuingActivation)
                         mutable.value = BatchHost(undo = result.undo, savedDocument = document.documentId, savedRevision = document.documentRevision + 1,
                             issuingActivation = activation)
                         sendCommittedOcrHint(document.documentId, result.pageIds) { album, pages -> onPagesSaved(activation, album, pages) }
@@ -79,11 +104,19 @@ internal class BatchEditViewModel(
                     is BatchEditOutcome.Conflict -> Unit // The session has already fenced further Done calls.
                     is BatchEditOutcome.Refused -> mutable.value = mutable.value.copy(rejection = result.rejection)
                     is BatchEditOutcome.Failed -> showFailure(result.error)
-                    BatchEditOutcome.NeedsRefresh -> onUnconfirmedMutation(checkNotNull(mutable.value.issuingActivation))
+                    BatchEditOutcome.NeedsRefresh -> doneUnconfirmed(activation)
                     BatchEditOutcome.Busy -> Unit
                 }
+            } catch (canceled: CancellationException) {
+                if (session.saveBlock == BatchSaveBlock.UNCONFIRMED) doneUnconfirmed(activation)
+                throw canceled
             } finally { mutable.value = mutable.value.copy(saving = false, saveBlock = draft?.saveBlock) }
         }
+    }
+
+    private fun doneUnconfirmed(activation: LibraryActivation) {
+        mutable.value = mutable.value.copy(undo = null, savedDocument = null, savedRevision = null)
+        onUnconfirmedMutation(activation)
     }
 
     fun checkAlbum() {
@@ -92,10 +125,14 @@ internal class BatchEditViewModel(
         val album = value.album?.document?.documentId ?: return
         if (value.saving || (value.saveBlock == null && (draft != null || value.error == null && value.rejection == null))) return
         mutable.value = value.copy(saving = true, error = null, rejection = null, readback = null)
-        viewModelScope.launch {
+        commands.launch {
             try {
-                val latest = services.loadDefaultAlbum(activation, album)
-                val pages = services.loadDefaultBatchPages(activation, latest)
+                val latest = loadAlbum(activation, album)
+                if (value.draft != null && latest.pages.map { it.pageId } != value.pages.map { it.pageId }) {
+                    mutable.value = mutable.value.copy(readback = BatchReadback.ALBUM_CHANGED)
+                    return@launch
+                }
+                val pages = loadPages(activation, latest)
                 val session = draft
                 if (session == null && pages.isNotEmpty()) {
                     mutable.value = mutable.value.copy(album = latest, pages = pages, draft = startDraft(activation, pages))
@@ -115,7 +152,7 @@ internal class BatchEditViewModel(
     private fun startDraft(activation: LibraryActivation, pages: List<EditablePage>, selection: Set<PageId> = emptySet()): BatchEditSession {
         val admission = ClassicalRecipeAdmission()
         return BatchEditSession(pages, { _, recipe -> admission.check(recipe, false) },
-            { document, revision, changes -> services.applyDefaultBatch(activation, document, revision, changes) }, selection)
+            { document, revision, changes -> applyBatch(activation, document, revision, changes) }, selection)
     }
 
     private fun showFailure(error: OperationError) {
@@ -134,17 +171,24 @@ internal class BatchEditViewModel(
         if (!mutable.value.saving && mutable.value.saveBlock == BatchSaveBlock.UNCONFIRMED) dismiss()
     }
 
-    fun undoSaved() {
+    fun undoSaved(expectedUndo: UndoId) {
         val value = mutable.value
-        val token = value.undo ?: return
+        if (value.album != null || value.saving || value.undo != expectedUndo) return
         val revision = value.savedRevision ?: return
         val document = value.savedDocument ?: return
         val issuing = value.issuingActivation ?: return
-        if (value.saving) return
         mutable.value = value.copy(saving = true)
-        viewModelScope.launch {
+        commands.launch {
             try {
-                val outcome = services.undoDefaultBatch(issuing, token, revision)
+                val outcome = try {
+                    undoBatch(issuing, expectedUndo, revision).also { currentCoroutineContext().ensureActive() }
+                } catch (canceled: CancellationException) {
+                    undoUnconfirmed(issuing, document)
+                    throw canceled
+                } catch (_: Exception) {
+                    undoUnconfirmed(issuing, document)
+                    return@launch
+                }
                 val error = when (outcome) {
                     is DocumentMutationResult.Applied -> null
                     is DocumentMutationResult.Conflict -> OperationErrorCode.REVISION_CONFLICT
@@ -155,13 +199,13 @@ internal class BatchEditViewModel(
                 if (outcome is DocumentMutationResult.Applied) sendCommittedOcrHint(document, outcome.affectedPageIds) { album, pages ->
                     onPagesSaved(issuing, album, pages)
                 }
-            } catch (canceled: CancellationException) { throw canceled }
-            catch (_: Exception) {
-                mutable.value = BatchHost(undoUnconfirmed = true, savedDocument = document, issuingActivation = issuing)
-                onUnconfirmedMutation(issuing)
-            }
-            finally { mutable.value = mutable.value.copy(saving = false) }
+            } finally { mutable.value = mutable.value.copy(saving = false) }
         }
+    }
+
+    private fun undoUnconfirmed(issuing: LibraryActivation, document: DocumentId) {
+        mutable.value = BatchHost(saving = true, undoUnconfirmed = true, savedDocument = document, issuingActivation = issuing)
+        onUnconfirmedMutation(issuing)
     }
 
     fun clearNotice() {
@@ -170,6 +214,10 @@ internal class BatchEditViewModel(
 
     private fun dismiss() {
         opening?.cancel(); opening = null
-        mutable.value = BatchHost()
+        val value = mutable.value
+        // A no-write exit discards the draft, leaving only the previously confirmed receipt.
+        mutable.value = if (value.undo == null) BatchHost() else BatchHost(
+            undo = value.undo, savedDocument = value.savedDocument, savedRevision = value.savedRevision,
+            issuingActivation = value.issuingActivation)
     }
 }
