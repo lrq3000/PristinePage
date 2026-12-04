@@ -6,6 +6,7 @@ import app.pristinepage.data.db.RecipeMaskRow
 import app.pristinepage.data.db.SourceReferenceRow
 import app.pristinepage.data.model.*
 import java.util.UUID
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
@@ -45,6 +46,34 @@ class BatchRecipeTest {
         assertEquals(2, f.metadata.recipes.size); assertTrue(f.metadata.undos.isEmpty())
     }
 
+    @Test fun removalBeforeBatchPreflightReportsTheNewAlbumRevision() = runTest {
+        val f = RepositoryFixture()
+        val changes = f.pageIds.map { f.change(it, 1) }
+        assertTrue(f.repository.removePage(f.pageIds[1], 1) is DocumentMutationResult.Applied)
+        assertEquals(DocumentMutationResult.Conflict(2), f.repository.applyBatchRecipes(f.document, 1, changes))
+        assertEquals(2L, f.metadata.documents.getValue(f.document.value).documentRevision)
+        assertEquals(listOf(0, 0), f.pageIds.map { f.current(it).geometry.outputQuarterTurns })
+        assertEquals(2, f.metadata.recipes.size)
+        assertEquals("PAGE_REMOVE", f.metadata.undos.values.single().action)
+    }
+
+    @Test fun removalBetweenPagePreflightsReportsTheNewAlbumRevision() = runTest {
+        lateinit var f: RepositoryFixture
+        var removed = false
+        f = RepositoryFixture(admission = { _, _ ->
+            if (!removed) {
+                removed = true
+                assertTrue(runBlocking { f.repository.removePage(f.pageIds[1], 1) } is DocumentMutationResult.Applied)
+            }
+            null
+        })
+        assertEquals(DocumentMutationResult.Conflict(2),
+            f.repository.applyBatchRecipes(f.document, 1, f.pageIds.map { f.change(it, 1) }))
+        assertEquals(2L, f.metadata.documents.getValue(f.document.value).documentRevision)
+        assertEquals(2, f.metadata.recipes.size)
+        assertEquals("PAGE_REMOVE", f.metadata.undos.values.single().action)
+    }
+
     @Test fun batchRejectsDuplicateForeignOrRemovedPages() = runTest {
         for (kind in listOf("duplicate", "foreign", "removed")) {
             val f = RepositoryFixture(); val first = f.change(f.pageIds[0], 1)
@@ -57,14 +86,39 @@ class BatchRecipeTest {
                     f.change(f.pageIds[1], 2)
                 }
                 else -> {
-                    f.metadata.pages[f.pageIds[1].value] = f.metadata.pages[f.pageIds[1].value]!!.copy(state = "REMOVED", ordinal = null)
+                    f.metadata.pages[f.pageIds[1].value] = f.metadata.pages[f.pageIds[1].value]!!.copy(state = "REMOVED", ordinal = null, removedAt = 1)
                     f.change(f.pageIds[1], 2)
                 }
             }
-            assertTrue(f.repository.applyBatchRecipes(f.document, 1, listOf(first, invalid)) is DocumentMutationResult.Rejected)
+            val result = f.repository.applyBatchRecipes(f.document, 1, listOf(first, invalid)) as DocumentMutationResult.Rejected
+            assertEquals(OperationErrorCode.INVALID_INPUT, result.error.code)
             assertEquals(2, f.metadata.recipes.size); assertTrue(f.metadata.undos.isEmpty())
             assertEquals(1L, f.metadata.documents[f.document.value]!!.documentRevision)
         }
+    }
+
+    @Test fun doneRollsBackWhenTheRevisionOnlyUpdateAffectsNoRow() = runTest {
+        val f = RepositoryFixture()
+        f.metadata.refuseDocumentRevisionAdvance = true
+        assertTrue(f.repository.applyBatchRecipes(f.document, 1, f.pageIds.map { f.change(it, 1) }) is DocumentMutationResult.Rejected)
+        assertEquals(1L, f.metadata.documents.getValue(f.document.value).documentRevision)
+        assertEquals(2, f.metadata.recipes.size)
+        assertTrue(f.metadata.undos.isEmpty())
+        assertEquals(4L, f.metadata.sources.getValue(f.source.value).refCount)
+    }
+
+    @Test fun savedUndoRollsBackWhenTheRevisionOnlyUpdateAffectsNoRow() = runTest {
+        val f = RepositoryFixture()
+        val saved = f.repository.applyBatchRecipes(f.document, 1, f.pageIds.map { f.change(it, 1) }) as DocumentMutationResult.Applied
+        val token = checkNotNull(saved.undoId)
+        val refCount = f.metadata.sources.getValue(f.source.value).refCount
+        f.metadata.refuseDocumentRevisionAdvance = true
+        assertTrue(f.repository.undoDocumentEdit(token, 2) is DocumentMutationResult.Rejected)
+        assertEquals(2L, f.metadata.documents.getValue(f.document.value).documentRevision)
+        assertEquals(listOf(1, 1), f.pageIds.map { f.current(it).geometry.outputQuarterTurns })
+        assertEquals(4, f.metadata.recipes.size)
+        assertEquals("AVAILABLE", f.metadata.undos.getValue(token.value).state)
+        assertEquals(refCount, f.metadata.sources.getValue(f.source.value).refCount)
     }
 
     @Test fun batchSaveHasOneDocumentUndo() = runTest {

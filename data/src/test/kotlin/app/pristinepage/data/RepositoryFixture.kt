@@ -36,6 +36,7 @@ internal class MemoryMetadata : MetadataAccess, CatalogQueries, EditablePageQuer
     var afterRecipeInsert: () -> Unit = {}
     var beforeRecipeMasksRead: () -> Unit = {}
     var failPageUpdateAt: Int? = null
+    var refuseDocumentRevisionAdvance = false
     private var recipeWrites = 0
     private var pageWrites = 0
     override val queries: CatalogQueries get() = this
@@ -111,6 +112,9 @@ internal class MemoryMetadata : MetadataAccess, CatalogQueries, EditablePageQuer
     override fun hasPendingImport(documentId: String) = documentId in pendingImports
     override fun insertDocument(row: DocumentRow) { check(documents.putIfAbsent(row.documentId, row) == null) }
     override fun updateDocument(row: DocumentRow): Int { if (row.documentId !in documents) return 0; documents[row.documentId] = row; return 1 }
+    override fun advanceDocumentRevision(id: String, expected: Long, revision: Long, updatedAt: Long): Int {
+        return if (refuseDocumentRevisionAdvance) 0 else super.advanceDocumentRevision(id, expected, revision, updatedAt)
+    }
     override fun insertPage(row: PageRow) { check(pages.putIfAbsent(row.pageId, row) == null) }
     override fun updatePage(row: PageRow): Int { if (++pageWrites == failPageUpdateAt) throw IOException("synthetic ordinal update failure"); if (row.pageId !in pages) return 0; pages[row.pageId] = row; return 1 }
     override fun insertRecipe(row: RecipeRevisionRow) {

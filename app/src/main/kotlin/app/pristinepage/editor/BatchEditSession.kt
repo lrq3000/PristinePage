@@ -10,6 +10,8 @@ import app.pristinepage.core.recipe.BinaryRecipe
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.data.model.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 internal enum class BatchLook(val card: EditorLookCard) {
     NONE(EditorLookCard.NONE), PAPER(EditorLookCard.PAPER), NATURAL(EditorLookCard.NATURAL),
@@ -196,7 +198,7 @@ internal class BatchEditSession(pages: List<EditablePage>,
         validate(changes.associate { it.pageId to it.recipe })?.let { return BatchEditOutcome.Refused(it) }
         saving = true
         try {
-            return when (val result = save(document, revision, changes)) {
+            return when (val result = save(document, revision, changes).also { currentCoroutineContext().ensureActive() }) {
                 is DocumentMutationResult.Applied -> {
                     val undo = result.undoId
                     if (undo == null || result.documentRevision <= revision || result.documentRevision - revision != 1L ||
