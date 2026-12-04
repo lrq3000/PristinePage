@@ -58,9 +58,13 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** App-private staging for one recorded writable Selected binding. The caller still owns the foreground activation and any external grant, writer journal, pointer adoption and Save delivery. */
-class SelectedAtelierDraftStore(
+class SelectedAtelierDraftStore internal constructor(
     context: Context, private val provider: SourceInput, private val inspector: SourceInspector, private val admission: RecipeAdmission,
+    private val archiveByteLimit: Long,
 ) {
+    constructor(context: Context, provider: SourceInput, inspector: SourceInspector, admission: RecipeAdmission) :
+        this(context, provider, inspector, admission, MAX_SELECTED_ATELIER_ARCHIVE_BYTES)
+
     private val app = context.applicationContext
     private val closedCatalogs = RoomLibraryCatalogReader(app, RoomLibraryCatalogReader.MAX_PORTABLE_BYTES)
     class FrozenReview internal constructor(val draft: AtelierDraftView, reviewed: List<EditablePage>,
@@ -119,21 +123,27 @@ class SelectedAtelierDraftStore(
         return withContext(Dispatchers.IO) {
             if (exact.any { RecipeCodec.hash(it.recipe) != it.recipeHash }) reviewChanged()
             withSlot(app.filesDir.canonicalFile, issuing, createIfMissing = false) { slot, requireOwned ->
+                if (renderer != null) {
+                    // The freeze can grow the bounded Room database. Reserve both catalog names at the ceiling plus the future seal before committing.
+                    requirePublicationArchiveSpace(slot, RoomLibraryCatalogReader.MAX_PORTABLE_BYTES)
+                }
                 val frozen = useRoom(issuing, slot, requireOwned) { scope ->
                     scope.freeze(view, exact, renderer, requireOwned)
                 } ?: return@withSlot null
                 // Room is closed; only the exact metadata and a read-only original loan cross into the writer.
                 frozen.use {
-                    if (renderer != null) {
-                        try { slot.requireArchiveSpace() }
-                        catch (_: SelectedAtelierDraftNamespace.Full) {
-                            refuse(OperationErrorCode.RESOURCE_LIMIT, false, "selected_atelier_retention_limit")
-                        }
-                    }
+                    if (renderer != null) requirePublicationArchiveSpace(slot)
                     it.verifyOriginals()
                     coroutineScope { consume(it) }.also { frozen.requireClosedStreams() }
                 }
             }
+        }
+    }
+
+    private fun requirePublicationArchiveSpace(slot: SelectedAtelierDraftNamespace.Slot, maximumCatalogBytes: Long? = null) {
+        try { slot.requireArchiveSpace(maximumCatalogBytes) }
+        catch (_: SelectedAtelierDraftNamespace.Full) {
+            refuse(OperationErrorCode.RESOURCE_LIMIT, false, "selected_atelier_retention_limit")
         }
     }
 
@@ -158,7 +168,7 @@ class SelectedAtelierDraftStore(
             }
         }
         requireBinding()
-        namespace(files).use(activation.number, binding.seal(2), createIfMissing, initializeClosed = { path ->
+        namespace(files, archiveByteLimit).use(activation.number, binding.seal(2), createIfMissing, initializeClosed = { path ->
             requireBinding()
             useOpenRoom(path, create = true) { }
         }, legacySeal = binding.seal(1)) { slot ->
@@ -240,10 +250,10 @@ class SelectedAtelierDraftStore(
         val proof = attempts.requireTerminalAcquisition(intent, adopted, requireOwned)
         val slot = archive.match(intent.binding.seal(2), intent.binding.seal(1), settlementBytes(proof, adopted))
             ?: throw IOException("The Selected acquisition receipt does not match the archive")
-        countSelectedAtelierTerminalCharges(database, slot, proof, total)
-    } catch (_: IOException) { total }
-    catch (_: DirectoryIteratorException) { total }
-    catch (_: IllegalArgumentException) { total }
+        countSelectedAtelierTerminalCharges(database, slot, proof, total, requireOwned)
+    } catch (_: IllegalArgumentException) {
+        throw IOException("The Selected acquisition archive is inconsistent")
+    }
 
     /** Only a live reservation is a delivery capability. Reopening an existing draft reveals its pending batch for explicit abandonment, not a token to ingest its old URI. */
     class IssuedAcquisition internal constructor(
@@ -564,7 +574,8 @@ class SelectedAtelierDraftStore(
     companion object {
         private val unacknowledgedRoomClosures: MutableSet<Path> = ConcurrentHashMap.newKeySet()
 
-        private fun namespace(files: File) = SelectedAtelierDraftNamespace(files.toPath(), key = ::androidPrivateLibraryNode) {
+        private fun namespace(files: File, archiveByteLimit: Long = MAX_SELECTED_ATELIER_ARCHIVE_BYTES) =
+            SelectedAtelierDraftNamespace(files.toPath(), key = ::androidPrivateLibraryNode, archiveByteLimit = archiveByteLimit) {
             PlatformDirectorySync.sync(it.toFile())
         }
 

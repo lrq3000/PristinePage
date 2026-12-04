@@ -100,9 +100,12 @@ internal fun readSelectedAtelierCommittedDraftId(database: SQLiteDatabase): Stri
 
 internal fun countSelectedAtelierTerminalCharges(
     database: SQLiteDatabase, slot: SelectedAtelierDraftNamespace.Slot, proof: SelectedAtelierDraftTerminalProof, total: Int,
+    checkpoint: () -> Unit,
 ): Int {
     val (receipt, imports) = readTerminalSlot(database, slot, proof)
     if (imports.size != total) settlementUnavailable()
+    requireExactSelectedAtelierSlotFiles(slot, imports, checkpoint)
+    slot.requireCurrent()
     // Abandoned siblings may also have committed ingest rows, but their pages were never published.
     return imports.count { it.documentId != receipt.document.value }
 }

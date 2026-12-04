@@ -20,7 +20,7 @@ import kotlinx.coroutines.sync.Mutex
 internal class SelectedAtelierDraftNamespace(
     private val files: Path,
     private val key: (Path) -> Any? = { Files.readAttributes(it, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey() },
-    private val archiveByteLimit: Long = 8L * 1024 * 1024 * 1024,
+    private val archiveByteLimit: Long = MAX_SELECTED_ATELIER_ARCHIVE_BYTES,
     private val syncDirectory: (Path) -> Boolean,
 ) {
     private val owner = files.resolve("library-selected-atelier-v1")
@@ -32,12 +32,12 @@ internal class SelectedAtelierDraftNamespace(
     class Slot internal constructor(
         val database: Path, val bindings: SelectedAtelierDraftBindings, private val check: () -> Unit,
         private val countOtherAttempts: ((Path, ArchivedSlot?) -> Int) -> Int,
-        private val checkArchiveSpace: () -> Unit,
+        private val checkArchiveSpace: (Long?) -> Unit,
     ) {
         val originals: Path = database.parent.resolve("store")
         fun requireCurrent() = check()
         fun otherRetainedAttempts(readClosed: (Path, ArchivedSlot?) -> Int): Int = countOtherAttempts(readClosed)
-        fun requireArchiveSpace() = checkArchiveSpace()
+        fun requireArchiveSpace(maximumCatalogBytes: Long? = null) = checkArchiveSpace(maximumCatalogBytes)
     }
 
     /** A closed, identity-bound archive can be matched against independently read terminal publication evidence. */
@@ -214,9 +214,9 @@ internal class SelectedAtelierDraftNamespace(
         val bindings = SelectedAtelierDraftBindings(path, admittedSeal, admittedSeal === legacy, key, syncDirectory, ::requireOwnedSlot)
         return Slot(database, bindings, ::requireOwnedSlot,
             { readClosed -> countOtherAttempts(path, ::requireOwnedSlot, readClosed) },
-            {
+            { maximumCatalogBytes ->
                 requireOwnedSlot()
-                requireArchiveSpace(inventory(), selectedAtelierArchiveNodes(path, key))
+                requireArchiveSpace(inventory(), selectedAtelierArchiveNodes(path, key), maximumCatalogBytes)
                 requireOwnedSlot()
             })
     }
@@ -236,7 +236,9 @@ internal class SelectedAtelierDraftNamespace(
             val archived = if (path.parent == history) readArchive(path) else null
             val parents = archived?.let { listOf(files, owner, history).map(key) }
             val checkpoint = archived?.checkpoint
-            val proof = if (checkpoint != null && archiveCheckpoint(archived.nodes - SETTLEMENT, checkNotNull(parents)) == checkpoint) {
+            val proof = if (checkpoint != null) {
+                // A legacy seal has no checkpoint. A changed identity-bound archive is not a trusted source for even its raw charge.
+                if (archiveCheckpoint(archived.nodes - SETTLEMENT, checkNotNull(parents)) != checkpoint) unavailable()
                 val activation = path.fileName.toString().removePrefix("activation-").toLong()
                 ArchivedSlot(activation) { issuingSeal, legacySeal, terminal ->
                     if (backupSha256(terminal) != archived.terminalDigest) null
@@ -256,19 +258,24 @@ internal class SelectedAtelierDraftNamespace(
         return count
     }
 
-    private fun requireArchiveSpace(entries: List<Path>, incoming: Map<String, SelectedAtelierArchiveNode>) {
+    private fun requireArchiveSpace(
+        entries: List<Path>, incoming: Map<String, SelectedAtelierArchiveNode>, maximumCatalogBytes: Long? = null,
+    ) {
         val archives = entries.filter { it.parent == history }
         if (archives.size >= MAX_ARCHIVED_SLOTS) throw Full()
         // Account for retained bytes independently of the staging-attempt quota. Counting both catalog names is conservative.
         var remaining = archiveByteLimit - if (SETTLEMENT in incoming) 0 else MAX_TERMINAL_BYTES
-        fun charge(nodes: Map<String, SelectedAtelierArchiveNode>) {
-            for (node in nodes.values) {
+        fun charge(nodes: Map<String, SelectedAtelierArchiveNode>, catalogLimit: Long? = null) {
+            for ((name, node) in nodes) {
                 val size = node.size ?: continue
-                if (size > remaining) throw Full()
-                remaining -= size
+                val reserved = if (catalogLimit != null && (name == DATABASE || name == DATABASE_OWNER)) {
+                    maxOf(size, catalogLimit)
+                } else size
+                if (reserved > remaining) throw Full()
+                remaining -= reserved
             }
         }
-        charge(incoming)
+        charge(incoming, maximumCatalogBytes)
         archives.forEach { charge(readArchive(it).nodes) }
     }
 
@@ -415,6 +422,7 @@ internal class SelectedAtelierDraftNamespace(
 }
 
 internal const val MAX_SELECTED_ATELIER_COPIES = RoomAtelierDrafts.MAX_RETAINED_STAGING_COPY_ATTEMPTS
+internal const val MAX_SELECTED_ATELIER_ARCHIVE_BYTES = 8L * 1024 * 1024 * 1024
 
 internal class SelectedAtelierCopyCapacity : IOException("Selected Atelier retained copy allowance exhausted")
 

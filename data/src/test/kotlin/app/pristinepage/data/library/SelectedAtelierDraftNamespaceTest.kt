@@ -6,7 +6,6 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
-import java.nio.file.attribute.FileTime
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -239,10 +238,16 @@ class SelectedAtelierDraftNamespaceTest {
             assertEquals(16, charges("different\n".toByteArray()))
             expectIo { checkSelectedAtelierCopies(charges("different\n".toByteArray()), 1) }
             val changed = history.first().resolve("atelier.sqlite")
-            Files.setLastModifiedTime(changed, FileTime.fromMillis(Files.getLastModifiedTime(changed).toMillis() - 10_000))
-            assertEquals(1, charges(terminal))
+            Files.writeString(changed, "catalog with fewer transaction rows")
+            expectIo {
+                slot.otherRetainedAttempts { catalog, _ ->
+                    check(catalog != changed) { "A changed checkpoint must not lend its catalog to the counter" }
+                    0
+                }
+            }
         }
-        assertTrue(history.all { Files.readString(it.resolve("atelier.sqlite")) == "retained" })
+        assertEquals("catalog with fewer transaction rows", Files.readString(history.first().resolve("atelier.sqlite")))
+        assertTrue(history.drop(1).all { Files.readString(it.resolve("atelier.sqlite")) == "retained" })
     }
 
     @Test fun byteBudgetRefusesBeforeWritingASettlementSeal() = inPrivateFiles { files ->
@@ -254,6 +259,16 @@ class SelectedAtelierDraftNamespaceTest {
         expectIo { settleFixture(files, 7, owner) }
         assertEquals("retained", Files.readString(active))
         assertFalse(Files.exists(active.resolveSibling("draft-settlement.seal")))
+    }
+
+    @Test fun preflightReservesRoomGrowthEvenWhenTheCurrentClosedCatalogWouldFit() = inPrivateFiles { files ->
+        val owner = SelectedAtelierDraftNamespace(files, archiveByteLimit = 2048) { true }
+        owner.use(7, seal("7"), true, ::initialize) { slot ->
+            slot.requireArchiveSpace()
+            expectIo { slot.requireArchiveSpace(maximumCatalogBytes = 2048) }
+            assertEquals("retained", Files.readString(slot.database))
+            assertFalse(Files.exists(slot.database.resolveSibling("draft-settlement.seal")))
+        }
     }
 
     @Test fun refusedOrUnknownTerminalEvidenceLeavesTheActiveSlotIntact() = inPrivateFiles { files ->
