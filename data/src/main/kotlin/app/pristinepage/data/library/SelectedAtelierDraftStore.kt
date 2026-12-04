@@ -52,6 +52,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -210,20 +211,26 @@ class SelectedAtelierDraftStore internal constructor(
         }
         val ports = PrivateImportStore.bindAtelier(room, sourceFiles, FileOperationOwners(root),
             guardedProvider, inspector, admission, recoverDefault = false)
-        val otherAttempts by lazy {
-            val files = app.filesDir.canonicalFile
-            slot.otherRetainedAttempts { catalog, archive ->
-                if (catalog in unacknowledgedRoomClosures) throw IOException("A Selected Atelier database close is still unconfirmed")
-                closedCatalogs.read(catalog.toFile()) { database ->
-                    val total = database.rawQuery(SELECTED_ATELIER_CHARGED_COPIES_SQL, null).use {
-                        if (!it.moveToFirst() || it.isNull(0)) throw IOException("The Selected Atelier copy count is unavailable")
-                        it.getInt(0)
+        val files = app.filesDir.canonicalFile
+        val attemptCountLane = Mutex()
+        var retainedAttempts: Int? = null
+        suspend fun otherAttempts(): Int {
+            val active = currentCoroutineContext()
+            return attemptCountLane.withLock {
+                retainedAttempts ?: slot.otherRetainedAttempts { catalog, archive ->
+                    active.ensureActive()
+                    if (catalog in unacknowledgedRoomClosures) throw IOException("A Selected Atelier database close is still unconfirmed")
+                    closedCatalogs.read(catalog.toFile()) { database ->
+                        val total = database.rawQuery(SELECTED_ATELIER_CHARGED_COPIES_SQL, null).use {
+                            if (!it.moveToFirst() || it.isNull(0)) throw IOException("The Selected Atelier copy count is unavailable")
+                            it.getInt(0)
+                        }
+                        if (archive == null) total else archivedCharges(files, database, archive, total, requireOwned, active::ensureActive)
                     }
-                    if (archive == null) total else archivedCharges(files, database, archive, total, requireOwned)
-                }
+                }.also { retainedAttempts = it }
             }
         }
-        val scope = Scope(app.filesDir.canonicalFile.toPath(), binding, room, sourceFiles, ports, slot.bindings, { otherAttempts }, requireOwned)
+        val scope = Scope(files.toPath(), binding, room, sourceFiles, ports, slot.bindings, ::otherAttempts, requireOwned)
         try {
             requireOwned()
             scope.verifyBindings()
@@ -235,7 +242,7 @@ class SelectedAtelierDraftStore internal constructor(
 
     private fun archivedCharges(
         files: File, database: SQLiteDatabase, archive: SelectedAtelierDraftNamespace.ArchivedSlot,
-        total: Int, requireOwned: () -> Unit,
+        total: Int, requireOwned: () -> Unit, checkpoint: () -> Unit,
     ): Int = try {
         val authority = LocalLibrarySettingsBootstrap(files).openExisting() ?: throw IOException("Missing Selected authority")
         val id = readSelectedAtelierCommittedDraftId(database)
@@ -250,7 +257,9 @@ class SelectedAtelierDraftStore internal constructor(
         val proof = attempts.requireTerminalAcquisition(intent, adopted, requireOwned)
         val slot = archive.match(intent.binding.seal(2), intent.binding.seal(1), settlementBytes(proof, adopted))
             ?: throw IOException("The Selected acquisition receipt does not match the archive")
-        countSelectedAtelierTerminalCharges(database, slot, proof, total, requireOwned)
+        val unpublished = countSelectedAtelierTerminalCharges(database, slot, proof, total, requireOwned, checkpoint)
+        // A legacy record can corroborate its full charge but cannot release it without the identity checkpoint.
+        if (archive.hasCheckpoint) unpublished else total
     } catch (_: IllegalArgumentException) {
         throw IOException("The Selected acquisition archive is inconsistent")
     }
@@ -267,7 +276,7 @@ class SelectedAtelierDraftStore internal constructor(
     class Scope internal constructor(
         private val files: Path, private val binding: Folder, private val room: PortableV8Database, private val sourceFiles: SourceFiles,
         private val ports: PrivateImportStore.AtelierPorts, private val bindings: SelectedAtelierDraftBindings,
-        private val otherAttempts: () -> Int, private val requireOwner: () -> Unit,
+        private val otherAttempts: suspend () -> Int, private val requireOwner: () -> Unit,
     ) {
         private val active = AtomicBoolean(true)
         private val ingress = Mutex()
@@ -499,7 +508,7 @@ class SelectedAtelierDraftStore internal constructor(
             return current
         }
 
-        private fun requireCopyCapacity(requested: Int) {
+        private suspend fun requireCopyCapacity(requested: Int) {
             val here = room.openHelper.readableDatabase.query(SELECTED_ATELIER_CHARGED_COPIES_SQL).use {
                 if (!it.moveToFirst() || it.isNull(0)) throw IOException("The Selected Atelier copy count is unavailable")
                 it.getInt(0)

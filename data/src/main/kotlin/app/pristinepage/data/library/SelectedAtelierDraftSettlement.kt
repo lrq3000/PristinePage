@@ -84,7 +84,7 @@ internal fun verifySelectedAtelierTerminalSlot(
 ) = try {
     slot.requireCurrent()
     val (_, imports) = reader.read(slot.database.toFile()) { database -> readTerminalSlot(database, slot, proof) }
-    requireExactSelectedAtelierSlotFiles(slot, imports, checkpoint)
+    requireExactSelectedAtelierSlotFiles(slot, imports, checkpoint = checkpoint)
     slot.requireCurrent()
 } catch (_: IllegalArgumentException) { settlementUnavailable() }
 
@@ -100,11 +100,14 @@ internal fun readSelectedAtelierCommittedDraftId(database: SQLiteDatabase): Stri
 
 internal fun countSelectedAtelierTerminalCharges(
     database: SQLiteDatabase, slot: SelectedAtelierDraftNamespace.Slot, proof: SelectedAtelierDraftTerminalProof, total: Int,
-    checkpoint: () -> Unit,
+    requireOwner: () -> Unit, checkpoint: () -> Unit,
 ): Int {
     val (receipt, imports) = readTerminalSlot(database, slot, proof)
     if (imports.size != total) settlementUnavailable()
-    requireExactSelectedAtelierSlotFiles(slot, imports, checkpoint)
+    requireExactSelectedAtelierSlotFiles(slot, imports, requireOwner = {
+        requireOwner()
+        slot.requireCurrent()
+    }, checkpoint = checkpoint)
     slot.requireCurrent()
     // Abandoned siblings may also have committed ingest rows, but their pages were never published.
     return imports.count { it.documentId != receipt.document.value }
@@ -291,7 +294,8 @@ private fun readAbandonedPageCount(database: SQLiteDatabase, documentId: String)
     }
 
 internal fun requireExactSelectedAtelierSlotFiles(
-    slot: SelectedAtelierDraftNamespace.Slot, imports: List<SelectedAtelierTerminalImport>, checkpoint: () -> Unit,
+    slot: SelectedAtelierDraftNamespace.Slot, imports: List<SelectedAtelierTerminalImport>,
+    requireOwner: () -> Unit = slot::requireCurrent, checkpoint: () -> Unit,
 ) {
     val root = slot.database.parent
     val observed = selectedAtelierArchiveNodes(root) { null }
@@ -325,14 +329,19 @@ internal fun requireExactSelectedAtelierSlotFiles(
         generateSequence(leaf.substringBeforeLast('/', "")) { it.substringBeforeLast('/', "").takeIf(String::isNotEmpty) }.toList()
     } + ""
     if (observed.keys != expected || observed.any { (relative, node) -> node.directory == (relative in leaves) }) settlementUnavailable()
+    fun verifyFile(path: Path, length: Long, hash: String) {
+        requireOwner()
+        Files.newInputStream(path, READ, NOFOLLOW_LINKS).use { transferExactBytes(it, null, length, hash, checkpoint) }
+        requireOwner()
+    }
     for (file in imports) {
         checkpoint()
         val original = slot.originals.resolve("sources/${file.blobId}/original.bin")
         val seal = slot.originals.resolve("staging/${file.transactionId}/seal.json")
         val sealLength = Files.size(seal)
         if (sealLength !in 1..1_048_576L || Files.size(original) != file.length) settlementUnavailable()
-        Files.newInputStream(seal, READ, NOFOLLOW_LINKS).use { transferExactBytes(it, null, sealLength, file.sealHash, checkpoint) }
-        Files.newInputStream(original, READ, NOFOLLOW_LINKS).use { transferExactBytes(it, null, file.length, file.hash, checkpoint) }
+        verifyFile(seal, sealLength, file.sealHash)
+        verifyFile(original, file.length, file.hash)
     }
 }
 

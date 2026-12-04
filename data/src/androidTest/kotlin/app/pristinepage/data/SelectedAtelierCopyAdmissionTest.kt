@@ -72,14 +72,21 @@ class SelectedAtelierCopyAdmissionTest {
         withDrafts { scope -> scope.abandon(acquire(scope, listOf(1))) }
         save(listOf(2))
         val saved = evidence()
-        withDrafts { scope ->
+        val (draft, issued) = withDrafts { scope ->
             scope.abandon(acquire(scope, (3..10).toList()))
             val draft = scope.create("Remaining capacity")
-            val issued = scope.reserve(draft)
-            val refusal = runCatching { deliver(scope, issued, (11..18).toList()) }.exceptionOrNull()
-            assertEquals("draft_staging_full", (refusal as? RepositoryFailure)?.error?.safeMessageKey)
-            scope.abandonBatch(draft, issued.batch)
-            val smaller = scope.reserve(scope.refresh(draft))
+            draft to scope.reserve(draft)
+        }
+        val refusal = runCatching {
+            withDrafts { scope -> deliver(scope, issued, (11..18).toList()) }
+        }.exceptionOrNull()
+        assertEquals("draft_staging_full", (refusal as? RepositoryFailure)?.error?.safeMessageKey)
+        withDrafts { scope ->
+            val reopened = checkNotNull(scope.pending())
+            assertEquals(draft.id, reopened.id)
+            assertEquals(issued.batch, reopened.pending)
+            val cleared = scope.abandonBatch(reopened, issued.batch)
+            val smaller = scope.reserve(cleared)
             assertEquals(7, deliver(scope, smaller, (11..17).toList()).pages.size)
         }
         assertEquals(saved, evidence())
@@ -110,7 +117,29 @@ class SelectedAtelierCopyAdmissionTest {
     }
 
     @Test fun alteredClosedCatalogCannotUndercountAnArchive() = inFixture {
+        assertCatalogMismatchRefusesAdmission(legacy = false)
+    }
+
+    @Test fun alteredClosedCatalogCannotUndercountALegacyArchive() = inFixture {
+        assertCatalogMismatchRefusesAdmission(legacy = true)
+    }
+
+    private suspend fun Fixture.assertCatalogMismatchRefusesAdmission(legacy: Boolean) {
         save(listOf(1))
+        if (legacy) {
+            // Encode the historical v1 envelope around the same genuine receipt; it carries no node checkpoint.
+            val seal = history.walkTopDown().single { it.name == "draft-settlement.seal" }
+            val fields = seal.readLines(Charsets.US_ASCII)
+            assertEquals(5, fields.size)
+            assertEquals("pristinepage-selected-atelier-archived-v2", fields.first())
+            seal.writeText((listOf("pristinepage-selected-atelier-archived-v1") + fields.subList(1, 4))
+                .joinToString("\n", postfix = "\n"), Charsets.US_ASCII)
+            withDrafts { scope ->
+                val control = scope.create("Legacy archive control")
+                val issued = scope.reserve(control, camera = true)
+                scope.abandon(scope.abandonBatch(control, issued.batch))
+            }
+        }
         val catalog = history.walkTopDown().single { it.name == "atelier.sqlite" }
         val database = drafts.openRoom(catalog.toPath(), create = false)
         try {

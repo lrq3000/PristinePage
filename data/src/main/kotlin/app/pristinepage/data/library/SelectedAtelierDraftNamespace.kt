@@ -40,9 +40,10 @@ internal class SelectedAtelierDraftNamespace(
         fun requireArchiveSpace(maximumCatalogBytes: Long? = null) = checkArchiveSpace(maximumCatalogBytes)
     }
 
-    /** A closed, identity-bound archive can be matched against independently read terminal publication evidence. */
+    /** A closed archive can be matched against independently read terminal publication evidence. */
     class ArchivedSlot internal constructor(
         val activation: Long,
+        val hasCheckpoint: Boolean,
         val match: (issuingSeal: ByteArray, legacySeal: ByteArray?, terminal: ByteArray) -> Slot?,
     )
 
@@ -235,16 +236,16 @@ internal class SelectedAtelierDraftNamespace(
             val databaseKey = key(database)
             val archived = if (path.parent == history) readArchive(path) else null
             val parents = archived?.let { listOf(files, owner, history).map(key) }
-            val checkpoint = archived?.checkpoint
-            val proof = if (checkpoint != null) {
+            val proof = archived?.let { evidence ->
+                val checkpoint = evidence.checkpoint
                 // A legacy seal has no checkpoint. A changed identity-bound archive is not a trusted source for even its raw charge.
-                if (archiveCheckpoint(archived.nodes - SETTLEMENT, checkNotNull(parents)) != checkpoint) unavailable()
+                if (checkpoint != null && archiveCheckpoint(evidence.nodes - SETTLEMENT, checkNotNull(parents)) != checkpoint) unavailable()
                 val activation = path.fileName.toString().removePrefix("activation-").toLong()
-                ArchivedSlot(activation) { issuingSeal, legacySeal, terminal ->
-                    if (backupSha256(terminal) != archived.terminalDigest) null
+                ArchivedSlot(activation, checkpoint != null) { issuingSeal, legacySeal, terminal ->
+                    if (backupSha256(terminal) != evidence.terminalDigest) null
                     else admit(path, issuingSeal, legacySeal, requireCurrent)
                 }
-            } else null
+            }
             val charged = readClosed(database, proof)
             if (charged !in 0..MAX_SELECTED_ATELIER_COPIES + 1 ||
                 key(path) != directoryKey || key(database) != databaseKey || requireCatalogOwner(path) != database ||

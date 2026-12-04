@@ -194,8 +194,13 @@ class SelectedAtelierDraftNamespaceTest {
         assertFalse(Files.exists(retained[0]))
         assertEquals("retained", Files.readString(archived.resolve(retained[0].fileName)))
         owner.use(11, seal("11"), true, ::initialize) { slot ->
-            val charges = slot.otherRetainedAttempts { catalog, proof ->
-                assertNull(proof)
+            val charges = slot.otherRetainedAttempts { catalog, archive ->
+                if (catalog.parent == archived) {
+                    val receipt = checkNotNull(archive) { "A legacy archive still needs terminal evidence" }
+                    assertEquals(7L, receipt.activation)
+                    assertFalse(receipt.hasCheckpoint)
+                    assertEquals(catalog, receipt.match(seal("7"), null, "terminal\n".toByteArray())?.database)
+                } else assertNull(archive)
                 assertEquals("retained", Files.readString(catalog))
                 1
             }
@@ -365,6 +370,26 @@ class SelectedAtelierDraftNamespaceTest {
         assertEquals("original", Files.readString(archived.resolve("store/sources/$otherDraft/original.bin")))
         assertEquals("original", Files.readString(archived.resolve("store/sources/$secondBlob/original.bin")))
         assertEquals(archived, archive())
+    }
+
+    @Test fun multiChunkVerificationChecksOwnershipOnlyAtFileBoundaries() = inPrivateFiles { files ->
+        namespace(files).use(7, seal("7"), true, ::initialize) { slot ->
+            val original = installArchivedPayloadFixture(slot)
+            val bytes = ByteArray(8 * 1024 * 1024) { 0x5a.toByte() }
+            Files.write(original, bytes)
+            val imports = listOf(terminalImport, secondTerminalImport.copy(length = bytes.size.toLong(), hash = backupSha256(bytes)))
+            var ownershipChecks = 0
+            var cancellationChecks = 0
+            val checkOwner = { ownershipChecks++; Unit }
+            val checkCancellation = { cancellationChecks++; Unit }
+            requireExactSelectedAtelierSlotFiles(slot, imports, requireOwner = checkOwner, checkpoint = checkCancellation)
+            assertEquals(8, ownershipChecks) // Two originals and two seals, each bracketed by ownership checks.
+            assertTrue(cancellationChecks >= 258)
+
+            bytes[bytes.lastIndex] = 0x5b.toByte()
+            Files.write(original, bytes)
+            expectIo { requireExactSelectedAtelierSlotFiles(slot, imports, requireOwner = checkOwner, checkpoint = checkCancellation) }
+        }
     }
 
     @Test fun changedPrivatePayloadAndExpiredAdoptionRefuseTheMove() = inPrivateFiles { files ->
