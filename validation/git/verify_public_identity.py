@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[2]
 APPROVED_EMAIL = "1118942+lrq3000@users.noreply.github.com"
-PUBLIC_MAIN = "40ad8fbbc4322118919a8d9430a673ebb12e2a8e"
+PUBLIC_MAIN = "19b638b9d051fecbb6e44aa83d8f792250f4945b"
 PUBLIC_DESIGN = "2909e007c68580591bd03916e95cb45d1ff37ef9"
 
 

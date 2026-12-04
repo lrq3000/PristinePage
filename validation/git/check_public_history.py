@@ -8,7 +8,7 @@ import sys
 
 # These exact tips were verified on the public remote. A local tracking ref, a
 # proposed push target, or a ref advertised by a different remote is not proof.
-PUBLIC_TIPS = ("43a796c05b2c058fc7fa26784cae1d20c9ae849e", "2909e007c68580591bd03916e95cb45d1ff37ef9")
+PUBLIC_TIPS = ("19b638b9d051fecbb6e44aa83d8f792250f4945b", "2909e007c68580591bd03916e95cb45d1ff37ef9")
 PUBLIC_EMAILS = {b"1118942+lrq3000@users.noreply.github.com"}
 EMAIL = re.compile(rb"(?<![\w.+-])[\w.+-]+@(?:[\w-]+\.)+[a-z][a-z0-9-]*", re.I)
 # Trusted exact-diff exceptions, not an allowlist supplied by the candidate. This historical line compares a Kotlin labeled receiver's property, not a mailbox.
@@ -35,6 +35,20 @@ REVIEWED_EMAIL_FALSE_POSITIVES = {
      b"app/src/test/kotlin/app/pristinepage/ocr/SavedOcrApplicationTest.kt",
      "6b9369d228e6bc535777cdf23357fe744b57c63b3f021ff1e663b9727eff12ac"):
         b"this@" + b"SavedOcrApplicationTest.activation",
+    # The anonymous QualifiedSession reads the enclosing Fixture's LibraryActivation.
+    ("b3e1c79e6a73b036c18df3557b957a9e63ccc0c1",
+     b"app/src/test/kotlin/app/pristinepage/editor/BatchEditViewModelTest.kt",
+     "c006ee41deab1ef9cb2ed65aff6c5171e21caa6d31efee7b9088e5be1c389614"):
+        b"this@" + b"Fixture.activation",
+    # Each merge adds the same enclosing-fixture property access relative to its first parent.
+    ("8b1456448dcbb173ef364ab2196065dee9f8ec7a",
+     b"app/src/test/kotlin/app/pristinepage/editor/BatchEditViewModelTest.kt",
+     "c006ee41deab1ef9cb2ed65aff6c5171e21caa6d31efee7b9088e5be1c389614"):
+        b"this@" + b"Fixture.activation",
+    ("27d3219e4951797dfdad6fe31c101d2f99520032",
+     b"app/src/test/kotlin/app/pristinepage/editor/BatchEditViewModelTest.kt",
+     "c006ee41deab1ef9cb2ed65aff6c5171e21caa6d31efee7b9088e5be1c389614"):
+        b"this@" + b"Fixture.activation",
 }
 LOCAL_PATH = re.compile(rb"(?:[a-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+|/(?:home|Users)/)[^\\/ \t\r\n`]+", re.I)
 COMMIT_TOKEN = re.compile(rb"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])", re.I)
