@@ -6,7 +6,9 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.util.Log
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
@@ -70,14 +72,6 @@ class BatchEditingJourneyTest {
             assertTrue(compose.activity.resources.configuration.fontScale >= requiredFont)
         }
         control("all").performClick()
-        val all = control("all")
-        val clear = control("clear")
-        all.performSemanticsAction(SemanticsActions.RequestFocus) { assertTrue(it()) }
-        all.assertIsFocused().performKeyInput {
-            keyDown(Key.Tab)
-            keyUp(Key.Tab)
-        }
-        clear.assertIsFocused()
         page(inputs[3].pageId).assertIsOn().performClick().assertIsOff()
         control("rotate").performClick()
         page(inputs[0].pageId).assertIsOn().assertTextContains("90° clockwise").performClick()
@@ -170,6 +164,42 @@ class BatchEditingJourneyTest {
         witness("reopened")
     }
 
+    @OptIn(ExperimentalTestApi::class)
+    @Test fun keyboardTabMovesFromSelectAllToClearSelection() = runBlocking {
+        val fixture = seedAlbum()
+        open(fixture)
+        val requiredFont = InstrumentationRegistry.getArguments().getString("batchFontScale")?.toFloat()
+        if (requiredFont != null) {
+            assertTrue(compose.activity.resources.configuration.fontScale >= requiredFont)
+        }
+        control("all").performClick()
+        page(fixture.inputs.first().pageId)
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Checkbox))
+            .assertIsOn()
+        control("done").assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+
+        // A fresh Android window starts in touch mode; explicitly enter keyboard mode before requesting non-touch focus.
+        val startedInTouchMode = compose.runOnUiThread { compose.activity.window.decorView.isInTouchMode }
+        try {
+            if (startedInTouchMode) instrumentation.setInTouchMode(false)
+            compose.waitUntil(5_000) {
+                !compose.runOnUiThread { compose.activity.window.decorView.isInTouchMode }
+            }
+            val all = control("all")
+            all.performSemanticsAction(SemanticsActions.RequestFocus) {
+                assertTrue("Select all must accept focus in keyboard mode", it())
+            }
+            all.assertIsFocused().performKeyInput {
+                keyDown(Key.Tab)
+                keyUp(Key.Tab)
+            }
+            control("clear").assertIsFocused()
+            witness("keyboard-focus")
+        } finally {
+            if (startedInTouchMode) instrumentation.setInTouchMode(true)
+        }
+    }
+
     @Test fun removedEditedPageRequiresCheckAlbumAndRetainsTheDraft() = runBlocking {
         val fixture = seedAlbum()
         val (graph, doc, inputs) = fixture
@@ -222,7 +252,7 @@ class BatchEditingJourneyTest {
         compose.onNode(savedUndo).assertIsEnabled()
         val saved = fixture.pages()
         assertEquals(before.map { it.recipe.geometry.withOutputQuarterTurns(1) }, saved.map { it.recipe.geometry })
-        overview.performScrollToNode(hasTestTag("atelier-batch-select"))
+        // Select pages is in the pinned album footer, outside the overview grid.
         open(fixture)
         control("all").performClick()
         repeat(if (cancel) 1 else 4) { control("rotate").performClick() }
