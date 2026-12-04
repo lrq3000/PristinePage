@@ -300,12 +300,13 @@ class MainActivity : ComponentActivity() {
                  }
                  // Identical album/page IDs and revisions in a successor are not keys for an old display or in-flight effect.
                  key(issuing) {
+                     val savedUndo = batch.undoFor(issuing, library.document?.document?.takeIf { it.documentId == library.selectedId })
                      AtelierLibraryScreen(
                           retained, library, app.atelierPreferences, { services.loadLibraryAlbum(checkNotNull(issuing), it) }, loadThumbnail,
                          onBatch = { activation, album -> batchOwner.open(activation, album) }, onSelectPages = batchOwner::open,
                          onExport = { album -> issuing?.let { exportOwner.review(it, album, null) } },
-                         batchUndo = batch.undo?.takeIf { batch.savedDocument == library.selectedId && batch.issuingActivation == library.activation },
-                         undoBatch = batchOwner::undoSaved, closeBatchNotice = batchOwner::clearNotice,
+                         batchUndo = savedUndo,
+                         undoBatch = { savedUndo?.let(batchOwner::undoSaved) }, closeBatchNotice = batchOwner::clearNotice,
                          reconcileBatchUndo = {
                              val activation = batch.issuingActivation
                              val document = batch.savedDocument

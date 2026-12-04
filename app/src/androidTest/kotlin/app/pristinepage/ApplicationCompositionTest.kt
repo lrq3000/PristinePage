@@ -26,9 +26,14 @@ import app.pristinepage.data.files.SourceInspector
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.*
+import app.pristinepage.editor.BatchEditViewModel
+import app.pristinepage.editor.BatchReadback
+import app.pristinepage.editor.BatchSaveBlock
 import app.pristinepage.image.decode.AndroidSourceInspector
 import app.pristinepage.image.decode.ImageAllocationBudget
 import app.pristinepage.image.decode.SourceDecoder
+import app.pristinepage.ocr.SavedOcrAppSignals
+import app.pristinepage.ocr.SavedOcrScheduling
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -39,12 +44,21 @@ import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -330,6 +344,114 @@ class ApplicationCompositionTest {
                 }
                 assertEquals(emptyList<DocumentPage>(), services.loadDefaultAlbum(activation, document).pages)
                 assertEquals(listOf(f.good), f.opened)
+            }
+        }
+    }
+
+    @Test fun canceledBatchDeliveryReconcilesCommittedDoneAndUndoInTheSameProcess() = runBlocking {
+        Fixture(disposable = true).use { f ->
+            val services = ApplicationServices(f.context, f.budget, f.provider)
+            services.imports().useStore { graph ->
+                val document = graph.store.documents.createDocument("Synthetic canceled batch delivery")
+                val batch = graph.store.imports.beginImport(document, 1, null)
+                val scans = graph.photoImports.importProviderReferences(listOf(f.good, f.good), batch.parentId)
+                    .map { it as IngestResult.Committed }
+                assertEquals(2, scans.size)
+                val activation = graph.activation
+                val album = graph.store.catalog.load(document)
+                val original = album.document.documentRevision
+                val commands = SupervisorJob()
+                val scope = CoroutineScope(commands + Dispatchers.Main.immediate)
+                try {
+                    withContext(Dispatchers.Main) {
+                        var cancelDone = true
+                        var doneCalls = 0
+                        var undoCalls = 0
+                        val hints = mutableListOf<List<PageId>>()
+                        val scanned = mutableListOf<Long>()
+                        val signals = SavedOcrAppSignals(scope, SavedOcrScheduling({
+                            object : SavedOcrScheduling.QualifiedSession {
+                                override val activation = graph.activation
+                                override val canCreateJobs = true
+                                override fun pendingPages() = flow<SavedOcrWork.Target> {
+                                    scanned.add(graph.store.catalog.load(document).document.documentRevision)
+                                }
+                                override suspend fun reconcilePage(document: DocumentId, page: PageId): SavedOcrWork.Target? =
+                                    error("Expected only startup discovery")
+                            }
+                        }) { error("Expected no OCR wake") })
+                        val owner = BatchEditViewModel(services::loadDefaultAlbum, services::loadDefaultBatchPages,
+                            { issued, id, revision, changes ->
+                                doneCalls++
+                                val result = services.applyDefaultBatch(issued, id, revision, changes)
+                                assertTrue(result is DocumentMutationResult.Applied)
+                                if (cancelDone) throw CancellationException("Synthetic interruption after Done commit")
+                                result
+                            },
+                            { issued, token, revision ->
+                                undoCalls++
+                                assertTrue(services.undoDefaultBatch(issued, token, revision) is DocumentMutationResult.Applied)
+                                throw CancellationException("Synthetic interruption after Undo commit")
+                            },
+                            { _, _, pages -> hints += pages }, signals::requireStartupReconciliation, scope)
+
+                        suspend fun assertStartupRead(revision: Long) {
+                            assertFalse(signals.isStartupComplete(activation))
+                            signals.onStartup(activation)
+                            withTimeout(5_000) { scope.coroutineContext.job.children.toList().joinAll() }
+                            assertTrue(signals.isStartupComplete(activation))
+                            assertEquals(revision, scanned.last())
+                        }
+
+                        suspend fun openAndRotate() {
+                            owner.open(activation, graph.store.catalog.load(document))
+                            withTimeout(5_000) { owner.state.first { it.draft != null } }
+                            owner.edit { selectAll(); rotateClockwise() }
+                        }
+
+                        suspend fun assertAccepted(revision: Long, recipeRevision: Long, turns: Int) {
+                            val live = graph.store.catalog.load(document)
+                            assertEquals(revision, live.document.documentRevision)
+                            val pages = services.loadDefaultBatchPages(activation, live)
+                            assertEquals(listOf(recipeRevision, recipeRevision), pages.map { it.recipeRevision })
+                            assertEquals(listOf(turns, turns), pages.map { it.recipe.geometry.outputQuarterTurns })
+                        }
+
+                        assertStartupRead(original)
+                        openAndRotate()
+                        owner.done()
+                        withTimeout(5_000) { owner.state.first { !it.saving } }
+                        assertAccepted(original + 1, 2, 1)
+                        assertEquals(BatchSaveBlock.UNCONFIRMED, owner.state.value.saveBlock)
+                        assertNull(owner.state.value.undo)
+                        owner.done()
+                        owner.checkAlbum()
+                        assertEquals(BatchReadback.MATCHES_DRAFT, withTimeout(5_000) { owner.state.first { !it.saving } }.readback)
+                        assertEquals(1, doneCalls)
+                        assertTrue(hints.isEmpty())
+                        assertStartupRead(original + 1)
+                        owner.closeUnconfirmed()
+
+                        cancelDone = false
+                        openAndRotate()
+                        owner.done()
+                        withTimeout(5_000) { owner.state.first { !it.saving } }
+                        val undo = checkNotNull(owner.state.value.undo)
+                        assertAccepted(original + 2, 3, 2)
+                        owner.undoSaved(undo)
+                        withTimeout(5_000) { owner.state.first { !it.saving } }
+                        assertAccepted(original + 3, 4, 1)
+                        assertTrue(owner.state.value.undoUnconfirmed)
+                        assertNull(owner.state.value.undo)
+                        owner.undoSaved(undo)
+                        assertEquals(1, undoCalls)
+                        assertEquals(listOf(scans.map { it.pageId }), hints)
+                        assertStartupRead(original + 3)
+                        assertEquals(listOf(original, original + 1, original + 3), scanned)
+                    }
+                } finally {
+                    commands.cancelAndJoin()
+                }
             }
         }
     }
@@ -882,7 +1004,7 @@ class ApplicationCompositionTest {
         }
     }
 
-    private class Fixture : AutoCloseable {
+    private class Fixture(private val disposable: Boolean = false) : AutoCloseable {
         private val base = InstrumentationRegistry.getInstrumentation().targetContext
         private val root = File(base.filesDir, "t04-composition-${UUID.randomUUID()}")
         private val files = File(root, "files").apply { check(mkdirs()) }
@@ -932,7 +1054,10 @@ class ApplicationCompositionTest {
         suspend fun open() { current = runtime(services(context, budget, provider)) }
         suspend fun reopen() { close(); current = null; open() }
         fun inventory(): Map<String, String> = File(root, "files/store").walkTopDown().filter { it.isFile }.associate { it.relativeTo(root).path to MessageDigest.getInstance("SHA-256").digest(it.readBytes()).joinToString("") { b -> "%02x".format(b.toInt() and 255) } }
-        override fun close() { current?.let { (property<Any>(it, "Store") as AutoCloseable).close() } }
+        override fun close() {
+            current?.let { (property<Any>(it, "Store") as AutoCloseable).close() }
+            if (disposable) check(root.deleteRecursively() && !root.exists())
+        }
     }
 
     private companion object {
