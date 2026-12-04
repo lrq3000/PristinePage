@@ -23,6 +23,33 @@ from run_local_ocr_guest import read_boot_serial
 
 
 class LibraryFolderPickerRunnerTest(unittest.TestCase):
+    def test_selected_settings_readiness_matches_full_label_from_exact_tree(self):
+        from xml.etree import ElementTree
+        from run_library_folder_picker_ldplayer import selected_empty_move_settings_ready
+
+        prefix = "content://com.android.externalstorage.documents/tree/"
+
+        def settings(label):
+            return ElementTree.fromstring(f"""
+                <hierarchy>
+                  <node package="app.pristinepage.debug" text="{label}" />
+                  <node package="app.pristinepage.debug" clickable="true" enabled="true">
+                    <node package="app.pristinepage.debug" text="Change library folder" enabled="true" />
+                  </node>
+                </hierarchy>
+            """)
+
+        for document, full_label in (
+            ("home%3ASynthetic%20scan%20fixture%2FSelected-source", "Synthetic scan fixture/Selected-source"),
+            ("primary%3ADocuments%2FSynthetic%20scan%20fixture%2FMove-target", "Documents/Synthetic scan fixture/Move-target"),
+        ):
+            with self.subTest(document=document):
+                self.assertTrue(selected_empty_move_settings_ready(settings(full_label), prefix + document))
+                self.assertFalse(selected_empty_move_settings_ready(settings(full_label.rsplit("/", 1)[1]), prefix + document))
+
+        with self.assertRaisesRegex(RuntimeError, "exact local Files tree URI"):
+            selected_empty_move_settings_ready(settings("Synthetic scan fixture/Selected-source"), "Selected-source")
+
     def test_selected_empty_move_waits_for_acknowledgment_and_ui_before_cold_reopen(self):
         from xml.etree import ElementTree
         from run_library_folder_picker_ldplayer import cold_reopen_selected_empty_move
@@ -51,7 +78,8 @@ class LibraryFolderPickerRunnerTest(unittest.TestCase):
             self.assertEqual("head", command)
             return contents
 
-        destination = "Moved scans"
+        destination = "Synthetic scan fixture/Move-target"
+        tree_uri = "content://com.android.externalstorage.documents/tree/home%3ASynthetic%20scan%20fixture%2FMove-target"
 
         def settings(enabled):
             events.append("settings read")
@@ -67,24 +95,24 @@ class LibraryFolderPickerRunnerTest(unittest.TestCase):
         cold = Mock(side_effect=lambda: events.append("cold reopen") or "new process")
         # A visible pointer and even the exact acknowledgment bytes in a private stage do not complete the Move.
         with self.assertRaisesRegex(RuntimeError, "Move was not acknowledged and delivered"):
-            cold_reopen_selected_empty_move(private, moved, lambda: moved, lambda: settings("true"), destination, cold, timeout=0)
+            cold_reopen_selected_empty_move(private, moved, lambda: moved, lambda: settings("true"), tree_uri, cold, timeout=0)
         self.assertEqual(["inventory"], events)
 
         leaves["move-empty.ack"] = leaves.pop(".pristinepage-123.part")
         events.clear()
         with self.assertRaisesRegex(RuntimeError, "Move was not acknowledged and delivered"):
-            cold_reopen_selected_empty_move(private, moved, lambda: moved, lambda: settings("false"), destination, cold, timeout=0)
+            cold_reopen_selected_empty_move(private, moved, lambda: moved, lambda: settings("false"), tree_uri, cold, timeout=0)
         cold.assert_not_called()
 
         events.clear()
         self.assertEqual("new process",
-                         cold_reopen_selected_empty_move(private, moved, lambda: moved, lambda: settings("true"), destination, cold))
+                         cold_reopen_selected_empty_move(private, moved, lambda: moved, lambda: settings("true"), tree_uri, cold, timeout=0))
         self.assertEqual(["inventory", "settings read", "cold reopen"], events)
         cold.assert_called_once()
 
         leaves["move-empty.ack"] = ack.replace("\n4\n", "\n5\n")
         with self.assertRaisesRegex(RuntimeError, "The empty Move acknowledgment differs"):
-            cold_reopen_selected_empty_move(private, moved, lambda: moved, lambda: settings("true"), destination, cold, timeout=0)
+            cold_reopen_selected_empty_move(private, moved, lambda: moved, lambda: settings("true"), tree_uri, cold, timeout=0)
         cold.assert_called_once()
 
     def test_recipe_death_admits_only_the_exact_armed_writer_and_its_cold_bindings(self):

@@ -1332,7 +1332,7 @@ def read_stable_move_leaf(command, path, maximum, *, text=True):
     return record, {"node": before, "sha256": fields[0]}
 
 
-def cold_reopen_selected_empty_move(private, moved, read_pointer, read_settings, destination_label, cold, *, timeout=60):
+def cold_reopen_selected_empty_move(private, moved, read_pointer, read_settings, destination_tree, cold, *, timeout=60):
     """Keep the live Settings operation alive through private acknowledgment and foreground delivery."""
     need(len(moved) == 7 and moved[0] == "pristinepage-active-library-v2" and
          re.fullmatch(r"[1-9][0-9]*", moved[2]) and moved[3] == moved[4] and re.fullmatch(UUID_TEXT, moved[4]),
@@ -1348,7 +1348,7 @@ def cold_reopen_selected_empty_move(private, moved, read_pointer, read_settings,
             need(re.fullmatch(rf"pristinepage-empty-destination-move-complete-v1\n{operation}\n[a-f0-9]{{64}}\n", complete)
                  and ack == f"pristinepage-empty-destination-move-adopted-v1\n{operation}\n{proof['sha256']}\n{activation}\n",
                  "The empty Move acknowledgment differs")
-            if selected_empty_move_settings_ready(read_settings(), destination_label):
+            if selected_empty_move_settings_ready(read_settings(), destination_tree):
                 need(read_pointer() == moved, "The selected pointer changed before cold reopen")
                 return cold()
         remaining = deadline - time.monotonic()
@@ -1356,10 +1356,22 @@ def cold_reopen_selected_empty_move(private, moved, read_pointer, read_settings,
         time.sleep(min(0.5, remaining))
 
 
-def selected_empty_move_settings_ready(hierarchy, destination_label):
+def selected_tree_settings_label(tree_uri):
+    """Mirror Settings' label for an already verified local Files grant."""
+    prefix = "content://com.android.externalstorage.documents/tree/"
+    encoded = tree_uri.removeprefix(prefix)
+    document = unquote(encoded, errors="strict")
+    volume, _, relative_path = document.partition(":")
+    need(tree_uri.startswith(prefix) and volume in ("home", "primary") and relative_path and
+         quote(document, safe="!'()*") == encoded, "Expected an exact local Files tree URI for Settings")
+    return relative_path
+
+
+def selected_empty_move_settings_ready(hierarchy, selected_tree):
+    folder_label = selected_tree_settings_label(selected_tree)
     nodes = [node for node in hierarchy.iter("node") if node.get("package") == APP]
     labels = {node.get("text") for node in nodes}
-    if destination_label not in labels or "The library folder is unavailable or could not be verified." in labels:
+    if folder_label not in labels or "The library folder is unavailable or could not be verified." in labels:
         return False
     parents = {child: node for node in nodes for child in node}
     for node in nodes:
