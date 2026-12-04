@@ -85,12 +85,8 @@ internal class LocalLibraryDirectory(root: File, private val directorySync: Dire
         fun refused(): Nothing = throw IOException("The catalog revision spend does not match its durable record")
         fun requireBytes(openHeld: () -> InputStream) {
             // Both reads consume only a bounded canonical record plus an EOF probe from the admitted node.
-            openHeld().buffered(expected.size + 1).use {
-                for (byte in expected) {
-                    checkpoint()
-                    if (it.read() != byte.toInt().and(255)) refused()
-                }
-                if (it.read() != -1) refused()
+            openHeld().use {
+                if (readSelectedRevisionRecord(it, expected.size, checkpoint)?.contentEquals(expected) != true) refused()
             }
         }
         hold(leaf) { requireNodes, syncParents, openHeld ->

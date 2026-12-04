@@ -294,3 +294,22 @@ internal class LocalSelectedRecipeAttempts(
 
     private fun unavailable(): Nothing = throw IOException("Private selected recipe history cannot be verified")
 }
+
+/** Reopen the acquisition receipt under the current owner, using the historical grant only as evidence. */
+internal fun requireArchivedSelectedAtelierAcquisition(
+    files: Path, activation: Long, draftId: String,
+    resolve: (Long, String, LibraryGeneration) -> LocalSelectedLibraryAuthority.Selected.Folder?,
+    requireOwner: () -> Unit, checkpoint: () -> Unit,
+    sync: DirectorySync = PlatformDirectorySync,
+    nodeIdentity: (Path, BasicFileAttributes) -> Any = { path, _ -> androidPrivateLibraryNode(path) },
+): Pair<LocalLibraryRecipeEditJournal.Intent, SelectedAtelierDraftTerminalProof> {
+    // Record reads only check cancellation; the terminal proof brackets its evidence with owner checks.
+    val attempts = LocalSelectedRecipeAttempts(files, sync, checkpoint, nodeIdentity)
+    val operation = attempts.find(draftId) ?: throw IOException("Missing Selected acquisition receipt")
+    val journal = LocalLibraryRecipeEditJournal(operation.toFile(), sync, checkpoint, nodeIdentity)
+    val intent = journal.readArchivedIntent(resolve)
+    if (intent.binding.selection.identity.activation != activation || intent.acquisition?.draftId != draftId) {
+        throw IOException("The Selected acquisition receipt belongs to a different draft")
+    }
+    return intent to attempts.requireTerminalAcquisition(intent, intent.adoptedSelection(), requireOwner)
+}

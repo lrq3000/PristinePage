@@ -20,6 +20,7 @@ import kotlinx.coroutines.sync.Mutex
 internal class SelectedAtelierDraftNamespace(
     private val files: Path,
     private val key: (Path) -> Any? = { Files.readAttributes(it, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey() },
+    private val archiveByteLimit: Long = MAX_SELECTED_ATELIER_ARCHIVE_BYTES,
     private val syncDirectory: (Path) -> Boolean,
 ) {
     private val owner = files.resolve("library-selected-atelier-v1")
@@ -30,12 +31,21 @@ internal class SelectedAtelierDraftNamespace(
 
     class Slot internal constructor(
         val database: Path, val bindings: SelectedAtelierDraftBindings, private val check: () -> Unit,
-        private val countOtherAttempts: ((Path) -> Int) -> Int,
+        private val countOtherAttempts: ((Path, ArchivedSlot?) -> Int) -> Int,
+        private val checkArchiveSpace: (Long?) -> Unit,
     ) {
         val originals: Path = database.parent.resolve("store")
         fun requireCurrent() = check()
-        fun otherRetainedAttempts(readClosed: (Path) -> Int): Int = countOtherAttempts(readClosed)
+        fun otherRetainedAttempts(readClosed: (Path, ArchivedSlot?) -> Int): Int = countOtherAttempts(readClosed)
+        fun requireArchiveSpace(maximumCatalogBytes: Long? = null) = checkArchiveSpace(maximumCatalogBytes)
     }
+
+    /** A closed archive can be matched against independently read terminal publication evidence. */
+    class ArchivedSlot internal constructor(
+        val activation: Long,
+        val hasCheckpoint: Boolean,
+        val match: (issuingSeal: ByteArray, legacySeal: ByteArray?, terminal: ByteArray) -> Slot?,
+    )
 
     suspend fun <T> use(
         activation: Long, seal: ByteArray, create: Boolean, initializeClosed: (Path) -> Unit,
@@ -114,7 +124,7 @@ internal class SelectedAtelierDraftNamespace(
             verifyTerminalSlot(slot)
             if (selectedAtelierArchiveNodes(from, key) != before) unavailable()
             if (hasSource) {
-                if (entries.count { it.parent == history } >= MAX_ARCHIVED_SLOTS) throw Full()
+                requireArchiveSpace(entries, before)
                 // Close and force the whole retained directory chain before that chain can leave the active namespace.
                 FileChannel.open(slot.database, WRITE, NOFOLLOW_LINKS).use { it.force(true) }
                 before.entries.filter { it.value.directory }.map { from.resolve(it.key) }
@@ -203,10 +213,16 @@ internal class SelectedAtelierDraftNamespace(
         }
         requireOwnedSlot()
         val bindings = SelectedAtelierDraftBindings(path, admittedSeal, admittedSeal === legacy, key, syncDirectory, ::requireOwnedSlot)
-        return Slot(database, bindings, ::requireOwnedSlot) { readClosed -> countOtherAttempts(path, ::requireOwnedSlot, readClosed) }
+        return Slot(database, bindings, ::requireOwnedSlot,
+            { readClosed -> countOtherAttempts(path, ::requireOwnedSlot, readClosed) },
+            { maximumCatalogBytes ->
+                requireOwnedSlot()
+                requireArchiveSpace(inventory(), selectedAtelierArchiveNodes(path, key), maximumCatalogBytes)
+                requireOwnedSlot()
+            })
     }
 
-    private fun countOtherAttempts(current: Path, requireCurrent: () -> Unit, readClosed: (Path) -> Int): Int {
+    private fun countOtherAttempts(current: Path, requireCurrent: () -> Unit, readClosed: (Path, ArchivedSlot?) -> Int): Int {
         requireCurrent()
         val before = inventory()
         forceParents()
@@ -218,16 +234,50 @@ internal class SelectedAtelierDraftNamespace(
             val seal = readSeal(path.resolve(OWNER_SEAL), MAX_SEAL_BYTES)
             val directoryKey = key(path)
             val databaseKey = key(database)
-            val charged = readClosed(database)
+            val archived = if (path.parent == history) readArchive(path) else null
+            val parents = archived?.let { listOf(files, owner, history).map(key) }
+            val proof = archived?.let { evidence ->
+                val checkpoint = evidence.checkpoint
+                // A legacy seal has no checkpoint. A changed identity-bound archive is not a trusted source for even its raw charge.
+                if (checkpoint != null && archiveCheckpoint(evidence.nodes - SETTLEMENT, checkNotNull(parents)) != checkpoint) unavailable()
+                val activation = path.fileName.toString().removePrefix("activation-").toLong()
+                ArchivedSlot(activation, checkpoint != null) { issuingSeal, legacySeal, terminal ->
+                    if (backupSha256(terminal) != evidence.terminalDigest) null
+                    else admit(path, issuingSeal, legacySeal, requireCurrent)
+                }
+            }
+            val charged = readClosed(database, proof)
             if (charged !in 0..MAX_SELECTED_ATELIER_COPIES + 1 ||
                 key(path) != directoryKey || key(database) != databaseKey || requireCatalogOwner(path) != database ||
-                !sameSeal(path.resolve(OWNER_SEAL), seal)
+                !sameSeal(path.resolve(OWNER_SEAL), seal) ||
+                (proof != null && (readArchive(path) != archived || listOf(files, owner, history).map(key) != parents))
             ) unavailable()
             count += charged
         }
         if (inventory() != before) unavailable()
         requireCurrent()
         return count
+    }
+
+    private fun requireArchiveSpace(
+        entries: List<Path>, incoming: Map<String, SelectedAtelierArchiveNode>, maximumCatalogBytes: Long? = null,
+    ) {
+        val archives = entries.filter { it.parent == history }
+        if (archives.size >= MAX_ARCHIVED_SLOTS) throw Full()
+        // Account for retained bytes independently of the staging-attempt quota. Counting both catalog names is conservative.
+        var remaining = archiveByteLimit - if (SETTLEMENT in incoming) 0 else MAX_TERMINAL_BYTES
+        fun charge(nodes: Map<String, SelectedAtelierArchiveNode>, catalogLimit: Long? = null) {
+            for ((name, node) in nodes) {
+                val size = node.size ?: continue
+                val reserved = if (catalogLimit != null && (name == DATABASE || name == DATABASE_OWNER)) {
+                    maxOf(size, catalogLimit)
+                } else size
+                if (reserved > remaining) throw Full()
+                remaining -= reserved
+            }
+        }
+        charge(incoming, maximumCatalogBytes)
+        archives.forEach { charge(readArchive(it).nodes) }
     }
 
     private fun inventory(): List<Path> {
@@ -241,24 +291,31 @@ internal class SelectedAtelierDraftNamespace(
                 val activation = name.removePrefix("activation-").toLongOrNull()?.takeIf { it > 0 } ?: unavailable()
                 if (name != slotName(activation)) unavailable()
                 requireDirectory(path)
-                if (directory == history) {
-                    // The seal itself can be an alias, so inspect this slot's ownership nodes before opening it.
-                    requireDistinctSelectedAtelierOwnershipNodes(selectedAtelierArchiveNodes(path, key))
-                    val record = readSeal(path.resolve(SETTLEMENT), MAX_TERMINAL_BYTES)
-                    val fields = record.toString(Charsets.US_ASCII).split('\n', limit = 7)
-                    val digest = fields.getOrNull(3)
-                    val checkpoint = fields.getOrNull(4)?.takeIf { it.isNotEmpty() }
-                    if (digest == null || !SHA256.matches(digest) ||
-                        checkpoint != null && !SHA256.matches(checkpoint) ||
-                        !record.contentEquals(terminalRecord(path, digest, checkpoint))
-                    ) unavailable()
-                }
+                if (directory == history) readArchive(path)
             }
             return entries
         }
         val entries = list(owner, MAX_UNSETTLED_SLOTS) + list(history, MAX_ARCHIVED_SLOTS)
         if (entries.map { it.fileName }.toSet().size != entries.size) unavailable()
         return entries
+    }
+
+    private data class ArchiveEvidence(
+        val terminalDigest: String, val checkpoint: String?, val nodes: Map<String, SelectedAtelierArchiveNode>,
+    )
+
+    private fun readArchive(path: Path): ArchiveEvidence {
+        // The seal itself can be an alias, so inspect this slot's ownership nodes before opening it.
+        val nodes = selectedAtelierArchiveNodes(path, key)
+        requireDistinctSelectedAtelierOwnershipNodes(nodes)
+        val record = readSeal(path.resolve(SETTLEMENT), MAX_TERMINAL_BYTES)
+        val fields = record.toString(Charsets.US_ASCII).split('\n', limit = 7)
+        val digest = fields.getOrNull(3)
+        val checkpoint = fields.getOrNull(4)?.takeIf { it.isNotEmpty() }
+        if (digest == null || !SHA256.matches(digest) || checkpoint != null && !SHA256.matches(checkpoint) ||
+            !record.contentEquals(terminalRecord(path, digest, checkpoint))
+        ) unavailable()
+        return ArchiveEvidence(digest, checkpoint, nodes)
     }
 
     private fun requireCatalogOwner(path: Path): Path {
@@ -347,7 +404,8 @@ internal class SelectedAtelierDraftNamespace(
         const val MAX_SEAL_BYTES = 512
         const val MAX_TERMINAL_BYTES = 1024
         const val MAX_UNSETTLED_SLOTS = 4
-        const val MAX_ARCHIVED_SLOTS = MAX_SELECTED_ATELIER_COPIES
+        // Match the existing Selected edit journal's committed history count; neither bound evicts evidence.
+        const val MAX_ARCHIVED_SLOTS = 128
         const val DATABASE = "atelier.sqlite"
         const val DATABASE_OWNER = "atelier.sqlite.owner"
         const val OWNER_SEAL = "owner.seal"
@@ -365,6 +423,7 @@ internal class SelectedAtelierDraftNamespace(
 }
 
 internal const val MAX_SELECTED_ATELIER_COPIES = RoomAtelierDrafts.MAX_RETAINED_STAGING_COPY_ATTEMPTS
+internal const val MAX_SELECTED_ATELIER_ARCHIVE_BYTES = 8L * 1024 * 1024 * 1024
 
 internal class SelectedAtelierCopyCapacity : IOException("Selected Atelier retained copy allowance exhausted")
 

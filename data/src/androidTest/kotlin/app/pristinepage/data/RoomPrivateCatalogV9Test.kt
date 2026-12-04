@@ -477,7 +477,8 @@ class RoomPrivateCatalogV9Test {
                         }
                     } finally { room.close() }
                     assertArrayEquals(bytes, slot.database.toFile().readBytes())
-                    val charges = slot.otherRetainedAttempts { path ->
+                    val charges = slot.otherRetainedAttempts { path, archive ->
+                        assertNull(archive)
                         reader.read(path.toFile()) { sql ->
                             sql.rawQuery(SELECTED_ATELIER_CHARGED_COPIES_SQL, null).use { assertTrue(it.moveToFirst()); it.getInt(0) }
                         }
@@ -487,6 +488,30 @@ class RoomPrivateCatalogV9Test {
                 }
                 assertEquals(6L, generation)
             }
+        }
+    }
+
+    @Test fun fullSelectedArchiveRefusesSaveBeforeLocalCommitOrProviderEntry() = SelectedAtelierCopyAdmissionTest.inFixture {
+        save(listOf(1))
+        val (draft, reviewed) = review(listOf(2))
+        val saved = evidence()
+        val limit = history.walkTopDown().filter(File::isFile).sumOf(File::length)
+        val limited = SelectedAtelierDraftStore(context, provider, inspector, admission, limit)
+
+        val refusal = runCatching {
+            limited.withFrozenDraft(selected, draft, reviewed, { renderer }) {
+                error("A full archive must refuse before provider publication")
+            }
+        }.exceptionOrNull()
+        assertEquals("selected_atelier_retention_limit", (refusal as? RepositoryFailure)?.error?.safeMessageKey)
+        assertEquals(saved, evidence())
+        withDrafts { scope ->
+            val reopened = checkNotNull(scope.pending())
+            assertEquals(draft, reopened)
+            assertTrue(reopened.editing)
+            assertNull(scope.frozenReview())
+            scope.abandon(reopened)
+            assertNull(scope.pending())
         }
     }
 

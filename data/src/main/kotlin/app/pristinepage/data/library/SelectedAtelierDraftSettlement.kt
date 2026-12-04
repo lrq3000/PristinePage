@@ -25,7 +25,7 @@ internal data class SelectedAtelierDraftTerminalProof(val draftId: String, val d
     }
 }
 
-/** All private ingest attempts remain charged, even after a locally published album moves into acknowledgment history. */
+/** Charge every attempt unless independent, exact archive evidence proves which copies belong to the published draft. */
 internal const val SELECTED_ATELIER_CHARGED_COPIES_SQL =
     "SELECT count(*) FROM (SELECT 1 FROM FileTransaction LIMIT ${MAX_SELECTED_ATELIER_COPIES + 1})"
 
@@ -83,16 +83,45 @@ internal fun verifySelectedAtelierTerminalSlot(
     proof: SelectedAtelierDraftTerminalProof, checkpoint: () -> Unit,
 ) = try {
     slot.requireCurrent()
-    val imports = reader.read(slot.database.toFile()) { database ->
-        val receipt = readDraftReceipt(database, proof)
-        val drafts = readTerminalDraftIds(database, proof.draftId)
-        val target = slot.bindings.verifiedFor(drafts.mapTo(HashSet()) { it.draftId }).getValue(proof.draftId)
-        if (FrozenSelectedAtelierDraft.reviewSha256(target, receipt) != proof.reviewSha256) settlementUnavailable()
-        readTerminalImports(database, receipt, drafts.filter { it.draftId != proof.draftId })
-    }
-    requireExactSelectedAtelierSlotFiles(slot, imports, checkpoint)
+    val (_, imports) = reader.read(slot.database.toFile()) { database -> readTerminalSlot(database, slot, proof) }
+    requireExactSelectedAtelierSlotFiles(slot, imports, checkpoint = checkpoint)
     slot.requireCurrent()
 } catch (_: IllegalArgumentException) { settlementUnavailable() }
+
+/** A lookup key only. It must still match the acknowledged external publication and the closed private archive. */
+internal fun readSelectedAtelierCommittedDraftId(database: SQLiteDatabase): String =
+    database.rawQuery("""SELECT CASE WHEN typeof(draftId)='text' AND length(CAST(draftId AS BLOB))=36
+        THEN draftId END FROM AtelierDraft WHERE state='COMMITTED' LIMIT 2""", null).use { rows ->
+        if (!rows.moveToFirst() || rows.isNull(0)) settlementUnavailable()
+        val id = rows.getString(0).also(::requireOpaqueId)
+        if (rows.moveToNext()) settlementUnavailable()
+        id
+    }
+
+internal fun countSelectedAtelierTerminalCharges(
+    database: SQLiteDatabase, slot: SelectedAtelierDraftNamespace.Slot, proof: SelectedAtelierDraftTerminalProof, total: Int,
+    requireOwner: () -> Unit, checkpoint: () -> Unit,
+): Int {
+    val (receipt, imports) = readTerminalSlot(database, slot, proof)
+    if (imports.size != total) settlementUnavailable()
+    requireExactSelectedAtelierSlotFiles(slot, imports, requireOwner = {
+        requireOwner()
+        slot.requireCurrent()
+    }, checkpoint = checkpoint)
+    slot.requireCurrent()
+    // Abandoned siblings may also have committed ingest rows, but their pages were never published.
+    return imports.count { it.documentId != receipt.document.value }
+}
+
+private fun readTerminalSlot(
+    database: SQLiteDatabase, slot: SelectedAtelierDraftNamespace.Slot, proof: SelectedAtelierDraftTerminalProof,
+): Pair<AtelierPublicationReceipt, List<SelectedAtelierTerminalImport>> {
+    val receipt = readDraftReceipt(database, proof)
+    val drafts = readTerminalDraftIds(database, proof.draftId)
+    val target = slot.bindings.verifiedFor(drafts.mapTo(HashSet()) { it.draftId }).getValue(proof.draftId)
+    if (FrozenSelectedAtelierDraft.reviewSha256(target, receipt) != proof.reviewSha256) settlementUnavailable()
+    return receipt to readTerminalImports(database, receipt, drafts.filter { it.draftId != proof.draftId })
+}
 
 private fun readDraftReceipt(database: SQLiteDatabase, proof: SelectedAtelierDraftTerminalProof): AtelierPublicationReceipt {
     val (album, raw) = database.rawQuery("""SELECT CASE WHEN draftId IS ? AND state='COMMITTED' AND
@@ -265,7 +294,8 @@ private fun readAbandonedPageCount(database: SQLiteDatabase, documentId: String)
     }
 
 internal fun requireExactSelectedAtelierSlotFiles(
-    slot: SelectedAtelierDraftNamespace.Slot, imports: List<SelectedAtelierTerminalImport>, checkpoint: () -> Unit,
+    slot: SelectedAtelierDraftNamespace.Slot, imports: List<SelectedAtelierTerminalImport>,
+    requireOwner: () -> Unit = slot::requireCurrent, checkpoint: () -> Unit,
 ) {
     val root = slot.database.parent
     val observed = selectedAtelierArchiveNodes(root) { null }
@@ -299,14 +329,19 @@ internal fun requireExactSelectedAtelierSlotFiles(
         generateSequence(leaf.substringBeforeLast('/', "")) { it.substringBeforeLast('/', "").takeIf(String::isNotEmpty) }.toList()
     } + ""
     if (observed.keys != expected || observed.any { (relative, node) -> node.directory == (relative in leaves) }) settlementUnavailable()
+    fun verifyFile(path: Path, length: Long, hash: String) {
+        requireOwner()
+        Files.newInputStream(path, READ, NOFOLLOW_LINKS).use { transferExactBytes(it, null, length, hash, checkpoint) }
+        requireOwner()
+    }
     for (file in imports) {
         checkpoint()
         val original = slot.originals.resolve("sources/${file.blobId}/original.bin")
         val seal = slot.originals.resolve("staging/${file.transactionId}/seal.json")
         val sealLength = Files.size(seal)
         if (sealLength !in 1..1_048_576L || Files.size(original) != file.length) settlementUnavailable()
-        Files.newInputStream(seal, READ, NOFOLLOW_LINKS).use { transferExactBytes(it, null, sealLength, file.sealHash, checkpoint) }
-        Files.newInputStream(original, READ, NOFOLLOW_LINKS).use { transferExactBytes(it, null, file.length, file.hash, checkpoint) }
+        verifyFile(seal, sealLength, file.sealHash)
+        verifyFile(original, file.length, file.hash)
     }
 }
 

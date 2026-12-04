@@ -211,22 +211,12 @@ internal class LocalLibraryRecipeEditJournal(
         }
         fun snapshot(): Map<String, Pair<Any, List<Byte>>> {
             requireInventory()
+            val maximum = if (intent.acquisition == null) MAX_RECIPE_INTENT_BYTES else MAX_ACQUISITION_INTENT_BYTES
             return before.nodes.mapValues { (name, key) ->
                 if (name == ".") key to emptyList() else {
                     val path = root.resolve(name)
                     val bytes = Files.newInputStream(path, NOFOLLOW_LINKS).use { input ->
-                        val maximum = if (intent.acquisition == null) MAX_RECIPE_INTENT_BYTES else MAX_ACQUISITION_INTENT_BYTES
-                        val buffer = ByteArray(maximum + 1)
-                        var count = 0
-                        while (count < buffer.size) {
-                            checkpoint()
-                            val n = input.read(buffer, count, buffer.size - count)
-                            if (n < 0) break
-                            if (n == 0) invalid()
-                            count += n
-                        }
-                        if (count !in 1..maximum) invalid()
-                        buffer.copyOf(count).toList()
+                        readSelectedRevisionRecord(input, maximum, checkpoint)?.toList() ?: invalid()
                     }
                     key to bytes
                 }
@@ -470,21 +460,14 @@ internal class LocalLibraryRecipeEditJournal(
     private fun readIntent(input: InputStream,
         resolve: (Long, String, LibraryGeneration) -> LocalSelectedLibraryAuthority.Selected.Folder?,
     ): Intent {
-        val bytes = ByteArray(MAX_ACQUISITION_INTENT_BYTES)
-        var count = 0
-        while (true) {
-            checkpoint()
-            val byte = input.read()
-            if (byte == -1) break
-            if (count == bytes.size || (byte != 10 && byte !in 32..126)) invalid()
-            bytes[count++] = byte.toByte()
-        }
-        val raw = String(bytes, 0, count, Charsets.US_ASCII)
+        val bytes = readSelectedRevisionRecord(input, MAX_ACQUISITION_INTENT_BYTES, checkpoint) ?: invalid()
+        if (bytes.any { it != 10.toByte() && it.toInt() !in 32..126 }) invalid()
+        val raw = bytes.toString(Charsets.US_ASCII)
         if (!raw.endsWith('\n')) invalid()
         val fields = raw.dropLast(1).split('\n', limit = ACQUISITION_FIXED_FIELDS + MAX_ACQUISITION_ORIGINALS + 1)
         val acquisition = when (fields[0]) {
             RECIPE_INTENT -> {
-                if (count > MAX_RECIPE_INTENT_BYTES || fields.size != RECIPE_FIELDS) invalid()
+                if (bytes.size > MAX_RECIPE_INTENT_BYTES || fields.size != RECIPE_FIELDS) invalid()
                 null
             }
             ACQUISITION_INTENT -> readAcquisition(fields)
@@ -525,11 +508,7 @@ internal class LocalLibraryRecipeEditJournal(
     }
 
     private fun requireExact(input: InputStream, expected: ByteArray) {
-        for (byte in expected) {
-            checkpoint()
-            if (input.read() != (byte.toInt() and 255)) invalid()
-        }
-        if (input.read() != -1) invalid()
+        if (readSelectedRevisionRecord(input, expected.size, checkpoint)?.contentEquals(expected) != true) invalid()
     }
 
     private fun invalid(): Nothing = throw IOException("The selected recipe edit evidence is not exact")
@@ -547,4 +526,20 @@ internal class LocalLibraryRecipeEditJournal(
         const val MAX_ACQUISITION_ORIGINALS = 8
         const val MAX_ACQUISITION_ORIGINAL_BYTES = 100L * 1024 * 1024
     }
+}
+
+/** Read a bounded closed record and prove EOF, including when the file is exactly at the limit. */
+internal fun readSelectedRevisionRecord(input: InputStream, limit: Int, checkpoint: () -> Unit): ByteArray? {
+    val buffer = ByteArray(limit + 1)
+    var count = 0
+    while (count < buffer.size) {
+        checkpoint()
+        val available = buffer.size - count
+        val read = input.read(buffer, count, available)
+        checkpoint()
+        if (read == -1) return buffer.copyOf(count).takeIf { it.isNotEmpty() }
+        if (read !in 1..available) return null
+        count += read
+    }
+    return null
 }
