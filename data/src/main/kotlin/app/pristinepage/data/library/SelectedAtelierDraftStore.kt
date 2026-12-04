@@ -244,11 +244,13 @@ class SelectedAtelierDraftStore internal constructor(
         files: File, database: SQLiteDatabase, archive: SelectedAtelierDraftNamespace.ArchivedSlot,
         total: Int, requireOwned: () -> Unit, checkpoint: () -> Unit,
     ): Int = try {
+        requireOwned()
         val authority = LocalLibrarySettingsBootstrap(files).openExisting() ?: throw IOException("Missing Selected authority")
         val id = readSelectedAtelierCommittedDraftId(database)
-        val attempts = androidRecipeAttempts(files.toPath(), requireOwned)
+        // Keep ownership at the terminal proof boundaries; record I/O only checks cancellation.
+        val attempts = androidRecipeAttempts(files.toPath(), checkpoint)
         val operation = attempts.find(id) ?: throw IOException("Missing Selected acquisition receipt")
-        val intent = androidRecipeEditJournal(operation.toFile(), requireOwned).readArchivedIntent(authority::readArchivedRecipePredecessor)
+        val intent = androidRecipeEditJournal(operation.toFile(), checkpoint).readArchivedIntent(authority::readArchivedRecipePredecessor)
         if (intent.binding.activation().number != archive.activation || intent.acquisition?.draftId != id) {
             throw IOException("The Selected acquisition receipt belongs to a different draft")
         }
