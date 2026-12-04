@@ -760,8 +760,10 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
             if (recipeRootKey(verified.tree, root) != intent.rootSha256) throw UnsettledSelectedRecipeEdit()
             verifiedChild = verified
         }
-        val settleDraft: suspend (LocalLibraryRecipeEditJournal.Intent) -> Unit = { intent ->
-            if (!settleAcquisitionDraft(attempts, intent, binding, authority, lease, requireSelection)) throw UnsettledSelectedRecipeEdit()
+        val settleDraft: suspend (LocalLibraryRecipeEditJournal.Intent, Boolean) -> Unit = { intent, archivedOnly ->
+            if (!settleAcquisitionDraft(attempts, intent, binding, authority, lease, requireSelection, archivedOnly)) {
+                throw UnsettledSelectedRecipeEdit()
+            }
         }
         if (recipeOperation == null) {
             attempts.settleCurrentForPublication(binding, readPredecessor, verifySpend, authority::read, verifyChild,
@@ -1030,7 +1032,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
 
     private suspend fun settleAcquisitionDraft(attempts: LocalSelectedRecipeAttempts, intent: LocalLibraryRecipeEditJournal.Intent,
         adopted: LocalSelectedLibraryAuthority.Selected.Folder, authority: LocalSelectedLibraryAuthority,
-        lease: SelectedLibraryWriteLease, requireOwner: () -> Unit,
+        lease: SelectedLibraryWriteLease, requireOwner: () -> Unit, archivedOnly: Boolean = false,
     ): Boolean {
         fun requireSelected() {
             requireOwner()
@@ -1038,7 +1040,7 @@ class AndroidLibraryTreeRead(context: Context, private val scratchDirectory: Fil
         }
         fun terminal() = attempts.requireTerminalAcquisition(intent, adopted, ::requireSelected)
         val settled = try {
-            SelectedAtelierDraftStore.settleAdopted(app, intent.binding, adopted, terminal(), lease, ::terminal)
+            SelectedAtelierDraftStore.settleAdopted(app, intent.binding, adopted, terminal(), lease, ::terminal, archivedOnly)
             true
         } catch (_: IOException) { false }
         catch (_: DirectoryIteratorException) { false }

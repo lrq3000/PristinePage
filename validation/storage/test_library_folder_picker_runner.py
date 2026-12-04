@@ -8,7 +8,8 @@ import shutil
 from subprocess import TimeoutExpired, run
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
+from uuid import UUID
 from make_library_folder_picker_fixture import synthetic_scan
 
 from run_library_folder_picker_ldplayer import (
@@ -22,6 +23,98 @@ from run_local_ocr_guest import read_boot_serial
 
 
 class LibraryFolderPickerRunnerTest(unittest.TestCase):
+    def test_selected_settings_readiness_matches_full_label_from_exact_tree(self):
+        from xml.etree import ElementTree
+        from run_library_folder_picker_ldplayer import selected_empty_move_settings_ready
+
+        prefix = "content://com.android.externalstorage.documents/tree/"
+
+        def settings(label):
+            return ElementTree.fromstring(f"""
+                <hierarchy>
+                  <node package="app.pristinepage.debug" text="{label}" />
+                  <node package="app.pristinepage.debug" clickable="true" enabled="true">
+                    <node package="app.pristinepage.debug" text="Change library folder" enabled="true" />
+                  </node>
+                </hierarchy>
+            """)
+
+        for document, full_label in (
+            ("home%3ASynthetic%20scan%20fixture%2FSelected-source", "Synthetic scan fixture/Selected-source"),
+            ("primary%3ADocuments%2FSynthetic%20scan%20fixture%2FMove-target", "Documents/Synthetic scan fixture/Move-target"),
+        ):
+            with self.subTest(document=document):
+                self.assertTrue(selected_empty_move_settings_ready(settings(full_label), prefix + document))
+                self.assertFalse(selected_empty_move_settings_ready(settings(full_label.rsplit("/", 1)[1]), prefix + document))
+
+        with self.assertRaisesRegex(RuntimeError, "exact local Files tree URI"):
+            selected_empty_move_settings_ready(settings("Synthetic scan fixture/Selected-source"), "Selected-source")
+
+    def test_selected_empty_move_waits_for_acknowledgment_and_ui_before_cold_reopen(self):
+        from xml.etree import ElementTree
+        from run_library_folder_picker_ldplayer import cold_reopen_selected_empty_move
+
+        operation = "ab4f3c96-1172-4232-a8a7-15c137d4301c"
+        moved = ["pristinepage-active-library-v2", "6f3a90d9-724f-4799-a0d3-f7fb7f5aa46e", "4", operation, operation,
+                 "b" * 64, "c" * 64]
+        attempt = f"files/library-empty-move-v1/{operation}"
+        complete = f"pristinepage-empty-destination-move-complete-v1\n{operation}\n{'a' * 64}\n"
+        ack = f"pristinepage-empty-destination-move-adopted-v1\n{operation}\n{sha256(complete.encode()).hexdigest()}\n4\n"
+        events = []
+        leaves = {"move-empty.complete": complete, ".pristinepage-123.part": ack}
+
+        def private(command, *args):
+            path = args[-1]
+            if command == "ls":
+                self.assertEqual(("-A", "-1", attempt), args)
+                events.append("inventory")
+                return "\n".join(leaves)
+            self.assertTrue(path.startswith(attempt + "/"))
+            contents = leaves[path.removeprefix(attempt + "/")]
+            if command == "stat":
+                return f"regular file:10:11:{len(contents)}:100:100\n"
+            if command == "sha256sum":
+                return f"{sha256(contents.encode()).hexdigest()}  {path}\n"
+            self.assertEqual("head", command)
+            return contents
+
+        destination = "Synthetic scan fixture/Move-target"
+        tree_uri = "content://com.android.externalstorage.documents/tree/home%3ASynthetic%20scan%20fixture%2FMove-target"
+
+        def settings(enabled):
+            events.append("settings read")
+            return ElementTree.fromstring(f"""
+                <hierarchy>
+                  <node package="app.pristinepage.debug" text="{destination}" />
+                  <node package="app.pristinepage.debug" clickable="true" enabled="{enabled}">
+                    <node package="app.pristinepage.debug" text="Change library folder" enabled="true" />
+                  </node>
+                </hierarchy>
+            """)
+
+        cold = Mock(side_effect=lambda: events.append("cold reopen") or "new process")
+        # A visible pointer and even the exact acknowledgment bytes in a private stage do not complete the Move.
+        with self.assertRaisesRegex(RuntimeError, "Move was not acknowledged and delivered"):
+            cold_reopen_selected_empty_move(private, moved, lambda: moved, lambda: settings("true"), tree_uri, cold, timeout=0)
+        self.assertEqual(["inventory"], events)
+
+        leaves["move-empty.ack"] = leaves.pop(".pristinepage-123.part")
+        events.clear()
+        with self.assertRaisesRegex(RuntimeError, "Move was not acknowledged and delivered"):
+            cold_reopen_selected_empty_move(private, moved, lambda: moved, lambda: settings("false"), tree_uri, cold, timeout=0)
+        cold.assert_not_called()
+
+        events.clear()
+        self.assertEqual("new process",
+                         cold_reopen_selected_empty_move(private, moved, lambda: moved, lambda: settings("true"), tree_uri, cold, timeout=0))
+        self.assertEqual(["inventory", "settings read", "cold reopen"], events)
+        cold.assert_called_once()
+
+        leaves["move-empty.ack"] = ack.replace("\n4\n", "\n5\n")
+        with self.assertRaisesRegex(RuntimeError, "The empty Move acknowledgment differs"):
+            cold_reopen_selected_empty_move(private, moved, lambda: moved, lambda: settings("true"), tree_uri, cold, timeout=0)
+        cold.assert_called_once()
+
     def test_recipe_death_admits_only_the_exact_armed_writer_and_its_cold_bindings(self):
         from run_library_folder_picker_ldplayer import read_recipe_writer_death
 
@@ -1091,6 +1184,96 @@ class LibraryFolderPickerRunnerTest(unittest.TestCase):
                          independent_fixture_children("PristinePage-tree-0123456789ab"))
         with self.assertRaisesRegex(RuntimeError, "synthetic parent"):
             independent_fixture_children("PristinePage-tree-../other")
+
+    def test_move_pair_stages_the_exact_nonce_named_empty_destination(self):
+        folder = "PristinePage-tree-0123456789ab"
+        parent = f"/sdcard/Documents/{folder}"
+        left = f"{parent}/Library-Left-0123456789ab"
+        right = f"{parent}/Library-Right-0123456789ab"
+        inventory = {"synthetic": "inventory"}
+        admission = Mock()
+        adb = Mock(return_value="")
+        with patch("run_library_folder_picker_ldplayer.stage_synthetic_files") as populated:
+            stage_independent_fixture_pair(adb, parent, folder, (("source", inventory), None), admission)
+            populated.assert_called_once_with(adb, "source", left, inventory)
+        admission.assert_called_once_with()
+        self.assertEqual([call("shell", "mkdir", parent), call("shell", "mkdir", right),
+                          call("shell", "ls", "-A", "-1", right)], adb.call_args_list)
+
+    def test_default_empty_move_rerun_checks_the_exact_files_destination_before_dispatch(self):
+        from run_library_folder_picker_ldplayer import exercise_default_empty_move, RUNNER
+
+        nonce = UUID("01234567-89ab-4cde-8123-456789abcdef")
+        folder = "PristinePage-tree-0123456789ab"
+        parent = f"/sdcard/Documents/{folder}"
+        left, right = f"{parent}/Library-Left-0123456789ab", f"{parent}/Library-Right-0123456789ab"
+        case = ("app.pristinepage.LibraryFolderFilesJourneyTest"
+                "#defaultMoveToAnEmptyFilesFolderReopensTheSavedScanAndPreservesTheDefaultCopy")
+        cls, method = case.split("#")
+        status = f"INSTRUMENTATION_STATUS: class={cls}\nINSTRUMENTATION_STATUS: test={method}\n"
+        report = (status + "INSTRUMENTATION_STATUS_CODE: 1\n" + status + "INSTRUMENTATION_STATUS_CODE: 0\n"
+                  "INSTRUMENTATION_RESULT: stream=\nOK (1 test)\nINSTRUMENTATION_CODE: -1\n")
+        marker = "01234567-89ab-4cde-8123-456789abcdef"
+        leaves = {"objects": "a" * 64, "catalogs": f"{marker}.sqlite", "generations": f"{marker}.complete"}
+        inventory = {f"{namespace}/{name}": "b" * 64 for namespace, name in leaves.items()}
+        hashes = {"app": "c" * 64, "test": "d" * 64}
+
+        for empty in (True, False):
+            with (self.subTest(empty=empty), TemporaryDirectory(prefix="default-empty-move-host-") as tmp,
+                  patch("run_library_folder_picker_ldplayer.uuid.uuid4", return_value=nonce),
+                  patch("run_library_folder_picker_ldplayer.recheck_target")):
+                root = Path(tmp)
+                run = Mock()
+                run.path.side_effect = lambda name: root / name
+                adb = Mock()
+                staging = [
+                    call("shell", "mkdir", "-p", "/sdcard/Documents"),
+                    call("shell", "mkdir", parent),
+                    call("shell", "mkdir", left),
+                    call("shell", "mkdir", *(f"{left}/{namespace}" for namespace in sorted(leaves))),
+                    *(call("push", root / name, f"{left}/{name}") for name in inventory),
+                ]
+                verify_left = [
+                    call("shell", "ls", "-A", "-1", left),
+                    *(call("shell", "ls", "-A", "-1", f"{left}/{namespace}")
+                      for namespace in ("catalogs", "generations", "objects")),
+                    *(call("shell", "sha256sum", f"{left}/{name}") for name in inventory),
+                ]
+                responses = {
+                    left: "\n".join(leaves),
+                    **{f"{left}/{namespace}": name for namespace, name in leaves.items()},
+                    right: "" if empty else "unexpected",
+                }
+
+                def command(*args, **opts):
+                    if args[:4] == ("shell", "ls", "-A", "-1"):
+                        return responses[args[-1]]
+                    if args[:2] == ("shell", "sha256sum"):
+                        name = args[-1].removeprefix(left + "/")
+                        return f"{inventory[name]}  {args[-1]}"
+                    if args[:3] == ("shell", "am", "instrument"):
+                        return report
+                    return ""
+
+                adb.side_effect = command
+                expected = staging + verify_left + [
+                    call("shell", "mkdir", right), call("shell", "ls", "-A", "-1", right)
+                ]
+                if empty:
+                    self.assertFalse(exercise_default_empty_move(run, adb, {}, root, inventory, hashes))
+                    dispatch = call("shell", "am", "instrument", "-w", "-r", "-e", "class", case,
+                                    "-e", "libraryFixtureFolder", folder, RUNNER, timeout=210, allowed=(0, 1))
+                    expected += [dispatch, *verify_left]
+                    self.assertLess(adb.call_args_list.index(call("shell", "ls", "-A", "-1", right)),
+                                    adb.call_args_list.index(dispatch))
+                    self.assertEqual(report, (root / "default-empty-move-instrumentation.txt").read_text(encoding="utf-8"))
+                    run.save.assert_any_call(root / "outcomes.json",
+                                             {"passed": [case], "failed": [], "installedSha256": hashes}, durable=True)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "Move destination is not empty"):
+                        exercise_default_empty_move(run, adb, {}, root, inventory, hashes)
+                    self.assertFalse((root / "default-empty-move-instrumentation.txt").exists())
+                self.assertCountEqual(expected, adb.call_args_list)
 
     def test_independent_probe_rejects_broad_permissions_from_either_apk(self):
         require_independent_manifests(({"manifest": "E: manifest"}, {"manifest": "E: instrumentation"}))

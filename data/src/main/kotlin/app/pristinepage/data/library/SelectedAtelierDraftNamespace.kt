@@ -84,7 +84,7 @@ internal class SelectedAtelierDraftNamespace(
     /** Finish only a verified private archive. A sealed slot can move from its original name only with positive proof that the exact move has not happened. */
     suspend fun archive(
         activation: Long, seal: ByteArray, terminal: ByteArray, requireAdopted: () -> Unit,
-        legacySeal: ByteArray? = null, verifyTerminalSlot: (Slot) -> Unit,
+        legacySeal: ByteArray? = null, archivedOnly: Boolean = false, verifyTerminalSlot: (Slot) -> Unit,
     ): Path {
         require(activation > 0 && seal.size in 1..MAX_SEAL_BYTES && terminal.size in 1..MAX_TERMINAL_BYTES)
         val expectedSeal = seal.copyOf()
@@ -98,7 +98,7 @@ internal class SelectedAtelierDraftNamespace(
             val destination = history.resolve(source.fileName)
             val hasSource = !Files.notExists(source, NOFOLLOW_LINKS)
             val hasDestination = !Files.notExists(destination, NOFOLLOW_LINKS)
-            if (hasSource == hasDestination) unavailable()
+            if (hasSource == hasDestination || archivedOnly && hasSource) unavailable()
             val from = if (hasSource) source else destination
             requireDirectory(from)
             // Prove ownership leaves are distinct before opening any slot file, including an archive seal or catalog that could alias a process lock.
