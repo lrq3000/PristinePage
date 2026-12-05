@@ -49,9 +49,11 @@ Record and evidence: `validation/storage/library-portability-wrapup.md` on publi
 
 ---
 
-# Library portability handoff — operational addendum
+# Library portability handoff
 
-This addendum follows the verbatim closure message above. It is written for the next agent, not as a second acceptance record. The authoritative PASS remains `validation/storage/library-portability-wrapup.md`; this file adds the resume protocol, the two formal closure lists, and the remaining-task details.
+This is the stable per-feature handoff for library portability. It records the current scope and verdict, the exact verified candidate, the canonical evidence links, and the remaining work. It is a resume map, not a second acceptance record, and it does not authorize investigation, fixes, tests, commits, merges, or publication.
+
+The closure message above is preserved verbatim from the verified wrap-up. The authoritative journey/failure matrix and acceptance evidence are in the [library portability acceptance record](../../../validation/storage/library-portability-wrapup.md). The open project ledger is [TODO.md](../../specs/TODO.md); the publication and integration authority is [OPERATIONAL_PLAN.md](../../specs/OPERATIONAL_PLAN.md).
 
 ## Handoff metadata
 
@@ -59,21 +61,38 @@ This addendum follows the verbatim closure message above. It is written for the 
 |---|---|
 | Task | Library portability |
 | Status | Closed at the agreed common-journey bar; no open common-journey product defect |
-| Public base | `main` `bf2c60210f0b9be92cb9cdf5bbbfb137c51b8b97` (origin verified at handoff) |
+| Handoff path | `docs/wrap-ups/handoffs/library-portability.md` |
+| Closure base | `main` `bf2c60210f0b9be92cb9cdf5bbbfb137c51b8b97` (acceptance record published there) |
+| Original handoff | Published at `fb3b8e09`; this moved and enriched revision is local until explicitly pushed |
 | Functional candidate | `2eb366c7b83c4cfb560241dffd88108007fc93db` (`0.10.3-debug`, code `28`) |
-| Acceptance record | `validation/storage/library-portability-wrapup.md` |
+| Acceptance record | [Library portability acceptance record](../../../validation/storage/library-portability-wrapup.md) |
 | Independent review | PASS at review checkpoint `2ae5b921` |
 | Environment | LDPlayer API 28, Android Files, synthetic data |
 | App APK | `6be47726d1dc5955f9b06a5b1c31e8637ad76b40d101f1718542c854faa67622` |
 | Test APK | `fcce3b0a0289705b228a7a7668bba077007bf78fbebbcf41304e4f88cd695ab3` |
 | Signer | `7ef552d3eab5d93fac15b3d2dd7233f1b50a170d2baf68460b12f6085f8dadee` |
 | Native tests | 141 focused JVM tests and 28 host-oracle tests passed |
-| Private evidence | Retained locally under ignored `validation/raw/storage/`; do not publish or delete |
-| Push state | Closure record is on public `main`; this handoff commit is local until explicitly pushed |
+| Private evidence | Retained in the project's authorized local evidence store; not linked or published here |
+| Push state | Closure record and original handoff are public at `fb3b8e09`; this moved and enriched handoff is local until explicitly pushed |
+
+## Current state
+
+The feature is closed at the agreed common-journey bar on the exact `0.10.3-debug` candidate. J1–J11 passed at their recorded scopes; J12 is not applicable because permanent album deletion expressly ends Undo. The acceptance record holds the full matrix, candidate build evidence, scopes and limitations. No open common-journey product defect was established. The remaining items are verification gaps, excluded surfaces, and separate workstreams.
+
+## Handoff use
+
+Read this file before resuming. It tells you what is closed, what was verified, and what remains. Recording a next step here does not authorize it; obtain the project and operator authority for device runs, writes, commits, merges, or publication. The acceptance record is the authority for the PASS; this handoff is the stable resume map.
+
+## Canonical records
+
+- [Library portability acceptance record](../../../validation/storage/library-portability-wrapup.md) — authoritative journey/failure matrix, candidate build evidence, scopes and limitations.
+- [Project TODO](../../specs/TODO.md) — open ledger and return conditions.
+- [Operational plan](../../specs/OPERATIONAL_PLAN.md) — publication and integration authority.
+- The closure message above is preserved verbatim from the verified wrap-up; it is not a second source of truth.
 
 ## Start here
 
-1. Read `validation/storage/library-portability-wrapup.md` first. It contains the authoritative journey/failure matrix, candidate build evidence, accepted scopes, and limitations.
+1. Read the [library portability acceptance record](../../../validation/storage/library-portability-wrapup.md) first. It contains the authoritative journey/failure matrix, candidate build evidence, accepted scopes, and limitations.
 2. Fetch current public `main` and create a fresh worker worktree under `.worktrees/` from the exact main commit, following the project instructions. Do not reuse or modify the closed `library-portability-wrapup` checkout or another worker's worktree.
 3. Use the shared LDPlayer allocator. Claim an exclusive instance, preserve unrelated guests, and do not touch the operator's personal phone.
 4. Reuse the exact signed app/test pair if it is still retained and verified. Recheck the installed SHA-256 values and the instrumentation registration before any run. If a rebuild is necessary, use the recorded toolchain and strict-offline recipe in the acceptance record; do not upgrade dependencies.
@@ -86,15 +105,17 @@ The scoped PASS covers J1–J11 at the recorded scopes, with J12 not applicable 
 
 The accepted failure rows are F1, F3, F4 and F6 at their recorded scopes. The three verification limitations are F5 same-boot adoption, actual post-staging volume exhaustion, and the opt-in flat Downloads diagnostic. The full matrix and exact evidence are in the acceptance record.
 
-## Formal closure lists
+## Closure status
 
-### Known defects
+The handoff separates confirmed defects from open unknowns. Each open unknown names the smallest next observation or the condition that justifies returning. The acceptance record remains the evidence authority.
+
+### Confirmed defects
 
 None identified that blocks a common journey or violates atomicity or no-data-loss behavior. The F5 reader gap, the flat Downloads timeout, the Share-provider assertion, and the injected-capacity limit are verification or harness gaps, not established product defects. Do not describe them as product failures without a reproduction.
 
-### Untested paths
+### Open unknowns
 
-| Path | User effect if wrong | Containment or current limit | Revisit trigger | Cost and priority |
+| Path | User effect if wrong | Containment or current limit | Smallest next observation or return trigger | Cost and priority |
 |---|---|---|---|---|
 | F5 same-boot Selected Import recovery | A user may not see recovery of an interrupted Selected import, even though the writer and pointer were preserved | Completed writer and issuing pointer preserved; no second provider mutation observed; reader was never dispatched on the same boot | A new writer and reader can be run on the same Android boot, or the retained evidence can be reopened under a new authorized witness | One focused guest batch; highest verification priority because it is a recovery path |
 | Actual post-staging volume exhaustion | Settings could accept or refuse an export incorrectly when the real volume is full | Refusal passed with a real descriptor and an injected insufficient-capacity measurement; the volume was not actually filled | A disposable guest volume can be filled safely, or the provider can expose a real exhaustion control | One guest or disposable-volume batch; high, but destructive-adjacent; never fill the shared host volume |
@@ -181,24 +202,24 @@ None identified that blocks a common journey or violates atomicity or no-data-lo
 
 ## Resume protocol
 
-1. **Base:** fetch the current public `main`. The handoff base is `bf2c60210f0b9be92cb9cdf5bbbfb137c51b8b97`. Create a fresh worktree under `.worktrees/` from the exact main tip. Do not continue in the closed wrap-up checkout.
-2. **Read first:** `validation/storage/library-portability-wrapup.md`. It is the authoritative matrix and evidence record. Read the current `docs/specs/TODO.md` and `docs/specs/OPERATIONAL_PLAN.md` sections for library storage and portability integration.
+1. **Base:** fetch the current public `main`. The last verified closure base is `bf2c60210f0b9be92cb9cdf5bbbfb137c51b8b97`; use the fetched tip for a new worktree. Create it under `.worktrees/` from that exact tip. Do not continue in the closed wrap-up checkout.
+2. **Read first:** the [library portability acceptance record](../../../validation/storage/library-portability-wrapup.md). It is the authoritative matrix and evidence record. Read the current [TODO.md](../../specs/TODO.md) and [OPERATIONAL_PLAN.md](../../specs/OPERATIONAL_PLAN.md) sections for library storage and portability integration.
 3. **Device:** use the shared LDPlayer allocator with an exclusive claim. Preserve unrelated guests, the original guest and its saved album, the replacement guest and its staged fixture, and all retained disks. Do not reconnect to the operator's personal phone.
 4. **Artifacts:** reuse the exact signed app/test pair if the installed SHA-256 values and instrumentation registration verify. If a rebuild is needed, use the recorded Gradle, JBR, SDK, Build Tools and strict-offline recipe. Do not upgrade dependencies or change the signing identity.
-5. **Evidence:** use synthetic data. Do not replay the spent F5 writer, the completed Start empty flow, or any prior Files result. Preserve private evidence under ignored `validation/raw/storage/`. Do not delete guests, disks, APKs or transcripts without explicit authorization.
+5. **Evidence:** use synthetic data. Do not replay the spent F5 writer, the completed Start empty flow, or any prior Files result. Preserve private evidence in the project's authorized local evidence store. Do not delete guests, disks, APKs or transcripts without explicit authorization.
 6. **Scope discipline:** fix only a failure that blocks a common journey or violates atomicity or no-data-loss behavior. Do not reopen the reclaim writer, exhaustive process-death work, or unrelated schema work. Keep a new verification gap as a documented limitation if the harness cannot prove it.
 7. **Verification:** run focused JVM and host-oracle tests first, then the smallest native batch. Get independent review at the persistence or native boundary. Record exact candidate, environment, commands, hashes, observed state and limits in the acceptance record or a linked handoff.
 8. **Git:** create local conventional commits. Do not push or merge without explicit authorization and an outgoing-history review of the exact candidate. Public history must stay free of private paths, guest identifiers and unsanitized evidence.
 
 ## Evidence and retention
 
-- Public acceptance record: `validation/storage/library-portability-wrapup.md` on `main` `bf2c6021`.
+- Public acceptance record: [library portability acceptance record](../../../validation/storage/library-portability-wrapup.md) on `main` `bf2c6021`.
 - Functional candidate: `2eb366c7b83c4cfb560241dffd88108007fc93db` (`0.10.3-debug`, version code `28`).
 - App APK: `6be47726d1dc5955f9b06a5b1c31e8637ad76b40d101f1718542c854faa67622`.
 - Test APK: `fcce3b0a0289705b228a7a7668bba077007bf78fbebbcf41304e4f88cd695ab3`.
 - Signer: `7ef552d3eab5d93fac15b3d2dd7233f1b50a170d2baf68460b12f6085f8dadee`.
 - Tests: 141 focused JVM tests and 28 host-oracle tests passed.
-- Private evidence: exact build outputs, installed identity, scoped lifecycle, native transcripts and retained receipts are under ignored `validation/raw/storage/` and in the retained LDPlayer disks. Keep them local.
+- Private evidence: exact build outputs, installed identity, scoped lifecycle, native transcripts and retained receipts are in the project's authorized local evidence store and the retained LDPlayer disks. Keep them local; do not link or publish them.
 - The original guest, its two-page album, the replacement guest and its staged fixture, and unrelated guests were preserved at closure. Do not treat them as disposable.
 
 ## Non-goals and boundaries
@@ -207,9 +228,14 @@ None identified that blocks a common journey or violates atomicity or no-data-lo
 - Do not claim a production-signed release or store publication. The release remains a debug release gate; production signing and store publication are not authorized.
 - Do not claim T-03 durable-store or performance acceptance from this record. It is a separate workstream.
 - Do not publish private evidence, guest identifiers, workstation paths or local receipts.
+- Do not link raw reports or private locators from this public handoff.
 - Do not reopen the reclaim writer or exhaustive process-death work for this feature.
 - Do not treat the three verification limitations as product failures without a reproduction.
 
 ## Suggested first action
 
 If the next task is to close a remaining proof gap, start with F5 same-boot adoption because it is the highest-value recovery path, then the actual volume exhaustion and the running-copy cancellation or mid-copy revocation. The export surfaces are the next user-facing gap if they are part of the promise. The broader device and performance program requires separate authorization. A docs-only addendum to the acceptance record is the cheapest next step if the priority is strict process compliance rather than new native evidence.
+
+## Handoff revision
+
+This handoff was moved from `handoffs/library-portability.md` to `docs/wrap-ups/handoffs/library-portability.md` and enriched for the wrap-up skill's stable handoff contract: canonical links, separate confirmed-defect and open-unknown lists, return conditions, and explicit non-authorization. The closure message above is unchanged. Git history retains the original location.
