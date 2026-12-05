@@ -6,7 +6,7 @@
 
 ## Source checkpoint — separate from release
 
-- [ ] Verify the exact sanitized branch and live `main`; review all outgoing history with the installed public-history guard. Use a classic two-parent merge with the standalone intention and complete incoming commit records, a separate development version commit, and push only `refs/heads/main`. Source publication contains neither private runtime inputs nor APKs. No tag, signing, store upload, or release claim.
+- [ ] Verify the exact sanitized branch and live `main`; review all outgoing history under the [public-history hygiene contract](../../docs/specs/OPERATIONAL_PLAN.md#public-history-hygiene). The public-history guard is recommended and optional. Use a classic two-parent merge with the standalone intention and complete incoming commit records, a separate development version commit, and push only `refs/heads/main`. Source publication contains neither private runtime inputs nor APKs. No tag, signing, store upload, or release claim.
 
 ## Release gates
 

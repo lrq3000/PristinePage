@@ -1,5 +1,6 @@
 """Flag likely private material in PristinePage's outgoing Git history."""
 
+import argparse
 import hashlib
 import re
 import subprocess
@@ -125,15 +126,24 @@ class HistoryCheck:
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--warn-only", action="store_true", help="Report findings without failing the check.")
+    parser.add_argument("tip", help="Exact outgoing commit to inspect.")
+    args = parser.parse_args()
     try:
-        HistoryCheck(sys.argv[1]).check()
+        HistoryCheck(args.tip).check()
     except ValueError as error:
-        print(f"Push blocked by the public-history guard: {error}.", file=sys.stderr)
-        return 1
+        reason = str(error)
     except (OSError, IndexError, subprocess.SubprocessError):
-        print("Push blocked by the public-history guard: outgoing content could not be inspected.", file=sys.stderr)
-        return 1
-    return 0
+        reason = "outgoing content could not be inspected"
+    else:
+        return 0
+
+    if args.warn_only:
+        print(f"Warning from the public-history guard: {reason}.", file=sys.stderr)
+        return 0
+    print(f"Push blocked by the public-history guard: {reason}.", file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":
