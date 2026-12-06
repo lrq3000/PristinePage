@@ -43,18 +43,28 @@ internal enum class EditorLookCard(val id: String, val label: Int, val sample: I
     DOCUMENT_COLOR("document-color", R.string.editor_look_document_color, null, R.string.editor_look_document_color_description),
     PAPER_SHADOW("paper-shadow", R.string.editor_look_paper_shadow, null, R.string.editor_look_paper_shadow_description),
     COLOR_BOOST("color-boost", R.string.editor_look_color_boost, null, R.string.editor_look_color_boost_description),
+    NEURAL_LIGHT("neural-light", R.string.editor_look_neural_light, null, R.string.editor_look_neural_light_description),
+    NEURAL_MEDIUM("neural-medium", R.string.editor_look_neural_medium, null, R.string.editor_look_neural_medium_description);
+
+    val neural: Boolean get() = this == NEURAL_LIGHT || this == NEURAL_MEDIUM
 }
 
-internal fun adjacentLook(selected: EditorLookCard?, delta: Int): EditorLookCard? {
+internal fun adjacentLook(selected: EditorLookCard?, delta: Int, showNeural: Boolean = false): EditorLookCard? {
     require(delta == -1 || delta == 1)
-    return EditorLookCard.entries.getOrNull((selected?.ordinal ?: if (delta > 0) -1 else EditorLookCard.entries.size) + delta)
+    val visible = EditorLookCard.entries.filter { showNeural || !it.neural }
+    val current = visible.indexOf(selected)
+    if (current >= 0) return visible.getOrNull(current + delta)
+    // A neural recipe selected in the dedicated panel has no generic card. Leave
+    // the forward arrow disabled and the backward arrow at the last visible card.
+    if (selected != null && selected.neural) return if (delta < 0) visible.lastOrNull() else null
+    return visible.getOrNull(if (delta > 0) 0 else visible.lastIndex)
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun EditorLookCarousel(selected: EditorLookCard?, enabled: Boolean, onChooseLook: (String) -> Unit) {
-    val previous = adjacentLook(selected, -1)
-    val next = adjacentLook(selected, 1)
+internal fun EditorLookCarousel(selected: EditorLookCard?, enabled: Boolean, onChooseLook: (String) -> Unit, showNeural: Boolean = false) {
+    val previous = adjacentLook(selected, -1, showNeural)
+    val next = adjacentLook(selected, 1, showNeural)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         TextButton(onClick = { previous?.let { onChooseLook(it.id) } }, enabled = enabled && previous != null) {
             Text(stringResource(R.string.atelier_look_previous))
@@ -68,7 +78,7 @@ internal fun EditorLookCarousel(selected: EditorLookCard?, enabled: Boolean, onC
         modifier = Modifier.fillMaxWidth().testTag("editor-looks-row").horizontalScroll(rememberScrollState()).selectableGroup(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        for (card in EditorLookCard.entries) {
+        for (card in EditorLookCard.entries.filter { showNeural || !it.neural }) {
             val isSelected = selected == card
             val request = remember(card) { BringIntoViewRequester() }
             LaunchedEffect(isSelected) { if (isSelected) request.bringIntoView() }

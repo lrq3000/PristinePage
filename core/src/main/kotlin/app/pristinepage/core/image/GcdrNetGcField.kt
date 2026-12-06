@@ -65,6 +65,31 @@ object GcdrNetGcField {
         return RgbImage(width, height, width * 3, output)
     }
 
+    /** Shared half-pixel RGB8 resize and roundByte for the working-raster input. */
+    fun resizeRgb8(input: ByteArray, width: Int, height: Int, outWidth: Int, outHeight: Int): ByteArray {
+        require(width > 0 && height > 0 && outWidth > 0 && outHeight > 0)
+        require(input.size >= width * height * 3) { "RGB input is shorter than its extents" }
+        if (width == outWidth && height == outHeight) return input.copyOf(width * height * 3)
+        val output = ByteArray(outWidth * outHeight * 3)
+        for (y in 0 until outHeight) for (x in 0 until outWidth) {
+            val u = ((x + 0.5) * width / outWidth - 0.5).coerceIn(0.0, (width - 1).toDouble())
+            val v = ((y + 0.5) * height / outHeight - 0.5).coerceIn(0.0, (height - 1).toDouble())
+            val x0 = floor(u).toInt()
+            val y0 = floor(v).toInt()
+            val x1 = min(x0 + 1, width - 1)
+            val y1 = min(y0 + 1, height - 1)
+            val tx = u - x0
+            val ty = v - y0
+            for (channel in 0..2) {
+                fun at(px: Int, py: Int) = input[(py * width + px) * 3 + channel].toInt() and 255
+                val top = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx
+                val bottom = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx
+                output[(y * outWidth + x) * 3 + channel] = Numeric.roundByte(top * (1.0 - ty) + bottom * ty).toByte()
+            }
+        }
+        return output
+    }
+
     /** Half-pixel field lift used by the product composition and the GC-05 fixture. */
     fun liftField(field: FloatArray, fieldWidth: Int, fieldHeight: Int, width: Int, height: Int): FloatArray {
         require(fieldWidth > 0 && fieldHeight > 0 && width > 0 && height > 0)

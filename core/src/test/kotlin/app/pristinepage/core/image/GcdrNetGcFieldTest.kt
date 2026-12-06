@@ -73,6 +73,11 @@ class GcdrNetGcFieldTest {
         assertEquals(PixelSize(512, 256), GcdrNetGc.workingSize(1000, 500))
         assertEquals(PixelSize(300, 220), GcdrNetGc.workingSize(300, 220))
         assertEquals(PixelSize(512, 384), GcdrNetGc.workingSize(960, 720))
+        val pixels = ByteArray(16 * 8 * 3) { (it % 251).toByte() }
+        val resized = GcdrNetGcField.resizeRgb8(pixels, 16, 8, 8, 4)
+        assertEquals(8 * 4 * 3, resized.size)
+        val same = GcdrNetGcField.resizeRgb8(pixels, 16, 8, 16, 8)
+        assertArrayEquals(pixels, same)
     }
 
     @Test

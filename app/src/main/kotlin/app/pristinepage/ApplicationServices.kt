@@ -78,6 +78,7 @@ import app.pristinepage.image.render.DefaultRenderCoordinator
 import app.pristinepage.image.render.GeometryEngine
 import app.pristinepage.image.render.AppearanceEngine
 import app.pristinepage.image.provider.NeuralPageDetection
+import app.pristinepage.image.provider.ProviderAppearanceRuntime
 import app.pristinepage.image.ocr.SavedOcrPreparer
 import app.pristinepage.image.preview.OriginalPreviewBitmap
 import app.pristinepage.image.preview.OriginalPreviewBitmapLoader
@@ -113,15 +114,49 @@ import kotlinx.coroutines.sync.withLock
 
 /** An explicit application-owned composition, not an Activity-scoped allowance or a global lookup registry. Construction opens no DB/provider; the first suspending request serializes initialization and actual recovery. A failed/canceled initialization is not cached as a clean startup. */
 class ApplicationServices internal constructor(context: Context, internal val budget: ImageAllocationBudget, private val provider: SourceInput,
-    openNeural: (Context, ImageAllocationBudget) -> NeuralPageDetection) {
-    constructor(context: Context, budget: ImageAllocationBudget, provider: SourceInput) :
-        this(context, budget, provider, NeuralPageDetection.Companion::open)
+    openNeural: (Context, ImageAllocationBudget, ProviderAppearanceRuntime?) -> NeuralPageDetection,
+    private val appearanceFactory: (Context, ImageAllocationBudget) -> ProviderAppearanceRuntime?) {
+    constructor(context: Context, budget: ImageAllocationBudget, provider: SourceInput,
+        appearanceFactory: (Context, ImageAllocationBudget) -> ProviderAppearanceRuntime? = { _, _ -> null }) :
+        this(context, budget, provider, { c, b, runtime -> NeuralPageDetection.open(c, b, runtime) }, appearanceFactory)
+
+    /** Test and host composition seam with an explicit neural detector factory. */
+    constructor(context: Context, budget: ImageAllocationBudget, provider: SourceInput,
+        openNeural: (Context, ImageAllocationBudget, ProviderAppearanceRuntime?) -> NeuralPageDetection) :
+        this(context, budget, provider, openNeural, { _, _ -> null })
     private companion object {
         val displayNames = OptionalSourceDisplayName(Dispatchers.IO.asExecutor(), timeoutMillis = 750)
+
+        fun defaultSourceInput(context: Context): SourceInput = object : SourceInput {
+            private val resolver = context.applicationContext.contentResolver
+
+            override fun open(boundReference: String): java.io.InputStream {
+                // SourceStore has already checked the exact private binding; do not expand the foreground photo route into an arbitrary file/network URI loader.
+                val uri = Uri.parse(boundReference)
+                require(uri.scheme == "content")
+                return resolver.openInputStream(uri) ?: throw FileNotFoundException("Selected source is unavailable")
+            }
+
+            override suspend fun suggestedDisplayName(boundReference: String): String? {
+                val uri = Uri.parse(boundReference)
+                if (uri.scheme != "content" || uri.authority == "${context.packageName}.capture-staging") return null
+                return displayNames.read {
+                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                        if (it.count != 1 || !it.moveToFirst()) return@use null
+                        val index = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (index < 0 || it.getType(index) != android.database.Cursor.FIELD_TYPE_STRING) return@use null
+                        it.getString(index)?.takeIf { name -> name.length <= 160 }
+                    }
+                }
+            }
+        }
     }
 
     private val context = context.applicationContext
-    private val neuralGeometry by lazy { openNeural(this.context, budget) }
+    private val appearanceRuntime by lazy { appearanceFactory(this.context, budget) }
+    private val neuralGeometry by lazy { openNeural(this.context, budget, appearanceRuntime) }
+
+    internal fun providerAppearanceRuntime(): ProviderAppearanceRuntime? = appearanceRuntime
     internal suspend fun batchRecipeAdmission(pages: List<EditablePage>): app.pristinepage.image.render.ClassicalRecipeAdmission {
         // Draft gestures are synchronous on Main. Take one capability snapshot for the draft; the actual repository save rechecks.
         val available = pages.any { it.recipe.geometry is app.pristinepage.core.recipe.GeometryRecipe.RoughCropDewarp } &&
@@ -129,7 +164,7 @@ class ApplicationServices internal constructor(context: Context, internal val bu
                 val job = currentCoroutineContext()
                 neuralGeometry.curvedAvailability { job.ensureActive() } == NeuralPageDetection.Availability.READY
             }
-        return app.pristinepage.image.render.ClassicalRecipeAdmission { available }
+        return app.pristinepage.image.render.ClassicalRecipeAdmission(neuralGeometry.appearanceRuntime()) { available }
     }
     private val initialization = Mutex()
     private val atelierPhotoGate = Mutex()
@@ -461,7 +496,7 @@ class ApplicationServices internal constructor(context: Context, internal val bu
     }
 
     private fun selectedRenderer(decoder: SourceDecoder) =
-        DefaultRenderCoordinator(decoder, neuralGeometry.geometryEngine(), AppearanceEngine(budget), queue = selectedDecodeQueue)
+        DefaultRenderCoordinator(decoder, neuralGeometry.geometryEngine(), AppearanceEngine(budget, neuralGeometry.appearanceRuntime()), queue = selectedDecodeQueue)
 
     private suspend fun <T : AutoCloseable> selectedLibraryPixels(issuedAt: LibraryActivation,
         produce: suspend (DocumentCatalog, EditablePages, SourceDecoder) -> T,
@@ -593,32 +628,13 @@ class ApplicationServices internal constructor(context: Context, internal val bu
     internal suspend fun archiveAcknowledgedDefaultBackup(ticket: LibraryBackupConfirmation.Ticket): Boolean =
         AndroidLibraryBackupHistory(context).archiveAcknowledged(ticket.operationId, ticket.issuedAt)
 
-    constructor(context: Context) : this(
+    constructor(context: Context) : this(context, { _, _ -> null })
+
+    constructor(context: Context, appearanceFactory: (Context, ImageAllocationBudget) -> ProviderAppearanceRuntime?) : this(
         context.applicationContext,
         ApplicationImageBudget.create(checkNotNull(context.applicationContext.getSystemService(ActivityManager::class.java)).largeMemoryClass),
-        object : SourceInput {
-            private val resolver = context.applicationContext.contentResolver
-
-            override fun open(boundReference: String): java.io.InputStream {
-                // SourceStore has already checked the exact private binding; do not expand the foreground photo route into an arbitrary file/network URI loader.
-                val uri = Uri.parse(boundReference)
-                require(uri.scheme == "content")
-                return resolver.openInputStream(uri) ?: throw FileNotFoundException("Selected source is unavailable")
-            }
-
-            override suspend fun suggestedDisplayName(boundReference: String): String? {
-                val uri = Uri.parse(boundReference)
-                if (uri.scheme != "content" || uri.authority == "${context.packageName}.capture-staging") return null
-                return displayNames.read {
-                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                        if (it.count != 1 || !it.moveToFirst()) return@use null
-                        val index = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        if (index < 0 || it.getType(index) != android.database.Cursor.FIELD_TYPE_STRING) return@use null
-                        it.getString(index)?.takeIf { name -> name.length <= 160 }
-                    }
-                }
-            }
-        },
+        defaultSourceInput(context),
+        appearanceFactory,
     )
 
     suspend fun imports(): ApplicationImports = initialization.withLock {
@@ -998,8 +1014,9 @@ class ApplicationServices internal constructor(context: Context, internal val bu
         readDefaultHome(ticket.activation) { it.store.albumExports.reopen(ticket) }
 
     private fun namedEncoder(graph: ApplicationImports, loan: PrivateImportStore.DefaultSourceRead) =
-        AlbumArtifactEncoder(File(context.cacheDir.canonicalFile, "album-export-scratch"), loan,
-            graph.sourceRenderer.usingDefaultSource(loan), graph.budget, artifactVolume = context.filesDir) { checkpoint ->
+        AlbumArtifactEncoder.withAppearance(File(context.cacheDir.canonicalFile, "album-export-scratch"), loan,
+            graph.sourceRenderer.usingDefaultSource(loan), graph.budget, context.filesDir,
+            neuralGeometry.appearanceRuntime()) { checkpoint ->
             neuralGeometry.curvedAvailability(checkpoint) == NeuralPageDetection.Availability.READY
         }
 
@@ -1344,7 +1361,8 @@ class ApplicationServices internal constructor(context: Context, internal val bu
             } else store.documents.reconcile()
             currentCoroutineContext().ensureActive()
             return ApplicationImports(store, PhotoImportController(store.selections, store.sources, store), SourceDecoder(store.scopedDefaultOriginals(), normalizer),
-                budget, report, activation, decodeQueue, startupDeferred = !canReconcile, geometryEngine = neuralGeometry.geometryEngine())
+                budget, report, activation, decodeQueue, startupDeferred = !canReconcile, geometryEngine = neuralGeometry.geometryEngine(),
+                appearance = neuralGeometry.appearanceRuntime())
                 .also {
                     defaultOperations = DefaultLibraryOperations(activation, it)
                     initialized = it
@@ -1372,6 +1390,7 @@ class ApplicationServices internal constructor(context: Context, internal val bu
 class ApplicationImports internal constructor(val store: PrivateImportStore, val photoImports: PhotoImportController, val decoder: SourceDecoder,
     val budget: ImageAllocationBudget, initialRecovery: RecoveryReport, val activation: LibraryActivation,
     private val decodeQueue: Mutex = Mutex(), startupDeferred: Boolean = false, geometryEngine: GeometryEngine = GeometryEngine(budget),
+    appearance: ProviderAppearanceRuntime? = null,
 ) : AutoCloseable {
     @Volatile var startupRecovery = initialRecovery
         private set
@@ -1390,7 +1409,7 @@ class ApplicationImports internal constructor(val store: PrivateImportStore, val
         }
     }
 
-    internal val sourceRenderer = DefaultRenderCoordinator(decoder, geometryEngine, AppearanceEngine(budget), queue = decodeQueue)
+    internal val sourceRenderer = DefaultRenderCoordinator(decoder, geometryEngine, AppearanceEngine(budget, appearance), queue = decodeQueue)
     /** One queue per initialized Application graph, sharing the SAME decoded/intermediate/retained-output allowance. A val, not a factory/getter: Activity/editor consumers must not create independent processing slots or budgets. Construction opens no files and starts no work. */
     val renderer: RenderCoordinator = object : RenderCoordinator {
         override suspend fun render(request: RenderRequest): RenderResult = try {

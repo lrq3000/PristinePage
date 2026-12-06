@@ -219,7 +219,7 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
             refuse(OperationErrorCode.INVALID_INPUT, "invalid_ocr_render_fallback")
         }
         GeometryEngine.validateOutput(target, size, request.recipe.geometry !is GeometryRecipe.None)
-        AppearanceEngine.preflight(request.recipe, request.protectionMaskId != null, request.fallback)
+        AppearanceEngine.preflight(request.recipe, request.protectionMaskId != null, request.fallback, appearance.provider)
         if (request.protectionMaskId != null) refuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "durable_render_mask_not_implemented")
         if (request.output.purpose == RenderPurpose.DETAIL_CROP && size != target) refuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "detail_context_not_implemented")
         val learned = request.recipe.geometry as? GeometryRecipe.RoughCropDewarp ?: return null

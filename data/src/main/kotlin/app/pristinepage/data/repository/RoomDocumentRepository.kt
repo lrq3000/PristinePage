@@ -653,8 +653,13 @@ class RoomDocumentRepository @JvmOverloads constructor(private val metadata: Met
         }
         val masks = snapshot.masks
         val learned = recipe.geometry as? GeometryRecipe.RoughCropDewarp
-        if (learned != null && (!app.pristinepage.core.recipe.PaddleUvDoc.supports(learned) || masks.links.isNotEmpty()) ||
-            recipe.appearance is AppearanceRecipe.ProviderAppearanceV1) reject(OperationErrorCode.PROVIDER_UNAVAILABLE, "provider_asset_pinning_not_ready", pageId)
+        // Provider appearance is admitted by the injected RecipeAdmission, which
+        // checks the exact installed profile and asset. The immutable recipe's
+        // ProviderReference is the persisted asset/profile pin; no live runtime is
+        // consulted by the metadata writer.
+        if (learned != null && (!app.pristinepage.core.recipe.PaddleUvDoc.supports(learned) || masks.links.isNotEmpty())) {
+            reject(OperationErrorCode.PROVIDER_UNAVAILABLE, "provider_asset_pinning_not_ready", pageId)
+        }
         admission.check(recipe, masks.links.any { it.role == "PROTECTION" })?.let { throw RepositoryFailure(it) }
         return Prepared(page, current, recipe, RecipeCodec.encode(recipe), RecipeCodec.hash(recipe), masks, restored, snapshot.source.sourceBlobId)
     }

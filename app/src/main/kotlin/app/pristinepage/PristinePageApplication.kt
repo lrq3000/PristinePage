@@ -6,6 +6,8 @@ import app.pristinepage.design.AtelierPreferences
 import app.pristinepage.export.NamedExportRecovery
 import app.pristinepage.export.NamedExportWake
 import app.pristinepage.image.BundledOcrRuntime
+import app.pristinepage.image.decode.ImageAllocationBudget
+import app.pristinepage.image.provider.ProviderAppearanceRuntime
 import app.pristinepage.ocr.SavedOcrAppSignals
 import app.pristinepage.ocr.SavedOcrApplication
 import app.pristinepage.ocr.SavedOcrScheduling
@@ -20,8 +22,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /** Process lifetime owns the service root. No eager camera permission, provider read, database open or background-completion promise is attached to Application.onCreate. */
-class PristinePageApplication : Application() {
-    val services: ApplicationServices by lazy { ApplicationServices(this) }
+open class PristinePageApplication : Application() {
+    /** Release composition returns null; the debug subclass supplies the private candidate runtime. */
+    protected open fun appearanceFactory(): (android.content.Context, ImageAllocationBudget) -> ProviderAppearanceRuntime? = { _, _ -> null }
+
+    open val services: ApplicationServices by lazy { ApplicationServices(this, appearanceFactory()) }
     internal val atelierPreferences by lazy { AtelierPreferences(this) }
     private val runtimeReady = MutableStateFlow(false)
     internal val ocrRuntimeReady = runtimeReady.asStateFlow()
