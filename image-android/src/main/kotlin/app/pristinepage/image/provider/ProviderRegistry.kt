@@ -23,15 +23,16 @@ internal data class ProviderManifest(
 internal data class ProviderCandidateState(
     val manifest: ProviderManifest,
     val assetStatus: ModelAssetStatus?,
+    val selectable: Boolean,
 ) {
-    val executionBlock: ProviderExecutionBlock get() = ProviderExecutionBlock.ANDROID_RUNTIME_UNQUALIFIED
-    val selectable: Boolean get() = false
+    val executionBlock: ProviderExecutionBlock? get() = if (selectable) null else ProviderExecutionBlock.ANDROID_RUNTIME_UNQUALIFIED
 }
 
 /** Local-only, read-only enumeration. Call off the UI thread: the store hashes the actual installed bytes. */
 internal class ProviderRegistry(
     private val store: ModelAssetStore,
     manifests: List<ProviderManifest> = candidates,
+    private val cpuAvailable: () -> Boolean = { false },
 ) {
     private val entries = manifests.toList()
 
@@ -41,18 +42,22 @@ internal class ProviderRegistry(
         } catch (_: IOException) {
             null
         }
-        ProviderCandidateState(manifest, integrity)
+        val selectable = integrity == ModelAssetStatus.VERIFIED && manifest.role == ProviderRole.DETECTION &&
+            manifest.profileId == "docquad_heatmap_minimal_v1" && manifest.format == ProviderModelFormat.ORT &&
+            manifest.asset.peakInferenceBytes != null && cpuAvailable()
+        ProviderCandidateState(manifest, integrity, selectable)
     }
 
-    private companion object {
-        val candidates = listOf(
-            ProviderManifest(
-                "docquad_heatmap_minimal_v1", ProviderRole.DETECTION, ProviderModelFormat.ORT,
-                ModelAssetSpec(
-                    "docquad", 1, 13_404_960L,
-                    "f0f2f52d7d79ff02d346c8f9d0c9e903407366aeea1747cdcff160c401e3e72a", peakInferenceBytes = null,
-                ),
+    companion object {
+        val docQuad = ProviderManifest(
+            "docquad_heatmap_minimal_v1", ProviderRole.DETECTION, ProviderModelFormat.ORT,
+            ModelAssetSpec(
+                "docquad", 1, 13_404_960L,
+                "f0f2f52d7d79ff02d346c8f9d0c9e903407366aeea1747cdcff160c401e3e72a", peakInferenceBytes = null,
             ),
+        )
+        private val candidates = listOf(
+            docQuad,
             ProviderManifest(
                 "paddle_uvdoc_image_source_v1", ProviderRole.GEOMETRY_IMAGE, ProviderModelFormat.ONNX,
                 ModelAssetSpec(
