@@ -14,6 +14,15 @@ import app.pristinepage.data.repository.RenderIntentQueries
 internal data class NamedWakeRow(val position: Long, val jobId: String?)
 
 @Dao abstract class ExportSnapshotDao : ExportSnapshotQueries, RenderIntentQueries {
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    abstract override fun insertExportAssetPin(row: AssetPinRow)
+
+    @Query("""SELECT COUNT(*)=1 AND COUNT(CASE WHEN assetSha256=:hash AND providerId=:provider AND manifest=:manifest THEN 1 END)=1
+        FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner""")
+    abstract override fun matchesExportAssetPin(owner: String, hash: String, provider: String, manifest: ByteArray): Boolean
+
+    @Query("""DELETE FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner AND assetSha256=:hash AND providerId=:provider AND manifest=:manifest""")
+    internal abstract fun releaseExportAssetPin(owner: String, hash: String, provider: String, manifest: ByteArray): Int
     // Return only a scalar before Room extracts any settings bytes. SQLite length(BLOB) reads its byte count, not a Kotlin ByteArray; type checks prevent coercion of corrupt storage classes.
     // Both queries match the caller's canonical snapshotId by exact key. Other projected IDs and hashes need both extents because length(TEXT) stops at NUL.
     // Bound state and fallback text to four UTF-8 bytes per allowed character without deciding which values the typed reader supports.

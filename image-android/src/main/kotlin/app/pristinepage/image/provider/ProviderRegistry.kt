@@ -1,6 +1,7 @@
 package app.pristinepage.image.provider
 
 import java.io.IOException
+import app.pristinepage.core.recipe.PaddleUvDoc
 
 internal enum class ProviderRole { DETECTION, GEOMETRY_IMAGE }
 
@@ -36,15 +37,19 @@ internal class ProviderRegistry(
 ) {
     private val entries = manifests.toList()
 
-    fun states(): List<ProviderCandidateState> = entries.map { manifest ->
+    fun states(checkpoint: () -> Unit = {}): List<ProviderCandidateState> = entries.map { manifest ->
         val integrity = try {
-            store.status(manifest.asset)
+            store.status(manifest.asset, checkpoint)
         } catch (_: IOException) {
             null
         }
-        val selectable = integrity == ModelAssetStatus.VERIFIED && manifest.role == ProviderRole.DETECTION &&
-            manifest.profileId == "docquad_heatmap_minimal_v1" && manifest.format == ProviderModelFormat.ORT &&
-            manifest.asset.peakInferenceBytes != null && cpuAvailable()
+        val supported = when (manifest.profileId) {
+            docQuad.profileId -> manifest.role == ProviderRole.DETECTION && manifest.format == ProviderModelFormat.ORT
+            PaddleUvDoc.ID -> manifest.role == ProviderRole.GEOMETRY_IMAGE && manifest.format == ProviderModelFormat.ONNX &&
+                manifest.asset.copy(peakInferenceBytes = null) == uvDoc.asset
+            else -> false
+        }
+        val selectable = integrity == ModelAssetStatus.VERIFIED && supported && manifest.asset.peakInferenceBytes != null && cpuAvailable()
         ProviderCandidateState(manifest, integrity, selectable)
     }
 
@@ -56,15 +61,10 @@ internal class ProviderRegistry(
                 "f0f2f52d7d79ff02d346c8f9d0c9e903407366aeea1747cdcff160c401e3e72a", peakInferenceBytes = null,
             ),
         )
-        private val candidates = listOf(
-            docQuad,
-            ProviderManifest(
-                "paddle_uvdoc_image_source_v1", ProviderRole.GEOMETRY_IMAGE, ProviderModelFormat.ONNX,
-                ModelAssetSpec(
-                    "paddle-uvdoc", 1, 31_684_150L,
-                    "54cab30dc2cf347b4f3d6971c833b1c3d84f5ef17280f1f6d15796bff20e63d6", peakInferenceBytes = null,
-                ),
-            ),
+        val uvDoc = ProviderManifest(
+            PaddleUvDoc.ID, ProviderRole.GEOMETRY_IMAGE, ProviderModelFormat.ONNX,
+            ModelAssetSpec("paddle-uvdoc", 1, 31_684_150L, PaddleUvDoc.SHA256, peakInferenceBytes = null),
         )
+        private val candidates = listOf(docQuad, uvDoc)
     }
 }

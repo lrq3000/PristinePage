@@ -77,7 +77,7 @@ import app.pristinepage.core.pipeline.RenderStatus
 import app.pristinepage.image.render.DefaultRenderCoordinator
 import app.pristinepage.image.render.GeometryEngine
 import app.pristinepage.image.render.AppearanceEngine
-import app.pristinepage.image.render.ClassicalRecipeAdmission
+import app.pristinepage.image.provider.NeuralPageDetection
 import app.pristinepage.image.ocr.SavedOcrPreparer
 import app.pristinepage.image.preview.OriginalPreviewBitmap
 import app.pristinepage.image.preview.OriginalPreviewBitmapLoader
@@ -112,12 +112,25 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /** An explicit application-owned composition, not an Activity-scoped allowance or a global lookup registry. Construction opens no DB/provider; the first suspending request serializes initialization and actual recovery. A failed/canceled initialization is not cached as a clean startup. */
-class ApplicationServices(context: Context, internal val budget: ImageAllocationBudget, private val provider: SourceInput) {
+class ApplicationServices internal constructor(context: Context, internal val budget: ImageAllocationBudget, private val provider: SourceInput,
+    openNeural: (Context, ImageAllocationBudget) -> NeuralPageDetection) {
+    constructor(context: Context, budget: ImageAllocationBudget, provider: SourceInput) :
+        this(context, budget, provider, NeuralPageDetection.Companion::open)
     private companion object {
         val displayNames = OptionalSourceDisplayName(Dispatchers.IO.asExecutor(), timeoutMillis = 750)
     }
 
     private val context = context.applicationContext
+    private val neuralGeometry by lazy { openNeural(this.context, budget) }
+    internal suspend fun batchRecipeAdmission(pages: List<EditablePage>): app.pristinepage.image.render.ClassicalRecipeAdmission {
+        // Draft gestures are synchronous on Main. Take one capability snapshot for the draft; the actual repository save rechecks.
+        val available = pages.any { it.recipe.geometry is app.pristinepage.core.recipe.GeometryRecipe.RoughCropDewarp } &&
+            withContext(Dispatchers.IO) {
+                val job = currentCoroutineContext()
+                neuralGeometry.curvedAvailability { job.ensureActive() } == NeuralPageDetection.Availability.READY
+            }
+        return app.pristinepage.image.render.ClassicalRecipeAdmission { available }
+    }
     private val initialization = Mutex()
     private val atelierPhotoGate = Mutex()
     private data class AtelierPhoto(val draftId: String, val generation: Long, val request: PhotoImportRequest)
@@ -135,7 +148,7 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
             override suspend fun inspectForIngest(file: File, expectedByteSha256: String) =
                 selectedDecodeQueue.withLock { inspector.inspectForIngest(file, expectedByteSha256) }
         }
-        SelectedAtelierDraftStore(context, provider, queuedInspector, ClassicalRecipeAdmission())
+        SelectedAtelierDraftStore(context, provider, queuedInspector, neuralGeometry.recipeAdmission())
     }
     private val selectedAtelier by lazy {
         SelectedAtelierDraftActions(context, selectedDrafts, budget, selectedDecodeQueue,
@@ -448,7 +461,7 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
     }
 
     private fun selectedRenderer(decoder: SourceDecoder) =
-        DefaultRenderCoordinator(decoder, GeometryEngine(budget), AppearanceEngine(budget), queue = selectedDecodeQueue)
+        DefaultRenderCoordinator(decoder, neuralGeometry.geometryEngine(), AppearanceEngine(budget), queue = selectedDecodeQueue)
 
     private suspend fun <T : AutoCloseable> selectedLibraryPixels(issuedAt: LibraryActivation,
         produce: suspend (DocumentCatalog, EditablePages, SourceDecoder) -> T,
@@ -477,7 +490,7 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
                 val scratch = selectedLibraryScratch()
                 val result = try {
                     libraryStartup.advanceSelectedRecipeEdit(scratch, identity.issuedAt,
-                        java.util.UUID.randomUUID().toString(), identity.documentId, identity.pageId, revision, ClassicalRecipeAdmission(),
+                        java.util.UUID.randomUUID().toString(), identity.documentId, identity.pageId, revision, neuralGeometry.recipeAdmission(),
                         onPublicationStarted = ::publicationStarted, onPointerVerified = ::pointerVerified) { recipe }
                 } catch (_: CatalogRevisionSpendUnconfirmed) {
                     throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, false, "editor_save_attempt_unconfirmed", identity.pageId.value))
@@ -582,7 +595,7 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
 
     constructor(context: Context) : this(
         context.applicationContext,
-        ApplicationImageBudget.create(checkNotNull(context.applicationContext.getSystemService(ActivityManager::class.java)).memoryClass),
+        ApplicationImageBudget.create(checkNotNull(context.applicationContext.getSystemService(ActivityManager::class.java)).largeMemoryClass),
         object : SourceInput {
             private val resolver = context.applicationContext.contentResolver
 
@@ -986,7 +999,9 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
 
     private fun namedEncoder(graph: ApplicationImports, loan: PrivateImportStore.DefaultSourceRead) =
         AlbumArtifactEncoder(File(context.cacheDir.canonicalFile, "album-export-scratch"), loan,
-            graph.sourceRenderer.usingDefaultSource(loan), graph.budget, artifactVolume = context.filesDir)
+            graph.sourceRenderer.usingDefaultSource(loan), graph.budget, artifactVolume = context.filesDir) { checkpoint ->
+            neuralGeometry.curvedAvailability(checkpoint) == NeuralPageDetection.Availability.READY
+        }
 
     /** Borrow the issuing port through the actual external operation and its cleanup; nothing returns a live port. */
     internal suspend fun <T : Any> useDefaultAlbumExport(issuedAt: LibraryActivation,
@@ -1321,7 +1336,7 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
             override suspend fun inspectForIngest(file: File, expectedByteSha256: String) =
                 decodeQueue.withLock { normalizer.inspectForIngest(file, expectedByteSha256) }
         }
-        val store = PrivateImportStore.openDefault(context, provider, ingress, ClassicalRecipeAdmission(), activation)
+        val store = PrivateImportStore.openDefault(context, provider, ingress, neuralGeometry.recipeAdmission(), activation)
         try {
             // A verified completed Move may still need its exact source projection. Do not run background startup repairs ahead of the explicit recovery action.
             val report = if (!canReconcile) {
@@ -1329,7 +1344,7 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
             } else store.documents.reconcile()
             currentCoroutineContext().ensureActive()
             return ApplicationImports(store, PhotoImportController(store.selections, store.sources, store), SourceDecoder(store.scopedDefaultOriginals(), normalizer),
-                budget, report, activation, decodeQueue, startupDeferred = !canReconcile)
+                budget, report, activation, decodeQueue, startupDeferred = !canReconcile, geometryEngine = neuralGeometry.geometryEngine())
                 .also {
                     defaultOperations = DefaultLibraryOperations(activation, it)
                     initialized = it
@@ -1356,7 +1371,7 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
 /** One identity/lifetime for foreground import and later source consumption. Reports describe implemented recovery domains only; a blocked report is not successful provider resumption or all-domain integrity proof. */
 class ApplicationImports internal constructor(val store: PrivateImportStore, val photoImports: PhotoImportController, val decoder: SourceDecoder,
     val budget: ImageAllocationBudget, initialRecovery: RecoveryReport, val activation: LibraryActivation,
-    private val decodeQueue: Mutex = Mutex(), startupDeferred: Boolean = false,
+    private val decodeQueue: Mutex = Mutex(), startupDeferred: Boolean = false, geometryEngine: GeometryEngine = GeometryEngine(budget),
 ) : AutoCloseable {
     @Volatile var startupRecovery = initialRecovery
         private set
@@ -1375,7 +1390,7 @@ class ApplicationImports internal constructor(val store: PrivateImportStore, val
         }
     }
 
-    internal val sourceRenderer = DefaultRenderCoordinator(decoder, GeometryEngine(budget), AppearanceEngine(budget), queue = decodeQueue)
+    internal val sourceRenderer = DefaultRenderCoordinator(decoder, geometryEngine, AppearanceEngine(budget), queue = decodeQueue)
     /** One queue per initialized Application graph, sharing the SAME decoded/intermediate/retained-output allowance. A val, not a factory/getter: Activity/editor consumers must not create independent processing slots or budgets. Construction opens no files and starts no work. */
     val renderer: RenderCoordinator = object : RenderCoordinator {
         override suspend fun render(request: RenderRequest): RenderResult = try {

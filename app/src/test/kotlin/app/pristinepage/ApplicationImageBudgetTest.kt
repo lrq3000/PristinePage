@@ -31,6 +31,22 @@ class ApplicationImageBudgetTest {
         assertEquals(0L, b.usedBytes)
     }
 
+    @Test fun retainedOrdinaryImagesAndCurvedPagesCompeteForTheSameCappedAllowance() {
+        val fullJpeg = 140_750_336L
+        val normal = budget(192)
+        assertEquals(96L shl 20, normal.capacityBytes)
+        assertThrows(RepositoryFailure::class.java) { normal.reserve(fullJpeg) }
+        for (heapClass in listOf(384, 512)) {
+            val shared = budget(heapClass)
+            assertEquals(192L shl 20, shared.capacityBytes)
+            shared.reserve(shared.capacityBytes - fullJpeg).use {
+                shared.reserve(1).use { assertThrows(RepositoryFailure::class.java) { shared.reserve(fullJpeg) } }
+                shared.reserve(fullJpeg).use { assertEquals(0L, shared.availableBytes.value) }
+            }
+            assertEquals(shared.capacityBytes, shared.availableBytes.value)
+        }
+    }
+
     @Test fun hugeMemoryClassCannotOverflowOrRemoveThe192MiBCeiling() {
         for (memoryClass in listOf(384, 1024, Int.MAX_VALUE)) {
             val b = budget(memoryClass); assertEquals(201_326_592L, b.capacityBytes)

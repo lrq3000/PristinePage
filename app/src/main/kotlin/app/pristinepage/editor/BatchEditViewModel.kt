@@ -42,13 +42,14 @@ internal class BatchEditViewModel(
     private val onPagesSaved: (LibraryActivation, DocumentId, List<PageId>) -> Unit,
     private val onUnconfirmedMutation: (LibraryActivation) -> Unit,
     private val scope: CoroutineScope? = null,
+    private val draftAdmission: suspend (List<EditablePage>) -> ClassicalRecipeAdmission = { ClassicalRecipeAdmission() },
 ) : ViewModel() {
     constructor(
         services: ApplicationServices,
         onPagesSaved: (LibraryActivation, DocumentId, List<PageId>) -> Unit,
         onUnconfirmedMutation: (LibraryActivation) -> Unit,
     ) : this(services::loadDefaultAlbum, services::loadDefaultBatchPages, services::applyDefaultBatch,
-        services::undoDefaultBatch, onPagesSaved, onUnconfirmedMutation)
+        services::undoDefaultBatch, onPagesSaved, onUnconfirmedMutation, draftAdmission = services::batchRecipeAdmission)
 
     private val commands get() = scope ?: viewModelScope
     private val mutable = MutableStateFlow(BatchHost())
@@ -149,8 +150,8 @@ internal class BatchEditViewModel(
         }
     }
 
-    private fun startDraft(activation: LibraryActivation, pages: List<EditablePage>, selection: Set<PageId> = emptySet()): BatchEditSession {
-        val admission = ClassicalRecipeAdmission()
+    private suspend fun startDraft(activation: LibraryActivation, pages: List<EditablePage>, selection: Set<PageId> = emptySet()): BatchEditSession {
+        val admission = draftAdmission(pages)
         return BatchEditSession(pages, { _, recipe -> admission.check(recipe, false) },
             { document, revision, changes -> applyBatch(activation, document, revision, changes) }, selection)
     }

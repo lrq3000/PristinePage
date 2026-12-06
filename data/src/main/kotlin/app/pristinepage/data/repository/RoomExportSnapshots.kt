@@ -3,6 +3,7 @@ package app.pristinepage.data.repository
 import app.pristinepage.core.pipeline.*
 import app.pristinepage.core.recipe.AppearanceRecipe
 import app.pristinepage.core.recipe.GeometryRecipe
+import app.pristinepage.core.recipe.PaddleUvDoc
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.data.db.*
 import app.pristinepage.data.model.*
@@ -126,6 +127,11 @@ class RoomExportSnapshots private constructor(
                 if (freshOnly && row.state != "FROZEN") reject(id, OperationErrorCode.REVISION_CONFLICT, "export_snapshot_not_fresh")
                 if (!queries.exportPagesAreBounded(id.value)) invalidMetadata(id)
                 val pages = queries.exportPages(id.value)
+                for (page in pages) {
+                    if (page.assetSetSha256 == OrdinaryExportProfile.uvDocAssetSetHash && !queries.matchesExportAssetPin(
+                            "export-page-v1/${id.value}/${page.ordinal}", PaddleUvDoc.SHA256, PaddleUvDoc.ID, page.providers
+                        )) reject(id, OperationErrorCode.INTEGRITY_FAILED, "export_uvdoc_pin_invalid")
+                }
                 return if (!detach) SnapshotRead(id, row, pages) else SnapshotRead(
                     id, row.copy(settings = row.settings.copyOf()),
                     pages.map { it.copy(recipe = it.recipe.copyOf(), masks = it.masks.copyOf(), providers = it.providers.copyOf()) },
@@ -184,7 +190,11 @@ class RoomExportSnapshots private constructor(
                 val jobIds = ArrayList<JobId>()
                 for (page in prepared.rows) {
                     queries.insertExportPage(page)
-                    pin("EXPORT_PAGE", "export-page-v1/${snapshotId.value}/${page.ordinal}", page.sourceId, now)
+                    val owner = "export-page-v1/${snapshotId.value}/${page.ordinal}"
+                    pin("EXPORT_PAGE", owner, page.sourceId, now)
+                    if (page.assetSetSha256 == OrdinaryExportProfile.uvDocAssetSetHash) {
+                        queries.insertExportAssetPin(AssetPinRow("EXPORT_PAGE", owner, PaddleUvDoc.SHA256, PaddleUvDoc.ID, page.providers))
+                    }
                     if (named) continue // The single named producer consumes these pins directly and does not promise a separate render cache.
                     val recipe = RecipeCodec.decode(page.recipe)
                     val request = RenderRequest(page.sourceId, page.pixelSha256, page.originalPageId, page.recipeRevision, recipe, settings.pages[page.ordinal].output, 0, null, FallbackPolicy.FAIL)
@@ -244,6 +254,9 @@ class RoomExportSnapshots private constructor(
 
         val masks = "[]".toByteArray()
         val providers = profile.providerDescriptor()
+        val namedJpeg = album != null && settings.format == ExportFormat.JPEG
+        val providerBound = if (namedJpeg) maxOf(profile.providerDescriptor(PaddleUvDoc.reference).size,
+            profile.providerDescriptor(PaddleUvDoc.nativeReference).size) else providers.size
         val budget = ExportSnapshotIdentity.MetadataBudget(ExportSettingsCodec.encode(settings).size)
         // Both preparations run this bounded pass inside their own transaction. Admit the entire exact reviewed set before the first recipe BLOB projection; indexed revision lookups neither scan nor count retained history.
         for ((ordinal, page) in pages.withIndex()) {
@@ -265,7 +278,7 @@ class RoomExportSnapshots private constructor(
             val extent = bounds.recipeBlobByteCount(page.pageId, page.currentRecipeRevision)
                 ?: reject(OperationErrorCode.INTEGRITY_FAILED, "recipe_history_missing", page.pageId)
             try {
-                budget.addPage(extent, masks.size, providers.size)
+                budget.addPage(extent, masks.size, providerBound)
             } catch (_: IllegalArgumentException) {
                 reject(OperationErrorCode.INTEGRITY_FAILED, "export_metadata_invalid", documentId.value)
             }
@@ -281,13 +294,16 @@ class RoomExportSnapshots private constructor(
             if (stored.recipeSchemaVersion != 1) reject(OperationErrorCode.UNSUPPORTED_VERSION, "stored_recipe_unreadable", page.pageId)
             val recipe = try { RecipeCodec.decode(stored.canonicalRecipe) } catch (_: IllegalArgumentException) { reject(OperationErrorCode.UNSUPPORTED_VERSION, "stored_recipe_unreadable", page.pageId) }
             if (stored.pageId != page.pageId || stored.sourceId != source.sourceId || stored.recipeRevision != page.currentRecipeRevision) reject(OperationErrorCode.INTEGRITY_FAILED, "recipe_binding_invalid", page.pageId)
-            // Do not omit masks/assets or rerun an accepted failure because their full proof/pin-transfer protocols are not wired in this first ordinary path.
+            // Only the single-page album JPEG producer can authenticate a UVDoc stage. Other consumers must not silently omit the provider.
             if (bounds.recipeHasMasks(page.pageId, page.currentRecipeRevision)) reject(OperationErrorCode.PROVIDER_UNAVAILABLE, "export_mask_freeze_unavailable", page.pageId)
-            if (recipe.geometry is GeometryRecipe.RoughCropDewarp || recipe.appearance is AppearanceRecipe.ProviderAppearanceV1) reject(OperationErrorCode.PROVIDER_UNAVAILABLE, "export_provider_freeze_unavailable", page.pageId)
+            val learned = recipe.geometry as? GeometryRecipe.RoughCropDewarp
+            if (learned != null && (!namedJpeg || !PaddleUvDoc.supports(learned)) || recipe.appearance is AppearanceRecipe.ProviderAppearanceV1) reject(OperationErrorCode.PROVIDER_UNAVAILABLE, "export_provider_freeze_unavailable", page.pageId)
             val output = settings.pages[ordinal]
             if (output.fallbackPolicy != FallbackPolicy.FAIL) reject(OperationErrorCode.PROVIDER_UNAVAILABLE, "accepted_render_freeze_unavailable", page.pageId)
             bindings += ExportSourceBinding(source, blob)
-            ExportPageRow(snapshotId.value, ordinal, page.pageId, source.sourceId, blob.sourceBlobId, blob.byteSha256, source.pixelSha256, source.width, source.height, source.conversionFingerprint, stored.recipeRevision, stored.recipeSchemaVersion, stored.canonicalRecipe.copyOf(), stored.recipeSha256, masks.copyOf(), providers.copyOf(), OrdinaryExportProfile.emptyAssetSetHash, rendererVersion, output.requestedOutput.size.width, output.requestedOutput.size.height, output.output.size.width, output.output.size.height, output.fallbackPolicy.name, null, null)
+            val descriptor = learned?.let { profile.providerDescriptor(it.provider) } ?: providers.copyOf()
+            val assetSet = if (learned != null) OrdinaryExportProfile.uvDocAssetSetHash else OrdinaryExportProfile.emptyAssetSetHash
+            ExportPageRow(snapshotId.value, ordinal, page.pageId, source.sourceId, blob.sourceBlobId, blob.byteSha256, source.pixelSha256, source.width, source.height, source.conversionFingerprint, stored.recipeRevision, stored.recipeSchemaVersion, stored.canonicalRecipe.copyOf(), stored.recipeSha256, masks.copyOf(), descriptor, assetSet, rendererVersion, output.requestedOutput.size.width, output.requestedOutput.size.height, output.output.size.width, output.output.size.height, output.fallbackPolicy.name, null, null)
         }
         val identity = try { ExportSnapshotIdentity.create(documentId, revision, settings, rows) } catch (_: IllegalArgumentException) { reject(OperationErrorCode.INTEGRITY_FAILED, "export_metadata_invalid", documentId.value) }
         return Prepared(rows, bindings, identity)

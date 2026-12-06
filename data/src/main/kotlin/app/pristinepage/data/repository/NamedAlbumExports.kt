@@ -217,8 +217,12 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
                         val pins = frozen.pages.map { page ->
                             val pageOwner = "export-page-v1/${id.value}/${page.ordinal}"
                             val source = page.sourceId.value
+                            if (page.assetSetHash == OrdinaryExportProfile.uvDocAssetSetHash) {
+                                // Capture validated the singleton pin. Remove it only in this atomic retirement of its exact owner.
+                                if (frozen.settings.format != ExportFormat.JPEG || dao.releaseExportAssetPin(pageOwner,
+                                        app.pristinepage.core.recipe.PaddleUvDoc.SHA256, app.pristinepage.core.recipe.PaddleUvDoc.ID, page.providers) != 1) integrity(id.value)
+                            } else if (page.assetSetHash != OrdinaryExportProfile.emptyAssetSetHash) integrity(id.value)
                             if (page.acceptedRenderId != null || !page.masks.contentEquals("[]".encodeToByteArray()) ||
-                                page.assetSetHash != OrdinaryExportProfile.emptyAssetSetHash ||
                                 !dao.exactNamedExportPin(pageOwner, source) || dao.namedRetirementHasOtherPin(pageOwner)
                             ) integrity(id.value)
                             pageOwner to source

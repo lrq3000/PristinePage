@@ -131,6 +131,22 @@ class NamedExportDispatchTest(unittest.TestCase):
         self.db.execute("UPDATE ExportArtifact SET pageCount=4294967297")
         self.assertIsNone(self.query("namedReadyArtifact", **args).fetchone())
 
+    def test_retirement_releases_only_the_exact_uvdoc_pin(self):
+        owner = f"export-page-v1/{self.snapshot}/0"
+        other = f"export-page-v1/{UUID(int=42)}/0"
+        pin = dict(owner=owner, hash="54cab30dc2cf347b4f3d6971c833b1c3d84f5ef17280f1f6d15796bff20e63d6",
+                   provider="paddle_uvdoc_image_source_v1", manifest=b"frozen descriptor")
+        for kind, key in [("EXPORT_PAGE", owner), ("EXPORT_PAGE", other), ("RECIPE_HISTORY", owner)]:
+            self.db.execute("INSERT INTO AssetPin VALUES (?,?,?,?,?)", (kind, key, pin["hash"], pin["provider"], pin["manifest"]))
+        for mismatch in [dict(owner="unknown"), dict(hash="0" * 64), dict(provider="other"), dict(manifest=b"changed")]:
+            self.assertEqual(0, self.query("releaseExportAssetPin", **(pin | mismatch)).rowcount)
+        self.assertEqual((1,), self.query("namedRetirementHasOtherPin", owner=owner).fetchone())
+        self.assertEqual(1, self.query("releaseExportAssetPin", **pin).rowcount)
+        self.assertEqual((0,), self.query("namedRetirementHasOtherPin", owner=owner).fetchone())
+        self.assertEqual(0, self.query("releaseExportAssetPin", **pin).rowcount)
+        self.assertEqual({("EXPORT_PAGE", other), ("RECIPE_HISTORY", owner)},
+                         set(self.db.execute("SELECT ownerType,ownerId FROM AssetPin")))
+
     def test_final_attempt_is_rediscovered_for_terminal_settlement(self):
         self.db.execute("""UPDATE Job SET state='RUNNING', attempt=3, leaseGeneration=3,
             leaseOwner=?, leaseUntil=900 WHERE jobId=?""", (self.owner, self.job))

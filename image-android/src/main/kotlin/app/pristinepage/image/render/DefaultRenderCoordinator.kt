@@ -4,6 +4,7 @@ import app.pristinepage.core.geometry.GeometrySizing
 import app.pristinepage.core.pipeline.*
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.SourceBinding
+import app.pristinepage.core.recipe.PaddleUvDoc
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.PrivateImportStore.DefaultSourceRead
 import app.pristinepage.data.repository.ExportSourceBinding
@@ -12,6 +13,8 @@ import app.pristinepage.image.decode.ImageAllocationBudget
 import app.pristinepage.image.decode.SourceDecoder
 import app.pristinepage.image.decode.sourceParserBytes
 import app.pristinepage.image.preview.PreviewProcessing
+import app.pristinepage.image.provider.UvDocRenderer
+import app.pristinepage.image.provider.ModelAssetStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
@@ -84,7 +87,10 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
             if (expected != null && (request.fallback != FallbackPolicy.FAIL || request.output.purpose != RenderPurpose.EXPORT)) {
                 refuse(OperationErrorCode.INVALID_INPUT, "invalid_producer_render_policy")
             }
-            preflight(request)
+            return preflight(request, checkpoint).use { asset -> renderSource(asset, checkpoint) }
+        }
+
+        private suspend fun renderSource(asset: ModelAssetStore.Lease?, checkpoint: () -> Unit): RenderResult {
             var final: AppearanceRaster? = null
             var transferred = false
             try {
@@ -101,18 +107,25 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
                     val actual = SourceBinding(info.sourcePixelHash, info.normalizedSize, info.conversionFingerprint)
                     if (actual != request.recipe.geometry.source || actual.sourcePixelHash != request.sourcePixelHash) refuse(OperationErrorCode.INVALID_INPUT, "render_source_binding_mismatch")
                     records.add(StageRecord("source_decode_v1", 1, null, "OK", info.encodedSize, info.normalizedSize, listOf("SOURCE_BYTES_VERIFIED", "SOURCE_PIXELS_VERIFIED")))
-                    active = when (request.recipe.geometry) {
+                    active = when (val shape = request.recipe.geometry) {
                         is GeometryRecipe.None -> "geometry_none_v1"
                         is GeometryRecipe.Perspective -> "perspective_v1"
                         is GeometryRecipe.ManualCurve -> "manual_ruled_v1"
                         is GeometryRecipe.ManualCurveFourSides -> "manual_four_sides_v1"
                         is GeometryRecipe.Bezier -> "atelier_bezier_v1"
-                        is GeometryRecipe.RoughCropDewarp -> "rough_crop_dewarp_v1"
+                        is GeometryRecipe.RoughCropDewarp -> shape.provider.providerId
                     }
                     inputSize = info.normalizedSize; outputSize = request.output.size
                     if (ocrIdleFits) ocrHeldBytes = decoded.chargedOn(geometry.budget)
-                    val shaped = try { geometry.render(decoded.image, actual, request.recipe.geometry, request.output, null, null, checkpoint) }
+                    val shaped = try {
+                        geometry.render(decoded.image, actual, request.recipe.geometry, request.output, null, null, asset, {
+                            decoded.close()
+                            ocrHeldBytes = 0L
+                        }, checkpoint)
+                    }
                     catch (error: Exception) {
+                        // A saved learned identity can never degrade to uncorrected pixels, even if a caller requested a fallback.
+                        if (request.recipe.geometry is GeometryRecipe.RoughCropDewarp) throw error
                         val failure = StageFallback.failure(error, request.fallback, "geometry_processing_failed")
                         val omissions = listOf("KEEP_STAGE_INPUT", "GEOMETRY_OUTPUT_OMITTED", "OUTPUT_ROTATION_OMITTED_${request.recipe.geometry.outputQuarterTurns}", failure.safeMessageKey)
                         records.add(StageRecord(checkNotNull(active), 1, null, "FAILED_${failure.code.name}", inputSize, inputSize, omissions))
@@ -122,6 +135,8 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
                         return RenderResult(request, RenderStatus.DEGRADED, decoded.image, records, omissions, decoded).also { sourceTransferred = true }
                     }
                     shaped.use {
+                        // Geometry owns detached pixels now. The outer use still covers every earlier exit; closing a model lease is idempotent.
+                        asset?.close()
                         // OCR has no geometry fallback. The completed geometry raster independently owns every pixel consumed by appearance; release the now-unused full-source decode charge before reserving appearance.
                         if (request.output.purpose == RenderPurpose.OCR) {
                             decoded.close()
@@ -155,10 +170,13 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
             val shaped = GeometryEngine.ordinaryCharge(request.recipe.geometry, size)
             val appearance = AppearanceEngine.ordinaryCharge(request.recipe, size)
             // Parser, decode+geometry, and geometry+appearance are sequential. The app's renderer uses one shared ledger for all three.
-            val peak = maxOf(sourceParserBytes(encodedBytes), Math.addExact(decode.bytes, shaped), Math.addExact(shaped, appearance))
+            val learned = request.recipe.geometry as? GeometryRecipe.RoughCropDewarp
+            val retained = if (learned != null) UvDocRenderer.retainedBytes(size) else shaped
+            val overlap = if (learned != null) retained + UvDocRenderer.inputBytes(PaddleUvDoc.workingSize(learned)) else shaped
+            val peak = maxOf(sourceParserBytes(encodedBytes), decode.bytes + overlap, shaped, retained + appearance)
             val budget = geometry.budget
             if (peak > budget.capacityBytes) throw ProvenIdleLimit(request)
-            ocrGeometryCharge = shaped
+            ocrGeometryCharge = retained
             ocrIdleFits = true
             // This is an observation, not a reservation: a later consumer may still take headroom.
             if (peak > budget.capacityBytes - budget.usedBytes) refuse(OperationErrorCode.RESOURCE_LIMIT, OCR_RENDER_BUDGET_BUSY)
@@ -179,7 +197,7 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
         }
     }
 
-    private fun preflight(request: RenderRequest) {
+    private fun preflight(request: RenderRequest, checkpoint: () -> Unit): ModelAssetStore.Lease? {
         val target = try {
             SourceId(request.sourceId); PageId(request.pageId)
             requireSha256(request.sourcePixelHash)
@@ -203,8 +221,9 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
         GeometryEngine.validateOutput(target, size, request.recipe.geometry !is GeometryRecipe.None)
         AppearanceEngine.preflight(request.recipe, request.protectionMaskId != null, request.fallback)
         if (request.protectionMaskId != null) refuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "durable_render_mask_not_implemented")
-        if (request.recipe.geometry is GeometryRecipe.RoughCropDewarp) refuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "geometry_map_not_implemented")
         if (request.output.purpose == RenderPurpose.DETAIL_CROP && size != target) refuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "detail_context_not_implemented")
+        val learned = request.recipe.geometry as? GeometryRecipe.RoughCropDewarp ?: return null
+        return geometry.requireLearnedGeometry(learned, false).acquireFor(learned, checkpoint)
     }
 
     private fun status(code: OperationErrorCode): RenderStatus = when (code) {

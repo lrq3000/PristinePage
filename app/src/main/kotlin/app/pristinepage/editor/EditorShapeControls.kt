@@ -18,11 +18,13 @@ import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import app.pristinepage.R
+import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.recipe.GeometryRecipe
 import kotlin.math.roundToInt
 
 /** Source-space controls leave the Result viewport and preview owner unchanged. */
-@Composable internal fun EditorShapeControls(geometry: GeometryRecipe, enabled: Boolean, session: EditorSession) {
+@Composable internal fun EditorShapeControls(draft: Recipe, enabled: Boolean, session: EditorSession, curveModel: NeuralModelPicker? = null, encodedBytes: Long? = null) {
+    val geometry = draft.geometry
     var replace by remember(session) { mutableStateOf<(() -> Unit)?>(null) }
     fun choose(action: () -> Unit) {
         if (geometry is GeometryRecipe.Bezier) replace = action else action()
@@ -33,6 +35,7 @@ import kotlin.math.roundToInt
         enabled = enabled && geometry !is GeometryRecipe.None,
         modifier = shapeTarget("editor-shape-reset"),
     ) { Text(stringResource(R.string.editor_shape_reset)) }
+    if (curveModel != null) NeuralCurveAction(curveModel, draft, encodedBytes, enabled) { choose(session::selectNeuralCurve) }
     if (!EditorShapes.canAdjust(geometry)) return
 
     OutlinedButton(

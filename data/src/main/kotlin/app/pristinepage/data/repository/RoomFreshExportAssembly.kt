@@ -211,7 +211,8 @@ internal class RoomFreshExportAssembly private constructor(
                     else snapshot.settings.albumScope == null && snapshot.settings.format == ExportFormat.PNG
                 if (!formatAccepted || snapshot.settings.acceptedDegraded.isNotEmpty() ||
                     snapshot.pages.any { it.fallbackPolicy != FallbackPolicy.FAIL || !it.masks.contentEquals("[]".encodeToByteArray()) ||
-                        it.assetSetHash != OrdinaryExportProfile.emptyAssetSetHash }
+                        it.assetSetHash != OrdinaryExportProfile.emptyAssetSetHash && !(service.namedAlbum &&
+                            snapshot.settings.format == ExportFormat.JPEG && it.assetSetHash == OrdinaryExportProfile.uvDocAssetSetHash) }
                 ) reject(id.value, OperationErrorCode.PROVIDER_UNAVAILABLE, "export_assembly_ordinary_png_required")
                 val (jobId, references) = service.assembly.loadForSnapshot(snapshot, service.namedAlbum)
                 Prepared(snapshot, references, jobId, captured, service.store, service.lifetime, service.namedAlbum, service.namedScope)

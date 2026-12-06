@@ -25,6 +25,9 @@ import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.image.decode.ImageAllocationBudget
+import app.pristinepage.image.provider.UvDocRenderer
+import app.pristinepage.image.provider.ModelAssetStore
+import app.pristinepage.core.recipe.PaddleUvDoc
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.CancellationException
 
@@ -39,8 +42,12 @@ class GeometryRaster internal constructor(val image: RgbImage, val protection: P
 }
 
 /** Synchronous off-UI-thread primitive. NONE and exact full-frame permutations bypass lossy solves. Other perspective and direct manual maps require their actual-map admission proofs before RGB/mask output allocation; unavailable learned maps still refuse explicitly. */
-class GeometryEngine(internal val budget: ImageAllocationBudget) {
-    fun render(source: RgbImage, binding: SourceBinding, recipe: GeometryRecipe, output: OutputSpec, protection: ProtectionMask?, coverage: CoverageMask?, checkpoint: () -> Unit): GeometryRaster {
+class GeometryEngine internal constructor(internal val budget: ImageAllocationBudget, private val uvdoc: UvDocRenderer?) {
+    constructor(budget: ImageAllocationBudget) : this(budget, null)
+    fun render(source: RgbImage, binding: SourceBinding, recipe: GeometryRecipe, output: OutputSpec, protection: ProtectionMask?, coverage: CoverageMask?, checkpoint: () -> Unit): GeometryRaster =
+        render(source, binding, recipe, output, protection, coverage, null, {}, checkpoint)
+
+    internal fun render(source: RgbImage, binding: SourceBinding, recipe: GeometryRecipe, output: OutputSpec, protection: ProtectionMask?, coverage: CoverageMask?, asset: ModelAssetStore.Lease?, releaseLearnedSource: () -> Unit, checkpoint: () -> Unit): GeometryRaster {
         checkpoint()
         val sourceSize = PixelSize(source.width, source.height)
         val target = try {
@@ -52,6 +59,11 @@ class GeometryEngine(internal val budget: ImageAllocationBudget) {
         } catch (_: IllegalArgumentException) { refuse(OperationErrorCode.INVALID_INPUT, "invalid_geometry_binding") }
         catch (_: IllegalStateException) { refuse(OperationErrorCode.INVALID_INPUT, "closed_geometry_input") }
         validateOutput(target, output.size, recipe !is GeometryRecipe.None)
+        if (recipe is GeometryRecipe.RoughCropDewarp) {
+            val renderer = requireLearnedGeometry(recipe, protection != null || coverage != null)
+            fun apply(lease: ModelAssetStore.Lease) = renderer.render(lease, source, recipe, output.size, budget, releaseLearnedSource, checkpoint)
+            return if (asset != null) apply(asset) else renderer.acquireFor(recipe, checkpoint).use(::apply)
+        }
         val q = recipe.outputQuarterTurns
         val (base, identitySize, manualStraight, manualDirect, controls, exactPermutation, needsPerspectiveProof, charge, cubicDirect) =
             plan(recipe, output.size, protection != null, coverage != null)
@@ -148,14 +160,28 @@ class GeometryEngine(internal val budget: ImageAllocationBudget) {
         }
     }
 
+    internal fun requireLearnedGeometry(recipe: GeometryRecipe.RoughCropDewarp, masked: Boolean): UvDocRenderer {
+        if (masked || !PaddleUvDoc.supports(recipe) || uvdoc == null) refuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_geometry_unavailable")
+        return uvdoc
+    }
+
     private data class Plan(
         val base: PixelSize, val identitySize: Boolean, val manualStraight: Boolean, val manualDirect: Boolean,
         val controls: QuadPx?, val exactPermutation: Boolean, val needsPerspectiveProof: Boolean, val charge: Long, val cubicDirect: Boolean,
     )
 
     companion object {
+        /** The full decode closes once the input tensor is sampled; only the geometry destination overlaps appearance. */
+        internal fun uvDocRenderPeak(recipe: GeometryRecipe.RoughCropDewarp, output: PixelSize, decode: Long, appearance: Long): Long {
+            val destination = UvDocRenderer.retainedBytes(output)
+            return maxOf(decode + UvDocRenderer.inputBytes(PaddleUvDoc.workingSize(recipe)) + destination,
+                ordinaryCharge(recipe, output), destination + appearance)
+        }
+
         /** The ordinary coordinator supplies neither protection nor coverage. The shared plan chooses the execution branch but does not prepare, solve or validate a map. */
-        internal fun ordinaryCharge(recipe: GeometryRecipe, size: PixelSize): Long = plan(recipe, size, false, false).charge
+        internal fun ordinaryCharge(recipe: GeometryRecipe, size: PixelSize): Long = if (recipe is GeometryRecipe.RoughCropDewarp)
+            UvDocRenderer.NATIVE_BYTES + UvDocRenderer.variableScratch(PaddleUvDoc.workingSize(recipe)) + UvDocRenderer.retainedBytes(size)
+        else plan(recipe, size, false, false).charge
 
         private fun plan(recipe: GeometryRecipe, size: PixelSize, protection: Boolean, coverage: Boolean): Plan {
             val base = Coordinates.rotatedSize(size, recipe.outputQuarterTurns)

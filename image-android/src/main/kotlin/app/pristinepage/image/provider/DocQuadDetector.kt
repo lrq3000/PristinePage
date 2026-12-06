@@ -57,7 +57,7 @@ internal class DocQuadDetector(
         val peak = spec.peakInferenceBytes ?: return refuse("DETECTOR_UNAVAILABLE")
         if (!running.compareAndSet(false, true)) return refuse("RESOURCE_LIMIT")
         try {
-            assets.acquire(spec).use { asset ->
+            assets.acquire(spec, checkpoint).use { asset ->
                 budget.reserve(peak).use {
                     checkpoint()
                     val input = DocQuadGeometry.preprocess(rgb, checkpoint)

@@ -69,6 +69,7 @@ class PageEditorScreen(
 ) : EditorContent {
     @Composable override fun Content(session: EditorSession, onExit: () -> Unit) {
         val modelPicker = rememberNeuralModelPicker()
+        val curveModel = rememberNeuralModelPicker(curved = true)
         val state by session.state.collectAsStateWithLifecycle()
         val preview by session.preview.collectAsStateWithLifecycle()
         var chosenPanel by rememberSaveable { mutableStateOf("") }
@@ -312,7 +313,7 @@ class PageEditorScreen(
                         }
                     }
                 }
-                EditorShapeControls(frame, editable, session)
+                EditorShapeControls(it, editable, session, curveModel, state.page?.encodedBytes)
             }
             if (state.dirty) Text(stringResource(R.string.editor_unsaved), modifier = Modifier.testTag("editor-unsaved"))
             if (state.saving) Text(stringResource(R.string.editor_saving))
@@ -344,8 +345,10 @@ class PageEditorScreen(
                 Text(stringResource(R.string.editor_preset_notice), style = MaterialTheme.typography.bodySmall)
             }
             if (panel == "rotate") {
+                val canRotate = state.draft?.geometry !is GeometryRecipe.RoughCropDewarp
+                if (!canRotate) Text(stringResource(R.string.neural_curve_rotation))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedIconButton(onClick = session::rotateCounterclockwise, enabled = editable, modifier = Modifier.size(48.dp).testTag("editor-rotate-left")) {
+                    OutlinedIconButton(onClick = session::rotateCounterclockwise, enabled = editable && canRotate, modifier = Modifier.size(48.dp).testTag("editor-rotate-left")) {
                         Icon(painterResource(R.drawable.ic_carnet_rotate_left), stringResource(R.string.atelier_left))
                     }
                     state.draft?.let {
@@ -354,7 +357,7 @@ class PageEditorScreen(
                         Text(stringResource(R.string.carnet_rotation_angle, degrees), style = MaterialTheme.typography.titleMedium,
                             modifier = Modifier.clearAndSetSemantics { contentDescription = description })
                     }
-                    OutlinedIconButton(onClick = session::rotateClockwise, enabled = editable, modifier = Modifier.size(48.dp).testTag("editor-rotate")) {
+                    OutlinedIconButton(onClick = session::rotateClockwise, enabled = editable && canRotate, modifier = Modifier.size(48.dp).testTag("editor-rotate")) {
                         Icon(painterResource(R.drawable.ic_carnet_rotate_right), stringResource(R.string.atelier_right))
                     }
                 }

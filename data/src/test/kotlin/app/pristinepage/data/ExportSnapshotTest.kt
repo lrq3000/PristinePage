@@ -25,6 +25,36 @@ import org.junit.Test
 class ExportSnapshotTest {
     private val namedJpeg = JpegSettings(92, "android_bitmap", 1, JpegChromaPolicy.PLATFORM_VERIFIED, JpegSampling.YUV420)
 
+    @Test fun namedJpegFreezesTheSavedUvDocIdentityAndPinsItsExactAsset() = runTest {
+        val h = Harness(1)
+        val recipe = h.f.initial.copy(geometry = app.pristinepage.core.recipe.PaddleUvDoc.fullPage(h.f.binding))
+        val bytes = RecipeCodec.encode(recipe)
+        assertTrue(h.f.repository.saveRecipe(h.f.pageIds.single(), 1, recipe) is SaveRecipeResult.Saved)
+        val document = h.f.metadata.documents.getValue(h.f.document.value)
+        try { h.freeze(document.documentRevision); fail("Ordinary PNG has no provider consumer") }
+        catch (failure: RepositoryFailure) { assertEquals(OperationErrorCode.PROVIDER_UNAVAILABLE, failure.error.code) }
+        h.settings = ExportSettings(ExportFormat.JPEG, h.settings.pages, null, namedJpeg.copy(encoderVersion = 2), emptyList(), AlbumExportScope(document.title, listOf(1)))
+        val activation = app.pristinepage.data.library.LibraryActivation(java.util.UUID.randomUUID().toString(), 1)
+        val ticket = h.freezeNamed(document.documentRevision, activation)
+        val frozen = h.load()
+        val page = frozen.pages.single()
+        assertEquals(2L, page.recipeRevision)
+        assertArrayEquals(bytes, page.canonicalRecipe)
+        assertNotEquals(OrdinaryExportProfile.emptyAssetSetHash, page.assetSetHash)
+        val pin = h.assets.single()
+        assertEquals("EXPORT_PAGE", pin.ownerType)
+        assertEquals("export-page-v1/${frozen.snapshotId.value}/0", pin.ownerId)
+        assertEquals(app.pristinepage.core.recipe.PaddleUvDoc.SHA256, pin.assetSha256)
+        assertArrayEquals(page.providers, pin.manifest)
+        val job = h.jobs.values.single()
+        assertEquals(ticket.jobId.value, job.jobId)
+        assertEquals("ALBUM_ARTIFACT", job.kind)
+        assertArrayEquals(namedExportScope(activation), job.checkpoint)
+        h.assets.clear()
+        try { h.load(); fail("Missing asset pin was accepted") }
+        catch (failure: RepositoryFailure) { assertEquals("export_uvdoc_pin_invalid", failure.error.safeMessageKey) }
+    }
+
     @Test fun namedSubsetFreezesOnlyReviewedPagesAndRetainsTheirOriginalPositions() = runTest {
         val h = Harness(5)
         val title = h.f.metadata.documents.getValue(h.f.document.value).title
@@ -84,6 +114,7 @@ class ExportSnapshotTest {
         val snapshots = linkedMapOf<String, ExportSnapshotRow>()
         val pages = linkedMapOf<Pair<String, Int>, ExportPageRow>()
         val jobs = linkedMapOf<String, JobRow>()
+        val assets = mutableListOf<AssetPinRow>()
         var onProof: (() -> Unit)? = null
         var onAdmission: (() -> OperationError?)? = null
         var fileProof: ExportSourceProof? = null
@@ -150,9 +181,10 @@ class ExportSnapshotTest {
             override val queries: CatalogQueries get() = catalog
             override fun isHiddenAtelierDraft(documentId: String) = f.metadata.isHiddenAtelierDraft(documentId)
             override fun <T> transaction(action: () -> T): T = f.metadata.transaction {
-                val s = snapshots.toMap(); val p = pages.toMap(); val j = jobs.toMap()
+                val s = snapshots.toMap(); val p = pages.toMap(); val j = jobs.toMap(); val a = assets.toList()
                 try { action() } catch (failure: Throwable) {
                     snapshots.clear(); snapshots.putAll(s); pages.clear(); pages.putAll(p); jobs.clear(); jobs.putAll(j)
+                    assets.clear(); assets.addAll(a)
                     throw failure
                 }
             }
@@ -164,6 +196,10 @@ class ExportSnapshotTest {
                 check(f.metadata.inTransaction) { "Snapshot/job query must use the original metadata transaction" }
                 if (method.name.startsWith("insert")) writes += method.name
                 when (method.name) {
+                    "insertExportAssetPin" -> { assets.add(args[0] as AssetPinRow); Unit }
+                    "matchesExportAssetPin" -> assets.count { it.ownerId == args[0] } == 1 && assets.any {
+                        it.ownerId == args[0] && it.assetSha256 == args[1] && it.providerId == args[2] && it.manifest.contentEquals(args[3] as ByteArray)
+                    }
                     "snapshotMetadataIsBounded" -> if (args[0] in snapshots) snapshotBounded else null
                     "exportPagesAreBounded" -> pagesBounded
                     "snapshot" -> { check(snapshotBounded) { "Header BLOB materialized before scalar bounds refusal" }; snapshots[args[0] as String] }
@@ -232,6 +268,8 @@ class ExportSnapshotTest {
                 catch (failure: InvocationTargetException) { throw failure.targetException }
             }
         }
+        suspend fun freezeNamed(expected: Long, activation: app.pristinepage.data.library.LibraryActivation) =
+            (service() as RoomExportSnapshots).freezeNamed(f.document, expected, settings, activation) {}
         suspend fun load(id: String = snapshots.keys.single()): ExportSnapshot {
             val service = service(); val method = service.javaClass.methods.singleOrNull { it.name.startsWith("load") }
                 ?: throw AssertionError("Committed immutable snapshot retrieval is absent")

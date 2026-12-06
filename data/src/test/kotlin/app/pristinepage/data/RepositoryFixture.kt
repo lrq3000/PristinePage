@@ -79,18 +79,22 @@ internal class MemoryMetadata : MetadataAccess, CatalogQueries, EditablePageQuer
         check(inTransaction)
         return sources[id]?.let { s ->
             val b = blobs[s.sourceBlobId]
-            id(s.sourceId) && id(s.sourceBlobId) && s.state == "READY" && s.pixelSha256.length == 64 && text(s.pixelSha256,64) && s.width in 1..12000 && s.height in 1..12000 && s.width.toLong()*s.height <= 48_000_000 && s.exifOrientation in 1..8 && s.conversionFingerprint.length in 1..128 && text(s.conversionFingerprint,512) && s.refCount >= 0 && (s.profileSha256 == null || (s.profileSha256.length == 64 && text(s.profileSha256,64))) &&
+            val profile = s.profileSha256
+            id(s.sourceId) && id(s.sourceBlobId) && s.state == "READY" && s.pixelSha256.length == 64 && text(s.pixelSha256,64) && s.width in 1..12000 && s.height in 1..12000 && s.width.toLong()*s.height <= 48_000_000 && s.exifOrientation in 1..8 && s.conversionFingerprint.length in 1..128 && text(s.conversionFingerprint,512) && s.refCount >= 0 && (profile == null || (profile.length == 64 && text(profile,64))) &&
                 b != null && id(b.sourceBlobId) && b.state == "READY" && b.byteSha256.length == 64 && text(b.byteSha256,64) && b.byteCount in 1..104857600L && b.mime in setOf("image/png","image/jpeg","image/webp") && b.encodedWidth in 1..12000 && b.encodedHeight in 1..12000 && b.encodedWidth.toLong()*b.encodedHeight <= 48_000_000 && b.relativePath == "sources/${b.sourceBlobId}/original.bin" && b.sourceCount >= 0 && id(b.ingestTransactionId)
         }
     }
     override fun sourceBlobLinkIsMissing(id: String): Boolean? {
         check(inTransaction)
         val key = sources[id]?.sourceBlobId ?: return null
-        return runCatching { requireOpaqueId(key) }.isSuccess && key !in blobs
+        return runCatching { SourceBlobId(key) }.isSuccess && key !in blobs
     }
     override fun recipeReadIsBounded(pageId: String, revision: Long): Boolean? {
         check(inTransaction)
-        return recipes[pageId to revision]?.let { id(it.pageId) && id(it.sourceId) && it.recipeRevision > 0 && it.recipeSchemaVersion > 0 && it.canonicalRecipe.size in 1..524288 && it.recipeSha256.length == 64 && text(it.recipeSha256,64) && (it.parentRevision == null || (it.parentRevision > 0 && it.parentRevision < it.recipeRevision)) }
+        return recipes[pageId to revision]?.let {
+            val parent = it.parentRevision
+            id(it.pageId) && id(it.sourceId) && it.recipeRevision > 0 && it.recipeSchemaVersion > 0 && it.canonicalRecipe.size in 1..524288 && it.recipeSha256.length == 64 && text(it.recipeSha256,64) && (parent == null || (parent > 0 && parent < it.recipeRevision))
+        }
     }
     override fun recipeBlobByteCount(pageId: String, revision: Long): Long? {
         check(inTransaction)
@@ -142,20 +146,20 @@ internal class MemoryMetadata : MetadataAccess, CatalogQueries, EditablePageQuer
     override fun setMaskRefCount(maskId: String, count: Long): Int { val row = masks[maskId] ?: return 0; masks[maskId] = row.copy(refCount = count); return 1 }
 }
 
-internal class RepositoryFixture(count: Int = 2, clock: () -> Long = { 1000L }, admission: ((Recipe, Boolean) -> OperationError?)? = null) {
+internal class RepositoryFixture(count: Int = 2, clock: () -> Long = { 1000L }, size: PixelSize = PixelSize(3, 2), admission: ((Recipe, Boolean) -> OperationError?)? = null) {
     val metadata = MemoryMetadata()
     val document = DocumentId(UUID.randomUUID().toString())
     val source = SourceId(UUID.randomUUID().toString())
     val pageIds = List(count) { PageId(UUID.randomUUID().toString()) }
-    val binding = SourceBinding("a".repeat(64), PixelSize(3, 2), "srgb-v1")
+    val binding = SourceBinding("a".repeat(64), size, "srgb-v1")
     val initial = Recipe(geometry = GeometryRecipe.None(binding))
     val repository: DocumentRepository
 
     init {
         metadata.documents[document.value] = DocumentRow(document.value, "Synthetic", 1, "ACTIVE", 0, 0, null)
         val blob = UUID.randomUUID().toString()
-        metadata.sources[source.value] = SourceRow(source.value, blob, binding.sourcePixelHash, 3, 2, 1, "srgb-v1", null, count * 2L, "READY", 0)
-        metadata.blobs[blob] = SourceBlobRow(blob, "b".repeat(64), 4, "image/png", 3, 2, "sources/$blob/original.bin", "READY", 1, UUID.randomUUID().toString(), 0)
+        metadata.sources[source.value] = SourceRow(source.value, blob, binding.sourcePixelHash, size.width, size.height, 1, "srgb-v1", null, count * 2L, "READY", 0)
+        metadata.blobs[blob] = SourceBlobRow(blob, "b".repeat(64), 4, "image/png", size.width, size.height, "sources/$blob/original.bin", "READY", 1, UUID.randomUUID().toString(), 0)
         for ((ordinal, page) in pageIds.withIndex()) {
             metadata.pages[page.value] = PageRow(page.value, document.value, source.value, 1, "ACTIVE", ordinal, null, 0)
             metadata.recipes[page.value to 1L] = RecipeRevisionRow(page.value, 1, source.value, 1, RecipeCodec.encode(initial), RecipeCodec.hash(initial), null, 0)

@@ -15,8 +15,16 @@ import java.io.OutputStream
 import kotlin.math.abs
 
 /** No source metadata enters the pixels-only writer. Verify encoded sampling, complete decode and bounded lossy fidelity separately. */
-internal class AlbumJpeg(private val budget: ImageAllocationBudget) {
-    fun write(image: RgbImage, output: OutputStream, settings: JpegSettings, checkpoint: () -> Unit) {
+internal interface AlbumJpegCodec {
+    val readbackSupported: Boolean
+    fun write(image: RgbImage, output: OutputStream, settings: JpegSettings, checkpoint: () -> Unit)
+    fun verify(file: File, image: RgbImage, settings: JpegSettings, checkpoint: () -> Unit)
+}
+
+internal class AlbumJpeg(private val budget: ImageAllocationBudget) : AlbumJpegCodec {
+    override val readbackSupported: Boolean get() = Build.VERSION.SDK_INT >= 28
+
+    override fun write(image: RgbImage, output: OutputStream, settings: JpegSettings, checkpoint: () -> Unit) {
         require(AlbumJpegQuality.supports(settings))
         budget.reserve(pngNativeBytes(image)).use {
             val bitmap = albumBitmap(image, checkpoint)
@@ -40,7 +48,7 @@ internal class AlbumJpeg(private val budget: ImageAllocationBudget) {
         }
     }
 
-    fun verify(file: File, image: RgbImage, settings: JpegSettings, checkpoint: () -> Unit) {
+    override fun verify(file: File, image: RgbImage, settings: JpegSettings, checkpoint: () -> Unit) {
         require(AlbumJpegQuality.supports(settings))
         if (Build.VERSION.SDK_INT < 28) refuse(OperationErrorCode.UNSUPPORTED_VERSION, "export_jpeg_readback_api")
         budget.reserve(pngNativeBytes(image, file.length())).use {

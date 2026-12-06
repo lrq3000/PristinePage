@@ -22,12 +22,15 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import app.pristinepage.PristinePageApplication
 import app.pristinepage.R
 import app.pristinepage.core.pipeline.PointPx
 import app.pristinepage.core.pipeline.QuadPx
+import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.recipe.GeometryRecipe
+import app.pristinepage.core.recipe.PaddleUvDoc
 import app.pristinepage.image.preview.OriginalPreviewBitmap
 import app.pristinepage.image.provider.NeuralPageDetection
 import app.pristinepage.image.provider.NeuralPageDetection.Availability
@@ -35,6 +38,17 @@ import java.io.IOException
 import kotlinx.coroutines.*
 
 private data class FrameReview(val corners: QuadPx, val answer: CompletableDeferred<Boolean>)
+
+internal data class CurveBudgetMiB(val required: Long, val available: Long, val total: Long)
+internal data class CurveActionDisplay(val showAction: Boolean, val fits: Boolean, val budget: CurveBudgetMiB?)
+
+internal fun curveActionDisplay(selected: Boolean, status: Availability, needed: Long?, available: Long, total: Long): CurveActionDisplay {
+    val showAction = !selected || status == Availability.INSUFFICIENT_MEMORY
+    val fits = needed != null && needed <= available && status == Availability.READY
+    val budget = if (needed != null && (status == Availability.READY || needed > available || status == Availability.INSUFFICIENT_MEMORY))
+        CurveBudgetMiB((needed + 1048575) shr 20, available shr 20, total shr 20) else null
+    return CurveActionDisplay(showAction, fits, budget)
+}
 
 internal class NeuralModelPicker(val service: NeuralPageDetection) {
     var imports by mutableIntStateOf(0)
@@ -44,10 +58,10 @@ internal class NeuralModelPicker(val service: NeuralPageDetection) {
 }
 
 /** Register at the editor screen, not on its preview bitmap: Android stops that preview while Files owns the foreground. */
-@Composable internal fun rememberNeuralModelPicker(): NeuralModelPicker? {
+@Composable internal fun rememberNeuralModelPicker(curved: Boolean = false): NeuralModelPicker? {
     val context = LocalContext.current
     val app = context.applicationContext as? PristinePageApplication ?: return null
-    val model = remember(app) { NeuralModelPicker(NeuralPageDetection.open(app, app.services.budget)) }
+    val model = remember(app, curved) { NeuralModelPicker(NeuralPageDetection.open(app, app.services.budget)) }
     val scope = rememberCoroutineScope()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -57,7 +71,9 @@ internal class NeuralModelPicker(val service: NeuralPageDetection) {
             try {
                 withContext(Dispatchers.IO) {
                     val job = currentCoroutineContext()
-                    model.service.importModel({ job.ensureActive() }) { app.contentResolver.openInputStream(uri) ?: throw IOException() }
+                    val source = { app.contentResolver.openInputStream(uri) ?: throw IOException() }
+                    if (curved) model.service.importCurvedModel({ job.ensureActive() }, source)
+                    else model.service.importModel({ job.ensureActive() }, source)
                 }
                 model.failed = false
             } catch (_: IOException) { model.failed = true }
@@ -67,6 +83,53 @@ internal class NeuralModelPicker(val service: NeuralPageDetection) {
     }
     SideEffect { model.launch = { picker.launch(arrayOf("*/*")) } }
     return model
+}
+
+@Composable internal fun NeuralCurveAction(model: NeuralModelPicker, draft: Recipe, encodedBytes: Long?, enabled: Boolean, choose: () -> Unit) {
+    val geometry = draft.geometry
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var status by remember(model) { mutableStateOf<Availability?>(null) }
+    LaunchedEffect(model, model.imports, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            status = withContext(Dispatchers.IO) {
+                val context = currentCoroutineContext()
+                model.service.curvedAvailability { context.ensureActive() }
+            }
+        }
+    }
+    val provider = (geometry as? GeometryRecipe.RoughCropDewarp)?.provider
+    val selected = provider == PaddleUvDoc.reference
+    val legacy = provider == PaddleUvDoc.nativeReference
+    val availability = status ?: return
+    if (availability == Availability.UNSUPPORTED && !selected && !legacy) return
+    val headroom by model.service.availableBytes.collectAsStateWithLifecycle()
+    val needed = remember(model, draft, encodedBytes) { model.service.curvedPreviewRequirement(draft, encodedBytes) }
+    val display = curveActionDisplay(selected, availability, needed, headroom, model.service.capacityBytes)
+    Text(stringResource(when {
+        selected -> R.string.neural_curve_selected
+        legacy -> R.string.neural_curve_native_selected
+        else -> R.string.neural_curve_source
+    }))
+    when (availability) {
+        Availability.NEEDS_MODEL, Availability.INVALID_MODEL -> TextButton(onClick = model.launch, enabled = enabled && !model.importing) {
+            Text(stringResource(if (availability == Availability.INVALID_MODEL) R.string.neural_curve_repair else R.string.neural_curve_import))
+        }
+        Availability.READY, Availability.INSUFFICIENT_MEMORY -> {
+            if (display.showAction) {
+                Button(onClick = choose, enabled = enabled && geometry.outputQuarterTurns == 0 && display.fits, modifier = Modifier.testTag("editor-neural-curved")) {
+                    Text(stringResource(R.string.neural_curve_action))
+                }
+                if (geometry.outputQuarterTurns != 0) Text(stringResource(R.string.neural_curve_rotation))
+                if (needed == null) Text(stringResource(R.string.neural_curve_size))
+            }
+        }
+        else -> Text(stringResource(R.string.neural_curve_unavailable))
+    }
+    display.budget?.let {
+        Text(stringResource(R.string.neural_curve_budget, it.required, it.available, it.total))
+        if (!display.fits) Text(stringResource(R.string.neural_curve_budget_shortfall))
+    }
+    if (model.failed) Text(stringResource(R.string.neural_curve_refused))
 }
 
 /** Deliberately separate from the automatic seed and classical buttons. The analysis ticket stays live until the review dialog is answered or the editor invalidates the job. */
@@ -80,14 +143,17 @@ internal class NeuralModelPicker(val service: NeuralPageDetection) {
     var review by remember { mutableStateOf<FrameReview?>(null) }
     LaunchedEffect(model, lifecycle, model.imports, refresh) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            status = withContext(Dispatchers.IO) { model.service.availability() }
+            status = withContext(Dispatchers.IO) {
+                val context = currentCoroutineContext()
+                model.service.availability { context.ensureActive() }
+            }
         }
     }
     when (status) {
         Availability.NEEDS_MODEL -> TextButton(enabled = enabled && !model.importing, onClick = { model.launch() }) {
             Text(stringResource(R.string.neural_import_model))
         }
-        Availability.UNAVAILABLE -> Text(stringResource(R.string.neural_unavailable))
+        Availability.UNAVAILABLE, Availability.INVALID_MODEL, Availability.INSUFFICIENT_MEMORY -> Text(stringResource(R.string.neural_unavailable))
         Availability.READY -> Button(enabled = enabled && !busy, modifier = Modifier.testTag("editor-detect-neural"), onClick = {
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 val ticket = session.beginFrameAnalysis(geometry, coroutineContext[Job]) ?: return@launch

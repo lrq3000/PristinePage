@@ -4,12 +4,14 @@ import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.RecipeCodec
+import app.pristinepage.core.recipe.PaddleUvDoc
 import app.pristinepage.core.recipe.SourceBinding
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.SavedOcrWork
 import app.pristinepage.ocr.SavedOcrAppSignals
 import app.pristinepage.ocr.SavedOcrScheduling
+import app.pristinepage.image.render.ClassicalRecipeAdmission
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -21,6 +23,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BatchEditViewModelTest {
+    @Test fun installedCurvedPagesAcceptBatchLookButRotationCannotChangeAnySelectedPage() = Fixture(uvDocAvailable = true).use { f ->
+        f.pages = f.pages.map { page ->
+            val learned = page.recipe.copy(geometry = PaddleUvDoc.fullPage(page.recipe.geometry.source))
+            page.copy(recipe = learned, recipeHash = RecipeCodec.hash(learned))
+        }
+        val shapes = f.pages.map { it.recipe.geometry }
+        f.owner.open(f.activation, f.album())
+        f.owner.edit { selectAll(); rotateClockwise() }
+        assertEquals(2, f.owner.state.value.rejection!!.issues.size)
+        assertFalse(f.owner.draft!!.dirty)
+        f.owner.edit { chooseLook(BatchLook.GRAY) }
+        assertNull(f.owner.state.value.rejection)
+        f.owner.done()
+        assertEquals(shapes, f.pages.map { it.recipe.geometry })
+        assertEquals(1, f.doneCalls)
+    }
+
     @Test fun cancelingASecondBatchPreservesTheConfirmedUndo() = Fixture().use { f ->
         f.saveFirstBatch()
         f.owner.open(f.activation, f.album())
@@ -108,7 +127,7 @@ class BatchEditViewModelTest {
         f.assertNextStartupReadsTheAlbum()
     }
 
-    private class Fixture : AutoCloseable {
+    private class Fixture(uvDocAvailable: Boolean = false) : AutoCloseable {
         private val job = Job()
         private val scope = CoroutineScope(job + Dispatchers.Unconfined)
         val activation = LibraryActivation(UUID.randomUUID().toString(), 1)
@@ -164,6 +183,7 @@ class BatchEditViewModelTest {
             onPagesSaved = { _, _, ids -> hints += ids },
             onUnconfirmedMutation = signals::requireStartupReconciliation,
             scope = scope,
+            draftAdmission = { ClassicalRecipeAdmission { uvDocAvailable } },
         )
 
         init {

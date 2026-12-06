@@ -17,6 +17,47 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class EditorShapeTest {
+    @Test fun readyCurveShowsBudgetShortfallForSelectedAndUnselectedRecipes() {
+        val mib = 1L shl 20
+        val ready = app.pristinepage.image.provider.NeuralPageDetection.Availability.READY
+        for (selected in listOf(false, true)) {
+            val ledger = ApplicationImageBudget.create(384)
+            val needed = 131_399_168L
+            val short = curveActionDisplay(selected, ready, needed, needed - 1, ledger.capacityBytes)
+            assertEquals(CurveBudgetMiB(126, 125, 192), short.budget)
+            assertEquals(!selected, short.showAction)
+            assertFalse(short.fits)
+            val exact = curveActionDisplay(selected, ready, needed, needed, ledger.capacityBytes)
+            assertEquals(CurveBudgetMiB(126, 125, 192), exact.budget)
+            assertTrue(exact.fits)
+            val idle = curveActionDisplay(selected, ready, needed, ledger.availableBytes.value, ledger.capacityBytes)
+            assertEquals(CurveBudgetMiB(126, 192, 192), idle.budget)
+            assertTrue(idle.fits)
+        }
+        val missing = app.pristinepage.image.provider.NeuralPageDetection.Availability.NEEDS_MODEL
+        assertNull(curveActionDisplay(true, missing, mib, mib, 2 * mib).budget)
+        assertEquals(CurveBudgetMiB(2, 1, 2), curveActionDisplay(true, missing, mib + 1, mib, 2 * mib).budget)
+    }
+
+    @Test fun optingIntoUvdocRequiresZeroTurnsAndUnavailableOutputCannotReplaceTheSavedPreview() = checkShape {
+        editor.selectNeuralCurve()
+        assertEquals(base, editor.state.value.draft)
+        editor.rotateCounterclockwise()
+        editor.selectNeuralCurve()
+        val learned = PaddleUvDoc.fullPage(binding)
+        assertEquals(learned, editor.state.value.draft!!.geometry)
+        editor.rotateClockwise()
+        assertEquals(learned, editor.state.value.draft!!.geometry)
+        advanceUntilIdle()
+        assertEquals(RenderStatus.UNAVAILABLE, editor.preview.value.failure)
+        assertBlocked()
+        editor.keepEditing()
+        editor.undo()
+        advanceUntilIdle()
+        assertEquals(RenderStatus.OK, preview().status)
+        assertTrue(preview().request.recipe.geometry is GeometryRecipe.None)
+    }
+
     @Test fun draggingAnAnchorKeepsItsAdjacentBezierEdgesJoinedAndTheOtherKnotsIntact() = checkShape {
         editor.selectBezier()
         editor.insertBezier(ContourSide.TOP, 0, .35)
@@ -589,7 +630,8 @@ class EditorShapeTest {
                     AppearanceEngine(budget).render(geometry.image, request.recipe, geometry.protection) {}
                 }
             } catch (failure: RepositoryFailure) {
-                // This test adapter only handles the failure deliberately exercised by the curved fixture.
+                if (failure.error.code == OperationErrorCode.PROVIDER_UNAVAILABLE)
+                    return RenderResult(request, RenderStatus.UNAVAILABLE, null, emptyList(), emptyList())
                 assertEquals(OperationErrorCode.INVALID_MAP, failure.error.code)
                 return RenderResult(request, RenderStatus.INVALID_MAP, null, emptyList(), emptyList())
             }

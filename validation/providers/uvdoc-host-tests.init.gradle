@@ -1,0 +1,11 @@
+// Exercise the real app and image admissions against the existing in-memory Room port without changing production dependencies or duplicating the port.
+gradle.beforeProject { project ->
+    if (project.path == ':app') {
+        project.plugins.withId('com.android.application') {
+            project.android.sourceSets.test.java.srcDir(project.rootProject.file('validation/providers/uvdoc-host-tests'))
+            project.tasks.matching { it.name == 'compileDebugUnitTestKotlin' }.configureEach {
+                source(project.rootProject.file('data/src/test/kotlin/app/pristinepage/data/RepositoryFixture.kt'))
+            }
+        }
+    }
+}
