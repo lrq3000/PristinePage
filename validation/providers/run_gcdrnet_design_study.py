@@ -325,7 +325,9 @@ def auto_protection(image: np.ndarray) -> np.ndarray:
     # A pastel patch has only ~16 levels of chroma once shadowed. The earlier
     # 20/60 ramp left it unprotected and shifted it by 4.62 mean / 9.7 max
     # delta-E at 0.50; the 8/8 ramp protects visible tint fully while leaving
-    # neutral cream paper (chroma ~7) fully liftable.
+    # neutral default white paper (chroma ~7) fully liftable. The flat cream
+    # fixture is itself chromatic (chroma 33), so its protected output is a
+    # preservation case, not an illumination-correction case.
     chroma = np.clip((maximum - minimum - 8.0) / 8.0, 0.0, 1.0)
     raw = np.maximum(np.maximum(np.maximum(high, edge_protection), np.maximum(ink, black)), chroma)
     # No spatial blur: a blurred protection field leaves a dark uncorrected rim
@@ -604,6 +606,7 @@ def main() -> None:
         "tesseract_version": tesseract_version(),
         "pillow": Image.__version__,
         "numpy": np.__version__,
+        "onnxruntime": ort.__version__,
         "working_long_edge": WORKING_LONG_EDGE,
         "gc_sha256": sha256_file(args.gc),
         "dr_sha256": sha256_file(args.dr),
@@ -683,6 +686,8 @@ def main() -> None:
             "white_clip_max": max(v["white_clip_fraction"] for v in values),
             "black_clip_max": max(v["black_clip_fraction"] for v in values),
             "paper_clip_max": max(v["paper_clip_fraction"] for v in values),
+            "ocr_evaluated": sum(1 for fixture in records if fixture["modes"][mode]["ocr_status"] == "ok"),
+            "ocr_status": "evaluated" if all(fixture["modes"][mode]["ocr_status"] == "ok" for fixture in records) else "partial" if any(fixture["modes"][mode]["ocr_status"] == "ok" for fixture in records) else "unavailable",
             "ocr_failures": ocr_failures,
         }
     args.output.write_text(json.dumps({"environment": environment, "summary": summary, "fixtures": records}, indent=2) + "\n", encoding="utf-8")
