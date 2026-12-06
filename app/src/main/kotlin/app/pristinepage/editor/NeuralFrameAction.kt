@@ -45,7 +45,7 @@ internal data class CurveActionDisplay(val showAction: Boolean, val fits: Boolea
 internal fun curveActionDisplay(selected: Boolean, status: Availability, needed: Long?, available: Long, total: Long): CurveActionDisplay {
     val showAction = !selected || status == Availability.INSUFFICIENT_MEMORY
     val fits = needed != null && needed <= available && status == Availability.READY
-    val budget = if (needed != null && (needed > available || status == Availability.INSUFFICIENT_MEMORY))
+    val budget = if (needed != null && (status == Availability.READY || needed > available || status == Availability.INSUFFICIENT_MEMORY))
         CurveBudgetMiB((needed + 1048575) shr 20, available shr 20, total shr 20) else null
     return CurveActionDisplay(showAction, fits, budget)
 }
@@ -125,7 +125,10 @@ internal class NeuralModelPicker(val service: NeuralPageDetection) {
         }
         else -> Text(stringResource(R.string.neural_curve_unavailable))
     }
-    display.budget?.let { Text(stringResource(R.string.neural_curve_budget, it.required, it.available, it.total)) }
+    display.budget?.let {
+        Text(stringResource(R.string.neural_curve_budget, it.required, it.available, it.total))
+        if (!display.fits) Text(stringResource(R.string.neural_curve_budget_shortfall))
+    }
     if (model.failed) Text(stringResource(R.string.neural_curve_refused))
 }
 

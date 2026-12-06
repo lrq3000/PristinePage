@@ -37,9 +37,12 @@ class ImageAllocationBudget internal constructor(val capacityBytes: Long, privat
         RepositoryFailure(OperationError(OperationErrorCode.RESOURCE_LIMIT, false, "image_allocation_limit", null))
 
     companion object {
+        private const val APPLICATION_CAP_BYTES = 192L * 1024 * 1024
+
         @JvmStatic fun forMemoryClass(memoryClassMiB: Int): ImageAllocationBudget {
             require(memoryClassMiB > 0)
-            return ImageAllocationBudget(minOf(192L * 1024 * 1024, maxOf(32L * 1024 * 1024, memoryClassMiB.toLong() * 1024 * 1024 / 2)))
+            val halfClass = memoryClassMiB.toLong() * 1024 * 1024 / 2
+            return ImageAllocationBudget(halfClass.coerceIn(32L * 1024 * 1024, APPLICATION_CAP_BYTES))
         }
         private fun refuse(code: OperationErrorCode, key: String): Nothing = throw RepositoryFailure(OperationError(code, false, key, null))
     }

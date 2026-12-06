@@ -46,17 +46,26 @@ class UvDocAlbumExportTest {
             assertNull("Sequential phases must fit at the exact peak", encoder.check(snapshot))
             assertEquals(0L, budget.usedBytes)
             assertTrue(temp.root.listFiles()!!.isEmpty())
+            for (heapClass in listOf(192, 384)) {
+                val ledger = ImageAllocationBudget.forMemoryClass(heapClass)
+                val result = AlbumArtifactEncoder(temp.root, originals, renderer, ledger, null, HostCodec()) { true }.check(snapshot)
+                if (peak <= ledger.capacityBytes) assertNull(result)
+                else assertEquals(OperationErrorCode.RESOURCE_LIMIT, result?.code)
+            }
         }
         // Full export destination, not the 1024 x 728 preview. Peak here is model + graph workspace + retained destination.
         checkPeak(PixelSize(1800, 1280), 325177, AppearanceRecipe.NoneV1,
             (88L shl 20) + 96L * 712 * 506 + 65536 + 6L * 1800 * 1280)
+        checkPeak(PixelSize(240, 171), 42589, AppearanceRecipe.NoneV1, 96_526_304L)
+        // Readback dominates on this odd-width full-size page. Its last partial MCU column is still encoded.
+        checkPeak(PixelSize(2881, 2000), 4, AppearanceRecipe.NoneV1, 175_514_212L)
         val large = PixelSize(4000, 3000)
         // A smaller export still needs the full source until the bounded graph input has been sampled.
         checkPeak(large, 4_000_000, AppearanceRecipe.NoneV1, 182_411_200L, PixelSize(1024, 768))
         // At full size the Natural L appearance reservation survives into JPEG encoding. Neither inference nor decode overlaps the codec.
         val appearance = 65536L + app.pristinepage.core.image.NaturalLightness.workspaceBytes(large.width, large.height)
         checkPeak(large, 4000000, AppearanceRecipe.NaturalLV1(),
-            appearance + 8L * large.pixelCount + 4L * large.width + (1L shl 20))
+            appearance + 8L * large.pixelCount + 4L * large.width + (101L shl 20))
     }
 
     @Test fun savedCorrectionSurvivesAlbumJpegAndMissingOrWrongProviderNeverPublishesOriginalPixels() = runTest {

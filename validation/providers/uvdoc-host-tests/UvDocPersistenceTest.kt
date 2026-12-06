@@ -26,7 +26,7 @@ class UvDocPersistenceTest {
     @get:Rule val temp = TemporaryFolder.builder().assureDeletion().build()
 
     @Test fun overBudgetNamedJpegCannotFreezeOrPublishAnUncorrectedOriginal() = runTest {
-        val f = RepositoryFixture(1)
+        val f = RepositoryFixture(1, size = PixelSize(2881, 2000))
         val page = f.pageIds.single()
         val recipe = f.initial.copy(geometry = PaddleUvDoc.fullPage(f.binding))
         assertTrue(f.repository.saveRecipe(page, 1, recipe) is SaveRecipeResult.Saved)
@@ -42,7 +42,8 @@ class UvDocPersistenceTest {
         val original = CommittedSource(f.source, SourceBlobId(blob.sourceBlobId), hash, file.length(), info, file)
         val originals = ScopedCommittedOriginals { id, _, read -> assertEquals(f.source, id); read(original.binding(), file) }
         val scratch = temp.newFolder("jpeg")
-        val encoder = UvDocHostPlatform.admissionEncoder(scratch, originals, ImageAllocationBudget(32L shl 20))
+        // All render and write phases fit; the retained appearance plus worst-case JPEG readback misses by one byte.
+        val encoder = UvDocHostPlatform.admissionEncoder(scratch, originals, ImageAllocationBudget(175_514_212L - 1))
         val profile = AlbumArtifactEncoder.PROFILE
         // Even a rolled-back insert is too late. Reject the first attempted publication on this otherwise empty metadata port.
         val writes = mutableListOf<String>()

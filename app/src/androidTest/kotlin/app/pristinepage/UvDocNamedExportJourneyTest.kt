@@ -1,6 +1,7 @@
 package app.pristinepage
 
 import android.content.Context
+import android.app.ActivityManager
 import android.content.ContextWrapper
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
@@ -33,6 +34,8 @@ class UvDocNamedExportJourneyTest {
         assumeTrue("Requires the installed private UVDoc qualification model", InstrumentationRegistry.getArguments().getString("uvdocFixture") == "true")
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as PristinePageApplication
         val budget = app.services.budget
+        val memory = checkNotNull(app.getSystemService(ActivityManager::class.java))
+        assertEquals(ApplicationImageBudget.create(memory.largeMemoryClass).capacityBytes, budget.capacityBytes)
         val neural = NeuralPageDetection.open(app, budget)
         assertEquals(NeuralPageDetection.Availability.READY, neural.curvedAvailability())
         val root = Files.createTempDirectory(app.cacheDir.canonicalFile.toPath(), "uvdoc-export-").toFile()

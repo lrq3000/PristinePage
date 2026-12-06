@@ -72,6 +72,7 @@ class ManifestPolicyTest {
         assertEquals("26", sdk.android("minSdkVersion"))
         assertEquals("36", sdk.android("targetSdkVersion"))
         val app = manifest.getElementsByTagName("application").item(0) as Element
+        assertEquals("$variant uses the large heap class for the shared image budget", "true", app.android("largeHeap"))
         assertEquals("false", app.android("allowBackup"))
         assertEquals("@xml/backup_rules", app.android("fullBackupContent"))
         assertEquals("@xml/data_extraction_rules", app.android("dataExtractionRules"))

@@ -146,20 +146,20 @@ internal class MemoryMetadata : MetadataAccess, CatalogQueries, EditablePageQuer
     override fun setMaskRefCount(maskId: String, count: Long): Int { val row = masks[maskId] ?: return 0; masks[maskId] = row.copy(refCount = count); return 1 }
 }
 
-internal class RepositoryFixture(count: Int = 2, clock: () -> Long = { 1000L }, admission: ((Recipe, Boolean) -> OperationError?)? = null) {
+internal class RepositoryFixture(count: Int = 2, clock: () -> Long = { 1000L }, size: PixelSize = PixelSize(3, 2), admission: ((Recipe, Boolean) -> OperationError?)? = null) {
     val metadata = MemoryMetadata()
     val document = DocumentId(UUID.randomUUID().toString())
     val source = SourceId(UUID.randomUUID().toString())
     val pageIds = List(count) { PageId(UUID.randomUUID().toString()) }
-    val binding = SourceBinding("a".repeat(64), PixelSize(3, 2), "srgb-v1")
+    val binding = SourceBinding("a".repeat(64), size, "srgb-v1")
     val initial = Recipe(geometry = GeometryRecipe.None(binding))
     val repository: DocumentRepository
 
     init {
         metadata.documents[document.value] = DocumentRow(document.value, "Synthetic", 1, "ACTIVE", 0, 0, null)
         val blob = UUID.randomUUID().toString()
-        metadata.sources[source.value] = SourceRow(source.value, blob, binding.sourcePixelHash, 3, 2, 1, "srgb-v1", null, count * 2L, "READY", 0)
-        metadata.blobs[blob] = SourceBlobRow(blob, "b".repeat(64), 4, "image/png", 3, 2, "sources/$blob/original.bin", "READY", 1, UUID.randomUUID().toString(), 0)
+        metadata.sources[source.value] = SourceRow(source.value, blob, binding.sourcePixelHash, size.width, size.height, 1, "srgb-v1", null, count * 2L, "READY", 0)
+        metadata.blobs[blob] = SourceBlobRow(blob, "b".repeat(64), 4, "image/png", size.width, size.height, "sources/$blob/original.bin", "READY", 1, UUID.randomUUID().toString(), 0)
         for ((ordinal, page) in pageIds.withIndex()) {
             metadata.pages[page.value] = PageRow(page.value, document.value, source.value, 1, "ACTIVE", ordinal, null, 0)
             metadata.recipes[page.value to 1L] = RecipeRevisionRow(page.value, 1, source.value, 1, RecipeCodec.encode(initial), RecipeCodec.hash(initial), null, 0)

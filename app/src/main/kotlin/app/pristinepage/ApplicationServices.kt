@@ -595,7 +595,7 @@ class ApplicationServices internal constructor(context: Context, internal val bu
 
     constructor(context: Context) : this(
         context.applicationContext,
-        ApplicationImageBudget.create(checkNotNull(context.applicationContext.getSystemService(ActivityManager::class.java)).memoryClass),
+        ApplicationImageBudget.create(checkNotNull(context.applicationContext.getSystemService(ActivityManager::class.java)).largeMemoryClass),
         object : SourceInput {
             private val resolver = context.applicationContext.contentResolver
 

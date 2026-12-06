@@ -153,8 +153,8 @@ class UvDocCoordinatorTest {
         fun service(budget: ImageAllocationBudget) = NeuralPageDetection({ error("Size check must not open storage") }, budget, { true }, { true })
         val binding = SourceBinding("a".repeat(64), PixelSize(4000, 3000), "test")
         val phone = Recipe(geometry = PaddleUvDoc.fullPage(binding))
-        fun fits(service: NeuralPageDetection, encodedBytes: Long) =
-            checkNotNull(service.curvedPreviewRequirement(phone, encodedBytes)) <= service.availableBytes.value
+        fun fits(service: NeuralPageDetection, encodedBytes: Long, page: Recipe = phone) =
+            checkNotNull(service.curvedPreviewRequirement(page, encodedBytes)) <= service.availableBytes.value
         assertFalse(fits(service(ImageAllocationBudget(128L shl 20)), 4_000_000))
         val budget = ImageAllocationBudget(192L shl 20)
         val neural = service(budget)
@@ -169,6 +169,18 @@ class UvDocCoordinatorTest {
         val small = Recipe(geometry = PaddleUvDoc.fullPage(binding.copy(sourceSize = PixelSize(240, 171))))
         assertEquals(96_526_304L, guest.curvedPreviewRequirement(small, 42_589))
         assertTrue(96_526_304L < guest.capacityBytes)
+        // The estimate and the actual remaining ledger are compared in bytes, before UI rounding.
+        for ((page, encoded, peak) in listOf(Triple(normal, 325_177L, 131_399_168L), Triple(small, 42_589L, 96_526_304L))) {
+            for (heapClass in listOf(192, 384)) {
+                val ledger = ImageAllocationBudget.forMemoryClass(heapClass)
+                val preview = service(ledger)
+                assertEquals(peak <= ledger.capacityBytes, fits(preview, encoded, page))
+                if (peak <= ledger.capacityBytes) ledger.reserve(ledger.capacityBytes - peak).use {
+                    assertTrue(fits(preview, encoded, page))
+                    ledger.reserve(1).use { assertFalse(fits(preview, encoded, page)) }
+                }
+            }
+        }
         assertTrue(fits(neural, 4_000_000))
         assertFalse(fits(neural, 40_000_000))
         budget.reserve(20L shl 20).use { assertFalse(fits(neural, 4_000_000)) }

@@ -26,11 +26,13 @@ data class EncodedSourceHeader(val mime: String, val size: PixelSize, val exifOr
 
 /** Bounded static-container preflight, NOT entropy/pixel decode validation. A strict codec must still decode the complete image and agree with this header. Unknown color transforms are refused rather than relabeled sRGB; later validated profile support may extend this unreleased policy explicitly. */
 object SourceContainer {
+    internal const val MAX_EXPORT_JPEG_BYTES = 100L * 1024 * 1024
+
     /** A stricter profile for our own encoder. Import still accepts reviewed camera metadata. */
     internal fun verifyExportJpeg(file: File, expected: PixelSize, sampling: JpegSampling, checkpoint: () -> Unit) {
         try {
             val length = file.length()
-            if (length !in 4..104_857_600L) invalid()
+            if (length !in 4..MAX_EXPORT_JPEG_BYTES) invalid()
             val header = file.inputStream().buffered(65536).use { jpeg(Cursor(it, length, checkpoint), sampling) }
             if (header.size != expected) invalid()
         } catch (failure: RepositoryFailure) { throw failure }

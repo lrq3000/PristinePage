@@ -1,6 +1,7 @@
 package app.pristinepage.image.export
 
 import app.pristinepage.core.pipeline.Recipe
+import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.RenderCoordinator
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.data.model.*
@@ -8,6 +9,7 @@ import app.pristinepage.data.repository.NamedAlbumExports
 import app.pristinepage.data.repository.ScopedCommittedOriginals
 import app.pristinepage.image.decode.ImageAllocationBudget
 import app.pristinepage.image.decode.DecodeAdmission
+import app.pristinepage.image.decode.SourceContainer
 import app.pristinepage.image.decode.sourceParserBytes
 import app.pristinepage.image.render.AppearanceEngine
 import app.pristinepage.image.render.GeometryEngine
@@ -69,8 +71,16 @@ class AlbumArtifactEncoder internal constructor(
         val encoded = source.inspection.encodedSize
         val decode = DecodeAdmission.estimate(source.byteCount, encoded.width.toLong(), encoded.height.toLong(), source.inspection.exifOrientation)
         val appearance = AppearanceEngine.ordinaryCharge(recipe, size)
-        // The final appearance permit stays live during JPEG encode/readback. Readback reserves the compressed length too once the file exists.
-        return maxOf(sourceParserBytes(source.byteCount), GeometryEngine.uvDocRenderPeak(learned, size, decode.bytes, appearance), appearance + codec)
+        // The appearance permit survives verification, where the closed file length is charged in addition to the codec workspace.
+        return maxOf(sourceParserBytes(source.byteCount), GeometryEngine.uvDocRenderPeak(learned, size, decode.bytes, appearance),
+            appearance + codec + compressedJpegLimit(size))
+    }
+
+    private fun compressedJpegLimit(size: PixelSize): Long {
+        // Pixels-only 8-bit 4:2:0 JPEG: six 8×8 blocks per 16×16 MCU. Even 64 codes of 16+11 bits per block, doubled for byte stuffing, fit in 4 KiB per MCU including padding/restart. Allow another MiB for headers; never plan past the strict reader's limit.
+        val columns = (size.width + 15L) / 16
+        val rows = (size.height + 15L) / 16
+        return minOf(SourceContainer.MAX_EXPORT_JPEG_BYTES, 1048576L + 4096L * columns * rows)
     }
 
     override suspend fun prepare(snapshot: ExportSnapshot): NamedAlbumExports.PreparedArtifact {
@@ -96,6 +106,10 @@ class AlbumArtifactEncoder internal constructor(
                 val file = File.createTempFile("album-jpeg-", ".part", scratch).also(scratchFiles::add)
                 render.render(page, allowUvDoc = snapshot.settings.format == ExportFormat.JPEG).use { result ->
                     val image = checkNotNull(result.image)
+                    // A standalone learned JPEG has exactly one part. Enforce the identical compressed envelope on the stream before readback.
+                    if (result.request.recipe.geometry is GeometryRecipe.RoughCropDewarp) {
+                        remaining = minOf(remaining, compressedJpegLimit(page.output.size))
+                    }
                     file.outputStream().use { raw ->
                         val sink = object : OutputStream() {
                             override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)

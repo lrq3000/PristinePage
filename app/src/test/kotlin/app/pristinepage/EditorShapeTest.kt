@@ -21,13 +21,18 @@ class EditorShapeTest {
         val mib = 1L shl 20
         val ready = app.pristinepage.image.provider.NeuralPageDetection.Availability.READY
         for (selected in listOf(false, true)) {
-            val short = curveActionDisplay(selected, ready, 125 * mib + 1, 121 * mib + 800, 192 * mib)
-            assertEquals(CurveBudgetMiB(126, 121, 192), short.budget)
+            val ledger = ApplicationImageBudget.create(384)
+            val needed = 131_399_168L
+            val short = curveActionDisplay(selected, ready, needed, needed - 1, ledger.capacityBytes)
+            assertEquals(CurveBudgetMiB(126, 125, 192), short.budget)
             assertEquals(!selected, short.showAction)
             assertFalse(short.fits)
-            val exact = curveActionDisplay(selected, ready, 125 * mib, 125 * mib, 192 * mib)
-            assertNull(exact.budget)
+            val exact = curveActionDisplay(selected, ready, needed, needed, ledger.capacityBytes)
+            assertEquals(CurveBudgetMiB(126, 125, 192), exact.budget)
             assertTrue(exact.fits)
+            val idle = curveActionDisplay(selected, ready, needed, ledger.availableBytes.value, ledger.capacityBytes)
+            assertEquals(CurveBudgetMiB(126, 192, 192), idle.budget)
+            assertTrue(idle.fits)
         }
         val missing = app.pristinepage.image.provider.NeuralPageDetection.Availability.NEEDS_MODEL
         assertNull(curveActionDisplay(true, missing, mib, mib, 2 * mib).budget)
