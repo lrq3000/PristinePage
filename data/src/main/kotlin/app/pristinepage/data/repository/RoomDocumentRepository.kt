@@ -652,7 +652,9 @@ class RoomDocumentRepository @JvmOverloads constructor(private val metadata: Met
             if (!row.canonicalRecipe.contentEquals(RecipeCodec.encode(recipe))) reject(OperationErrorCode.INTEGRITY_FAILED, "recipe_history_changed", pageId)
         }
         val masks = snapshot.masks
-        if (recipe.geometry is GeometryRecipe.RoughCropDewarp || recipe.appearance is AppearanceRecipe.ProviderAppearanceV1) reject(OperationErrorCode.PROVIDER_UNAVAILABLE, "provider_asset_pinning_not_ready", pageId)
+        val learned = recipe.geometry as? GeometryRecipe.RoughCropDewarp
+        if (learned != null && (!app.pristinepage.core.recipe.PaddleUvDoc.supports(learned) || masks.links.isNotEmpty()) ||
+            recipe.appearance is AppearanceRecipe.ProviderAppearanceV1) reject(OperationErrorCode.PROVIDER_UNAVAILABLE, "provider_asset_pinning_not_ready", pageId)
         admission.check(recipe, masks.links.any { it.role == "PROTECTION" })?.let { throw RepositoryFailure(it) }
         return Prepared(page, current, recipe, RecipeCodec.encode(recipe), RecipeCodec.hash(recipe), masks, restored, snapshot.source.sourceBlobId)
     }
