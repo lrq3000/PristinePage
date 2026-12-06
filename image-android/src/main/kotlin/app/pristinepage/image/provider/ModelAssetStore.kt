@@ -78,7 +78,8 @@ internal class ModelAssetStore(private val root: Path) {
                 try { Files.createDirectory(root) }
                 catch (failure: FileAlreadyExistsException) { if (!hasRoot()) throw failure }
             }
-            if (Files.getFileStore(root).usableSpace < spec.byteCount) {
+            // Android deliberately rejects Files.getFileStore(Path); File.getUsableSpace queries this private volume without enumerating mounts.
+            if (root.toFile().usableSpace < spec.byteCount) {
                 throw ModelAssetException(ModelAssetFailure.INSUFFICIENT_STORAGE)
             }
             pending = destination

@@ -1,0 +1,155 @@
+package app.pristinepage.editor
+
+import android.content.ContentResolver
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import app.pristinepage.PristinePageApplication
+import app.pristinepage.R
+import app.pristinepage.core.pipeline.PointPx
+import app.pristinepage.core.pipeline.QuadPx
+import app.pristinepage.core.recipe.GeometryRecipe
+import app.pristinepage.image.preview.OriginalPreviewBitmap
+import app.pristinepage.image.provider.NeuralPageDetection
+import app.pristinepage.image.provider.NeuralPageDetection.Availability
+import java.io.IOException
+import kotlinx.coroutines.*
+
+private data class FrameReview(val corners: QuadPx, val answer: CompletableDeferred<Boolean>)
+
+internal class NeuralModelPicker(val service: NeuralPageDetection) {
+    var imports by mutableIntStateOf(0)
+    var importing by mutableStateOf(false)
+    var failed by mutableStateOf(false)
+    lateinit var launch: () -> Unit
+}
+
+/** Register at the editor screen, not on its preview bitmap: Android stops that preview while Files owns the foreground. */
+@Composable internal fun rememberNeuralModelPicker(): NeuralModelPicker? {
+    val context = LocalContext.current
+    val app = context.applicationContext as? PristinePageApplication ?: return null
+    val model = remember(app) { NeuralModelPicker(NeuralPageDetection.open(app, app.services.budget)) }
+    val scope = rememberCoroutineScope()
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT) { model.failed = true; return@rememberLauncherForActivityResult }
+        model.importing = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val job = currentCoroutineContext()
+                    model.service.importModel({ job.ensureActive() }) { app.contentResolver.openInputStream(uri) ?: throw IOException() }
+                }
+                model.failed = false
+            } catch (_: IOException) { model.failed = true }
+            catch (_: SecurityException) { model.failed = true }
+            finally { model.importing = false; model.imports++ }
+        }
+    }
+    SideEffect { model.launch = { picker.launch(arrayOf("*/*")) } }
+    return model
+}
+
+/** Deliberately separate from the automatic seed and classical buttons. The analysis ticket stays live until the review dialog is answered or the editor invalidates the job. */
+@Composable internal fun NeuralFrameAction(model: NeuralModelPicker, image: OriginalPreviewBitmap, geometry: GeometryRecipe.Perspective, session: EditorSession, enabled: Boolean) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val scope = rememberCoroutineScope()
+    var status by remember { mutableStateOf<Availability?>(null) }
+    var refresh by remember { mutableIntStateOf(0) }
+    var busy by remember { mutableStateOf(false) }
+    var message by remember { mutableIntStateOf(0) }
+    var review by remember { mutableStateOf<FrameReview?>(null) }
+    LaunchedEffect(model, lifecycle, model.imports, refresh) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            status = withContext(Dispatchers.IO) { model.service.availability() }
+        }
+    }
+    when (status) {
+        Availability.NEEDS_MODEL -> TextButton(enabled = enabled && !model.importing, onClick = { model.launch() }) {
+            Text(stringResource(R.string.neural_import_model))
+        }
+        Availability.UNAVAILABLE -> Text(stringResource(R.string.neural_unavailable))
+        Availability.READY -> Button(enabled = enabled && !busy, modifier = Modifier.testTag("editor-detect-neural"), onClick = {
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                val ticket = session.beginFrameAnalysis(geometry, coroutineContext[Job]) ?: return@launch
+                busy = true
+                message = 0
+                try {
+                    val bitmap = image.bitmap
+                    val proposal = withContext(Dispatchers.Default) {
+                        val job = currentCoroutineContext()
+                        model.service.detect(bitmap) { job.ensureActive() }
+                    }
+                    val quad = proposal.quad
+                    if (!proposal.detected || quad == null) {
+                        message = when (proposal.reason) {
+                            "RESOURCE_LIMIT" -> R.string.atelier_frame_resources
+                            "DETECTOR_UNAVAILABLE", "STORAGE_FAILED" -> R.string.neural_unavailable
+                            "LOW_CONFIDENCE", "INVALID_GEOMETRY" -> R.string.neural_no_page
+                            else -> R.string.neural_inference_failed
+                        }
+                        refresh++
+                        return@launch
+                    }
+                    val source = geometry.source.sourceSize
+                    // This is the inverse of the preview's half-pixel resize, followed by the editor's source-center normalization.
+                    fun point(p: PointPx) = PointPx(((p.x + .5) * source.width / bitmap.width - .5) / (source.width - 1),
+                        ((p.y + .5) * source.height / bitmap.height - .5) / (source.height - 1))
+                    val normalized = QuadPx(point(quad.tl), point(quad.tr), point(quad.br), point(quad.bl))
+                    val result = FrameReview(normalized, CompletableDeferred())
+                    review = result
+                    if (result.answer.await() && !session.useDetectedFrame(ticket, normalized)) message = R.string.atelier_frame_not_replaced
+                } finally {
+                    review = null
+                    busy = false
+                    session.endFrameAnalysis(ticket)
+                }
+            }
+        }) { Text(stringResource(R.string.neural_detect_page)) }
+        null, Availability.UNSUPPORTED -> Unit
+    }
+    if (model.failed) Text(stringResource(R.string.neural_model_refused))
+    if (message != 0) Text(stringResource(message))
+    review?.let { proposal ->
+        AlertDialog(onDismissRequest = { proposal.answer.complete(false) },
+            title = { Text(stringResource(R.string.neural_review_corners)) },
+            text = {
+                val bitmap = image.bitmap
+                Box(Modifier.fillMaxWidth().aspectRatio(bitmap.width.toFloat() / bitmap.height).testTag("neural-corner-proposal")) {
+                    Image(bitmap.asImageBitmap(), stringResource(R.string.editor_original_description), Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                    Canvas(Modifier.fillMaxSize()) {
+                        val scale = minOf(size.width / bitmap.width, size.height / bitmap.height)
+                        val w = bitmap.width * scale
+                        val h = bitmap.height * scale
+                        val points = proposal.corners.points().map { Offset((size.width - w) / 2 + it.x.toFloat() * w, (size.height - h) / 2 + it.y.toFloat() * h) }
+                        points.forEachIndexed { index, p ->
+                            val next = points[(index + 1) % points.size]
+                            drawLine(Color.Black, p, next, 4.dp.toPx()); drawLine(Color.White, p, next, 2.dp.toPx())
+                            drawCircle(Color.Black, 5.dp.toPx(), p); drawCircle(Color.White, 3.dp.toPx(), p)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { proposal.answer.complete(true) }) { Text(stringResource(R.string.neural_accept)) } },
+            dismissButton = { TextButton(onClick = { proposal.answer.complete(false) }) { Text(stringResource(R.string.neural_discard)) } })
+    }
+}

@@ -44,6 +44,8 @@ kotlin {
 dependencies {
     // AGP cannot package a local AAR from this library. The app packages the exact AAR behind these classes.
     compileOnly(files(bundledOcr.file("classes.jar")))
+    // Local functional qualification only. Do not redistribute the native runtime before the exact notice review.
+    debugImplementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
     implementation(project(":core"))
     implementation(project(":data"))
     implementation(libs.kotlinx.coroutines.android)

@@ -66,6 +66,8 @@ class ManifestPolicyTest {
             }
         }
         assertEquals("$variant must use scoped grants, not broad storage or network access", emptySet<String>(), declaredPermissions intersect forbiddenPermissions)
+        assertFalse("$variant must never start ONNX Runtime telemetry at process launch",
+            manifest.documentElement.containsNamedElement("provider", "ai.onnxruntime.TelemetryInitializer"))
         val sdk = manifest.getElementsByTagName("uses-sdk").item(0) as Element
         assertEquals("26", sdk.android("minSdkVersion"))
         assertEquals("36", sdk.android("targetSdkVersion"))

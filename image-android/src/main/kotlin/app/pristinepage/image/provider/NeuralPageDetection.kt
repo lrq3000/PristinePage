@@ -1,0 +1,74 @@
+package app.pristinepage.image.provider
+
+import android.content.Context
+import android.graphics.Bitmap
+import app.pristinepage.core.image.RgbImage
+import app.pristinepage.core.pipeline.DetectionProposal
+import app.pristinepage.data.model.OperationErrorCode
+import app.pristinepage.data.model.RepositoryFailure
+import app.pristinepage.image.decode.ImageAllocationBudget
+import java.io.InputStream
+
+/** Private optional asset; one store and one detector serialize leases and inference across all editors in the process. All I/O and bitmap work is called off Main. */
+class NeuralPageDetection private constructor(context: Context, private val budget: ImageAllocationBudget) {
+    enum class Availability { UNSUPPORTED, NEEDS_MODEL, READY, UNAVAILABLE }
+
+    private val privateContext = context.applicationContext
+    private val store by lazy {
+        ModelAssetStore(privateContext.noBackupFilesDir.toPath().resolve("geometry-models")).also { it.removeInterruptedInstalls() }
+    }
+    private val manifest = ProviderRegistry.docQuad.let { it.copy(asset = it.asset.copy(peakInferenceBytes = DocQuadCpuRuntime.reservation)) }
+    private val registry by lazy { ProviderRegistry(store, listOf(manifest), DocQuadCpuRuntime::available) }
+    private val detector by lazy { DocQuadDetector(store, manifest.asset, budget, DocQuadCpuRuntime.inference) }
+
+    fun availability(): Availability {
+        if (!DocQuadCpuRuntime.supportedBuild) return Availability.UNSUPPORTED
+        val state = try { registry.states().single() } catch (_: java.io.IOException) { return Availability.UNAVAILABLE }
+            catch (_: SecurityException) { return Availability.UNAVAILABLE }
+        return when {
+            state.selectable && budget.capacityBytes >= (manifest.asset.peakInferenceBytes ?: Long.MAX_VALUE) -> Availability.READY
+            state.assetStatus == ModelAssetStatus.ABSENT -> Availability.NEEDS_MODEL
+            else -> Availability.UNAVAILABLE
+        }
+    }
+
+    fun importModel(checkpoint: () -> Unit, source: () -> InputStream) = store.install(manifest.asset, checkpoint, source)
+
+    /** Output corners are pixels of the passed oriented preview. The editor converts them to source-normalized recipe coordinates exactly once. */
+    fun detect(bitmap: Bitmap, checkpoint: () -> Unit): DetectionProposal {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 2 || h < 2) return DetectionProposal(null, null, false, "INVALID_GEOMETRY")
+        val rgbBytes = w.toLong() * h * 3
+        if (rgbBytes > Int.MAX_VALUE) return DetectionProposal(null, null, false, "RESOURCE_LIMIT")
+        return try {
+            // RgbImage defensively copies. Retain the borrowed bitmap, one ARGB row and both RGB arrays while native inference owns a separate reservation.
+            budget.reserve(bitmap.allocationByteCount.toLong() + 4L * w + 2 * rgbBytes).use {
+                val pixels = ByteArray(rgbBytes.toInt())
+                val row = IntArray(w)
+                var index = 0
+                for (y in 0 until h) {
+                    checkpoint()
+                    bitmap.getPixels(row, 0, w, 0, y, w, 1)
+                    for (color in row) {
+                        pixels[index++] = (color ushr 16).toByte()
+                        pixels[index++] = (color ushr 8).toByte()
+                        pixels[index++] = color.toByte()
+                    }
+                }
+                RgbImage(w, h, w * 3, pixels).use { detector.detect(it, checkpoint) }
+            }
+        } catch (failure: RepositoryFailure) {
+            if (failure.error.code != OperationErrorCode.RESOURCE_LIMIT) throw failure
+            DetectionProposal(null, null, false, "RESOURCE_LIMIT")
+        } catch (_: OutOfMemoryError) {
+            DetectionProposal(null, null, false, "RESOURCE_LIMIT")
+        }
+    }
+
+    companion object {
+        private var instance: NeuralPageDetection? = null
+        @Synchronized fun open(context: Context, budget: ImageAllocationBudget): NeuralPageDetection =
+            instance ?: NeuralPageDetection(context.applicationContext, budget).also { instance = it }
+    }
+}
