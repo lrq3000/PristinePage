@@ -217,11 +217,20 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
                         val pins = frozen.pages.map { page ->
                             val pageOwner = "export-page-v1/${id.value}/${page.ordinal}"
                             val source = page.sourceId.value
-                            if (page.assetSetHash == OrdinaryExportProfile.uvDocAssetSetHash) {
-                                // Capture validated the singleton pin. Remove it only in this atomic retirement of its exact owner.
+                            val hasUv = page.assetSetHash == OrdinaryExportProfile.uvDocAssetSetHash ||
+                                page.assetSetHash == OrdinaryExportProfile.uvDocGcAssetSetHash
+                            val hasGc = page.assetSetHash == OrdinaryExportProfile.gcAssetSetHash ||
+                                page.assetSetHash == OrdinaryExportProfile.uvDocGcAssetSetHash
+                            if (hasUv) {
+                                // Capture validated the exact pin. Remove it only in this atomic retirement of its owner.
                                 if (frozen.settings.format != ExportFormat.JPEG || dao.releaseExportAssetPin(pageOwner,
                                         app.pristinepage.core.recipe.PaddleUvDoc.SHA256, app.pristinepage.core.recipe.PaddleUvDoc.ID, page.providers) != 1) integrity(id.value)
-                            } else if (page.assetSetHash != OrdinaryExportProfile.emptyAssetSetHash) integrity(id.value)
+                            }
+                            if (hasGc) {
+                                if (frozen.settings.format != ExportFormat.JPEG || dao.releaseExportAssetPin(pageOwner,
+                                        app.pristinepage.core.recipe.GcdrNetGc.ASSET_SHA256, app.pristinepage.core.recipe.GcdrNetGc.PROVIDER_ID, page.providers) != 1) integrity(id.value)
+                            }
+                            if (!hasUv && !hasGc && page.assetSetHash != OrdinaryExportProfile.emptyAssetSetHash) integrity(id.value)
                             if (page.acceptedRenderId != null || !page.masks.contentEquals("[]".encodeToByteArray()) ||
                                 !dao.exactNamedExportPin(pageOwner, source) || dao.namedRetirementHasOtherPin(pageOwner)
                             ) integrity(id.value)

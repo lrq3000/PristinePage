@@ -209,10 +209,18 @@ internal class RoomFreshExportAssembly private constructor(
                 val formatAccepted = if (service.namedAlbum) snapshot.settings.albumScope != null &&
                     snapshot.settings.format in setOf(ExportFormat.JPEG, ExportFormat.IMAGE_ZIP, ExportFormat.PDF)
                     else snapshot.settings.albumScope == null && snapshot.settings.format == ExportFormat.PNG
+                val providerAssetSets = setOf(
+                    OrdinaryExportProfile.uvDocAssetSetHash,
+                    OrdinaryExportProfile.gcAssetSetHash,
+                    OrdinaryExportProfile.uvDocGcAssetSetHash,
+                )
                 if (!formatAccepted || snapshot.settings.acceptedDegraded.isNotEmpty() ||
-                    snapshot.pages.any { it.fallbackPolicy != FallbackPolicy.FAIL || !it.masks.contentEquals("[]".encodeToByteArray()) ||
-                        it.assetSetHash != OrdinaryExportProfile.emptyAssetSetHash && !(service.namedAlbum &&
-                            snapshot.settings.format == ExportFormat.JPEG && it.assetSetHash == OrdinaryExportProfile.uvDocAssetSetHash) }
+                    snapshot.pages.any { page ->
+                        val providerAssetSet = service.namedAlbum && snapshot.settings.format == ExportFormat.JPEG &&
+                            page.assetSetHash in providerAssetSets
+                        page.fallbackPolicy != FallbackPolicy.FAIL || !page.masks.contentEquals("[]".encodeToByteArray()) ||
+                            page.assetSetHash != OrdinaryExportProfile.emptyAssetSetHash && !providerAssetSet
+                    }
                 ) reject(id.value, OperationErrorCode.PROVIDER_UNAVAILABLE, "export_assembly_ordinary_png_required")
                 val (jobId, references) = service.assembly.loadForSnapshot(snapshot, service.namedAlbum)
                 Prepared(snapshot, references, jobId, captured, service.store, service.lifetime, service.namedAlbum, service.namedScope)

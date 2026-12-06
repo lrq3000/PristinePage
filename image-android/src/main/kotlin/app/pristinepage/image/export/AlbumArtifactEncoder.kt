@@ -3,8 +3,11 @@ package app.pristinepage.image.export
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.RenderCoordinator
+import app.pristinepage.core.recipe.AppearanceRecipe
+import app.pristinepage.core.recipe.GcdrNetGc
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.data.model.*
+import app.pristinepage.image.provider.ProviderAppearanceRuntime
 import app.pristinepage.data.repository.NamedAlbumExports
 import app.pristinepage.data.repository.ScopedCommittedOriginals
 import app.pristinepage.image.decode.ImageAllocationBudget
@@ -22,14 +25,16 @@ import kotlinx.coroutines.ensureActive
 /** Consume only the already frozen pages through the shared renderer. The data owner journals and publishes the complete artifact. */
 class AlbumArtifactEncoder internal constructor(
     private val scratch: File, sources: ScopedCommittedOriginals, renderer: RenderCoordinator, private val budget: ImageAllocationBudget,
-    private val artifactVolume: File?, private val jpeg: AlbumJpegCodec, private val uvDocAvailable: (() -> Unit) -> Boolean,
+    private val artifactVolume: File?, private val jpeg: AlbumJpegCodec,
+    private val appearance: ProviderAppearanceRuntime? = null, private val uvDocAvailable: (() -> Unit) -> Boolean,
 ) : NamedAlbumExports.Encoder {
     constructor(scratch: File, sources: ScopedCommittedOriginals, renderer: RenderCoordinator, budget: ImageAllocationBudget,
         artifactVolume: File? = null, uvDocAvailable: (() -> Unit) -> Boolean = { false }) :
-        this(scratch, sources, renderer, budget, artifactVolume, AlbumJpeg(budget), uvDocAvailable)
+        this(scratch, sources, renderer, budget, artifactVolume, AlbumJpeg(budget), null, uvDocAvailable)
 
-    private val render = FrozenPageRenderer(sources, renderer, PROFILE.rendererVersion, PROFILE.encodingVersion, PROFILE.backend, PROFILE.precision)
-    private val requests = OrdinaryFrozenPageRequest(PROFILE)
+    private val render = FrozenPageRenderer(sources, renderer, PROFILE.rendererVersion, PROFILE.encodingVersion, PROFILE.backend, PROFILE.precision,
+        appearance = appearance)
+    private val requests = OrdinaryFrozenPageRequest(PROFILE, appearance)
     private val pdf = AlbumPdf(budget)
 
     override suspend fun check(snapshot: ExportSnapshot): OperationError? = check(snapshot, verifyAsset = true)
@@ -51,6 +56,12 @@ class AlbumArtifactEncoder internal constructor(
                     if (verifyAsset && request.recipe.geometry is GeometryRecipe.RoughCropDewarp && !uvDocAvailable { context.ensureActive() }) {
                         throw RepositoryFailure(OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, "uvdoc_geometry_unavailable", page.pageId.value))
                     }
+                    val appearanceRecipe = request.recipe.appearance as? AppearanceRecipe.ProviderAppearanceV1
+                    if (appearanceRecipe != null && verifyAsset &&
+                        (appearance == null || appearance.availability { context.ensureActive() } != ProviderAppearanceRuntime.Availability.READY)
+                    ) {
+                        throw RepositoryFailure(OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, "gcdr_model_unavailable", page.pageId.value))
+                    }
                     if (jpegPeakBytes(page, request.recipe) > budget.availableBytes.value) {
                         refuse(OperationErrorCode.RESOURCE_LIMIT, "export_jpeg_budget")
                     }
@@ -70,10 +81,10 @@ class AlbumArtifactEncoder internal constructor(
         val source = render.checkedOriginal(page)
         val encoded = source.inspection.encodedSize
         val decode = DecodeAdmission.estimate(source.byteCount, encoded.width.toLong(), encoded.height.toLong(), source.inspection.exifOrientation)
-        val appearance = AppearanceEngine.ordinaryCharge(recipe, size)
+        val appearanceCharge = AppearanceEngine.ordinaryCharge(recipe, size, appearance)
         // The appearance permit survives verification, where the closed file length is charged in addition to the codec workspace.
-        return maxOf(sourceParserBytes(source.byteCount), GeometryEngine.uvDocRenderPeak(learned, size, decode.bytes, appearance),
-            appearance + codec + compressedJpegLimit(size))
+        return maxOf(sourceParserBytes(source.byteCount), GeometryEngine.uvDocRenderPeak(learned, size, decode.bytes, appearanceCharge),
+            appearanceCharge + codec + compressedJpegLimit(size))
     }
 
     private fun compressedJpegLimit(size: PixelSize): Long {
@@ -171,5 +182,10 @@ class AlbumArtifactEncoder internal constructor(
     companion object {
         val PROFILE = OrdinaryExportProfile("classical-v1", "rgb8-v1", "android-cpu", "binary64")
         val PDF = AlbumPdf.DEFAULT
+
+        fun withAppearance(
+            scratch: File, sources: ScopedCommittedOriginals, renderer: RenderCoordinator, budget: ImageAllocationBudget,
+            artifactVolume: File?, appearance: ProviderAppearanceRuntime?, uvDocAvailable: (() -> Unit) -> Boolean,
+        ) = AlbumArtifactEncoder(scratch, sources, renderer, budget, artifactVolume, AlbumJpeg(budget), appearance, uvDocAvailable)
     }
 }
