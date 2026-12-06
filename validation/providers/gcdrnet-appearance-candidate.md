@@ -102,6 +102,10 @@ No mode produced black clipping. The full-strength GC+DR output clips 71.4–96.
 
 **Viability conclusion:** no tested mode establishes document fidelity. GC+DR and GC-only at full strength are not viable as uncontrolled absolute appearance outputs. The GC-only field path at a moderate strength is the only bounded candidate worth further product work, and then only with strength/protection controls and representative real-page, white-paper, colored-content and text-legibility evaluation. This is a synthetic-page qualification, not provider integration or visual acceptance.
 
+### Design follow-up
+
+The six-authored-page design study in [gcdrnet-illumination-design.md](gcdrnet-illumination-design.md) gives a **conditional go** for a protected GC-only field provider at strength 0.25–0.75 (default 0.50) and a **no-go** for full GC+DR and unprotected high-strength GC-only. The protected modes pass the proposed authored-page gates (zero new content/white/black clipping, faint retention 0.669–1.054, text retention 0.955–1.002, highlight lift ≤4.69, shadow lift 24.35–76.64, no color shift and no OCR regression). The proposed numeric gates are a coordinator decision, not an accepted threshold. The provider descriptor, recipe/persistence impact, UI activation plan and bounded acceptance plan are in that design document; no provider, registry entry, UI or persistence is activated.
+
 ## 5. Android qualification path
 
 The qualification path is debug-only and test-only. `GcdrNetQualificationCpu` is compiled into the `image-android` debug variant; it has no registry entry, recipe, UI action, default-APK wiring or release counterpart. It installs the two graphs through the existing private `ModelAssetStore` with exact byte counts and SHA-256 values, leases them for the CPU session lifetime, and runs the publisher composition. The release app is unchanged.
