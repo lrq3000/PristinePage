@@ -130,7 +130,7 @@ internal class AtelierProjectiveContour private constructor(
             val straight = edges.all(ContourEdge::chordOnly)
             val map = AtelierProjectiveContour(h, edges, weights, straight)
             if (!straight) {
-                AtelierStretchProof.certify(h, edges, weights)
+                AtelierStretchProof.certify(h, edges, weights, checkpoint = checkpoint)
                 var total = 0.0
                 for (y in 0..128) {
                     checkpoint()

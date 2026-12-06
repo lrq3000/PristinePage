@@ -1,6 +1,10 @@
 package app.pristinepage
 
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Log
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
@@ -13,6 +17,7 @@ import app.pristinepage.core.pipeline.RenderStatus
 import app.pristinepage.core.recipe.BinaryRecipe
 import app.pristinepage.core.recipe.ContourSide
 import app.pristinepage.core.recipe.GeometryRecipe
+import app.pristinepage.data.model.DocumentId
 import app.pristinepage.data.model.IngestResult
 import app.pristinepage.editor.EditorSession
 import app.pristinepage.editor.EditorViewModel
@@ -30,6 +35,152 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class EditorShapeScreenTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
+
+    @Test fun visibleManualSideBowRendersSavesReopensAndExports() = visibleBowJourney(manual = true)
+
+    @Test fun visibleBezierTangentBowRendersSavesReopensAndExports() = visibleBowJourney(manual = false)
+
+    private fun visibleBowJourney(manual: Boolean) = runBlocking<Unit> {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val nonce = UUID.randomUUID().toString()
+        val graph = (context.applicationContext as PristinePageApplication).services.imports()
+        val document = graph.store.documents.createDocument("Synthetic curve $nonce")
+        val batch = graph.store.imports.beginImport(document, 1, null)
+        val fixtureParent = File(context.cacheDir, "editor-journey-fixtures")
+        check(fixtureParent.isDirectory || fixtureParent.mkdirs())
+        val fixture = File(fixtureParent, "$nonce.png")
+        check(fixture.createNewFile())
+        val input = try {
+            val pixels = IntArray(101 * 81) { i -> 0xff000000.toInt() or ((i % 101 + i / 101) * 0x010101) }
+            val bitmap = Bitmap.createBitmap(pixels, 101, 81, Bitmap.Config.ARGB_8888)
+            try {
+                fixture.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+            } finally { bitmap.recycle() }
+            val png = fixture.readBytes()
+            val page = graph.photoImports.importProviderReferences(
+                listOf("content://${context.packageName}.editor-fixtures/$nonce"), batch.parentId,
+            ).single() as IngestResult.Committed
+            page to png
+        } finally {
+            check(fixture.delete() && !fixture.exists())
+        }
+        val (page, original) = input
+        val library = compose.runOnUiThread { ViewModelProvider(compose.activity)[ImportLibraryViewModel::class.java].session }
+        val host = compose.runOnUiThread { ViewModelProvider(compose.activity)[EditorViewModel::class.java] }
+        compose.waitUntil(10_000) { !library.state.value.loading }
+        compose.runOnUiThread { library.accept(LibraryEvent.Open(document)) }
+        compose.waitUntil(10_000) { !library.state.value.loading && library.state.value.document?.pages?.singleOrNull()?.pageId == page.pageId }
+        val tile = "original-page-${page.pageId.value}"
+        compose.onNodeWithTag(tile).performClick()
+        compose.waitUntil(10_000) { host.session.value?.preview?.value?.display != null }
+        val session = checkNotNull(host.session.value)
+        val mode = if (manual) "manual" else "bezier"
+        val stage = if (manual) "manual_four_sides_v1" else "atelier_bezier_v1"
+        val (sampleX, sampleY) = if (manual) 0 to 40 else 50 to 0
+        val straightPixel = displayedSample(session, sampleX, sampleY)
+        compose.onNodeWithTag("editor-tool-shape").performClick()
+        click(if (manual) "editor-shape-curve" else "editor-shape-bezier")
+        waitForResult(session, if (manual) "manual_ruled_v1" else stage)
+        // The landscape guest can clip the 260dp canvas. Use the actual accessible controls so the intended source coordinates do not depend on visible canvas bounds.
+        if (manual) {
+            selectPoint("LEFT_MIDPOINT")
+            coordinate("x", .4f)
+        } else {
+            val down = compose.onNodeWithTag("atelier-bezier-down").performScrollTo()
+            // The initially selected top outgoing tangent moves one source pixel per Down action; the source has 80 center-to-center vertical intervals.
+            repeat(72) {
+                down.performSemanticsAction(SemanticsActions.OnClick) { assertTrue(it()) }
+            }
+        }
+        val edited = checkNotNull(session.state.value.draft)
+        if (manual) assertEquals(.4, (edited.geometry as GeometryRecipe.ManualCurveFourSides).leftMidpoint.x, 1e-12)
+        else assertEquals(.9, (edited.geometry as GeometryRecipe.Bezier).contour.top.segments.single().outgoing.y, 1e-12)
+        try {
+            waitForResult(session, stage)
+        } catch (timeout: ComposeTimeoutException) {
+            val preview = session.preview.value
+            Log.e("PristineCurveWitness", "$mode preview missing: failure=${preview.failure}, processing=${preview.processing}, previous=${preview.previous}")
+            curveEvidence("$mode-timeout")
+            throw timeout
+        }
+        val bowedPixel = displayedSample(session, sampleX, sampleY)
+        assertEquals(if (manual) 40.0 else 27.0, (bowedPixel - straightPixel).toDouble(), 1.0)
+        curveEvidence("$mode-preview")
+        compose.onNodeWithTag("editor-apply").assertIsEnabled().performClick()
+        compose.waitUntil(10_000) { session.state.value.page?.recipeRevision == 2L && !session.state.value.dirty }
+        assertEquals(edited, graph.store.editablePages.load(document, page.pageId).recipe)
+        compose.onNodeWithTag("editor-back").performClick()
+        compose.waitUntil(10_000) { host.session.value == null && !library.state.value.loading }
+        compose.onNodeWithTag(tile).performClick()
+        compose.waitUntil(10_000) { host.session.value?.state?.value?.page?.recipeRevision == 2L }
+        val reopened = checkNotNull(host.session.value)
+        waitForResult(reopened, stage)
+        assertEquals(edited, reopened.state.value.draft)
+        assertEquals(bowedPixel, displayedSample(reopened, sampleX, sampleY))
+        assertArrayEquals(original, graph.store.committedSources.load(page.sourceId).file.readBytes())
+        curveEvidence("$mode-reopened")
+
+        compose.onNodeWithTag("editor-back").performClick()
+        compose.waitUntil(10_000) { host.session.value == null && !library.state.value.loading }
+        awaitEnabled("album-export-all")
+        compose.onNodeWithTag("album-export-all").performClick()
+        awaitEnabled("album-export-format-jpeg")
+        compose.onNodeWithTag("album-export-format-jpeg").performClick()
+        compose.onNodeWithTag("album-export-quality-maximum").performClick().assertIsSelected()
+        awaitEnabled("album-export-generate")
+        compose.onNodeWithTag("album-export-generate").performClick()
+        awaitEnabled("album-export-save-as", 30_000)
+        compose.onNodeWithText(context.getString(R.string.album_export_verified)).assertExists()
+        val artifact = privateCurveExport(context, document)
+        val jpeg = checkNotNull(BitmapFactory.decodeFile(artifact.path))
+        try {
+            assertEquals(101, jpeg.width)
+            assertEquals(81, jpeg.height)
+            assertEquals(bowedPixel.toDouble(), (jpeg.getPixel(sampleX, sampleY) and 255).toDouble(), 4.0)
+        } finally { jpeg.recycle() }
+        curveEvidence("$mode-export")
+        compose.onNodeWithTag("album-export-close").performClick()
+    }
+
+    private fun awaitEnabled(tag: String, timeoutMillis: Long = 10_000) {
+        compose.waitUntil(timeoutMillis) {
+            compose.onAllNodes(hasTestTag(tag) and isEnabled()).fetchSemanticsNodes().size == 1
+        }
+    }
+
+    private fun privateCurveExport(context: Context, document: DocumentId): File {
+        val (snapshot, artifact) = SQLiteDatabase.openDatabase(
+            context.getDatabasePath("pristinepage.db").path, null, SQLiteDatabase.OPEN_READONLY,
+        ).use { db ->
+            db.rawQuery(
+                """SELECT s.snapshotId, a.artifactId FROM ExportSnapshot s JOIN ExportArtifact a ON a.snapshotId = s.snapshotId
+                    WHERE s.documentId = ? AND s.state = 'PRIVATE_READY' AND a.state = 'READY' AND a.mime = 'image/jpeg' LIMIT 2""",
+                arrayOf(document.value),
+            ).use { rows ->
+                check(rows.moveToFirst())
+                val ids = UUID.fromString(rows.getString(0)) to UUID.fromString(rows.getString(1))
+                check(!rows.moveToNext())
+                ids
+            }
+        }
+        return File(context.filesDir, "store/exports/$snapshot/$artifact.bin").also { check(it.length() in 1..1_048_576) }
+    }
+
+    private fun curveEvidence(phase: String) {
+        val nonce = InstrumentationRegistry.getArguments().getString("curveEvidence") ?: return
+        require(nonce.matches(Regex("[a-f0-9]{12}")))
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val root = File(instrumentation.targetContext.cacheDir, "curve-evidence/$nonce")
+        check(root.isDirectory || root.mkdirs())
+        val path = File(root, "$phase.png")
+        check(path.createNewFile())
+        val screenshot = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
+        try {
+            path.outputStream().use { check(screenshot.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        } finally { screenshot.recycle() }
+        Log.i("PristineCurveWitness", "$nonce $phase")
+    }
 
     @Test fun secondPageRejectsCrossedCornersAndFoldedCurveThenSavesAndReopensTheRenderedShape() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
