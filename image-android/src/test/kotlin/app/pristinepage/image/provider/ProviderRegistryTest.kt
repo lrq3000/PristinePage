@@ -64,6 +64,26 @@ class ProviderRegistryTest {
         assertTrue(Files.isRegularFile(root))
     }
 
+    @Test fun onlyAnInstalledDetectorWithBudgetAndUsableCpuRuntimeCanBeSelected() {
+        val store = ModelAssetStore(temp.root.toPath().resolve("models"))
+        val detector = ProviderManifest("docquad_heatmap_minimal_v1", ProviderRole.DETECTION, ProviderModelFormat.ORT,
+            spec.copy(peakInferenceBytes = 8_000_000))
+        var usable = false
+        var probes = 0
+        val registry = ProviderRegistry(store, listOf(detector)) { probes++; usable }
+        assertFalse(registry.states().single().selectable)
+        assertEquals(0, probes)
+        store.install(spec) { ByteArrayInputStream("hello".encodeToByteArray()) }
+        assertFalse(registry.states().single().selectable)
+        usable = true
+        assertTrue(registry.states().single().selectable)
+        assertFalse(ProviderRegistry(store, listOf(detector.copy(asset = spec))) { true }.states().single().selectable)
+        assertFalse(ProviderRegistry(store, listOf(detector.copy(role = ProviderRole.GEOMETRY_IMAGE))) { true }.states().single().selectable)
+        Files.write(store.acquire(spec).use { it.path }, "wrong".encodeToByteArray())
+        assertFalse(registry.states().single().selectable)
+        assertEquals(2, probes)
+    }
+
     private fun registry(store: ModelAssetStore) = ProviderRegistry(
         store,
         listOf(ProviderManifest("synthetic_detector_v1", ProviderRole.DETECTION, ProviderModelFormat.ORT, spec)),

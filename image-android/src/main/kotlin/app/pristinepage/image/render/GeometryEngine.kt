@@ -84,6 +84,7 @@ class GeometryEngine(internal val budget: ImageAllocationBudget) {
                     else -> error("Invalid cubic dispatch")
                 }
             } catch (_: IllegalArgumentException) { refuse(OperationErrorCode.INVALID_MAP, "invalid_cubic_map") }
+            catch (_: GeometryWorkLimitException) { refuse(OperationErrorCode.RESOURCE_LIMIT, "cubic_validation_work_limit") }
             else null
             val map = if (needsPerspectiveProof) {
                 try {

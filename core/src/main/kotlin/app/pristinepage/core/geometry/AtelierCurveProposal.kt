@@ -61,6 +61,8 @@ object AtelierCurveProposal {
             candidate.takeIf { after.peaks >= 3 && after.strength >= before.strength * 1.35 + 36 }
         } catch (_: IllegalArgumentException) {
             null
+        } catch (_: GeometryWorkLimitException) {
+            null
         }
     }
 

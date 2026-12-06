@@ -1,0 +1,82 @@
+package app.pristinepage.image.provider
+
+import ai.onnxruntime.OnnxJavaType
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtException
+import ai.onnxruntime.OrtProvider
+import ai.onnxruntime.OrtSession
+import ai.onnxruntime.TensorInfo
+import android.os.Build
+import android.os.Process
+import java.nio.FloatBuffer
+
+/** The CPU bridge is packaged only in the local qualification variant. Loading the class does not start ORT. */
+internal object DocQuadCpuRuntime {
+    val supportedBuild get() = Build.VERSION.SDK_INT >= 26 && Process.is64Bit() && "arm64-v8a" in Build.SUPPORTED_64_BIT_ABIS
+
+    // Provisional debug reservation: 35 MiB host cold peak above baseline, doubled plus 10 MiB. The Android witness must measure this separately.
+    const val reservation = 80L * 1024 * 1024
+
+    private fun environment(): OrtEnvironment = try { OrtEnvironment.getEnvironment() } catch (failure: IllegalStateException) {
+        if (failure.cause !is OrtException) throw failure
+        throw DocQuadInferenceFailure(DocQuadInferenceFailure.Reason.DETECTOR_UNAVAILABLE)
+    }.also {
+        it.setTelemetry(false)
+        if (it.version != "1.32.0" || OrtProvider.CPU !in OrtEnvironment.getAvailableProviders()) {
+            throw DocQuadInferenceFailure(DocQuadInferenceFailure.Reason.DETECTOR_UNAVAILABLE)
+        }
+    }
+
+    fun available(): Boolean {
+        if (!supportedBuild) return false
+        return try { environment(); true }
+        catch (_: LinkageError) { false }
+        catch (_: OrtException) { false }
+        catch (_: DocQuadInferenceFailure) { false }
+    }
+
+    val inference = DocQuadInference { asset, input, checkpoint ->
+        try {
+            val env = environment()
+            OrtSession.SessionOptions().use { options ->
+                options.setIntraOpNumThreads(1)
+                options.setInterOpNumThreads(1)
+                options.setCPUArenaAllocator(false)
+                options.setMemoryPatternOptimization(false)
+                options.addConfigEntry("session.load_model_format", "ORT")
+                checkpoint()
+                env.createSession(asset.toString(), options).use { session ->
+                    val shape = longArrayOf(1, 3, 256, 256)
+                    checkTensor(session.inputInfo["input"]?.info as? TensorInfo, shape)
+                    if (session.inputNames != setOf("input") || session.outputNames != setOf("mask_logits", "corner_heatmaps")) invalid()
+                    checkpoint()
+                    OnnxTensor.createTensor(env, FloatBuffer.wrap(input), shape).use { tensor ->
+                        session.run(mapOf("input" to tensor)).use { result ->
+                            checkpoint()
+                            DocQuadHeads(head(result, "mask_logits", 1), head(result, "corner_heatmaps", 4))
+                        }
+                    }
+                }
+            }
+        } catch (_: OrtException) {
+            throw DocQuadInferenceFailure(DocQuadInferenceFailure.Reason.INFERENCE_FAILED)
+        } catch (_: LinkageError) {
+            throw DocQuadInferenceFailure(DocQuadInferenceFailure.Reason.DETECTOR_UNAVAILABLE)
+        }
+    }
+
+    private fun head(result: OrtSession.Result, name: String, channels: Int): FloatArray {
+        val tensor = result.get(name).orElse(null) as? OnnxTensor ?: invalid()
+        checkTensor(tensor.info, longArrayOf(1, channels.toLong(), 64, 64))
+        val buffer = tensor.floatBuffer ?: invalid()
+        if (buffer.remaining() != channels * 64 * 64) invalid()
+        return FloatArray(buffer.remaining()).also { buffer.get(it) }
+    }
+
+    private fun checkTensor(info: TensorInfo?, shape: LongArray) {
+        if (info?.type != OnnxJavaType.FLOAT || !info.shape.contentEquals(shape)) invalid()
+    }
+
+    private fun invalid(): Nothing = throw DocQuadInferenceFailure(DocQuadInferenceFailure.Reason.INVALID_TENSOR)
+}

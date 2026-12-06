@@ -68,6 +68,7 @@ class PageEditorScreen(
     private val allowSave: Boolean = true,
 ) : EditorContent {
     @Composable override fun Content(session: EditorSession, onExit: () -> Unit) {
+        val modelPicker = rememberNeuralModelPicker()
         val state by session.state.collectAsStateWithLifecycle()
         val preview by session.preview.collectAsStateWithLifecycle()
         var chosenPanel by rememberSaveable { mutableStateOf("") }
@@ -266,6 +267,7 @@ class PageEditorScreen(
                     (frame is GeometryRecipe.Perspective || frame is GeometryRecipe.ManualCurve || frame is GeometryRecipe.ManualCurveFourSides ||
                         frame is GeometryRecipe.Bezier || seed)) {
                     AtelierFrameCanvas(page.sourceId.value, frame, editable, loadOriginal, session, bezierSelection,
+                        modelPicker = modelPicker,
                         onSelectBezier = { bezierSelection = it },
                         placeBezierPoint = placeBezierPoint,
                         onPointPlaced = { placeBezierPoint = false },
