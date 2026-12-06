@@ -18,6 +18,10 @@ Use independent code and correctly licensed dependencies. Do not copy proprietar
 6. Run targeted checks, then relevant integration tests. Avoid repeated clean/full rebuilds or unbounded logs. Commit coherent tested milestones if Git is in use and permitted. Do not overwrite other workers' changes.
 7. Update requirements/task/test links and affected docs when changing a shared contract. Read the whole changed definition and its dependents, not only matching lines. Obtain independent review at pipeline, persistence/export and release boundaries.
 
+## Evidence storage
+
+An OS-managed temporary directory (`%TEMP%`, `/tmp`, a runner scratch root or the harness's own temp) is volatile, not a retained store: a reboot, cleanup tool or another session may delete it without notice. Keep the report, validated record, manifests, hashes, receipts and any irreplaceable measurement or historical observation in `.local-evidence/` or another project-owned durable store, record the destination and digests, and verify the copy before treating the temp source as removable. `.local-evidence/` is intentionally Git-ignored; publish only sanitized summaries or relative links.
+
 ## Style and terminology
 
 Use Kotlin names from PIPELINE_CONTRACTS. Distinguish source, oriented source, crop, rectified page, preview, thumbnail, rendered page and export. A page mask identifies page coverage; a protection mask limits photometric changes; a confidence score is not a calibrated probability. A backward map maps destination centers to source centers. A recipe describes requested processing; an execution record describes what actually happened.

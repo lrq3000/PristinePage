@@ -10,6 +10,7 @@
 **/build/
 /local.properties
 /.local-signing/
+/.local-evidence/
 /dist/
 *.hprof
 *.jfr
