@@ -171,6 +171,13 @@ class GeometryEngine internal constructor(internal val budget: ImageAllocationBu
     )
 
     companion object {
+        /** The full decode closes once the input tensor is sampled; only the geometry destination overlaps appearance. */
+        internal fun uvDocRenderPeak(recipe: GeometryRecipe.RoughCropDewarp, output: PixelSize, decode: Long, appearance: Long): Long {
+            val destination = UvDocRenderer.retainedBytes(output)
+            return maxOf(decode + UvDocRenderer.inputBytes(PaddleUvDoc.workingSize(recipe)) + destination,
+                ordinaryCharge(recipe, output), destination + appearance)
+        }
+
         /** The ordinary coordinator supplies neither protection nor coverage. The shared plan chooses the execution branch but does not prepare, solve or validate a map. */
         internal fun ordinaryCharge(recipe: GeometryRecipe, size: PixelSize): Long = if (recipe is GeometryRecipe.RoughCropDewarp)
             UvDocRenderer.NATIVE_BYTES + UvDocRenderer.variableScratch(PaddleUvDoc.workingSize(recipe)) + UvDocRenderer.retainedBytes(size)

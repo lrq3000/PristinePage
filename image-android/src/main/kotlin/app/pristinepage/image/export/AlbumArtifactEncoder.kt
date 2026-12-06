@@ -1,11 +1,16 @@
 package app.pristinepage.image.export
 
+import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderCoordinator
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.NamedAlbumExports
 import app.pristinepage.data.repository.ScopedCommittedOriginals
 import app.pristinepage.image.decode.ImageAllocationBudget
+import app.pristinepage.image.decode.DecodeAdmission
+import app.pristinepage.image.decode.sourceParserBytes
+import app.pristinepage.image.render.AppearanceEngine
+import app.pristinepage.image.render.GeometryEngine
 import java.io.File
 import java.io.OutputStream
 import java.nio.file.Files
@@ -39,13 +44,12 @@ class AlbumArtifactEncoder internal constructor(
                         checkNotNull(scratch.parentFile).usableSpace, artifactVolume.usableSpace,
                     )
                 ) refuse(OperationErrorCode.RESOURCE_LIMIT, "named_export_disk_capacity")
-                snapshot.pages.forEach {
-                    val request = requests.build(it, allowUvDoc = snapshot.settings.format == ExportFormat.JPEG)
+                snapshot.pages.forEach { page ->
+                    val request = requests.build(page, allowUvDoc = snapshot.settings.format == ExportFormat.JPEG)
                     if (verifyAsset && request.recipe.geometry is GeometryRecipe.RoughCropDewarp && !uvDocAvailable { context.ensureActive() }) {
-                        throw RepositoryFailure(OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, "uvdoc_geometry_unavailable", it.pageId.value))
+                        throw RepositoryFailure(OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, "uvdoc_geometry_unavailable", page.pageId.value))
                     }
-                    val size = it.output.size
-                    if (pngNativeBytes(size.width, size.height) + 3L * size.width * size.height > budget.capacityBytes - budget.usedBytes) {
+                    if (jpegPeakBytes(page, request.recipe) > budget.availableBytes.value) {
                         refuse(OperationErrorCode.RESOURCE_LIMIT, "export_jpeg_budget")
                     }
                 }
@@ -56,6 +60,18 @@ class AlbumArtifactEncoder internal constructor(
         null
     } catch (failure: RepositoryFailure) { failure.error }
     catch (failure: IllegalArgumentException) { OperationError(OperationErrorCode.INVALID_INPUT, false, "named_export_encoder_mismatch", snapshot.documentId.value) }
+
+    private suspend fun jpegPeakBytes(page: ExportPageSnapshot, recipe: Recipe): Long {
+        val size = page.output.size
+        val codec = pngNativeBytes(size.width, size.height)
+        val learned = recipe.geometry as? GeometryRecipe.RoughCropDewarp ?: return codec + 3L * size.pixelCount
+        val source = render.checkedOriginal(page)
+        val encoded = source.inspection.encodedSize
+        val decode = DecodeAdmission.estimate(source.byteCount, encoded.width.toLong(), encoded.height.toLong(), source.inspection.exifOrientation)
+        val appearance = AppearanceEngine.ordinaryCharge(recipe, size)
+        // The final appearance permit stays live during JPEG encode/readback. Readback reserves the compressed length too once the file exists.
+        return maxOf(sourceParserBytes(source.byteCount), GeometryEngine.uvDocRenderPeak(learned, size, decode.bytes, appearance), appearance + codec)
+    }
 
     override suspend fun prepare(snapshot: ExportSnapshot): NamedAlbumExports.PreparedArtifact {
         // Freeze/admission checks hash the installed asset. Execution acquires its own verified lease before decode.

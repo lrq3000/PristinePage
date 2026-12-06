@@ -36,18 +36,23 @@ class FrozenPageRenderer private constructor(
 
     suspend fun render(page: ExportPageSnapshot): RenderResult = render(page, allowUvDoc = false)
 
+    internal suspend fun checkedOriginal(page: ExportPageSnapshot): CommittedSourceBinding {
+        val source = try { sourceBinding(page.sourceId) }
+        catch (canceled: CancellationException) { throw canceled }
+        catch (failure: RepositoryFailure) { throw failure }
+        catch (_: Exception) { refuse(OperationErrorCode.STORAGE_FAILED,"export_source_read_failed",page) }
+        val info = source.inspection
+        if (source.sourceId != page.sourceId || source.sourceBlobId != page.sourceBlobId || source.sourceByteHash != page.byteHash || info.sourcePixelHash != page.pixelHash || info.normalizedSize != page.sourceSize || info.conversionFingerprint != page.conversionFingerprint) refuse(OperationErrorCode.INTEGRITY_FAILED,"export_source_changed",page)
+        return source
+    }
+
     internal suspend fun render(page: ExportPageSnapshot, allowUvDoc: Boolean): RenderResult {
         var completed: RenderResult? = null
         try {
             val delivered = withContext(dispatcher) {
                 currentCoroutineContext().ensureActive()
                 val request = requests.build(page, allowUvDoc)
-                val source = try { sourceBinding(page.sourceId) }
-                catch (canceled: CancellationException) { throw canceled }
-                catch (failure: RepositoryFailure) { throw failure }
-                catch (_: Exception) { refuse(OperationErrorCode.STORAGE_FAILED,"export_source_read_failed",page) }
-                val info = source.inspection
-                if (source.sourceId != page.sourceId || source.sourceBlobId != page.sourceBlobId || source.sourceByteHash != page.byteHash || info.sourcePixelHash != page.pixelHash || info.normalizedSize != page.sourceSize || info.conversionFingerprint != page.conversionFingerprint) refuse(OperationErrorCode.INTEGRITY_FAILED,"export_source_changed",page)
+                checkedOriginal(page)
                 currentCoroutineContext().ensureActive()
                 val result = renderer.render(request).also { completed = it }
                 currentCoroutineContext().ensureActive()

@@ -39,6 +39,17 @@ import kotlinx.coroutines.*
 
 private data class FrameReview(val corners: QuadPx, val answer: CompletableDeferred<Boolean>)
 
+internal data class CurveBudgetMiB(val required: Long, val available: Long, val total: Long)
+internal data class CurveActionDisplay(val showAction: Boolean, val fits: Boolean, val budget: CurveBudgetMiB?)
+
+internal fun curveActionDisplay(selected: Boolean, status: Availability, needed: Long?, available: Long, total: Long): CurveActionDisplay {
+    val showAction = !selected || status == Availability.INSUFFICIENT_MEMORY
+    val fits = needed != null && needed <= available && status == Availability.READY
+    val budget = if (needed != null && (needed > available || status == Availability.INSUFFICIENT_MEMORY))
+        CurveBudgetMiB((needed + 1048575) shr 20, available shr 20, total shr 20) else null
+    return CurveActionDisplay(showAction, fits, budget)
+}
+
 internal class NeuralModelPicker(val service: NeuralPageDetection) {
     var imports by mutableIntStateOf(0)
     var importing by mutableStateOf(false)
@@ -89,30 +100,32 @@ internal class NeuralModelPicker(val service: NeuralPageDetection) {
     val provider = (geometry as? GeometryRecipe.RoughCropDewarp)?.provider
     val selected = provider == PaddleUvDoc.reference
     val legacy = provider == PaddleUvDoc.nativeReference
-    if (status == null || status == Availability.UNSUPPORTED && !selected && !legacy) return
+    val availability = status ?: return
+    if (availability == Availability.UNSUPPORTED && !selected && !legacy) return
+    val headroom by model.service.availableBytes.collectAsStateWithLifecycle()
+    val needed = remember(model, draft, encodedBytes) { model.service.curvedPreviewRequirement(draft, encodedBytes) }
+    val display = curveActionDisplay(selected, availability, needed, headroom, model.service.capacityBytes)
     Text(stringResource(when {
         selected -> R.string.neural_curve_selected
         legacy -> R.string.neural_curve_native_selected
         else -> R.string.neural_curve_source
     }))
-    when (status) {
+    when (availability) {
         Availability.NEEDS_MODEL, Availability.INVALID_MODEL -> TextButton(onClick = model.launch, enabled = enabled && !model.importing) {
-            Text(stringResource(if (status == Availability.INVALID_MODEL) R.string.neural_curve_repair else R.string.neural_curve_import))
+            Text(stringResource(if (availability == Availability.INVALID_MODEL) R.string.neural_curve_repair else R.string.neural_curve_import))
         }
-        Availability.READY, Availability.INSUFFICIENT_MEMORY -> if (!selected || status == Availability.INSUFFICIENT_MEMORY) {
-            val headroom by model.service.availableBytes.collectAsStateWithLifecycle()
-            val needed = remember(model, draft, encodedBytes) { model.service.curvedPreviewRequirement(draft, encodedBytes) }
-            val fits = needed != null && needed <= headroom && status == Availability.READY
-            Button(onClick = choose, enabled = enabled && geometry.outputQuarterTurns == 0 && fits, modifier = Modifier.testTag("editor-neural-curved")) {
-                Text(stringResource(R.string.neural_curve_action))
+        Availability.READY, Availability.INSUFFICIENT_MEMORY -> {
+            if (display.showAction) {
+                Button(onClick = choose, enabled = enabled && geometry.outputQuarterTurns == 0 && display.fits, modifier = Modifier.testTag("editor-neural-curved")) {
+                    Text(stringResource(R.string.neural_curve_action))
+                }
+                if (geometry.outputQuarterTurns != 0) Text(stringResource(R.string.neural_curve_rotation))
+                if (needed == null) Text(stringResource(R.string.neural_curve_size))
             }
-            if (geometry.outputQuarterTurns != 0) Text(stringResource(R.string.neural_curve_rotation))
-            if (needed == null) Text(stringResource(R.string.neural_curve_size))
-            else if (!fits) Text(stringResource(R.string.neural_curve_budget, (needed + 1048575) shr 20,
-                headroom shr 20, model.service.capacityBytes shr 20))
         }
         else -> Text(stringResource(R.string.neural_curve_unavailable))
     }
+    display.budget?.let { Text(stringResource(R.string.neural_curve_budget, it.required, it.available, it.total)) }
     if (model.failed) Text(stringResource(R.string.neural_curve_refused))
 }
 

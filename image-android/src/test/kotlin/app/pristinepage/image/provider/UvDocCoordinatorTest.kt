@@ -163,6 +163,9 @@ class UvDocCoordinatorTest {
         assertEquals(96L shl 20, guest.capacityBytes)
         assertEquals(131_399_168L, guest.curvedPreviewRequirement(normal, 325_177))
         assertTrue(131_399_168L > guest.capacityBytes)
+        // A saved v2 crop retains its own tensor and destination; the same original still needs a full decode.
+        val selected = (normal.geometry as GeometryRecipe.RoughCropDewarp).copy(crop = RectPx(30, 50, 240, 171))
+        assertEquals(96_526_304L, guest.curvedPreviewRequirement(normal.copy(geometry = selected), 325_177))
         val small = Recipe(geometry = PaddleUvDoc.fullPage(binding.copy(sourceSize = PixelSize(240, 171))))
         assertEquals(96_526_304L, guest.curvedPreviewRequirement(small, 42_589))
         assertTrue(96_526_304L < guest.capacityBytes)

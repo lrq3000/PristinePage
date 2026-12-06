@@ -18,6 +18,7 @@ import app.pristinepage.image.render.ClassicalRecipeAdmission
 import app.pristinepage.core.geometry.GeometrySizing
 import app.pristinepage.core.pipeline.RenderPurpose
 import app.pristinepage.core.recipe.PaddleUvDoc
+import app.pristinepage.core.recipe.GeometryRecipe
 
 /** Private optional asset; one store and one detector serialize leases and inference across all editors in the process. All I/O and bitmap work is called off Main. */
 class NeuralPageDetection internal constructor(modelsDirectory: () -> Path, private val budget: ImageAllocationBudget,
@@ -48,13 +49,13 @@ class NeuralPageDetection internal constructor(modelsDirectory: () -> Path, priv
         val short = minOf(source.sourceSize.width, source.sourceSize.height)
         val long = maxOf(source.sourceSize.width, source.sourceSize.height)
         if (short < 2 || encodedBytes == null) return null
-        val recipe = PaddleUvDoc.fullPage(source)
+        val selected = draft.geometry as? GeometryRecipe.RoughCropDewarp
+        val recipe = selected?.takeIf { it.provider == PaddleUvDoc.reference } ?: PaddleUvDoc.fullPage(source)
         return try {
             val size = GeometrySizing.output(recipe, RenderPurpose.PREVIEW, 1024).size
             val decode = DecodeAdmission.estimate(encodedBytes, long.toLong(), short.toLong(), 1).bytes
-            val retained = UvDocRenderer.retainedBytes(size)
-            maxOf(sourceParserBytes(encodedBytes), decode + UvDocRenderer.inputBytes(PaddleUvDoc.workingSize(recipe)) + retained,
-                GeometryEngine.ordinaryCharge(recipe, size), retained + AppearanceEngine.ordinaryCharge(draft.copy(geometry = recipe), size))
+            val appearance = AppearanceEngine.ordinaryCharge(draft.copy(geometry = recipe), size)
+            maxOf(sourceParserBytes(encodedBytes), GeometryEngine.uvDocRenderPeak(recipe, size, decode, appearance))
         } catch (_: IllegalArgumentException) { null } catch (_: RepositoryFailure) { null }
     }
 

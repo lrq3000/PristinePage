@@ -17,6 +17,23 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class EditorShapeTest {
+    @Test fun readyCurveShowsBudgetShortfallForSelectedAndUnselectedRecipes() {
+        val mib = 1L shl 20
+        val ready = app.pristinepage.image.provider.NeuralPageDetection.Availability.READY
+        for (selected in listOf(false, true)) {
+            val short = curveActionDisplay(selected, ready, 125 * mib + 1, 121 * mib + 800, 192 * mib)
+            assertEquals(CurveBudgetMiB(126, 121, 192), short.budget)
+            assertEquals(!selected, short.showAction)
+            assertFalse(short.fits)
+            val exact = curveActionDisplay(selected, ready, 125 * mib, 125 * mib, 192 * mib)
+            assertNull(exact.budget)
+            assertTrue(exact.fits)
+        }
+        val missing = app.pristinepage.image.provider.NeuralPageDetection.Availability.NEEDS_MODEL
+        assertNull(curveActionDisplay(true, missing, mib, mib, 2 * mib).budget)
+        assertEquals(CurveBudgetMiB(2, 1, 2), curveActionDisplay(true, missing, mib + 1, mib, 2 * mib).budget)
+    }
+
     @Test fun optingIntoUvdocRequiresZeroTurnsAndUnavailableOutputCannotReplaceTheSavedPreview() = checkShape {
         editor.selectNeuralCurve()
         assertEquals(base, editor.state.value.draft)

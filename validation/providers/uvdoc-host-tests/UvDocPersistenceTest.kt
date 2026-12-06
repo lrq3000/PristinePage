@@ -5,13 +5,15 @@ import android.content.ContextWrapper
 import app.pristinepage.ApplicationServices
 import app.pristinepage.core.recipe.BinaryRecipe
 import app.pristinepage.core.recipe.PaddleUvDoc
-import app.pristinepage.data.model.BatchRecipeChange
-import app.pristinepage.data.model.DocumentMutationResult
-import app.pristinepage.data.model.OperationErrorCode
-import app.pristinepage.data.model.SaveRecipeResult
-import app.pristinepage.data.repository.RoomEditablePages
+import app.pristinepage.core.pipeline.*
+import app.pristinepage.data.library.LibraryActivation
+import app.pristinepage.data.model.*
+import app.pristinepage.data.repository.*
 import app.pristinepage.image.decode.ImageAllocationBudget
+import app.pristinepage.image.export.AlbumArtifactEncoder
+import app.pristinepage.image.export.AlbumJpegQuality
 import java.io.File
+import java.lang.reflect.Proxy
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Assume.assumeNotNull
@@ -22,6 +24,52 @@ import org.junit.rules.TemporaryFolder
 /** Android context, CPU discovery and the DB adapter are substituted. The store, both policy entry points and repository commands are production code. */
 class UvDocPersistenceTest {
     @get:Rule val temp = TemporaryFolder.builder().assureDeletion().build()
+
+    @Test fun overBudgetNamedJpegCannotFreezeOrPublishAnUncorrectedOriginal() = runTest {
+        val f = RepositoryFixture(1)
+        val page = f.pageIds.single()
+        val recipe = f.initial.copy(geometry = PaddleUvDoc.fullPage(f.binding))
+        assertTrue(f.repository.saveRecipe(page, 1, recipe) is SaveRecipeResult.Saved)
+        val before = f.metadata.references.toMap()
+        val document = f.metadata.documents.values.single()
+        val settings = ExportSettings(ExportFormat.JPEG, listOf(PageOutputSettings(page, OutputSpec(f.binding.sourceSize, RenderPurpose.EXPORT))),
+            null, AlbumJpegQuality.BALANCED.settings, emptyList(), AlbumExportScope(document.title, listOf(1)))
+        val file = temp.newFile("original").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(file.readBytes()).toHexString()
+        val blob = f.metadata.blobs.values.single().copy(byteSha256 = hash)
+        f.metadata.blobs[blob.sourceBlobId] = blob
+        val info = SourceInspection("image/png", f.binding.sourceSize, f.binding.sourceSize, 1, null, "srgb-v1", f.binding.sourcePixelHash)
+        val original = CommittedSource(f.source, SourceBlobId(blob.sourceBlobId), hash, file.length(), info, file)
+        val originals = ScopedCommittedOriginals { id, _, read -> assertEquals(f.source, id); read(original.binding(), file) }
+        val scratch = temp.newFolder("jpeg")
+        val encoder = UvDocHostPlatform.admissionEncoder(scratch, originals, ImageAllocationBudget(32L shl 20))
+        val profile = AlbumArtifactEncoder.PROFILE
+        // Even a rolled-back insert is too late. Reject the first attempted publication on this otherwise empty metadata port.
+        val writes = mutableListOf<String>()
+        val queries = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(ExportSnapshotQueries::class.java)) { _, method, _ ->
+            writes += method.name
+            throw AssertionError("Over-budget named JPEG reached ${method.name}")
+        } as ExportSnapshotQueries
+        val freeze = RoomExportSnapshots(f.metadata, queries, ExportSourceProof {
+            assertEquals(hash, it.blob.byteSha256)
+            assertEquals(it.blob.byteCount, file.length())
+        }, ExportAdmission(encoder::check), profile.rendererVersion, profile.encodingVersion, profile.backend, profile.precision)
+        val activation = LibraryActivation(java.util.UUID.randomUUID().toString(), 1)
+        // The app host suite bridges data and image. Use the same internal entry as exportDurably without publishing it as an app API.
+        @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
+        val failure = runCatching {
+            freeze.freezeNamed(f.document, document.documentRevision, settings, activation) { fail("Unexpected committed ticket") }
+        }.exceptionOrNull()
+        assertTrue("Unexpected export writes $writes; failure: $failure", failure is RepositoryFailure)
+        assertEquals(OperationErrorCode.RESOURCE_LIMIT, (failure as RepositoryFailure).error.code)
+        assertEquals("export_jpeg_budget", failure.error.safeMessageKey)
+        assertTrue(writes.isEmpty())
+        assertEquals(before, f.metadata.references)
+        assertTrue(scratch.listFiles()!!.isEmpty())
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4), file.readBytes())
+        assertEquals(recipe, f.current(page))
+    }
+
     @Test fun availableModelSavesAndItsRemovalRefusesTheNextRevisionWithoutChangingHistory() = runTest {
         val weight = System.getenv("PRISTINEPAGE_UVDOC_ASSET")
         assumeNotNull(weight)
