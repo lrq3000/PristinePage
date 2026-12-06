@@ -999,7 +999,9 @@ class ApplicationServices internal constructor(context: Context, internal val bu
 
     private fun namedEncoder(graph: ApplicationImports, loan: PrivateImportStore.DefaultSourceRead) =
         AlbumArtifactEncoder(File(context.cacheDir.canonicalFile, "album-export-scratch"), loan,
-            graph.sourceRenderer.usingDefaultSource(loan), graph.budget, artifactVolume = context.filesDir)
+            graph.sourceRenderer.usingDefaultSource(loan), graph.budget, artifactVolume = context.filesDir) { checkpoint ->
+            neuralGeometry.curvedAvailability(checkpoint) == NeuralPageDetection.Availability.READY
+        }
 
     /** Borrow the issuing port through the actual external operation and its cleanup; nothing returns a live port. */
     internal suspend fun <T : Any> useDefaultAlbumExport(issuedAt: LibraryActivation,

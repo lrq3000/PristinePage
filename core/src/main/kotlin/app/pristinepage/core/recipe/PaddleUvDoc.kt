@@ -8,6 +8,8 @@ import java.security.MessageDigest
 object PaddleUvDoc {
     const val ID = "paddle_uvdoc_image_source_v1"
     const val SHA256 = "54cab30dc2cf347b4f3d6971c833b1c3d84f5ef17280f1f6d15796bff20e63d6"
+    const val RUNTIME = "onnxruntime-android-1.32.0-cpu"
+    const val PRECISION = "fp32"
     private const val WORKING_EDGE = 712
     private const val NATIVE_PROFILE = "UVDoc:v1:BGR01:NCHW:crop-native:internal-linear-align-corners-712x488:CHW-BGR255-truncate-RGB8:half-pixel-clamp:CPU-FP32"
     private const val PROFILE = "UVDoc:v2:BGR01:NCHW:crop-fit-long-edge-$WORKING_EDGE-floor-min2-no-upscale:half-pixel-clamp-RGB8-round:internal-linear-align-corners-712x488:CHW-BGR255-truncate-RGB8:half-pixel-clamp:CPU-FP32"

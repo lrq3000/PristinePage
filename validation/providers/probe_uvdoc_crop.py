@@ -11,6 +11,7 @@ if __name__ == "__main__":
     rgb[:, :, 0] = x + 3 * y
     rgb[:, :, 1] = 2 * x + y
     rgb[:, :, 2] = 127 + x - y
+    print("Full-page RGB8 preview", hashlib.sha256(resize_rgb8(resize_rgb8(rgb, 712, 534), 1024, 768).tobytes()).hexdigest())
     crop = rgb[31:1831, 19:3223]
     working = resize_rgb8(crop, 712, 400)
     bgr = np.ascontiguousarray(working[:, :, ::-1].transpose(2, 0, 1), dtype="<f4") / 255

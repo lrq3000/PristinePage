@@ -28,6 +28,7 @@ import app.pristinepage.PristinePageApplication
 import app.pristinepage.R
 import app.pristinepage.core.pipeline.PointPx
 import app.pristinepage.core.pipeline.QuadPx
+import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.PaddleUvDoc
 import app.pristinepage.image.preview.OriginalPreviewBitmap
@@ -73,7 +74,8 @@ internal class NeuralModelPicker(val service: NeuralPageDetection) {
     return model
 }
 
-@Composable internal fun NeuralCurveAction(model: NeuralModelPicker, geometry: GeometryRecipe, encodedBytes: Long?, enabled: Boolean, choose: () -> Unit) {
+@Composable internal fun NeuralCurveAction(model: NeuralModelPicker, draft: Recipe, encodedBytes: Long?, enabled: Boolean, choose: () -> Unit) {
+    val geometry = draft.geometry
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var status by remember(model) { mutableStateOf<Availability?>(null) }
     LaunchedEffect(model, model.imports, lifecycle) {
@@ -97,16 +99,18 @@ internal class NeuralModelPicker(val service: NeuralPageDetection) {
         Availability.NEEDS_MODEL, Availability.INVALID_MODEL -> TextButton(onClick = model.launch, enabled = enabled && !model.importing) {
             Text(stringResource(if (status == Availability.INVALID_MODEL) R.string.neural_curve_repair else R.string.neural_curve_import))
         }
-        Availability.READY -> if (!selected) {
+        Availability.READY, Availability.INSUFFICIENT_MEMORY -> if (!selected || status == Availability.INSUFFICIENT_MEMORY) {
             val headroom by model.service.availableBytes.collectAsStateWithLifecycle()
-            val fits = model.service.curvedPreviewFits(geometry.source, encodedBytes, headroom)
+            val needed = remember(model, draft, encodedBytes) { model.service.curvedPreviewRequirement(draft, encodedBytes) }
+            val fits = needed != null && needed <= headroom && status == Availability.READY
             Button(onClick = choose, enabled = enabled && geometry.outputQuarterTurns == 0 && fits, modifier = Modifier.testTag("editor-neural-curved")) {
                 Text(stringResource(R.string.neural_curve_action))
             }
             if (geometry.outputQuarterTurns != 0) Text(stringResource(R.string.neural_curve_rotation))
-            if (!fits) Text(stringResource(R.string.neural_curve_size))
+            if (needed == null) Text(stringResource(R.string.neural_curve_size))
+            else if (!fits) Text(stringResource(R.string.neural_curve_budget, (needed + 1048575) shr 20,
+                headroom shr 20, model.service.capacityBytes shr 20))
         }
-        Availability.INSUFFICIENT_MEMORY -> Text(stringResource(R.string.neural_curve_size))
         else -> Text(stringResource(R.string.neural_curve_unavailable))
     }
     if (model.failed) Text(stringResource(R.string.neural_curve_refused))

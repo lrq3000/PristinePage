@@ -62,7 +62,10 @@ class UvDocPersistenceTest {
         assertEquals(3L, afterBatch.recipeRevision)
         assertEquals(gray, afterBatch.recipe)
         // The open draft has a snapshot, but neither a fresh draft nor an actual write can reuse it after removal.
-        check(models.toFile().listFiles()!!.single().delete())
+        val target = models.resolve("paddle-uvdoc-v1-${PaddleUvDoc.SHA256}.asset")
+        assertEquals(listOf(target.toFile()), models.toFile().listFiles()!!.toList())
+        java.nio.file.Files.delete(target)
+        assertTrue(models.toFile().listFiles()!!.isEmpty())
         assertNull(snapshot.check(bounded, false))
         assertEquals("uvdoc_geometry_unavailable", batch()?.safeMessageKey)
         refused(fixture.repository.saveRecipe(page, 3, bounded))

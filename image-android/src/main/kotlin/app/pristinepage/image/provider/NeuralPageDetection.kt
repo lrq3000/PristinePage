@@ -8,6 +8,9 @@ import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.image.decode.ImageAllocationBudget
 import app.pristinepage.image.decode.DecodeAdmission
+import app.pristinepage.image.decode.sourceParserBytes
+import app.pristinepage.image.render.AppearanceEngine
+import app.pristinepage.core.pipeline.Recipe
 import java.nio.file.Path
 import java.io.InputStream
 import app.pristinepage.image.render.GeometryEngine
@@ -15,7 +18,6 @@ import app.pristinepage.image.render.ClassicalRecipeAdmission
 import app.pristinepage.core.geometry.GeometrySizing
 import app.pristinepage.core.pipeline.RenderPurpose
 import app.pristinepage.core.recipe.PaddleUvDoc
-import app.pristinepage.core.recipe.SourceBinding
 
 /** Private optional asset; one store and one detector serialize leases and inference across all editors in the process. All I/O and bitmap work is called off Main. */
 class NeuralPageDetection internal constructor(modelsDirectory: () -> Path, private val budget: ImageAllocationBudget,
@@ -38,17 +40,22 @@ class NeuralPageDetection internal constructor(modelsDirectory: () -> Path, priv
     fun curvedAvailability(checkpoint: () -> Unit = {}) = availability(curved) { curvedRegistry.states(checkpoint).single() }
 
     val availableBytes get() = budget.availableBytes
+    val capacityBytes get() = budget.capacityBytes
 
     /** Snapshot, not a reservation. The longer possible encoded row covers both EXIF orientations. */
-    fun curvedPreviewFits(source: SourceBinding, encodedBytes: Long?, headroom: Long = availableBytes.value): Boolean {
+    fun curvedPreviewRequirement(draft: Recipe, encodedBytes: Long?): Long? {
+        val source = draft.geometry.source
         val short = minOf(source.sourceSize.width, source.sourceSize.height)
         val long = maxOf(source.sourceSize.width, source.sourceSize.height)
-        if (short < 2 || encodedBytes == null) return false
+        if (short < 2 || encodedBytes == null) return null
         val recipe = PaddleUvDoc.fullPage(source)
-        val output = try { GeometrySizing.output(recipe, RenderPurpose.PREVIEW, 1024) } catch (_: IllegalArgumentException) { return false }
-        val decode = try { DecodeAdmission.estimate(encodedBytes, long.toLong(), short.toLong(), 1).bytes } catch (_: RepositoryFailure) { return false }
-        val staging = decode + UvDocRenderer.inputBytes(PaddleUvDoc.workingSize(recipe)) + UvDocRenderer.retainedBytes(output.size)
-        return maxOf(staging, GeometryEngine.ordinaryCharge(recipe, output.size)) <= headroom
+        return try {
+            val size = GeometrySizing.output(recipe, RenderPurpose.PREVIEW, 1024).size
+            val decode = DecodeAdmission.estimate(encodedBytes, long.toLong(), short.toLong(), 1).bytes
+            val retained = UvDocRenderer.retainedBytes(size)
+            maxOf(sourceParserBytes(encodedBytes), decode + UvDocRenderer.inputBytes(PaddleUvDoc.workingSize(recipe)) + retained,
+                GeometryEngine.ordinaryCharge(recipe, size), retained + AppearanceEngine.ordinaryCharge(draft.copy(geometry = recipe), size))
+        } catch (_: IllegalArgumentException) { null } catch (_: RepositoryFailure) { null }
     }
 
     private fun availability(manifest: ProviderManifest, inspect: () -> ProviderCandidateState): Availability {

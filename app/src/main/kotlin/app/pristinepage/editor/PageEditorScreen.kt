@@ -313,7 +313,7 @@ class PageEditorScreen(
                         }
                     }
                 }
-                EditorShapeControls(frame, editable, session, curveModel, state.page?.encodedBytes)
+                EditorShapeControls(it, editable, session, curveModel, state.page?.encodedBytes)
             }
             if (state.dirty) Text(stringResource(R.string.editor_unsaved), modifier = Modifier.testTag("editor-unsaved"))
             if (state.saving) Text(stringResource(R.string.editor_saving))

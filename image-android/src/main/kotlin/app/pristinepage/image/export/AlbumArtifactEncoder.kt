@@ -1,7 +1,7 @@
 package app.pristinepage.image.export
 
-import android.os.Build
 import app.pristinepage.core.pipeline.RenderCoordinator
+import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.NamedAlbumExports
 import app.pristinepage.data.repository.ScopedCommittedOriginals
@@ -13,26 +13,37 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
 /** Consume only the already frozen pages through the shared renderer. The data owner journals and publishes the complete artifact. */
-class AlbumArtifactEncoder(
+class AlbumArtifactEncoder internal constructor(
     private val scratch: File, sources: ScopedCommittedOriginals, renderer: RenderCoordinator, private val budget: ImageAllocationBudget,
-    private val artifactVolume: File? = null,
+    private val artifactVolume: File?, private val jpeg: AlbumJpegCodec, private val uvDocAvailable: (() -> Unit) -> Boolean,
 ) : NamedAlbumExports.Encoder {
+    constructor(scratch: File, sources: ScopedCommittedOriginals, renderer: RenderCoordinator, budget: ImageAllocationBudget,
+        artifactVolume: File? = null, uvDocAvailable: (() -> Unit) -> Boolean = { false }) :
+        this(scratch, sources, renderer, budget, artifactVolume, AlbumJpeg(budget), uvDocAvailable)
+
     private val render = FrozenPageRenderer(sources, renderer, PROFILE.rendererVersion, PROFILE.encodingVersion, PROFILE.backend, PROFILE.precision)
-    private val jpeg = AlbumJpeg(budget)
+    private val requests = OrdinaryFrozenPageRequest(PROFILE)
     private val pdf = AlbumPdf(budget)
 
-    override suspend fun check(snapshot: ExportSnapshot): OperationError? = try {
-        currentCoroutineContext().ensureActive()
+    override suspend fun check(snapshot: ExportSnapshot): OperationError? = check(snapshot, verifyAsset = true)
+
+    private suspend fun check(snapshot: ExportSnapshot, verifyAsset: Boolean): OperationError? = try {
+        val context = currentCoroutineContext()
+        context.ensureActive()
         require(snapshot.settings.albumScope != null)
         when (snapshot.settings.format) {
             ExportFormat.JPEG, ExportFormat.IMAGE_ZIP -> {
                 require(AlbumJpegQuality.supports(snapshot.settings.jpeg))
-                if (Build.VERSION.SDK_INT < 28) refuse(OperationErrorCode.UNSUPPORTED_VERSION, "export_jpeg_readback_api")
+                if (!jpeg.readbackSupported) refuse(OperationErrorCode.UNSUPPORTED_VERSION, "export_jpeg_readback_api")
                 if (artifactVolume != null && !NamedAlbumExports.jpegDiskAdmitted(
                         checkNotNull(scratch.parentFile).usableSpace, artifactVolume.usableSpace,
                     )
                 ) refuse(OperationErrorCode.RESOURCE_LIMIT, "named_export_disk_capacity")
                 snapshot.pages.forEach {
+                    val request = requests.build(it, allowUvDoc = snapshot.settings.format == ExportFormat.JPEG)
+                    if (verifyAsset && request.recipe.geometry is GeometryRecipe.RoughCropDewarp && !uvDocAvailable { context.ensureActive() }) {
+                        throw RepositoryFailure(OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, "uvdoc_geometry_unavailable", it.pageId.value))
+                    }
                     val size = it.output.size
                     if (pngNativeBytes(size.width, size.height) + 3L * size.width * size.height > budget.capacityBytes - budget.usedBytes) {
                         refuse(OperationErrorCode.RESOURCE_LIMIT, "export_jpeg_budget")
@@ -47,7 +58,8 @@ class AlbumArtifactEncoder(
     catch (failure: IllegalArgumentException) { OperationError(OperationErrorCode.INVALID_INPUT, false, "named_export_encoder_mismatch", snapshot.documentId.value) }
 
     override suspend fun prepare(snapshot: ExportSnapshot): NamedAlbumExports.PreparedArtifact {
-        check(snapshot)?.let { throw RepositoryFailure(it) }
+        // Freeze/admission checks hash the installed asset. Execution acquires its own verified lease before decode.
+        check(snapshot, verifyAsset = false)?.let { throw RepositoryFailure(it) }
         val context = currentCoroutineContext()
         val checkpoint = { context.ensureActive() }
         Files.createDirectories(scratch.toPath())
@@ -66,7 +78,7 @@ class AlbumArtifactEncoder(
             for (page in snapshot.pages) {
                 checkpoint()
                 val file = File.createTempFile("album-jpeg-", ".part", scratch).also(scratchFiles::add)
-                render.render(page).use { result ->
+                render.render(page, allowUvDoc = snapshot.settings.format == ExportFormat.JPEG).use { result ->
                     val image = checkNotNull(result.image)
                     file.outputStream().use { raw ->
                         val sink = object : OutputStream() {

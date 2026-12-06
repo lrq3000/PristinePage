@@ -3,12 +3,15 @@ package app.pristinepage.image.export
 import app.pristinepage.core.geometry.GeometrySizing
 import app.pristinepage.core.pipeline.*
 import app.pristinepage.core.recipe.RecipeCodec
+import app.pristinepage.core.recipe.GeometryRecipe
+import app.pristinepage.core.recipe.PaddleUvDoc
 import app.pristinepage.core.recipe.SourceBinding
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.CommittedSources
 import app.pristinepage.data.repository.CommittedSourceBinding
 import app.pristinepage.data.repository.ScopedCommittedOriginals
 import app.pristinepage.image.preview.PreviewProcessing
+import app.pristinepage.image.provider.UvDocRenderer
 import app.pristinepage.image.render.ClassicalRecipeAdmission
 import app.pristinepage.image.render.GeometryEngine
 import kotlinx.coroutines.*
@@ -31,12 +34,14 @@ class FrozenPageRenderer private constructor(
     }, renderer, rendererVersion, encodingVersion, backend, precision, PreviewProcessing.dispatcher)
     private val requests = OrdinaryFrozenPageRequest(OrdinaryExportProfile(rendererVersion,encodingVersion,backend,precision))
 
-    suspend fun render(page: ExportPageSnapshot): RenderResult {
+    suspend fun render(page: ExportPageSnapshot): RenderResult = render(page, allowUvDoc = false)
+
+    internal suspend fun render(page: ExportPageSnapshot, allowUvDoc: Boolean): RenderResult {
         var completed: RenderResult? = null
         try {
             val delivered = withContext(dispatcher) {
                 currentCoroutineContext().ensureActive()
-                val request = requests.build(page)
+                val request = requests.build(page, allowUvDoc)
                 val source = try { sourceBinding(page.sourceId) }
                 catch (canceled: CancellationException) { throw canceled }
                 catch (failure: RepositoryFailure) { throw failure }
@@ -48,6 +53,13 @@ class FrozenPageRenderer private constructor(
                 currentCoroutineContext().ensureActive()
                 if (result.request != request) refuse(OperationErrorCode.INTEGRITY_FAILED,"export_render_identity_mismatch",page)
                 if (result.status != RenderStatus.OK) refuse(status(result.status),"export_render_refused",page)
+                val learned = request.recipe.geometry as? GeometryRecipe.RoughCropDewarp
+                if (learned != null) {
+                    val expected = UvDocRenderer.completedStage(learned, page.output.size)
+                    val stage = result.stages.singleOrNull { it.stageId == expected.stageId || it.provider != null }
+                    if (stage == null || stage.copy(warningCodes = stage.warningCodes.sorted()) != expected.copy(warningCodes = expected.warningCodes.sorted())
+                    ) refuse(OperationErrorCode.INTEGRITY_FAILED, "export_uvdoc_stage_mismatch", page)
+                }
                 val image = result.image ?: refuse(OperationErrorCode.INTEGRITY_FAILED,"export_render_missing_pixels",page)
                 if (PixelSize(image.width,image.height) != page.output.size) refuse(OperationErrorCode.INTEGRITY_FAILED,"export_render_size_mismatch",page)
                 image.getUnsigned(0,0,0) // Refuse an already-closed raster rather than forwarding an unusable success to an encoder.
@@ -80,13 +92,22 @@ class FrozenPageRenderer private constructor(
 internal class OrdinaryFrozenPageRequest(private val profile: OrdinaryExportProfile) {
     private val descriptor = profile.providerDescriptor()
 
-    fun build(page: ExportPageSnapshot): RenderRequest {
-        if (page.fallbackPolicy != FallbackPolicy.FAIL || page.acceptedRenderId != null || page.acceptedExecutionHash != null || !page.masks.contentEquals("[]".toByteArray()) || page.rendererVersion != profile.rendererVersion || !page.providers.contentEquals(descriptor) || page.assetSetHash != OrdinaryExportProfile.emptyAssetSetHash) refuse(OperationErrorCode.PROVIDER_UNAVAILABLE,"export_frozen_capability_unavailable",page)
+    fun build(page: ExportPageSnapshot, allowUvDoc: Boolean = false): RenderRequest {
+        if (page.fallbackPolicy != FallbackPolicy.FAIL || page.acceptedRenderId != null || page.acceptedExecutionHash != null || !page.masks.contentEquals("[]".toByteArray()) || page.rendererVersion != profile.rendererVersion) refuse(OperationErrorCode.PROVIDER_UNAVAILABLE,"export_frozen_capability_unavailable",page)
         if (page.recipeSchemaVersion != 1) refuse(OperationErrorCode.UNSUPPORTED_VERSION,"export_recipe_unsupported",page)
         val bytes = page.canonicalRecipe
         val recipe = try { RecipeCodec.decode(bytes) } catch (_: IllegalArgumentException) { refuse(OperationErrorCode.UNSUPPORTED_VERSION,"export_recipe_unsupported",page) }
         if (!bytes.contentEquals(RecipeCodec.encode(recipe)) || RecipeCodec.hash(recipe) != page.recipeHash || recipe.geometry.source != SourceBinding(page.pixelHash,page.sourceSize,page.conversionFingerprint) || page.output != page.requestedOutput || page.output.purpose != RenderPurpose.EXPORT || page.recipeRevision < 1) refuse(OperationErrorCode.INTEGRITY_FAILED,"export_frozen_recipe_mismatch",page)
-        ClassicalRecipeAdmission().check(recipe,false)?.let { throw RepositoryFailure(it.copy(affectedId = page.pageId.value)) }
+        val learned = recipe.geometry as? GeometryRecipe.RoughCropDewarp
+        val matches = if (learned == null) {
+            page.assetSetHash == OrdinaryExportProfile.emptyAssetSetHash && page.providers.contentEquals(descriptor)
+        } else {
+            allowUvDoc && PaddleUvDoc.supports(learned) && page.assetSetHash == OrdinaryExportProfile.uvDocAssetSetHash &&
+                page.providers.contentEquals(profile.providerDescriptor(learned.provider))
+        }
+        if (!matches) refuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "export_frozen_capability_unavailable", page)
+        // Structural admission here; the coordinator acquires and verifies the actual model before decode.
+        ClassicalRecipeAdmission { allowUvDoc }.check(recipe,false)?.let { throw RepositoryFailure(it.copy(affectedId = page.pageId.value)) }
         try { GeometryEngine.validateOutput(GeometrySizing.target(recipe.geometry),page.output.size,recipe.geometry !is app.pristinepage.core.recipe.GeometryRecipe.None) }
         catch (_: RepositoryFailure) { refuse(OperationErrorCode.INTEGRITY_FAILED,"export_frozen_output_invalid",page) }
         return RenderRequest(page.sourceId.value,page.pixelHash,page.pageId.value,page.recipeRevision,recipe,page.output,0,null,FallbackPolicy.FAIL)

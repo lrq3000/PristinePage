@@ -58,6 +58,19 @@ class UvDocRendererTest {
         assertEquals(0L, budget.usedBytes)
     }
 
+    @Test fun directRendererRejectsMismatchedLeaseWithTypedUnavailable() {
+        val renderer = UvDocRenderer(store::acquire, spec) { _, _, _, _ -> error("wrong lease reached inference") }
+        source().use { source ->
+            ModelAssetStore.Lease(temp.root.toPath(), spec.copy(version = 2)) {}.use { lease ->
+                val failure = assertThrows(RepositoryFailure::class.java) {
+                    renderer.render(lease, source, recipe, output.size, budget, {}, {}).close()
+                }
+                assertEquals(OperationErrorCode.PROVIDER_UNAVAILABLE, failure.error.code)
+                assertEquals("uvdoc_asset_identity_mismatch", failure.error.safeMessageKey)
+            }
+        }
+    }
+
     @Test fun nativeCropInputAndDecodedImageUseDifferentAxisAndChannelConventionsExactlyOnce() {
         install()
         val inference = UvDocInference { _, input, size, _ ->

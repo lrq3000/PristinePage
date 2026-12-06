@@ -11,7 +11,8 @@
     <string name="neural_curve_action">Neural curved correction</string>
     <string name="neural_curve_import">Import UVDoc correction model</string>
     <string name="neural_curve_source">Neural curved correction replaces the current frame. It processes the whole original page at up to 712 pixels on the longer side, so fine text may soften.</string>
-    <string name="neural_curve_size">This correction preview does not fit the available image budget or page dimensions.</string>
+    <string name="neural_curve_size">Cannot estimate a correction preview for this source size. Choose another page or use manual correction.</string>
+    <string name="neural_curve_budget">This correction needs about %1$d MiB. Available for images: %2$d MiB of %3$d MiB. Try a smaller image or use manual correction.</string>
     <string name="neural_curve_repair">Re-import damaged UVDoc model</string>
     <string name="neural_curve_selected">Selected: Neural curved correction (UVDoc)</string>
     <string name="neural_curve_native_selected">Selected: original-resolution UVDoc. To switch to the 712-pixel correction, choose it below and review the result.</string>

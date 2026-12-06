@@ -51,6 +51,7 @@ class UvDocCpuParityTest {
         val coordinator = phone.coordinator
         val request = phone.request()
         val expected = File(fixture, "rectified.rgb8").readBytes()
+        verifyReferenceJpeg(temp.newFolder("export"), phone, expected)
         coordinator.render(request).use {
             assertEquals(RenderStatus.OK, it.status)
             assertArrayEquals(expected, it.image!!.toPackedByteArray())
@@ -58,7 +59,7 @@ class UvDocCpuParityTest {
             assertEquals(phone.size, stage.inputSize)
             assertEquals(spec.sha256, stage.provider!!.assetSha256)
             assertTrue("MODEL_INPUT_712x534" in stage.warningCodes)
-            assertEquals(1, acquisitions)
+            assertEquals(2, acquisitions)
             val installed = store.acquire(spec).use { lease -> lease.path.toFile() }
             RandomAccessFile(installed, "rw").use { file -> val first = file.read(); file.seek(0); file.write(first xor 255) }
             budget.reserve(budget.capacityBytes - budget.usedBytes).use {
@@ -76,9 +77,9 @@ class UvDocCpuParityTest {
             }
             assertArrayEquals(expected, it.image!!.toPackedByteArray())
         }
-        assertEquals(1, phone.sourceLoads)
-        assertEquals(1, phone.decodes)
-        assertEquals(1, runs)
+        assertEquals(2, phone.sourceLoads)
+        assertEquals(2, phone.decodes)
+        assertEquals(2, runs)
         assertEquals(0L, budget.usedBytes)
     }
 }

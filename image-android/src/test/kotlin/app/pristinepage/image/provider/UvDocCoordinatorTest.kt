@@ -37,7 +37,7 @@ internal class UvDocPhonePage(val budget: ImageAllocationBudget, renderer: UvDoc
     private val source = SourceId(UUID.randomUUID().toString())
     private val page = PageId(UUID.randomUUID().toString())
     private val info = SourceInspection("image/jpeg", size, size, 1, null, binding.orientationColorConversionVersion, binding.sourcePixelHash)
-    private val committed = CommittedSource(source, SourceBlobId(UUID.randomUUID().toString()), "b".repeat(64), 4_000_000L, info, file)
+    val committed = CommittedSource(source, SourceBlobId(UUID.randomUUID().toString()), "b".repeat(64), 4_000_000L, info, file)
     private val decoder = SourceDecoder(CommittedSources { sourceLoads++; committed }, SourceFileDecoder { _, hash ->
         decodes++
         beforeDecode()
@@ -79,10 +79,18 @@ class UvDocCoordinatorTest {
 
     /** No private file, environment variable or JNI. The lease and graph output are stand-ins, not evidence of installed model integrity. */
     @Test fun boundedPhonePreviewAndOffsetCropRenderWhileNativeReplayKeepsItsResourceLimit() = runTest {
-        val budget = ImageAllocationBudget(192L shl 20)
         val spec = ProviderRegistry.uvDoc.asset.copy(peakInferenceBytes = UvDocRenderer.NATIVE_BYTES)
         val sentinel = File("not-an-onnx-file")
         var leases = 0
+        var expectingAppearance = false
+        var appearances = 0
+        val budget = ImageAllocationBudget(192L shl 20) {
+            if (expectingAppearance) {
+                assertEquals("Appearance must not hold the completed geometry model", 0, leases)
+                appearances++
+                expectingAppearance = false
+            }
+        }
         var acquisitions = 0
         var runs = 0
         val renderer = UvDocRenderer({ requested, _ ->
@@ -102,6 +110,7 @@ class UvDocCoordinatorTest {
                 }
                 else -> error("Unexpected graph input: $extent")
             }
+            expectingAppearance = true
             input
         }
         val fixture = UvDocPhonePage(budget, renderer, sentinel, beforeDecode = { assertEquals(1, leases) }) {
@@ -118,6 +127,7 @@ class UvDocCoordinatorTest {
             assertEquals(RenderStatus.OK, it.status)
             assertEquals(1024, it.image!!.width)
             assertEquals(768, it.image!!.height)
+            assertEquals("d707a0e018a7cb83e7333963f58c0f31ec43072a7c9ab439f9faf744153526b6", sha256(it.image!!.toPackedByteArray()))
         }
         val offset = fixture.full.copy(crop = RectPx(19, 31, 3204, 1800))
         fixture.coordinator.render(fixture.request(offset, PixelSize(1024, 575))).use {
@@ -134,6 +144,7 @@ class UvDocCoordinatorTest {
         assertEquals(3, fixture.decodes)
         assertEquals(3, acquisitions)
         assertEquals(2, runs)
+        assertEquals(2, appearances)
         assertEquals(0, leases)
         assertEquals(0L, budget.usedBytes)
     }
@@ -141,13 +152,24 @@ class UvDocCoordinatorTest {
     @Test fun editorEstimatesDecodeOverlapAndRechecksAvailableHeadroom() {
         fun service(budget: ImageAllocationBudget) = NeuralPageDetection({ error("Size check must not open storage") }, budget, { true }, { true })
         val binding = SourceBinding("a".repeat(64), PixelSize(4000, 3000), "test")
-        assertFalse(service(ImageAllocationBudget(128L shl 20)).curvedPreviewFits(binding, 4_000_000))
+        val phone = Recipe(geometry = PaddleUvDoc.fullPage(binding))
+        fun fits(service: NeuralPageDetection, encodedBytes: Long) =
+            checkNotNull(service.curvedPreviewRequirement(phone, encodedBytes)) <= service.availableBytes.value
+        assertFalse(fits(service(ImageAllocationBudget(128L shl 20)), 4_000_000))
         val budget = ImageAllocationBudget(192L shl 20)
         val neural = service(budget)
-        assertTrue(neural.curvedPreviewFits(binding, 4_000_000))
-        assertFalse(neural.curvedPreviewFits(binding, 40_000_000))
-        budget.reserve(20L shl 20).use { assertFalse(neural.curvedPreviewFits(binding, 4_000_000)) }
-        assertTrue(neural.curvedPreviewFits(binding, 4_000_000))
+        val guest = service(ImageAllocationBudget.forMemoryClass(192))
+        val normal = Recipe(geometry = PaddleUvDoc.fullPage(binding.copy(sourceSize = PixelSize(1800, 1280))))
+        assertEquals(96L shl 20, guest.capacityBytes)
+        assertEquals(131_399_168L, guest.curvedPreviewRequirement(normal, 325_177))
+        assertTrue(131_399_168L > guest.capacityBytes)
+        val small = Recipe(geometry = PaddleUvDoc.fullPage(binding.copy(sourceSize = PixelSize(240, 171))))
+        assertEquals(96_526_304L, guest.curvedPreviewRequirement(small, 42_589))
+        assertTrue(96_526_304L < guest.capacityBytes)
+        assertTrue(fits(neural, 4_000_000))
+        assertFalse(fits(neural, 40_000_000))
+        budget.reserve(20L shl 20).use { assertFalse(fits(neural, 4_000_000)) }
+        assertTrue(fits(neural, 4_000_000))
     }
 
     private fun sha256(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()

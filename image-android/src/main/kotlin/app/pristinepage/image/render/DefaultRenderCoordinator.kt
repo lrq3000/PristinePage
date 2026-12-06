@@ -135,6 +135,8 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
                         return RenderResult(request, RenderStatus.DEGRADED, decoded.image, records, omissions, decoded).also { sourceTransferred = true }
                     }
                     shaped.use {
+                        // Geometry owns detached pixels now. The outer use still covers every earlier exit; closing a model lease is idempotent.
+                        asset?.close()
                         // OCR has no geometry fallback. The completed geometry raster independently owns every pixel consumed by appearance; release the now-unused full-source decode charge before reserving appearance.
                         if (request.output.purpose == RenderPurpose.OCR) {
                             decoded.close()

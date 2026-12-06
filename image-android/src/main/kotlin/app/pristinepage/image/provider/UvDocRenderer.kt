@@ -48,7 +48,9 @@ internal class UvDocRenderer(private val acquire: (ModelAssetSpec, () -> Unit) -
     }
 
     fun render(asset: ModelAssetStore.Lease, source: RgbImage, recipe: GeometryRecipe.RoughCropDewarp, output: PixelSize, budget: ImageAllocationBudget, releaseSource: () -> Unit, checkpoint: () -> Unit): GeometryRaster {
-        require(asset.spec == spec && recipe.provider.assetSha256 == spec.sha256)
+        if (asset.spec != spec || recipe.provider.assetSha256 != spec.sha256) {
+            uvDocFailure(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_asset_identity_mismatch")
+        }
         val run = inference ?: uvDocFailure(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_runtime_unavailable")
         val nativeBytes = spec.peakInferenceBytes ?: uvDocFailure(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_runtime_unavailable")
         val crop = recipe.crop
@@ -84,9 +86,7 @@ internal class UvDocRenderer(private val acquire: (ModelAssetSpec, () -> Unit) -
                 }
             }
             checkpoint()
-            val identity = ProviderIdentity(PaddleUvDoc.ID, 1, recipe.provider.assetSha256, "onnxruntime-android-1.32.0-cpu", "fp32")
-            val stage = StageRecord(PaddleUvDoc.ID, 1, identity, "OK", PixelSize(crop.width, crop.height), output,
-                listOf("VARIANT_${recipe.provider.variantId}", "PROFILE_SHA256_${recipe.provider.profileSha256}", "MODEL_INPUT_${size.width}x${size.height}"))
+            val stage = completedStage(recipe, output)
             return GeometryRaster(checkNotNull(image), null, null, stage, destination).also { transferred = true }
         } catch (_: IOException) {
             checkpoint()
@@ -132,6 +132,14 @@ internal class UvDocRenderer(private val acquire: (ModelAssetSpec, () -> Unit) -
     }
 
     companion object {
+        fun completedStage(recipe: GeometryRecipe.RoughCropDewarp, output: PixelSize): StageRecord {
+            val provider = recipe.provider
+            val working = PaddleUvDoc.workingSize(recipe)
+            val identity = ProviderIdentity(provider.providerId, provider.contractVersion, provider.assetSha256, PaddleUvDoc.RUNTIME, PaddleUvDoc.PRECISION)
+            return StageRecord(provider.providerId, provider.contractVersion, identity, "OK", PixelSize(recipe.crop.width, recipe.crop.height), output,
+                listOf("VARIANT_${provider.variantId}", "PROFILE_SHA256_${provider.profileSha256}", "MODEL_INPUT_${working.width}x${working.height}"))
+        }
+
         // Desktop single-threaded CPU measured ~71 MiB above baseline on the marker. Provisional fixed allowance plus explicit source-dependent native/JVM planes, grid and output copies.
         const val NATIVE_BYTES = 88L * 1024 * 1024
         fun inputBytes(size: PixelSize) = 12L * size.pixelCount
