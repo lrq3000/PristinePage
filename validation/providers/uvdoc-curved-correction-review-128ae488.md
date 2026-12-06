@@ -12,3 +12,5 @@
 | F | The [host qualification](uvdoc-curved-correction.md#memory-limits-and-device-reentry) reported 2,514 cases in 264 suites with private inputs: 2,513 passed, one JUnit teardown failed, zero skipped; its isolated retry passed unchanged. Nine SQLite cases passed separately. Those are results from named runs, not source invariants. |
 
 This review did not qualify Android JNI, Android JPEG fidelity, on-device persistence/export, visible budget feedback, process-death behavior or physical-device performance. The large-heap manifest and class selection were accepted in source; a 384 MiB class and sufficient free bytes at the tap remained to be observed. The [device scope](../../docs/specs/OPERATIONAL_PLAN.md#t08-uvdoc-device-02---uvdoc-large-heap-qualification) identifies the separate verification run.
+
+**Subsequent device disposition:** the [index-8 run](uvdoc-device-02.md#review-dispositions-and-shutdown) closed C, D and E for the signed pair and two specified synthetic page sizes. A and B remain documented limitations; F remains attributed host-run evidence.
