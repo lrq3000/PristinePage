@@ -14,6 +14,7 @@ import app.pristinepage.image.decode.SourceDecoder
 import app.pristinepage.image.decode.sourceParserBytes
 import app.pristinepage.image.preview.PreviewProcessing
 import app.pristinepage.image.provider.UvDocRenderer
+import app.pristinepage.image.provider.ModelAssetStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
@@ -86,7 +87,10 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
             if (expected != null && (request.fallback != FallbackPolicy.FAIL || request.output.purpose != RenderPurpose.EXPORT)) {
                 refuse(OperationErrorCode.INVALID_INPUT, "invalid_producer_render_policy")
             }
-            preflight(request)
+            return preflight(request, checkpoint).use { asset -> renderSource(asset, checkpoint) }
+        }
+
+        private suspend fun renderSource(asset: ModelAssetStore.Lease?, checkpoint: () -> Unit): RenderResult {
             var final: AppearanceRaster? = null
             var transferred = false
             try {
@@ -114,7 +118,7 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
                     inputSize = info.normalizedSize; outputSize = request.output.size
                     if (ocrIdleFits) ocrHeldBytes = decoded.chargedOn(geometry.budget)
                     val shaped = try {
-                        geometry.render(decoded.image, actual, request.recipe.geometry, request.output, null, null, {
+                        geometry.render(decoded.image, actual, request.recipe.geometry, request.output, null, null, asset, {
                             decoded.close()
                             ocrHeldBytes = 0L
                         }, checkpoint)
@@ -191,7 +195,7 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
         }
     }
 
-    private fun preflight(request: RenderRequest) {
+    private fun preflight(request: RenderRequest, checkpoint: () -> Unit): ModelAssetStore.Lease? {
         val target = try {
             SourceId(request.sourceId); PageId(request.pageId)
             requireSha256(request.sourcePixelHash)
@@ -215,8 +219,9 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
         GeometryEngine.validateOutput(target, size, request.recipe.geometry !is GeometryRecipe.None)
         AppearanceEngine.preflight(request.recipe, request.protectionMaskId != null, request.fallback)
         if (request.protectionMaskId != null) refuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "durable_render_mask_not_implemented")
-        (request.recipe.geometry as? GeometryRecipe.RoughCropDewarp)?.let { geometry.requireLearnedGeometry(it, false) }
         if (request.output.purpose == RenderPurpose.DETAIL_CROP && size != target) refuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "detail_context_not_implemented")
+        val learned = request.recipe.geometry as? GeometryRecipe.RoughCropDewarp ?: return null
+        return geometry.requireLearnedGeometry(learned, false).acquireFor(learned, checkpoint)
     }
 
     private fun status(code: OperationErrorCode): RenderStatus = when (code) {

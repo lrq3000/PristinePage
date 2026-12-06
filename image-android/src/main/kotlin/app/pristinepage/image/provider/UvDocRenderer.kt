@@ -24,9 +24,31 @@ internal fun interface UvDocInference {
 internal fun uvDocFailure(code: OperationErrorCode, key: String): Nothing =
     throw RepositoryFailure(OperationError(code, false, key, null))
 
-internal class UvDocRenderer(private val store: () -> ModelAssetStore, private val spec: ModelAssetSpec, private val inference: UvDocInference?) {
-    fun render(source: RgbImage, recipe: GeometryRecipe.RoughCropDewarp, output: PixelSize, budget: ImageAllocationBudget, releaseSource: () -> Unit, checkpoint: () -> Unit): GeometryRaster {
+internal class UvDocRenderer(private val acquire: (ModelAssetSpec, () -> Unit) -> ModelAssetStore.Lease, private val spec: ModelAssetSpec, private val inference: UvDocInference?) {
+    fun acquireFor(recipe: GeometryRecipe.RoughCropDewarp, checkpoint: () -> Unit): ModelAssetStore.Lease {
         if (recipe.provider.assetSha256 != spec.sha256) uvDocFailure(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_asset_identity_mismatch")
+        if (inference == null || spec.peakInferenceBytes == null) uvDocFailure(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_runtime_unavailable")
+        return try {
+            acquire(spec, checkpoint).also { lease ->
+                if (lease.spec != spec) {
+                    lease.close()
+                    uvDocFailure(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_asset_identity_mismatch")
+                }
+            }
+        } catch (_: ModelAssetException) {
+            checkpoint()
+            uvDocFailure(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_model_unavailable")
+        } catch (_: IOException) {
+            checkpoint()
+            uvDocFailure(OperationErrorCode.STORAGE_FAILED, "uvdoc_model_read_failed")
+        } catch (_: SecurityException) {
+            checkpoint()
+            uvDocFailure(OperationErrorCode.STORAGE_FAILED, "uvdoc_model_read_failed")
+        }
+    }
+
+    fun render(asset: ModelAssetStore.Lease, source: RgbImage, recipe: GeometryRecipe.RoughCropDewarp, output: PixelSize, budget: ImageAllocationBudget, releaseSource: () -> Unit, checkpoint: () -> Unit): GeometryRaster {
+        require(asset.spec == spec && recipe.provider.assetSha256 == spec.sha256)
         val run = inference ?: uvDocFailure(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_runtime_unavailable")
         val nativeBytes = spec.peakInferenceBytes ?: uvDocFailure(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_runtime_unavailable")
         val crop = recipe.crop
@@ -35,32 +57,30 @@ internal class UvDocRenderer(private val store: () -> ModelAssetStore, private v
         var image: RgbImage? = null
         var transferred = false
         try {
-            store().acquire(spec, checkpoint).use { asset ->
-                // The input tensor is the only working plane that must overlap the full authenticated decode.
-                budget.reserve(inputBytes(size)).use {
+            // The input tensor is the only working plane that must overlap the full authenticated decode.
+            budget.reserve(inputBytes(size)).use {
+                checkpoint()
+                val count = Math.toIntExact(size.pixelCount)
+                val bgr = FloatArray(Math.multiplyExact(3, count))
+                for (y in 0 until size.height) {
                     checkpoint()
-                    val count = Math.toIntExact(size.pixelCount)
-                    val bgr = FloatArray(Math.multiplyExact(3, count))
-                    for (y in 0 until size.height) {
-                        checkpoint()
-                        val sy = crop.y + Coordinates.halfPixelSource(y.toDouble(), crop.height, size.height)
-                        for (x in 0 until size.width) {
-                            val sx = crop.x + Coordinates.halfPixelSource(x.toDouble(), crop.width, size.width)
-                            for (c in 0..2) {
-                                val sample = if (size.width == crop.width && size.height == crop.height)
-                                    source.getUnsigned(crop.x + x, crop.y + y, 2 - c)
-                                else BilinearSampler.resizedRgb(source, sx, sy, 2 - c)
-                                bgr[c * count + y * size.width + x] = sample / 255f
-                            }
+                    val sy = crop.y + Coordinates.halfPixelSource(y.toDouble(), crop.height, size.height)
+                    for (x in 0 until size.width) {
+                        val sx = crop.x + Coordinates.halfPixelSource(x.toDouble(), crop.width, size.width)
+                        for (c in 0..2) {
+                            val sample = if (size.width == crop.width && size.height == crop.height)
+                                source.getUnsigned(crop.x + x, crop.y + y, 2 - c)
+                            else BilinearSampler.resizedRgb(source, sx, sy, 2 - c)
+                            bgr[c * count + y * size.width + x] = sample / 255f
                         }
                     }
-                    releaseSource()
-                    budget.reserve(nativeBytes + variableScratch(size) - inputBytes(size)).use {
-                        checkpoint()
-                        val corrected = run.run(asset.path, bgr, size, checkpoint)
-                        checkpoint()
-                        image = decode(corrected, size, output, checkpoint)
-                    }
+                }
+                releaseSource()
+                budget.reserve(nativeBytes + variableScratch(size) - inputBytes(size)).use {
+                    checkpoint()
+                    val corrected = run.run(asset.path, bgr, size, checkpoint)
+                    checkpoint()
+                    image = decode(corrected, size, output, checkpoint)
                 }
             }
             checkpoint()
@@ -68,9 +88,6 @@ internal class UvDocRenderer(private val store: () -> ModelAssetStore, private v
             val stage = StageRecord(PaddleUvDoc.ID, 1, identity, "OK", PixelSize(crop.width, crop.height), output,
                 listOf("VARIANT_${recipe.provider.variantId}", "PROFILE_SHA256_${recipe.provider.profileSha256}", "MODEL_INPUT_${size.width}x${size.height}"))
             return GeometryRaster(checkNotNull(image), null, null, stage, destination).also { transferred = true }
-        } catch (_: ModelAssetException) {
-            checkpoint()
-            uvDocFailure(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_model_unavailable")
         } catch (_: IOException) {
             checkpoint()
             uvDocFailure(OperationErrorCode.STORAGE_FAILED, "uvdoc_model_read_failed")

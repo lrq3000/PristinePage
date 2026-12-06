@@ -112,13 +112,16 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /** An explicit application-owned composition, not an Activity-scoped allowance or a global lookup registry. Construction opens no DB/provider; the first suspending request serializes initialization and actual recovery. A failed/canceled initialization is not cached as a clean startup. */
-class ApplicationServices(context: Context, internal val budget: ImageAllocationBudget, private val provider: SourceInput) {
+class ApplicationServices internal constructor(context: Context, internal val budget: ImageAllocationBudget, private val provider: SourceInput,
+    openNeural: (Context, ImageAllocationBudget) -> NeuralPageDetection) {
+    constructor(context: Context, budget: ImageAllocationBudget, provider: SourceInput) :
+        this(context, budget, provider, NeuralPageDetection.Companion::open)
     private companion object {
         val displayNames = OptionalSourceDisplayName(Dispatchers.IO.asExecutor(), timeoutMillis = 750)
     }
 
     private val context = context.applicationContext
-    private val neuralGeometry by lazy { NeuralPageDetection.open(this.context, budget) }
+    private val neuralGeometry by lazy { openNeural(this.context, budget) }
     internal suspend fun batchRecipeAdmission(pages: List<EditablePage>): app.pristinepage.image.render.ClassicalRecipeAdmission {
         // Draft gestures are synchronous on Main. Take one capability snapshot for the draft; the actual repository save rechecks.
         val available = pages.any { it.recipe.geometry is app.pristinepage.core.recipe.GeometryRecipe.RoughCropDewarp } &&

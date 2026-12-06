@@ -7,6 +7,8 @@ import app.pristinepage.core.pipeline.DetectionProposal
 import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.image.decode.ImageAllocationBudget
+import app.pristinepage.image.decode.DecodeAdmission
+import java.nio.file.Path
 import java.io.InputStream
 import app.pristinepage.image.render.GeometryEngine
 import app.pristinepage.image.render.ClassicalRecipeAdmission
@@ -16,39 +18,46 @@ import app.pristinepage.core.recipe.PaddleUvDoc
 import app.pristinepage.core.recipe.SourceBinding
 
 /** Private optional asset; one store and one detector serialize leases and inference across all editors in the process. All I/O and bitmap work is called off Main. */
-class NeuralPageDetection private constructor(context: Context, private val budget: ImageAllocationBudget) {
-    enum class Availability { UNSUPPORTED, NEEDS_MODEL, INVALID_MODEL, READY, UNAVAILABLE }
+class NeuralPageDetection internal constructor(modelsDirectory: () -> Path, private val budget: ImageAllocationBudget,
+    private val supportedBuild: () -> Boolean, cpuAvailable: () -> Boolean) {
+    enum class Availability { UNSUPPORTED, NEEDS_MODEL, INVALID_MODEL, INSUFFICIENT_MEMORY, READY, UNAVAILABLE }
 
-    private val privateContext = context.applicationContext
     private val store by lazy {
-        ModelAssetStore(privateContext.noBackupFilesDir.toPath().resolve("geometry-models")).also { it.removeInterruptedInstalls() }
+        ModelAssetStore(modelsDirectory()).also { it.removeInterruptedInstalls() }
     }
     private val manifest = ProviderRegistry.docQuad.let { it.copy(asset = it.asset.copy(peakInferenceBytes = DocQuadCpuRuntime.reservation)) }
-    private val registry by lazy { ProviderRegistry(store, listOf(manifest), DocQuadCpuRuntime::available) }
+    private val registry by lazy { ProviderRegistry(store, listOf(manifest), cpuAvailable) }
     private val detector by lazy { DocQuadDetector(store, manifest.asset, budget, DocQuadCpuRuntime.inference) }
     private val curved = ProviderRegistry.uvDoc.let { it.copy(asset = it.asset.copy(peakInferenceBytes = UvDocRenderer.NATIVE_BYTES)) }
-    private val curvedRegistry by lazy { ProviderRegistry(store, listOf(curved), DocQuadCpuRuntime::available) }
-    private val curvedRenderer by lazy { UvDocRenderer({ store }, curved.asset, DocQuadCpuRuntime.uvdocInference) }
+    private val curvedRegistry by lazy { ProviderRegistry(store, listOf(curved), cpuAvailable) }
+    private val curvedRenderer by lazy { UvDocRenderer({ spec, checkpoint -> store.acquire(spec, checkpoint) }, curved.asset, DocQuadCpuRuntime.uvdocInference) }
 
-    fun geometryEngine() = GeometryEngine(budget, if (DocQuadCpuRuntime.supportedBuild) curvedRenderer else null)
+    fun geometryEngine() = GeometryEngine(budget, if (supportedBuild()) curvedRenderer else null)
     fun recipeAdmission() = ClassicalRecipeAdmission { curvedAvailability() == Availability.READY }
     fun availability(checkpoint: () -> Unit = {}) = availability(manifest) { registry.states(checkpoint).single() }
     fun curvedAvailability(checkpoint: () -> Unit = {}) = availability(curved) { curvedRegistry.states(checkpoint).single() }
 
-    /** Geometry-stage feasibility for this editor's actual Result preview. The original decode and concurrent reservations remain independently guarded. */
-    fun curvedPreviewFits(source: SourceBinding): Boolean {
-        if (minOf(source.sourceSize.width, source.sourceSize.height) < 2) return false
+    val availableBytes get() = budget.availableBytes
+
+    /** Snapshot, not a reservation. The longer possible encoded row covers both EXIF orientations. */
+    fun curvedPreviewFits(source: SourceBinding, encodedBytes: Long?, headroom: Long = availableBytes.value): Boolean {
+        val short = minOf(source.sourceSize.width, source.sourceSize.height)
+        val long = maxOf(source.sourceSize.width, source.sourceSize.height)
+        if (short < 2 || encodedBytes == null) return false
         val recipe = PaddleUvDoc.fullPage(source)
         val output = try { GeometrySizing.output(recipe, RenderPurpose.PREVIEW, 1024) } catch (_: IllegalArgumentException) { return false }
-        return GeometryEngine.ordinaryCharge(recipe, output.size) <= budget.capacityBytes
+        val decode = try { DecodeAdmission.estimate(encodedBytes, long.toLong(), short.toLong(), 1).bytes } catch (_: RepositoryFailure) { return false }
+        val staging = decode + UvDocRenderer.inputBytes(PaddleUvDoc.workingSize(recipe)) + UvDocRenderer.retainedBytes(output.size)
+        return maxOf(staging, GeometryEngine.ordinaryCharge(recipe, output.size)) <= headroom
     }
 
     private fun availability(manifest: ProviderManifest, inspect: () -> ProviderCandidateState): Availability {
-        if (!DocQuadCpuRuntime.supportedBuild) return Availability.UNSUPPORTED
+        if (!supportedBuild()) return Availability.UNSUPPORTED
         val state = try { inspect() } catch (_: java.io.IOException) { return Availability.UNAVAILABLE }
             catch (_: SecurityException) { return Availability.UNAVAILABLE }
         return when {
             state.selectable && budget.capacityBytes >= (manifest.asset.peakInferenceBytes ?: Long.MAX_VALUE) -> Availability.READY
+            state.selectable && manifest == curved -> Availability.INSUFFICIENT_MEMORY
             state.assetStatus == ModelAssetStatus.ABSENT -> Availability.NEEDS_MODEL
             state.assetStatus == ModelAssetStatus.INVALID && manifest == curved -> Availability.INVALID_MODEL
             else -> Availability.UNAVAILABLE
@@ -92,7 +101,10 @@ class NeuralPageDetection private constructor(context: Context, private val budg
 
     companion object {
         private var instance: NeuralPageDetection? = null
-        @Synchronized fun open(context: Context, budget: ImageAllocationBudget): NeuralPageDetection =
-            instance ?: NeuralPageDetection(context.applicationContext, budget).also { instance = it }
+        @Synchronized fun open(context: Context, budget: ImageAllocationBudget): NeuralPageDetection {
+            val app = context.applicationContext
+            return instance ?: NeuralPageDetection({ app.noBackupFilesDir.toPath().resolve("geometry-models") }, budget,
+                { DocQuadCpuRuntime.supportedBuild }, DocQuadCpuRuntime::available).also { instance = it }
+        }
     }
 }

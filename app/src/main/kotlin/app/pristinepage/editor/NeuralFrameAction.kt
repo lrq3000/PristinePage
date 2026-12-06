@@ -22,6 +22,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import app.pristinepage.PristinePageApplication
 import app.pristinepage.R
@@ -72,7 +73,7 @@ internal class NeuralModelPicker(val service: NeuralPageDetection) {
     return model
 }
 
-@Composable internal fun NeuralCurveAction(model: NeuralModelPicker, geometry: GeometryRecipe, enabled: Boolean, choose: () -> Unit) {
+@Composable internal fun NeuralCurveAction(model: NeuralModelPicker, geometry: GeometryRecipe, encodedBytes: Long?, enabled: Boolean, choose: () -> Unit) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var status by remember(model) { mutableStateOf<Availability?>(null) }
     LaunchedEffect(model, model.imports, lifecycle) {
@@ -97,13 +98,15 @@ internal class NeuralModelPicker(val service: NeuralPageDetection) {
             Text(stringResource(if (status == Availability.INVALID_MODEL) R.string.neural_curve_repair else R.string.neural_curve_import))
         }
         Availability.READY -> if (!selected) {
-            val fits = remember(model, geometry.source) { model.service.curvedPreviewFits(geometry.source) }
+            val headroom by model.service.availableBytes.collectAsStateWithLifecycle()
+            val fits = model.service.curvedPreviewFits(geometry.source, encodedBytes, headroom)
             Button(onClick = choose, enabled = enabled && geometry.outputQuarterTurns == 0 && fits, modifier = Modifier.testTag("editor-neural-curved")) {
                 Text(stringResource(R.string.neural_curve_action))
             }
             if (geometry.outputQuarterTurns != 0) Text(stringResource(R.string.neural_curve_rotation))
             if (!fits) Text(stringResource(R.string.neural_curve_size))
         }
+        Availability.INSUFFICIENT_MEMORY -> Text(stringResource(R.string.neural_curve_size))
         else -> Text(stringResource(R.string.neural_curve_unavailable))
     }
     if (model.failed) Text(stringResource(R.string.neural_curve_refused))
@@ -130,7 +133,7 @@ internal class NeuralModelPicker(val service: NeuralPageDetection) {
         Availability.NEEDS_MODEL -> TextButton(enabled = enabled && !model.importing, onClick = { model.launch() }) {
             Text(stringResource(R.string.neural_import_model))
         }
-        Availability.UNAVAILABLE, Availability.INVALID_MODEL -> Text(stringResource(R.string.neural_unavailable))
+        Availability.UNAVAILABLE, Availability.INVALID_MODEL, Availability.INSUFFICIENT_MEMORY -> Text(stringResource(R.string.neural_unavailable))
         Availability.READY -> Button(enabled = enabled && !busy, modifier = Modifier.testTag("editor-detect-neural"), onClick = {
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 val ticket = session.beginFrameAnalysis(geometry, coroutineContext[Job]) ?: return@launch

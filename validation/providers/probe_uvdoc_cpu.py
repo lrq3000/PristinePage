@@ -7,7 +7,6 @@ from pathlib import Path
 import time
 
 import numpy as np
-import onnxruntime as ort
 
 EXPECTED_BYTES = 31_684_150
 EXPECTED_SHA256 = "54cab30dc2cf347b4f3d6971c833b1c3d84f5ef17280f1f6d15796bff20e63d6"
@@ -27,6 +26,8 @@ def resize_rgb8(image, width, height):
 
 
 def main():
+    import onnxruntime as ort
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("asset", type=Path)
     parser.add_argument("--wrapper-fixture", type=Path, help="New private directory for synthetic JVM wrapper parity inputs")

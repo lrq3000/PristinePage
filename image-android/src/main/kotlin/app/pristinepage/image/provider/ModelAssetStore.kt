@@ -140,7 +140,7 @@ internal class ModelAssetStore(private val root: Path) {
         if (status(spec, checkpoint) != ModelAssetStatus.VERIFIED) throw ModelAssetException(ModelAssetFailure.NOT_VERIFIED)
         val path = target(spec)
         leases[path] = Math.addExact(leases[path] ?: 0, 1)
-        return Lease(path) { release(path) }
+        return Lease(path, spec) { release(path) }
     }
 
     @Synchronized
@@ -205,7 +205,7 @@ internal class ModelAssetStore(private val root: Path) {
         if (count == 1) leases.remove(path) else leases[path] = count - 1
     }
 
-    internal class Lease(val path: Path, release: () -> Unit) : AutoCloseable {
+    internal class Lease(val path: Path, val spec: ModelAssetSpec, release: () -> Unit) : AutoCloseable {
         private val onClose = AtomicReference<(() -> Unit)?>(release)
 
         override fun close() {

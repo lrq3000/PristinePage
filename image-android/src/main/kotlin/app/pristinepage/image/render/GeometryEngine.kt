@@ -26,6 +26,7 @@ import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.image.decode.ImageAllocationBudget
 import app.pristinepage.image.provider.UvDocRenderer
+import app.pristinepage.image.provider.ModelAssetStore
 import app.pristinepage.core.recipe.PaddleUvDoc
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.CancellationException
@@ -44,9 +45,9 @@ class GeometryRaster internal constructor(val image: RgbImage, val protection: P
 class GeometryEngine internal constructor(internal val budget: ImageAllocationBudget, private val uvdoc: UvDocRenderer?) {
     constructor(budget: ImageAllocationBudget) : this(budget, null)
     fun render(source: RgbImage, binding: SourceBinding, recipe: GeometryRecipe, output: OutputSpec, protection: ProtectionMask?, coverage: CoverageMask?, checkpoint: () -> Unit): GeometryRaster =
-        render(source, binding, recipe, output, protection, coverage, {}, checkpoint)
+        render(source, binding, recipe, output, protection, coverage, null, {}, checkpoint)
 
-    internal fun render(source: RgbImage, binding: SourceBinding, recipe: GeometryRecipe, output: OutputSpec, protection: ProtectionMask?, coverage: CoverageMask?, releaseLearnedSource: () -> Unit, checkpoint: () -> Unit): GeometryRaster {
+    internal fun render(source: RgbImage, binding: SourceBinding, recipe: GeometryRecipe, output: OutputSpec, protection: ProtectionMask?, coverage: CoverageMask?, asset: ModelAssetStore.Lease?, releaseLearnedSource: () -> Unit, checkpoint: () -> Unit): GeometryRaster {
         checkpoint()
         val sourceSize = PixelSize(source.width, source.height)
         val target = try {
@@ -59,8 +60,9 @@ class GeometryEngine internal constructor(internal val budget: ImageAllocationBu
         catch (_: IllegalStateException) { refuse(OperationErrorCode.INVALID_INPUT, "closed_geometry_input") }
         validateOutput(target, output.size, recipe !is GeometryRecipe.None)
         if (recipe is GeometryRecipe.RoughCropDewarp) {
-            requireLearnedGeometry(recipe, protection != null || coverage != null)
-            return checkNotNull(uvdoc).render(source, recipe, output.size, budget, releaseLearnedSource, checkpoint)
+            val renderer = requireLearnedGeometry(recipe, protection != null || coverage != null)
+            fun apply(lease: ModelAssetStore.Lease) = renderer.render(lease, source, recipe, output.size, budget, releaseLearnedSource, checkpoint)
+            return if (asset != null) apply(asset) else renderer.acquireFor(recipe, checkpoint).use(::apply)
         }
         val q = recipe.outputQuarterTurns
         val (base, identitySize, manualStraight, manualDirect, controls, exactPermutation, needsPerspectiveProof, charge, cubicDirect) =
@@ -158,8 +160,9 @@ class GeometryEngine internal constructor(internal val budget: ImageAllocationBu
         }
     }
 
-    internal fun requireLearnedGeometry(recipe: GeometryRecipe.RoughCropDewarp, masked: Boolean) {
+    internal fun requireLearnedGeometry(recipe: GeometryRecipe.RoughCropDewarp, masked: Boolean): UvDocRenderer {
         if (masked || !PaddleUvDoc.supports(recipe) || uvdoc == null) refuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_geometry_unavailable")
+        return uvdoc
     }
 
     private data class Plan(

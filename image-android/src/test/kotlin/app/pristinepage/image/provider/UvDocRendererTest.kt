@@ -28,11 +28,13 @@ class UvDocRendererTest {
     private val output = OutputSpec(PixelSize(3, 3), RenderPurpose.PREVIEW)
     private fun source() = RgbImage(6, 6, 18, ByteArray(108) { it.toByte() })
     private fun install() = store.install(spec) { "hello".byteInputStream() }
-    private fun engine(inference: UvDocInference) = GeometryEngine(budget, UvDocRenderer({ store }, spec, inference))
+    private fun engine(inference: UvDocInference) = GeometryEngine(budget, UvDocRenderer(store::acquire, spec, inference))
     // The portable renderer boundary consumes a real tiny store asset with its own matching hash. Only the pinned integration fixture goes through successful application identity admission.
-    private fun renderFixture(source: RgbImage, inference: UvDocInference, checkpoint: () -> Unit = {}) =
-        UvDocRenderer({ store }, spec, inference).render(source,
-            recipe.copy(provider = recipe.provider.copy(assetSha256 = spec.sha256)), output.size, budget, {}, checkpoint)
+    private fun renderFixture(source: RgbImage, inference: UvDocInference, checkpoint: () -> Unit = {}): app.pristinepage.image.render.GeometryRaster {
+        val renderer = UvDocRenderer(store::acquire, spec, inference)
+        val fixture = recipe.copy(provider = recipe.provider.copy(assetSha256 = spec.sha256))
+        return renderer.acquireFor(fixture, checkpoint).use { renderer.render(it, source, fixture, output.size, budget, {}, checkpoint) }
+    }
 
     @Test fun fullPhonePageUsesBoundedModelWorkspaceForPreview() {
         val full = PaddleUvDoc.fullPage(binding.copy(sourceSize = PixelSize(4000, 3000)))
