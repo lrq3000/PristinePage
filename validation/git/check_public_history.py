@@ -9,8 +9,27 @@ import sys
 
 # These exact tips were verified on the public remote. A local tracking ref, a
 # proposed push target, or a ref advertised by a different remote is not proof.
-PUBLIC_TIPS = ("19b638b9d051fecbb6e44aa83d8f792250f4945b", "2909e007c68580591bd03916e95cb45d1ff37ef9")
+PUBLIC_TIPS = ("19b638b9d051fecbb6e44aa83d8f792250f4945b", "2909e007c68580591bd03916e95cb45d1ff37ef9", "e5bcef8a9a9b379ea29f0684d5883e5a24b3b958")
 PUBLIC_EMAILS = {b"1118942+lrq3000@users.noreply.github.com"}
+# Exact pre-noreply UVDoc branch commits retained at refs/archive/uvdoc-curved-correction-pre-noreply.
+# The operator approved the GitHub noreply metadata rewrite; the trees, messages and dates were
+# verified identical, and public documentation may cite these reviewed historical originals.
+REVIEWED_HISTORICAL_COMMITS = {
+    "8e11d97f191e273aeff6ed148e0bc8f30c587378",
+    "7b5ec659cd84b3f3a5f263ed071d27e51b10d3ff",
+    "df89ef05f2e0f8fcfde51cf41905ff7c9f4c5cf1",
+    "81ac37a4b9d13fbaa0440694e8d5ca28f5c1e979",
+    "6dd0bec8c1773d30d2419cb667ce9e3f5d3de8ff",
+    "ee86b76b632878ec3a34458bea34d99145fd0282",
+    "b3778ef58918db44f8a0fb47f72260551ffe3362",
+    "7466bb1b21fdedc2c85ef8356328da0d82714747",
+    "dddc7ad40245e770a0fc2feecb6bec95e1cfca12",
+    "2641af40549e8d8fc5f8c6258f839916e02a0f28",
+    "bf2d1d27ec2321672be4601ab23fb415e9c825e5",
+    "128ae48857b6c78a72c94123a46a279c23bd8cec",
+    "7c77d70e5b49487cc86fcdab588fd4966a5e5db1",
+    "9a9256b75b2979a4f2cb0043fbd08f8e928a0738",
+}
 EMAIL = re.compile(rb"(?<![\w.+-])[\w.+-]+@(?:[\w-]+\.)+[a-z][a-z0-9-]*", re.I)
 # Trusted exact-diff exceptions, not an allowlist supplied by the candidate. This historical line compares a Kotlin labeled receiver's property, not a mailbox.
 REVIEWED_EMAIL_FALSE_POSITIVES = {
@@ -85,6 +104,8 @@ class HistoryCheck:
             if token in self.checked_tokens:
                 continue
             for oid in git("rev-parse", f"--disambiguate={token.decode('ascii')}").splitlines():
+                if oid.decode("ascii") in REVIEWED_HISTORICAL_COMMITS:
+                    continue
                 if oid not in self.allowed and git("cat-file", "-t", oid.decode("ascii")).strip() == b"commit":
                     raise ValueError("a reference resolves to a non-public, non-outgoing commit")
             self.checked_tokens.add(token)
