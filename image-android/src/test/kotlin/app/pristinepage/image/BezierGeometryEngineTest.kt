@@ -7,6 +7,7 @@ import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.image.decode.ImageAllocationBudget
 import app.pristinepage.image.render.GeometryEngine
+import java.util.concurrent.CancellationException
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -43,14 +44,64 @@ class BezierGeometryEngineTest {
         assertEquals(0L, budget.usedBytes)
     }
 
-    @Test fun aStrongBowFailsClosedAndLeavesTheInputsAndBudgetIntact() {
+    @Test fun aStrongCubicBowRendersActualPixelsAndLeavesTheInputsAndBudgetIntact() {
         val budget = ImageAllocationBudget(4_000_000)
         val recipe = GeometryRecipe.Bezier(source, straight.moveHandle(ContourSide.TOP, 0, true, PointPx(1.0 / 3, .98)))
         pixels().use { input ->
+            GeometryEngine(budget).render(input, source, recipe, OutputSpec(size, RenderPurpose.PREVIEW), null, null) {}.use {
+                // This vertical-only deformation retains at least 50.8 px of source thickness. The top midpoint samples y=90*.98*3/8.
+                assertEquals(33, it.image.getUnsigned(60, 0, 1))
+                assertEquals("atelier_bezier_v1", it.stage.stageId)
+            }
+            assertEquals(0, input.getUnsigned(60, 0, 1))
+        }
+        assertEquals(0L, budget.usedBytes)
+    }
+
+    @Test fun aStrongManualSideBowRendersInBothPreviewAndExport() {
+        val budget = ImageAllocationBudget(4_000_000)
+        val recipe = GeometryRecipe.ManualCurveFourSides(source, frame, leftMidpoint = PointPx(.4, .5))
+        pixels().use { input ->
+            for (purpose in listOf(RenderPurpose.PREVIEW, RenderPurpose.EXPORT)) {
+                GeometryEngine(budget).render(input, source, recipe, OutputSpec(size, purpose), null, null) {}.use {
+                    // This horizontal-only deformation leaves each row at least 72 px wide and samples the actual midpoint.
+                    assertEquals(48, it.image.getUnsigned(0, 45, 0))
+                    assertEquals(84, it.image.getUnsigned(60, 45, 0))
+                    assertEquals("manual_four_sides_v1", it.stage.stageId)
+                }
+            }
+        }
+        assertEquals(0L, budget.usedBytes)
+    }
+
+    @Test fun opposingManualSideBowsThatCrossCannotPublishPixels() {
+        val budget = ImageAllocationBudget(4_000_000)
+        val folded = GeometryRecipe.ManualCurveFourSides(source, frame,
+            leftMidpoint = PointPx(.7, .5), rightMidpoint = PointPx(.3, .5))
+        pixels().use { input ->
             val failure = assertThrows(RepositoryFailure::class.java) {
-                GeometryEngine(budget).render(input, source, recipe, OutputSpec(size, RenderPurpose.PREVIEW), null, null) {}.close()
+                GeometryEngine(budget).render(input, source, folded,
+                    OutputSpec(size, RenderPurpose.PREVIEW), null, null) {}.close()
             }
             assertEquals(OperationErrorCode.INVALID_MAP, failure.error.code)
+            assertEquals(0, input.getUnsigned(0, 45, 0))
+        }
+        assertEquals(0L, budget.usedBytes)
+    }
+
+    @Test fun cancelingSubdivisionReleasesTheRendererReservation() {
+        val budget = ImageAllocationBudget(4_000_000)
+        val recipe = GeometryRecipe.Bezier(source, straight.moveHandle(ContourSide.TOP, 0, true, PointPx(1.0 / 3, .999)))
+        val marker = CancellationException("Synthetic subdivision cancellation")
+        var checkpoints = 0
+        pixels().use { input ->
+            val failure = assertThrows(CancellationException::class.java) {
+                GeometryEngine(budget).render(input, source, recipe, OutputSpec(size, RenderPurpose.PREVIEW), null, null) {
+                    // Enter the renderer and contour, process the first proof box, then cancel at its first child.
+                    if (++checkpoints == 4) throw marker
+                }.close()
+            }
+            assertSame(marker, failure)
             assertEquals(0, input.getUnsigned(60, 0, 1))
         }
         assertEquals(0L, budget.usedBytes)
