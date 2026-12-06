@@ -35,6 +35,12 @@ APP = "app.pristinepage.debug"
 TEST = "app.pristinepage.debug.test"
 RUNNER = "androidx.test.runner.AndroidJUnitRunner"
 TEST_CLASS = "app.pristinepage.provider.GcdrNetQualificationTest"
+APPEARANCE_TEST_CLASS = "app.pristinepage.provider.GcdrNetAppearanceProviderTest"
+PERSISTENCE_TEST_CLASS = "app.pristinepage.provider.GcdrNetAppearancePersistenceTest"
+PAGE_NAMES = {
+    "white-faint-pencil", "cream-dark-ink", "colored-content", "shadowed-color",
+    "shadow-gradient", "low-contrast-text", "large-soft-shadow", "large-page-shadow",
+}
 GC_SHA256 = "403e576a9bdee9bb2c19de9933cd6476046264b87b5f700fac4805d7b2767dc3"
 DR_SHA256 = "98be60c14440ac7ea1a422de2e0b1edd9bb6b9a6060d57f22a96edaf19849b94"
 GC_BYTES = 5_958_076
@@ -66,8 +72,6 @@ def load_allocator(root: Path, guest: str, raw: Path, owner: str):
         ('assert re.fullmatch(r"picker-adapter-[a-z0-9-]+", prefix)', 'assert re.fullmatch(r"gcdrnet-[0-9a-f]+", prefix)', 1),
         ('record["installation"] == str(CONSOLE.parent) and record["name"] == NAME and record["index"] == 2',
          'record["installation"] == str(CONSOLE.parent) and record["name"] == NAME and record["index"] == self.index', 1),
-        ('self.command([CONSOLE, "launch", "--index", "2"], 20)',
-         'self.ensure_nat()\n            self.command([CONSOLE, "launch", "--index", "2"], 20)', 1),
         ('"--index", "2"', '"--index", str(self.index)', 5),
     ):
         need(code.count(old) == count, f"Shared allocator adapter no longer matches: {old!r}")
@@ -124,6 +128,7 @@ def main() -> None:
     parser.add_argument("--app-apk", type=Path, default=ROOT / "app/build/outputs/apk/debug/app-debug.apk")
     parser.add_argument("--test-apk", type=Path, default=ROOT / "app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk")
     parser.add_argument("--models", type=Path, default=ROOT / ".local-evidence/gcdrnet-1.0.0/graphs")
+    parser.add_argument("--pages", type=Path, default=ROOT / ".local-evidence/gcdrnet-1.0.0/design-pages")
     parser.add_argument("--desktop-reference", type=Path, default=ROOT / ".local-evidence/gcdrnet-1.0.0/desktop-reference")
     options = parser.parse_args()
     APP = options.app_package
@@ -184,12 +189,13 @@ def main() -> None:
                 observed.append((int(pid), command_line))
             return observed
 
-        def ensure_nat(self):
-            """Start the exact per-instance NAT helper if it is not already alive.
+        def record_nat(self):
+            """Record the per-instance NAT helper established by the normal LDPlayer launch.
 
-            LDPlayer adds the ADB forwarding rule only when this engine is running
-            before the guest boots. The helper is host-wide but network-scoped; it
-            is started once for the claimed index and retained for later reuse.
+            Starting the helper before the guest exists fails on a cold host because
+            the LDPlayer VBox service has not registered the network. The normal
+            launch starts it and installs the ADB forwarding rule, as the probe and
+            the earlier qualified run both observed.
             """
             network = f"LdNatNetwork{self.index}"
             query = ("$rows = @(Get-CimInstance Win32_Process -Filter \"Name='VBoxNetNAT.exe'\" | "
@@ -199,27 +205,10 @@ def main() -> None:
                 if f"--network {network} " in command_line + " ":
                     state = self.process(pid)
                     need(state is not None and state["running"], "Observed LDPlayer NAT engine is not running")
-                    self.nat = {"pid": pid, "network": network, "start": state["start"]}
+                    self.nat = {"pid": pid, "network": network, "start": state["start"], "source": "ldplayer-launch"}
                     self.save(self.path("nat.json"), self.nat)
                     return
-            executable = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ldplayer9box/VBoxNetNAT.exe"
-            need(executable.is_absolute() and executable.is_file(), "No LDPlayer NAT engine executable")
-            script = (f"$p = Start-Process -FilePath '{executable}' -ArgumentList "
-                      f"@('--network','{network}','--trunk-type','whatever','--ip-address','172.16.1.1',"
-                      f"'--netmask','255.255.255.0') -WindowStyle Hidden -PassThru; "
-                      f"[Console]::Out.Write($p.Id)")
-            started = int(self.command(["pwsh", "-NoProfile", "-Command", script], timeout=45).strip())
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                for pid, command_line in self.observe_nat(query):
-                    if f"--network {network} " in command_line + " ":
-                        state = self.process(pid)
-                        need(state is not None and state["running"], "Started LDPlayer NAT engine is not running")
-                        self.nat = {"pid": pid, "network": network, "start": state["start"], "requestPid": started}
-                        self.save(self.path("nat.json"), self.nat)
-                        return
-                time.sleep(1)
-            raise RuntimeError("LDPlayer NAT engine did not start for the owned guest network")
+            raise RuntimeError("LDPlayer did not start the expected NAT engine")
 
         def adb(self, *arguments, timeout=30, allowed=(0,)):
             return self.command([str(ADB), "-s", self.serial, *map(str, arguments)], timeout=timeout, allowed=allowed)
@@ -268,22 +257,29 @@ def main() -> None:
             remote = f"/data/local/tmp/gcdrnet-{fixture}"
             self.adb("shell", "rm", "-rf", remote, allowed=(0, 1))
             self.adb("shell", "mkdir", "-p", remote)
+            self.adb("shell", "mkdir", "-p", f"{remote}/pages")
             for local, name, digest in ((gc, "gcdrnet_gcnet_sim.onnx", GC_SHA256), (dr, "gcdrnet_drnet_sim.onnx", DR_SHA256)):
                 self.adb("push", local, f"{remote}/{name}", timeout=120)
                 staged = self.adb("shell", "sha256sum", f"{remote}/{name}").split()
                 need(len(staged) == 2 and staged[0] == digest, f"Staged graph changed: {name}")
+            for page in sorted(options.pages.glob("*-source.png")):
+                self.adb("push", page, f"{remote}/pages/{page.name}", timeout=120)
+                staged = self.adb("shell", "sha256sum", f"{remote}/pages/{page.name}").split()
+                need(len(staged) == 2 and staged[0] == sha(page), f"Staged page changed: {page.name}")
+            staged_names = {path.name.removesuffix("-source.png") for path in options.pages.glob("*-source.png")}
+            need(staged_names == PAGE_NAMES, f"Authored appearance page set changed: {sorted(staged_names)}")
             self.adb("logcat", "-c", timeout=30)
             output = self.adb(
                 "shell", "am", "instrument", "-w", "-r",
-                "-e", "class", TEST_CLASS, "-e", "gcdrnetFixture", fixture,
+                "-e", "class", f"{TEST_CLASS},{APPEARANCE_TEST_CLASS},{PERSISTENCE_TEST_CLASS}", "-e", "gcdrnetFixture", fixture,
                 f"{TEST}/{RUNNER}",
-                timeout=900, allowed=(0,),
+                timeout=1800, allowed=(0,),
             )
             self.path("instrumentation.txt").write_text(output, encoding="utf-8")
-            need("OK (1 test)" in output, f"Instrumentation did not report one passing test: {output[-2000:]}")
-            need("FAILURES!!!" not in output, "Instrumentation reported failures")
-            logcat = self.adb("shell", "logcat", "-d", "-v", "time", "-s", "GcdrNetWitness:I", timeout=60)
+            logcat = self.adb("shell", "logcat", "-d", "-v", "time", "-s", "GcdrNetWitness:I", "GcdrNetAppearanceWitness:I", timeout=60)
             self.path("witness.txt").write_text(logcat, encoding="utf-8")
+            need("OK (4 tests)" in output, f"Instrumentation did not report four passing tests: {output[-2500:]}")
+            need("FAILURES!!!" not in output, "Instrumentation reported failures")
             memory_after = self.adb("shell", "dumpsys", "meminfo", APP, timeout=30, allowed=(0, 1))
             self.path("meminfo-after.txt").write_text(memory_after, encoding="utf-8")
 
@@ -294,6 +290,26 @@ def main() -> None:
             self.adb("pull", remote_output, pull_parent, timeout=180)
             android_dir = pull_parent / f"gcdrnet-{fixture}"
             need(android_dir.is_dir(), "Pulled synthetic output directory is missing")
+            appearance_remote = f"/sdcard/Android/data/{APP}/files/gcdrnet-appearance-{fixture}"
+            appearance_parent = raw / f"{prefix}-appearance"
+            need(not appearance_parent.exists(), "Appearance pull directory already exists")
+            appearance_parent.mkdir(parents=True)
+            self.adb("pull", appearance_remote, appearance_parent, timeout=180)
+            appearance_dir = appearance_parent / f"gcdrnet-appearance-{fixture}"
+            need(appearance_dir.is_dir(), "Pulled appearance output directory is missing")
+            appearance_result = appearance_dir / "result.tsv"
+            need(appearance_result.is_file() and len(appearance_result.read_text(encoding="utf-8").splitlines()) == 16,
+                 "Appearance result does not contain sixteen runs")
+            worst_millis = max(int(line.split("\t")[3]) for line in appearance_result.read_text(encoding="utf-8").splitlines())
+            worst_pss = max(int(line.split("\t")[5]) for line in appearance_result.read_text(encoding="utf-8").splitlines())
+            persistence_remote = f"/sdcard/Android/data/{APP}/files/gcdrnet-persistence-{fixture}.txt"
+            persistence_local = raw / f"{prefix}-persistence.txt"
+            need(not persistence_local.exists(), "Persistence evidence file already exists")
+            self.adb("pull", persistence_remote, persistence_local, timeout=60)
+            need(persistence_local.is_file(), "Pulled persistence evidence is missing")
+            persistence_evidence = persistence_local.read_text(encoding="utf-8").splitlines()
+            need(sorted(persistence_evidence) == sorted(["save-reopen-render OK", "named-jpeg-pin OK"]),
+                 f"Persistence evidence is incomplete: {persistence_evidence}")
             parity = raw / f"{prefix}-parity.json"
             comparison = subprocess.run(
                 [sys.executable, "-B", str(ROOT / "validation/providers/compare_gcdrnet_parity.py"),
@@ -326,11 +342,17 @@ def main() -> None:
                 "cleanup": cleanup,
                 "nat": self.nat,
                 "models": {"gc": {"bytes": GC_BYTES, "sha256": GC_SHA256}, "dr": {"bytes": DR_BYTES, "sha256": DR_SHA256}},
-                "instrumentation": "OK (1 test)",
+                "instrumentation": "OK (4 tests)",
                 "parityWorstRgbMaxAbs": worst[0],
                 "parityWorstRgbMeanAbs": worst[1],
                 "parityFixture": worst[2],
                 "androidOutput": str(android_dir),
+                "appearanceOutput": str(appearance_dir),
+                "appearanceRuns": 16,
+                "appearanceWorstMillis": worst_millis,
+                "appearanceWorstPssBytes": worst_pss,
+                "persistenceEvidence": persistence_evidence,
+                "persistenceEvidenceFile": str(persistence_local),
                 "parity": str(parity),
             }
             self.path("result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
@@ -341,6 +363,7 @@ def main() -> None:
     run.index = options.index
     try:
         run.claim()
+        run.record_nat()
         run.install_and_test()
     finally:
         if run.claimed:

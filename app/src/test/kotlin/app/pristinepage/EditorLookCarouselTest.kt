@@ -33,6 +33,34 @@ class EditorLookCarouselTest {
         assertEquals(EditorLookCard.NONE, adjacentLook(null, 1))
     }
 
+    @Test fun neuralCardsStayOutOfTheDefaultCarouselButRemainNavigableWhenShown() {
+        assertNull(adjacentLook(EditorLookCard.COLOR_BOOST, 1))
+        assertEquals(EditorLookCard.NEURAL_LIGHT, adjacentLook(EditorLookCard.COLOR_BOOST, 1, showNeural = true))
+        assertEquals(EditorLookCard.NEURAL_MEDIUM, adjacentLook(EditorLookCard.NEURAL_LIGHT, 1, showNeural = true))
+        assertNull(adjacentLook(EditorLookCard.NEURAL_MEDIUM, 1, showNeural = true))
+        assertNull(adjacentLook(EditorLookCard.NEURAL_MEDIUM, 1))
+        assertEquals(EditorLookCard.COLOR_BOOST, adjacentLook(EditorLookCard.NEURAL_MEDIUM, -1))
+    }
+
+    @Test fun neuralLookSelectsItsFixedStrengthAndClearsFinishing() {
+        val base = Recipe(
+            geometry = GeometryRecipe.None(SourceBinding("c".repeat(64), PixelSize(32, 24), "test-srgb-v1")),
+            binary = BinaryRecipe.GrayscaleV1,
+            detail = DetailRecipe.LumaDetail7V1(),
+        )
+        val selected = EditorLooks.select(base, "neural-medium")
+        assertEquals(AppearanceRecipe.ProviderAppearanceV1(
+            GcdrNetGc.PROVIDER_ID, GcdrNetGc.CONTRACT_VERSION, GcdrNetGc.ASSET_SHA256,
+            GcdrNetGc.VARIANT_ID, GcdrNetGc.PROFILE_SHA256, GcdrNetGc.MEDIUM,
+        ), selected.appearance)
+        assertNull(selected.denoise)
+        assertNull(selected.detail)
+        assertNull(selected.binary)
+        assertEquals(base.geometry, selected.geometry)
+        assertEquals(selected, RecipeCodec.decode(RecipeCodec.encode(selected)))
+        assertEquals(EditorLookCard.NEURAL_MEDIUM, selected.matchingLook())
+    }
+
     @Test fun reopeningAndChoosingTheActiveDocumentColorKeepsBatchStrength() {
         val saved = Recipe(
             geometry = GeometryRecipe.None(SourceBinding("a".repeat(64), PixelSize(32, 24), "test-srgb-v1"), outputQuarterTurns = 1),
@@ -71,6 +99,8 @@ class EditorLookCarouselTest {
                 Triple("gray", R.string.editor_look_gray, R.drawable.editor_look_sample_gray),
                 Triple("binary", R.string.editor_look_binary, R.drawable.editor_look_sample_binary),
                 Triple("document-color", R.string.editor_look_document_color, null),
+                Triple("neural-light", R.string.editor_look_neural_light, null),
+                Triple("neural-medium", R.string.editor_look_neural_medium, null),
             ),
             EditorLookCard.entries.filterNot { it.id in setOf("paper-shadow", "color-boost") }.map { Triple(it.id, it.label, it.sample) },
         )
