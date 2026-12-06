@@ -8,6 +8,8 @@ import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.image.decode.ImageAllocationBudget
 import java.io.InputStream
+import app.pristinepage.image.render.GeometryEngine
+import app.pristinepage.image.render.ClassicalRecipeAdmission
 
 /** Private optional asset; one store and one detector serialize leases and inference across all editors in the process. All I/O and bitmap work is called off Main. */
 class NeuralPageDetection private constructor(context: Context, private val budget: ImageAllocationBudget) {
@@ -20,10 +22,18 @@ class NeuralPageDetection private constructor(context: Context, private val budg
     private val manifest = ProviderRegistry.docQuad.let { it.copy(asset = it.asset.copy(peakInferenceBytes = DocQuadCpuRuntime.reservation)) }
     private val registry by lazy { ProviderRegistry(store, listOf(manifest), DocQuadCpuRuntime::available) }
     private val detector by lazy { DocQuadDetector(store, manifest.asset, budget, DocQuadCpuRuntime.inference) }
+    private val curved = ProviderRegistry.uvDoc.let { it.copy(asset = it.asset.copy(peakInferenceBytes = UvDocRenderer.NATIVE_BYTES)) }
+    private val curvedRegistry by lazy { ProviderRegistry(store, listOf(curved), DocQuadCpuRuntime::available) }
+    private val curvedRenderer by lazy { UvDocRenderer({ store }, curved.asset, DocQuadCpuRuntime.uvdocInference) }
 
-    fun availability(): Availability {
+    fun geometryEngine() = GeometryEngine(budget, if (DocQuadCpuRuntime.supportedBuild) curvedRenderer else null)
+    fun recipeAdmission() = ClassicalRecipeAdmission { curvedAvailability() == Availability.READY }
+    fun availability() = availability(manifest) { registry.states().single() }
+    fun curvedAvailability() = availability(curved) { curvedRegistry.states().single() }
+
+    private fun availability(manifest: ProviderManifest, inspect: () -> ProviderCandidateState): Availability {
         if (!DocQuadCpuRuntime.supportedBuild) return Availability.UNSUPPORTED
-        val state = try { registry.states().single() } catch (_: java.io.IOException) { return Availability.UNAVAILABLE }
+        val state = try { inspect() } catch (_: java.io.IOException) { return Availability.UNAVAILABLE }
             catch (_: SecurityException) { return Availability.UNAVAILABLE }
         return when {
             state.selectable && budget.capacityBytes >= (manifest.asset.peakInferenceBytes ?: Long.MAX_VALUE) -> Availability.READY
@@ -33,6 +43,7 @@ class NeuralPageDetection private constructor(context: Context, private val budg
     }
 
     fun importModel(checkpoint: () -> Unit, source: () -> InputStream) = store.install(manifest.asset, checkpoint, source)
+    fun importCurvedModel(checkpoint: () -> Unit, source: () -> InputStream) = store.install(curved.asset, checkpoint, source)
 
     /** Output corners are pixels of the passed oriented preview. The editor converts them to source-normalized recipe coordinates exactly once. */
     fun detect(bitmap: Bitmap, checkpoint: () -> Unit): DetectionProposal {

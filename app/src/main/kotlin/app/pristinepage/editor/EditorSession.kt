@@ -99,6 +99,7 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
     fun rotateCounterclockwise() = rotate(-1)
     private fun rotate(quarters: Int) {
         val draft = editable()?.current ?: return
+        if (draft.geometry is GeometryRecipe.RoughCropDewarp) return
         edit(draft.copy(geometry = draft.geometry.withOutputQuarterTurns(Math.floorMod(draft.geometry.outputQuarterTurns + quarters, 4))))
     }
     fun chooseLook(id: String) { editable()?.current?.let { edit(EditorLooks.select(it, id)) } }
@@ -106,6 +107,10 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
     internal fun selectPerspective() = editShape(EditorShapes::perspective)
     internal fun selectManualCurve() = editShape(EditorShapes::manualCurve)
     internal fun selectBezier() = editShape(EditorShapes::bezier)
+    internal fun selectNeuralCurve() = editShape {
+        if (it.outputQuarterTurns == 0 && it.source.sourceSize.width >= 2 && it.source.sourceSize.height >= 2)
+            app.pristinepage.core.recipe.PaddleUvDoc.fullPage(it.source) else it
+    }
     internal class BezierDrag(val control: BezierControl)
     internal fun beginBezierDrag(control: BezierControl): BezierDrag? {
         val edits = editable() ?: return null

@@ -16,7 +16,9 @@ EXPECTED_SHA256 = "54cab30dc2cf347b4f3d6971c833b1c3d84f5ef17280f1f6d15796bff20e6
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("asset", type=Path)
-    with parser.parse_args().asset.open("rb") as stream:
+    parser.add_argument("--wrapper-fixture", type=Path, help="New private directory for synthetic JVM wrapper parity inputs")
+    args = parser.parse_args()
+    with args.asset.open("rb") as stream:
         asset = stream.read(EXPECTED_BYTES + 1)
     digest = hashlib.sha256(asset).hexdigest()
     if len(asset) != EXPECTED_BYTES or digest != EXPECTED_SHA256:
@@ -25,6 +27,8 @@ def main():
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
     options.inter_op_num_threads = 1
+    options.enable_cpu_mem_arena = False
+    options.enable_mem_pattern = False
     start = time.perf_counter()
     session = ort.InferenceSession(asset, sess_options=options, providers=["CPUExecutionProvider"])
     load_ms = (time.perf_counter() - start) * 1000
@@ -64,7 +68,26 @@ def main():
                       np.max(np.abs(sampled[0, 1] - 2 * sampled[0, 2])))
     if ratio_error > 1e-6:
         raise SystemExit("Output changed channel order or failed constant-plane ratio")
+    # This asymmetrical RGB8 source exercises the reviewed PaddleX wrapper convention through the real graph.
+    rgb = np.zeros((97, 131, 3), dtype=np.uint8)
+    rgb[:, :65, 0] = 255
+    rgb[:, 65:, 2] = 255
+    rgb[:, :, 1] = (np.arange(97)[:, None] * 2 + np.arange(131)[None, :]) % 256
+    bgr_chw = np.ascontiguousarray(rgb[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32) / 255
+    (corrected,) = session.run(["fetch_name_0"], {"image": bgr_chw})
+    rgb_out = (corrected[0].transpose(1, 2, 0) * 255)[:, :, ::-1].astype(np.uint8)
+    left = rgb_out[48, 20].tolist()
+    right = rgb_out[48, -20].tolist()
+    if left[::2] != [255, 0] or right[::2] != [0, 255]:
+        raise SystemExit(f"Red/blue landmarks were lost or exchanged: {left}, {right}")
+    if args.wrapper_fixture is not None:
+        args.wrapper_fixture.mkdir(parents=True, exist_ok=False)
+        rgb.tofile(args.wrapper_fixture / "oriented.rgb8")
+        bgr_chw.astype("<f4").tofile(args.wrapper_fixture / "input.f32le")
+        corrected.astype("<f4").tofile(args.wrapper_fixture / "output.f32le")
+        rgb_out.tofile(args.wrapper_fixture / "rectified.rgb8")
     print(json.dumps({"runtime": ort.__version__, "providers": session.get_providers(), "asset_sha256": digest,
+                      "red_marker_rgb": left, "blue_marker_rgb": right,
                       "load_ms": round(load_ms, 1), "max_constant_channel_ratio_error": float(ratio_error),
                       "observations": observations}, indent=2))
 

@@ -1,0 +1,111 @@
+package app.pristinepage.image.provider
+
+import app.pristinepage.core.geometry.BilinearSampler
+import app.pristinepage.core.geometry.Coordinates
+import app.pristinepage.core.image.RgbImage
+import app.pristinepage.core.pipeline.PixelSize
+import app.pristinepage.core.pipeline.ProviderIdentity
+import app.pristinepage.core.pipeline.StageRecord
+import app.pristinepage.core.recipe.GeometryRecipe
+import app.pristinepage.core.recipe.PaddleUvDoc
+import app.pristinepage.data.model.OperationError
+import app.pristinepage.data.model.OperationErrorCode
+import app.pristinepage.data.model.RepositoryFailure
+import app.pristinepage.image.decode.ImageAllocationBudget
+import app.pristinepage.image.render.GeometryRaster
+import java.io.IOException
+import java.nio.file.Path
+
+internal fun interface UvDocInference {
+    /** Returns a detached, shape-checked BGR float plane set; no map or runtime-owned memory escapes. */
+    fun run(asset: Path, input: FloatArray, size: PixelSize, checkpoint: () -> Unit): FloatArray
+}
+
+internal fun uvDocFailure(code: OperationErrorCode, key: String): Nothing =
+    throw RepositoryFailure(OperationError(code, false, key, null))
+
+internal class UvDocRenderer(private val store: () -> ModelAssetStore, private val spec: ModelAssetSpec, private val inference: UvDocInference?) {
+    fun render(source: RgbImage, recipe: GeometryRecipe.RoughCropDewarp, output: PixelSize, budget: ImageAllocationBudget, checkpoint: () -> Unit): GeometryRaster {
+        val run = inference ?: uvDocFailure(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_runtime_unavailable")
+        val nativeBytes = spec.peakInferenceBytes ?: uvDocFailure(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_runtime_unavailable")
+        val crop = recipe.crop
+        val size = PixelSize(crop.width, crop.height)
+        val destination = budget.reserve(retainedBytes(output))
+        var image: RgbImage? = null
+        var transferred = false
+        try {
+            store().acquire(spec).use { asset ->
+                budget.reserve(nativeBytes + variableScratch(size)).use {
+                    checkpoint()
+                    val count = Math.toIntExact(size.pixelCount)
+                    val bgr = FloatArray(Math.multiplyExact(3, count))
+                    for (y in 0 until size.height) {
+                        checkpoint()
+                        for (x in 0 until size.width) for (c in 0..2) {
+                            bgr[c * count + y * size.width + x] = source.getUnsigned(crop.x + x, crop.y + y, 2 - c) / 255f
+                        }
+                    }
+                    // Node 9 of the pinned graph resizes to H712 x W488. Feeding that size here would discard source detail before its internal GridSample.
+                    val corrected = run.run(asset.path, bgr, size, checkpoint)
+                    checkpoint()
+                    image = decode(corrected, size, output, checkpoint)
+                }
+            }
+            checkpoint()
+            val identity = ProviderIdentity(PaddleUvDoc.ID, 1, recipe.provider.assetSha256, "onnxruntime-android-1.32.0-cpu", "fp32")
+            val stage = StageRecord(PaddleUvDoc.ID, 1, identity, "OK", recipe.source.sourceSize, output, emptyList())
+            return GeometryRaster(checkNotNull(image), null, null, stage, destination).also { transferred = true }
+        } catch (_: ModelAssetException) {
+            checkpoint()
+            uvDocFailure(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_model_unavailable")
+        } catch (_: IOException) {
+            checkpoint()
+            uvDocFailure(OperationErrorCode.STORAGE_FAILED, "uvdoc_model_read_failed")
+        } catch (_: SecurityException) {
+            checkpoint()
+            uvDocFailure(OperationErrorCode.STORAGE_FAILED, "uvdoc_model_read_failed")
+        } catch (failure: RepositoryFailure) {
+            checkpoint()
+            throw failure
+        } finally {
+            if (!transferred) try { image?.close() } finally { destination.close() }
+        }
+    }
+
+    private fun decode(bgr: FloatArray, size: PixelSize, output: PixelSize, checkpoint: () -> Unit): RgbImage {
+        val count = Math.toIntExact(size.pixelCount)
+        if (bgr.size != count * 3) invalidOutput()
+        val bytes = ByteArray(bgr.size)
+        for (y in 0 until size.height) {
+            checkpoint()
+            for (p in y * size.width until (y + 1) * size.width) for (c in 0..2) {
+                val value = bgr[(2 - c) * count + p]
+                if (!value.isFinite() || value !in -0.000001f..1.000001f) invalidOutput()
+                bytes[p * 3 + c] = (value.coerceIn(0f, 1f) * 255f).toInt().toByte()
+            }
+        }
+        val corrected = RgbImage(size.width, size.height, size.width * 3, bytes)
+        if (size == output) return corrected
+        // OutputSpec reconstruction is an ordinary resize of the decoded, already rectified RGB8 image.
+        return corrected.use {
+            val pixels = ByteArray(Math.toIntExact(3 * output.pixelCount))
+            for (y in 0 until output.height) {
+                checkpoint()
+                val sy = Coordinates.halfPixelSource(y.toDouble(), size.height, output.height)
+                for (x in 0 until output.width) {
+                    val sx = Coordinates.halfPixelSource(x.toDouble(), size.width, output.width)
+                    for (c in 0..2) pixels[3 * (y * output.width + x) + c] = BilinearSampler.resizedRgb(it, sx, sy, c).toByte()
+                }
+            }
+            RgbImage(output.width, output.height, output.width * 3, pixels)
+        }
+    }
+
+    companion object {
+        // Desktop single-threaded CPU measured ~71 MiB above baseline on the marker. Provisional fixed allowance plus explicit source-dependent native/JVM planes, grid and output copies.
+        const val NATIVE_BYTES = 88L * 1024 * 1024
+        fun variableScratch(size: PixelSize) = 96L * size.pixelCount
+        fun retainedBytes(output: PixelSize) = 65536L + 6L * output.pixelCount
+        fun invalidOutput(): Nothing = uvDocFailure(OperationErrorCode.PROCESSING_FAILED, "uvdoc_invalid_output")
+    }
+}

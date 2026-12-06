@@ -17,6 +17,25 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class EditorShapeTest {
+    @Test fun optingIntoUvdocRequiresZeroTurnsAndUnavailableOutputCannotReplaceTheSavedPreview() = checkShape {
+        editor.selectNeuralCurve()
+        assertEquals(base, editor.state.value.draft)
+        editor.rotateCounterclockwise()
+        editor.selectNeuralCurve()
+        val learned = PaddleUvDoc.fullPage(binding)
+        assertEquals(learned, editor.state.value.draft!!.geometry)
+        editor.rotateClockwise()
+        assertEquals(learned, editor.state.value.draft!!.geometry)
+        advanceUntilIdle()
+        assertEquals(RenderStatus.UNAVAILABLE, editor.preview.value.failure)
+        assertBlocked()
+        editor.keepEditing()
+        editor.undo()
+        advanceUntilIdle()
+        assertEquals(RenderStatus.OK, preview().status)
+        assertTrue(preview().request.recipe.geometry is GeometryRecipe.None)
+    }
+
     @Test fun draggingAnAnchorKeepsItsAdjacentBezierEdgesJoinedAndTheOtherKnotsIntact() = checkShape {
         editor.selectBezier()
         editor.insertBezier(ContourSide.TOP, 0, .35)
@@ -589,7 +608,8 @@ class EditorShapeTest {
                     AppearanceEngine(budget).render(geometry.image, request.recipe, geometry.protection) {}
                 }
             } catch (failure: RepositoryFailure) {
-                // This test adapter only handles the failure deliberately exercised by the curved fixture.
+                if (failure.error.code == OperationErrorCode.PROVIDER_UNAVAILABLE)
+                    return RenderResult(request, RenderStatus.UNAVAILABLE, null, emptyList(), emptyList())
                 assertEquals(OperationErrorCode.INVALID_MAP, failure.error.code)
                 return RenderResult(request, RenderStatus.INVALID_MAP, null, emptyList(), emptyList())
             }

@@ -8,4 +8,11 @@
     <string name="neural_unavailable">The neural detector is unavailable. You can still adjust the frame manually.</string>
     <string name="neural_inference_failed">The neural detector could not finish. Your frame is unchanged.</string>
     <string name="neural_model_refused">Could not import the verified DocQuad model. Your frame is unchanged.</string>
+    <string name="neural_curve_action">Neural curved correction</string>
+    <string name="neural_curve_import">Import UVDoc correction model</string>
+    <string name="neural_curve_source">Neural curved correction uses the whole original page in place of the current frame.</string>
+    <string name="neural_curve_selected">Selected: Neural curved correction (UVDoc)</string>
+    <string name="neural_curve_rotation">Neural curved correction requires zero rotation. Use another shape to rotate this page.</string>
+    <string name="neural_curve_unavailable">The UVDoc model or its runtime is unavailable.</string>
+    <string name="neural_curve_refused">Could not import the pinned UVDoc model. Your page is unchanged.</string>
 </resources>

@@ -28,7 +28,7 @@ import app.pristinepage.image.preview.OriginalPreviewBitmapLoader
 import app.pristinepage.image.preview.OriginalPreviewLoader
 import app.pristinepage.image.render.AppearanceEngine
 import app.pristinepage.image.render.DefaultRenderCoordinator
-import app.pristinepage.image.render.GeometryEngine
+import app.pristinepage.image.provider.NeuralPageDetection
 import app.pristinepage.library.LibraryPhotoResult
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -214,7 +214,8 @@ internal class SelectedAtelierDraftActions(
         PhotoSelection.Rejected(OperationError(OperationErrorCode.INVALID_INPUT, false, "invalid_photo_selection", null))
 
     private fun renderer(originals: ScopedCommittedOriginals) =
-        DefaultRenderCoordinator(SourceDecoder(originals, inspector), GeometryEngine(budget), AppearanceEngine(budget), queue = decodeQueue)
+        DefaultRenderCoordinator(SourceDecoder(originals, inspector),
+            NeuralPageDetection.open(app, budget).geometryEngine(), AppearanceEngine(budget), queue = decodeQueue)
 
     private suspend fun <T : Any> useDraft(
         issuedAt: LibraryActivation, operation: suspend (SelectedAtelierDraftStore.Scope) -> T,

@@ -10,6 +10,8 @@ import ai.onnxruntime.TensorInfo
 import android.os.Build
 import android.os.Process
 import java.nio.FloatBuffer
+import java.nio.file.Path
+import app.pristinepage.data.model.OperationErrorCode
 
 /** The CPU bridge is packaged only in the local qualification variant. Loading the class does not start ORT. */
 internal object DocQuadCpuRuntime {
@@ -36,26 +38,32 @@ internal object DocQuadCpuRuntime {
         catch (_: DocQuadInferenceFailure) { false }
     }
 
+    /** One native session across both debug geometry models, including concurrent capture and library render requests. */
+    @Synchronized private fun <T> withSession(asset: Path, format: String, checkpoint: () -> Unit, action: (OrtEnvironment, OrtSession) -> T): T {
+        checkpoint()
+        val env = environment()
+        return OrtSession.SessionOptions().use { options ->
+            options.setIntraOpNumThreads(1)
+            options.setInterOpNumThreads(1)
+            options.setCPUArenaAllocator(false)
+            options.setMemoryPatternOptimization(false)
+            options.addConfigEntry("session.load_model_format", format)
+            checkpoint()
+            env.createSession(asset.toString(), options).use { action(env, it) }
+        }
+    }
+
     val inference = DocQuadInference { asset, input, checkpoint ->
         try {
-            val env = environment()
-            OrtSession.SessionOptions().use { options ->
-                options.setIntraOpNumThreads(1)
-                options.setInterOpNumThreads(1)
-                options.setCPUArenaAllocator(false)
-                options.setMemoryPatternOptimization(false)
-                options.addConfigEntry("session.load_model_format", "ORT")
+            withSession(asset, "ORT", checkpoint) { env, session ->
+                val shape = longArrayOf(1, 3, 256, 256)
+                checkTensor(session.inputInfo["input"]?.info as? TensorInfo, shape)
+                if (session.inputNames != setOf("input") || session.outputNames != setOf("mask_logits", "corner_heatmaps")) invalid()
                 checkpoint()
-                env.createSession(asset.toString(), options).use { session ->
-                    val shape = longArrayOf(1, 3, 256, 256)
-                    checkTensor(session.inputInfo["input"]?.info as? TensorInfo, shape)
-                    if (session.inputNames != setOf("input") || session.outputNames != setOf("mask_logits", "corner_heatmaps")) invalid()
-                    checkpoint()
-                    OnnxTensor.createTensor(env, FloatBuffer.wrap(input), shape).use { tensor ->
-                        session.run(mapOf("input" to tensor)).use { result ->
-                            checkpoint()
-                            DocQuadHeads(head(result, "mask_logits", 1), head(result, "corner_heatmaps", 4))
-                        }
+                OnnxTensor.createTensor(env, FloatBuffer.wrap(input), shape).use { tensor ->
+                    session.run(mapOf("input" to tensor)).use { result ->
+                        checkpoint()
+                        DocQuadHeads(head(result, "mask_logits", 1), head(result, "corner_heatmaps", 4))
                     }
                 }
             }
@@ -63,6 +71,36 @@ internal object DocQuadCpuRuntime {
             throw DocQuadInferenceFailure(DocQuadInferenceFailure.Reason.INFERENCE_FAILED)
         } catch (_: LinkageError) {
             throw DocQuadInferenceFailure(DocQuadInferenceFailure.Reason.DETECTOR_UNAVAILABLE)
+        }
+    }
+
+    val uvdocInference = UvDocInference { asset, input, size, checkpoint ->
+        try {
+            withSession(asset, "ONNX", checkpoint) { env, session ->
+                val shape = longArrayOf(1, 3, size.height.toLong(), size.width.toLong())
+                if (session.inputNames != setOf("image") || session.outputNames != setOf("fetch_name_0")) UvDocRenderer.invalidOutput()
+                for (port in listOf(session.inputInfo.getValue("image"), session.outputInfo.getValue("fetch_name_0"))) {
+                    val info = port.info as? TensorInfo ?: UvDocRenderer.invalidOutput()
+                    if (info.type != OnnxJavaType.FLOAT || !info.shape.contentEquals(longArrayOf(-1, 3, -1, -1))) UvDocRenderer.invalidOutput()
+                }
+                checkpoint()
+                OnnxTensor.createTensor(env, FloatBuffer.wrap(input), shape).use { tensor ->
+                    session.run(mapOf("image" to tensor)).use { result ->
+                        checkpoint()
+                        val corrected = result.get("fetch_name_0").orElse(null) as? OnnxTensor ?: UvDocRenderer.invalidOutput()
+                        if (corrected.info.type != OnnxJavaType.FLOAT || !corrected.info.shape.contentEquals(shape)) UvDocRenderer.invalidOutput()
+                        val floats = corrected.floatBuffer ?: UvDocRenderer.invalidOutput()
+                        if (floats.remaining() != input.size) UvDocRenderer.invalidOutput()
+                        FloatArray(input.size).also { floats.get(it) }
+                    }
+                }
+            }
+        } catch (_: OrtException) {
+            uvDocFailure(OperationErrorCode.PROCESSING_FAILED, "uvdoc_inference_failed")
+        } catch (_: LinkageError) {
+            uvDocFailure(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_runtime_unavailable")
+        } catch (_: DocQuadInferenceFailure) {
+            uvDocFailure(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_runtime_unavailable")
         }
     }
 

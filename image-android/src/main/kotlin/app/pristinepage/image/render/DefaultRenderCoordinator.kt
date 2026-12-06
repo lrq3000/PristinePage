@@ -101,18 +101,20 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
                     val actual = SourceBinding(info.sourcePixelHash, info.normalizedSize, info.conversionFingerprint)
                     if (actual != request.recipe.geometry.source || actual.sourcePixelHash != request.sourcePixelHash) refuse(OperationErrorCode.INVALID_INPUT, "render_source_binding_mismatch")
                     records.add(StageRecord("source_decode_v1", 1, null, "OK", info.encodedSize, info.normalizedSize, listOf("SOURCE_BYTES_VERIFIED", "SOURCE_PIXELS_VERIFIED")))
-                    active = when (request.recipe.geometry) {
+                    active = when (val shape = request.recipe.geometry) {
                         is GeometryRecipe.None -> "geometry_none_v1"
                         is GeometryRecipe.Perspective -> "perspective_v1"
                         is GeometryRecipe.ManualCurve -> "manual_ruled_v1"
                         is GeometryRecipe.ManualCurveFourSides -> "manual_four_sides_v1"
                         is GeometryRecipe.Bezier -> "atelier_bezier_v1"
-                        is GeometryRecipe.RoughCropDewarp -> "rough_crop_dewarp_v1"
+                        is GeometryRecipe.RoughCropDewarp -> shape.provider.providerId
                     }
                     inputSize = info.normalizedSize; outputSize = request.output.size
                     if (ocrIdleFits) ocrHeldBytes = decoded.chargedOn(geometry.budget)
                     val shaped = try { geometry.render(decoded.image, actual, request.recipe.geometry, request.output, null, null, checkpoint) }
                     catch (error: Exception) {
+                        // A saved learned identity can never degrade to uncorrected pixels, even if a caller requested a fallback.
+                        if (request.recipe.geometry is GeometryRecipe.RoughCropDewarp) throw error
                         val failure = StageFallback.failure(error, request.fallback, "geometry_processing_failed")
                         val omissions = listOf("KEEP_STAGE_INPUT", "GEOMETRY_OUTPUT_OMITTED", "OUTPUT_ROTATION_OMITTED_${request.recipe.geometry.outputQuarterTurns}", failure.safeMessageKey)
                         records.add(StageRecord(checkNotNull(active), 1, null, "FAILED_${failure.code.name}", inputSize, inputSize, omissions))
@@ -155,10 +157,11 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
             val shaped = GeometryEngine.ordinaryCharge(request.recipe.geometry, size)
             val appearance = AppearanceEngine.ordinaryCharge(request.recipe, size)
             // Parser, decode+geometry, and geometry+appearance are sequential. The app's renderer uses one shared ledger for all three.
-            val peak = maxOf(sourceParserBytes(encodedBytes), Math.addExact(decode.bytes, shaped), Math.addExact(shaped, appearance))
+            val retained = if (request.recipe.geometry is GeometryRecipe.RoughCropDewarp) app.pristinepage.image.provider.UvDocRenderer.retainedBytes(size) else shaped
+            val peak = maxOf(sourceParserBytes(encodedBytes), Math.addExact(decode.bytes, shaped), Math.addExact(retained, appearance))
             val budget = geometry.budget
             if (peak > budget.capacityBytes) throw ProvenIdleLimit(request)
-            ocrGeometryCharge = shaped
+            ocrGeometryCharge = retained
             ocrIdleFits = true
             // This is an observation, not a reservation: a later consumer may still take headroom.
             if (peak > budget.capacityBytes - budget.usedBytes) refuse(OperationErrorCode.RESOURCE_LIMIT, OCR_RENDER_BUDGET_BUSY)
@@ -203,7 +206,7 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
         GeometryEngine.validateOutput(target, size, request.recipe.geometry !is GeometryRecipe.None)
         AppearanceEngine.preflight(request.recipe, request.protectionMaskId != null, request.fallback)
         if (request.protectionMaskId != null) refuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "durable_render_mask_not_implemented")
-        if (request.recipe.geometry is GeometryRecipe.RoughCropDewarp) refuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "geometry_map_not_implemented")
+        (request.recipe.geometry as? GeometryRecipe.RoughCropDewarp)?.let { geometry.requireLearnedGeometry(it, false) }
         if (request.output.purpose == RenderPurpose.DETAIL_CROP && size != target) refuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "detail_context_not_implemented")
     }
 

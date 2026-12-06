@@ -5,5 +5,6 @@ internal object DocQuadCpuRuntime {
     const val supportedBuild = false
     val reservation: Long? = null
     val inference: DocQuadInference? = null
+    val uvdocInference: UvDocInference? = null
     fun available() = false
 }
