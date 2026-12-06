@@ -1,8 +1,12 @@
 package app.pristinepage.editor
 
-import android.database.sqlite.SQLiteDatabase
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.database.sqlite.SQLiteDatabase
 import android.graphics.BitmapFactory
+import android.graphics.Rect
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.ui.semantics.SemanticsActions
@@ -15,6 +19,9 @@ import androidx.test.platform.app.InstrumentationRegistry
 import app.pristinepage.MainActivity
 import app.pristinepage.PristinePageApplication
 import app.pristinepage.R
+import app.pristinepage.capture.AtelierCaptureViewModel
+import app.pristinepage.capture.PhotoImportKind
+import app.pristinepage.capture.PhotoPickerContract
 import app.pristinepage.core.geometry.GeometrySizing
 import app.pristinepage.core.pipeline.RenderPurpose
 import app.pristinepage.core.recipe.GeometryRecipe
@@ -78,7 +85,7 @@ class DocQuadEditorJourneyTest {
             compose.onNodeWithText(app.getString(R.string.neural_import_model)).performScrollTo().performClick()
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
             val picker = checkNotNull(intent.resolveActivity(app.packageManager)).packageName
-            choosePrivateModel(picker)
+            chooseFixture(picker, "DocQuad qualification.ort")
             waitFor("editor-detect-neural")
             assertEquals(before, session.state.value.draft)
             Log.i("DocQuadWitness", "first install returned from system Files")
@@ -153,7 +160,46 @@ class DocQuadEditorJourneyTest {
         } finally { check(copy.delete()) }
     }
 
-    private fun choosePrivateModel(pickerPackage: String) {
+    @Test fun guidedCaptureShowsBlankRefusalWithoutReplacingTheFrame(): Unit = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        assumeTrue("Requires the installed qualification model and synthetic input", InstrumentationRegistry.getArguments().containsKey("neuralFixture"))
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        assertEquals("Use Files only; do not activate a guest camera", PackageManager.PERMISSION_DENIED, app.checkSelfPermission(Manifest.permission.CAMERA))
+        assertEquals(NeuralPageDetection.Availability.READY, NeuralPageDetection.open(app, app.services.budget).availability())
+        val graph = app.services.imports()
+        assertNull("Do not touch an existing capture draft", graph.store.atelier.pending())
+        val owner = compose.runOnUiThread { ViewModelProvider(compose.activity)[AtelierCaptureViewModel::class.java] }
+        click("atelier-new", false)
+        click("atelier-camera-import", false)
+        click("atelier-import-files", false)
+        val picker = checkNotNull(PhotoPickerContract(PhotoImportKind.FILES).createIntent(app, Unit).resolveActivity(app.packageManager))
+        chooseFixture(picker.packageName, "DocQuad blank control.png")
+        click("atelier-review-import", false)
+        click("atelier-finish-import", false)
+        compose.waitUntil(20_000) { owner.state.value.editor?.state?.value?.draft != null }
+        val editor = checkNotNull(owner.state.value.editor)
+        val page = checkNotNull(owner.state.value.draft).pages.single()
+        val source = graph.store.committedSources.load(page.sourceId).file.readBytes()
+        assertEquals("a3684197d1fba631f63afa791d1505e6e412fc1c505d3136bf264b8a25fe7118", MessageDigest.getInstance("SHA-256").digest(source).toHexString())
+        click("editor-shape-perspective")
+        val before = checkNotNull(editor.state.value.draft)
+        click("editor-detect-neural")
+        compose.waitUntil(20_000) { compose.onAllNodesWithText(app.getString(R.string.neural_no_page)).fetchSemanticsNodes().size == 1 }
+        assertEquals(before, editor.state.value.draft)
+        compose.onNodeWithTag("neural-corner-proposal").assertDoesNotExist()
+        compose.onNodeWithTag("atelier-detect-frame").assertIsEnabled()
+        // Finish only this test's newly created, single-page draft through the ordinary wizard.
+        for (next in 1..2) {
+            click("atelier-wizard-next", false)
+            compose.waitUntil(20_000) { owner.state.value.draft?.step == next }
+        }
+        click("atelier-wizard-next", false)
+        compose.waitUntil(25_000) { !owner.state.value.open }
+        assertArrayEquals(source, graph.store.committedSources.load(page.sourceId).file.readBytes())
+        Log.i("DocQuadWitness", "guided capture refused the blank page; original preserved")
+    }
+
+    private fun chooseFixture(pickerPackage: String, filename: String) {
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
         fun find(predicate: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
             val root = automation.rootInActiveWindow ?: return null
@@ -181,15 +227,33 @@ class DocQuadEditorJourneyTest {
         }
         if (qaRoot() == null) {
             val navigation = { find { it.className == "android.widget.ImageButton" && it.isClickable &&
-                (it.contentDescription?.toString() in setOf("Show roots", "Open navigation drawer", "Show navigation drawer") ||
+                (it.contentDescription?.toString() in setOf("Show roots", "Afficher les répertoires racines", "Open navigation drawer", "Show navigation drawer") ||
                     it.parent?.viewIdResourceName?.endsWith(":id/toolbar") == true) } }
             compose.waitUntil(10_000) { navigation() != null || qaRoot() != null }
             if (qaRoot() == null) clickNode(checkNotNull(navigation()))
         }
         compose.waitUntil(10_000) { qaRoot() != null }
         clickNode(checkNotNull(qaRoot()))
-        compose.waitUntil(15_000) { named("DocQuad qualification.ort") != null }
-        clickNode(checkNotNull(named("DocQuad qualification.ort")))
+        compose.waitUntil(15_000) { named(filename) != null }
+        // API 28 DocumentsUI can put INPUT handling on the file list instead of the visible row. Target only the verified synthetic row in the resolved picker.
+        val name = checkNotNull(named(filename))
+        val row = generateSequence(name) { it.parent }.firstOrNull { it.parent?.viewIdResourceName?.endsWith("/dir_list") == true } ?: name
+        check(row.refresh() && row.isVisibleToUser && row.isEnabled && row.packageName?.toString() == pickerPackage)
+        val bounds = Rect().also(row::getBoundsInScreen)
+        check(!bounds.isEmpty)
+        ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand("input tap ${bounds.centerX()} ${bounds.centerY()}")).use {
+            check(it.readBytes().isEmpty())
+        }
+        fun confirm() = find { it.isEnabled && it.text?.toString() in setOf("Open", "Select", "Ouvrir", "Sélectionner") &&
+            it.className == "android.widget.Button" }
+        compose.waitUntil(10_000) {
+            automation.rootInActiveWindow?.packageName?.toString()?.let { it != pickerPackage || confirm() != null } == true
+        }
+        if (automation.rootInActiveWindow?.packageName?.toString() == pickerPackage) {
+            val selected = generateSequence(checkNotNull(named(filename))) { it.parent }.any { it.isChecked || it.isSelected }
+            check(selected || named("1 selected") != null || named("1 sélectionné") != null)
+            clickNode(checkNotNull(confirm()))
+        }
     }
 
     private fun waitFor(tag: String) = compose.waitUntil(30_000) { compose.onAllNodesWithTag(tag).fetchSemanticsNodes().size == 1 }

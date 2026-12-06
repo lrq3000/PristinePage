@@ -26,6 +26,7 @@ public final class SyntheticDocumentsProvider extends DocumentsProvider {
     private static final String CORRUPT = "corrupt";
     private static final String HDR = "sdr-primary";
     private static final String MODEL = "qualification-docquad";
+    private static final String BLANK = "qualification-blank";
     public static final String HDR_NAME = "PristinePage SDR fixture.jpg";
     private static final String[] DOCUMENT_IDS = {A, B, CORRUPT, HDR};
     private static final String[] ROOT_COLUMNS = {Root.COLUMN_ROOT_ID, Root.COLUMN_DOCUMENT_ID,
@@ -47,7 +48,7 @@ public final class SyntheticDocumentsProvider extends DocumentsProvider {
                 case Root.COLUMN_ROOT_ID, Root.COLUMN_DOCUMENT_ID -> ROOT_ID;
                 case Root.COLUMN_TITLE -> "PristinePage QA";
                 case Root.COLUMN_SUMMARY -> "Generated local test images";
-                case Root.COLUMN_MIME_TYPES -> "image/png\nimage/jpeg";
+                case Root.COLUMN_MIME_TYPES -> "image/png\nimage/jpeg\napplication/octet-stream";
                 case Root.COLUMN_FLAGS -> Root.FLAG_LOCAL_ONLY;
                 default -> null;
             });
@@ -68,13 +69,15 @@ public final class SyntheticDocumentsProvider extends DocumentsProvider {
         if (!ROOT_ID.equals(parentDocumentId)) throw new FileNotFoundException("Unknown fixture directory");
         MatrixCursor rows = new MatrixCursor(projection == null ? DOCUMENT_COLUMNS : projection);
         for (String id : DOCUMENT_IDS) append(rows, id);
-        if (hasQualificationModel()) append(rows, MODEL);
+        for (String id : new String[]{MODEL, BLANK}) {
+            if (qualificationFile(id) != null) append(rows, id);
+        }
         return rows;
     }
 
     @Override
     public boolean isChildDocument(String parentDocumentId, String documentId) {
-        return ROOT_ID.equals(parentDocumentId) && (isFixture(documentId) || (MODEL.equals(documentId) && hasQualificationModel()));
+        return ROOT_ID.equals(parentDocumentId) && (isFixture(documentId) || qualificationFile(documentId) != null);
     }
 
     @Override
@@ -82,9 +85,8 @@ public final class SyntheticDocumentsProvider extends DocumentsProvider {
             throws FileNotFoundException {
         if (!"r".equals(mode)) throw new FileNotFoundException("Fixtures are read-only");
         if (signal != null) signal.throwIfCanceled();
-        if (MODEL.equals(id) && hasQualificationModel()) {
-            return ParcelFileDescriptor.open(qualificationModel(), ParcelFileDescriptor.MODE_READ_ONLY);
-        }
+        File staged = qualificationFile(id);
+        if (staged != null) return ParcelFileDescriptor.open(staged, ParcelFileDescriptor.MODE_READ_ONLY);
         return openPipeHelper(DocumentsContract.buildDocumentUri(AUTHORITY, id), mime(id), null,
                 encoded(id), (descriptor, uri, mime, options, data) -> {
                     try (ParcelFileDescriptor.AutoCloseOutputStream output =
@@ -101,17 +103,28 @@ public final class SyntheticDocumentsProvider extends DocumentsProvider {
     }
 
     private static String mime(String id) {
+        if (MODEL.equals(id)) return "application/octet-stream";
         return HDR.equals(id) ? "image/jpeg" : "image/png";
     }
 
-    // Test APK's private cache only. Host stages and verifies this exact file for the real Files selection; the app independently checks the bytes it receives.
-    private File qualificationModel() { return new File(getContext().getCacheDir(), "docquad-qualification.ort"); }
-    private boolean hasQualificationModel() { return getContext() != null && qualificationModel().length() == 13404960L; }
+    // Test package's private cache only. The host verifies staged inputs, and the recipient independently checks the exact file it receives from Files.
+    private File qualificationFile(String id) {
+        if (getContext() == null) return null;
+        if (MODEL.equals(id)) {
+            File model = new File(getContext().getCacheDir(), "docquad-qualification.ort");
+            return model.length() == 13_404_960L ? model : null;
+        }
+        if (BLANK.equals(id)) {
+            File page = new File(getContext().getCacheDir(), "docquad-blank-control.png");
+            return page.length() == 270L ? page : null;
+        }
+        return null;
+    }
 
     private void append(MatrixCursor rows, String id) throws FileNotFoundException {
         boolean root = ROOT_ID.equals(id);
-        boolean model = MODEL.equals(id) && hasQualificationModel();
-        if (!root && !model && !isFixture(id)) throw new FileNotFoundException("Unknown fixture document");
+        File staged = qualificationFile(id);
+        if (!root && staged == null && !isFixture(id)) throw new FileNotFoundException("Unknown fixture document");
         MatrixCursor.RowBuilder row = rows.newRow();
         for (String column : rows.getColumnNames()) {
             row.add(switch (column) {
@@ -122,11 +135,12 @@ public final class SyntheticDocumentsProvider extends DocumentsProvider {
                     case B -> "Original B.png";
                     case HDR -> HDR_NAME;
                     case MODEL -> "DocQuad qualification.ort";
+                    case BLANK -> "DocQuad blank control.png";
                     default -> "Corrupt image.png";
                 };
-                case Document.COLUMN_MIME_TYPE -> root ? Document.MIME_TYPE_DIR : model ? "application/octet-stream" : mime(id);
+                case Document.COLUMN_MIME_TYPE -> root ? Document.MIME_TYPE_DIR : mime(id);
                 case Document.COLUMN_FLAGS -> 0;
-                case Document.COLUMN_SIZE -> root ? null : model ? qualificationModel().length() : (long) encoded(id).length;
+                case Document.COLUMN_SIZE -> root ? null : staged != null ? staged.length() : (long) encoded(id).length;
                 case Document.COLUMN_LAST_MODIFIED -> 0L;
                 default -> null;
             });
