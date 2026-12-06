@@ -1,0 +1,130 @@
+package app.pristinepage.core.image
+
+import app.pristinepage.core.pipeline.PixelSize
+import app.pristinepage.core.recipe.AppearanceRecipe
+import app.pristinepage.core.recipe.GcdrNetGc
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** Literal arithmetic and protection fixtures for the protected GC-only candidate. */
+class GcdrNetGcFieldTest {
+    private fun page(width: Int, height: Int, value: Int): RgbImage {
+        val pixels = ByteArray(width * height * 3)
+        for (i in pixels.indices) pixels[i] = value.toByte()
+        return RgbImage(width, height, width * 3, pixels)
+    }
+
+    private fun rgb(red: Int, green: Int, blue: Int): ByteArray = byteArrayOf(red.toByte(), green.toByte(), blue.toByte())
+
+    @Test
+    fun gc03ProductGainIsClippedBeforeTheSingleBlend() {
+        RgbImage(1, 1, 3, rgb(100, 100, 100)).use { input ->
+            GcdrNetGcField.compose(input, floatArrayOf(.5f, .5f, .5f), 1, 1, 1.0, autoProtect = false).use { output ->
+                assertEquals(200, output.getUnsigned(0, 0, 0))
+            }
+            GcdrNetGcField.compose(input, floatArrayOf(0f, 0f, 0f), 1, 1, 1.0, autoProtect = false).use { output ->
+                assertEquals(255, output.getUnsigned(0, 0, 0))
+            }
+            GcdrNetGcField.compose(input, floatArrayOf(.5f, .5f, .5f), 1, 1, 0.5, autoProtect = false).use { output ->
+                assertEquals(150, output.getUnsigned(0, 0, 0))
+            }
+        }
+        RgbImage(1, 1, 3, rgb(200, 200, 200)).use { input ->
+            GcdrNetGcField.compose(input, floatArrayOf(.5f, .5f, .5f), 1, 1, 0.5, autoProtect = false).use { output ->
+                assertEquals(228, output.getUnsigned(0, 0, 0))
+            }
+        }
+        RgbImage(1, 1, 3, rgb(0, 0, 0)).use { input ->
+            GcdrNetGcField.compose(input, floatArrayOf(.5f, .5f, .5f), 1, 1, 1.0, autoProtect = false).use { output ->
+                assertEquals(0, output.getUnsigned(0, 0, 0))
+            }
+        }
+    }
+
+    @Test
+    fun gc05LiftsTheFieldBeforeTakingItsReciprocal() {
+        val lifted = GcdrNetGcField.liftField(floatArrayOf(1f, 1f, 1f, .5f, .5f, .5f), 2, 1, 3, 1)
+        assertArrayEquals(floatArrayOf(1f, 1f, 1f, .75f, .75f, .75f, .5f, .5f, .5f), lifted, 1e-7f)
+        val gain = 1.0 / maxOf(lifted[3].toDouble(), GcdrNetGc.MIN_DIVISOR)
+        assertEquals(4.0 / 3.0, gain, 1e-12)
+    }
+
+    @Test
+    fun nonFiniteOrOutOfRangeFieldIsRejected() {
+        RgbImage(1, 1, 3, rgb(100, 100, 100)).use { input ->
+            assertThrows(IllegalArgumentException::class.java) {
+                GcdrNetGcField.compose(input, floatArrayOf(Float.NaN, 0f, 0f), 1, 1, 0.5, autoProtect = false)
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                GcdrNetGcField.compose(input, floatArrayOf(1.1f, 0f, 0f), 1, 1, 0.5, autoProtect = false)
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                GcdrNetGcField.compose(input, floatArrayOf(.5f, .5f), 1, 1, 0.5, autoProtect = false)
+            }
+        }
+    }
+
+    @Test
+    fun workingRasterMatchesGc01AndNeverUpscales() {
+        assertEquals(PixelSize(512, 256), GcdrNetGc.workingSize(1000, 500))
+        assertEquals(PixelSize(300, 220), GcdrNetGc.workingSize(300, 220))
+        assertEquals(PixelSize(512, 384), GcdrNetGc.workingSize(960, 720))
+    }
+
+    @Test
+    fun admissionBoundIsTheAcceptedTwentyFiveBytesPerPixelPlusThePlanningReserve() {
+        assertEquals(79_608_864L, GcdrNetGc.workspaceBytes(1000, 500))
+        assertEquals(64L * 1024 * 1024 + 25L, GcdrNetGc.workspaceBytes(1, 1))
+        assertThrows(IllegalArgumentException::class.java) { GcdrNetGc.workspaceBytes(0, 1) }
+    }
+
+    @Test
+    fun profileIdentityRejectsASilentVariantOrAssetSwap() {
+        val reference = AppearanceRecipe.ProviderAppearanceV1(
+            GcdrNetGc.PROVIDER_ID, GcdrNetGc.CONTRACT_VERSION, GcdrNetGc.ASSET_SHA256,
+            GcdrNetGc.VARIANT_ID, GcdrNetGc.PROFILE_SHA256, GcdrNetGc.MEDIUM,
+        )
+        assertTrue(GcdrNetGc.supports(reference))
+        assertFalse(GcdrNetGc.supports(reference.copy(variantId = "other")))
+        assertFalse(GcdrNetGc.supports(reference.copy(assetSha256 = "a".repeat(64))))
+        assertFalse(GcdrNetGc.supports(reference.copy(strength = GcdrNetGc.LIGHT).copy(profileSha256 = "b".repeat(64))))
+    }
+
+    @Test
+    fun protectionProtectsHighBlackAndChromaButLeavesMidGrayLiftable() {
+        page(20, 20, 245).use { image -> assertTrue(GcdrNetGcField.autoProtection(image).all { it == 1f }) }
+        page(20, 20, 0).use { image -> assertTrue(GcdrNetGcField.autoProtection(image).all { it == 1f }) }
+        RgbImage(20, 20, 60, ByteArray(20 * 20 * 3) { index -> when (index % 3) { 0 -> 200.toByte(); 1 -> 100.toByte(); else -> 100.toByte() } }).use { image ->
+            assertTrue(GcdrNetGcField.autoProtection(image).all { it == 1f })
+        }
+        page(20, 20, 150).use { image -> assertTrue(GcdrNetGcField.autoProtection(image).all { it == 0f }) }
+    }
+
+    @Test
+    fun userProtectionComposesByMaximumAndProtectsTheInkLine() {
+        val pixels = ByteArray(20 * 20 * 3) { 150.toByte() }
+        for (y in 8..11) for (x in 0 until 20) for (c in 0..2) pixels[(y * 20 + x) * 3 + c] = 30.toByte()
+        RgbImage(20, 20, 60, pixels).use { image ->
+            ProtectionMask(20, 20, FloatArray(400) { if (it == 0) 1f else 0f }).use { mask ->
+                val guard = GcdrNetGcField.autoProtection(image, mask)
+                assertEquals(1f, guard[0])
+                assertEquals(1f, guard[8 * 20 + 5])
+                assertEquals(0f, guard[4 * 20 + 5])
+            }
+        }
+    }
+
+    @Test
+    fun strengthZeroIsAnExactByteCopy() {
+        val pixels = ByteArray(9) { (it * 17).toByte() }
+        RgbImage(3, 1, 9, pixels).use { input ->
+            GcdrNetGcField.compose(input, floatArrayOf(.5f, .5f, .5f), 1, 1, 0.0).use { output ->
+                assertArrayEquals(pixels, output.toPackedByteArray())
+            }
+        }
+    }
+}
