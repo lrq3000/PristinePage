@@ -28,7 +28,7 @@ The package does not contain loose `.onnx` files. It embeds the two graphs as ma
 | `gcdrnet_gcnet_sim.onnx` | 5,958,076 | `403e576a9bdee9bb2c19de9933cd6476046264b87b5f700fac4805d7b2767dc3` | `82c2bbd4dc93f22de397344fa94d1e56b697ee49` |
 | `gcdrnet_drnet_sim.onnx` | 16,015,066 | `98be60c14440ac7ea1a422de2e0b1edd9bb6b9a6060d57f22a96edaf19849b94` | `91f1d580939b430d2050242ed7a617a7bfac4a2d` |
 
-Both Git blob identities match the expected published values exactly. The package size, SHA-512 and both graph sizes also match the authorization. Model bytes remain under the private `.local-evidence/gcdrnet-1.0.0/` tree, outside Git and both APKs; see `evidence-manifest.json` there for the complete digest list.
+Both Git blob identities match the expected published values exactly. The package size, SHA-512 and both graph sizes also match the authorization. Model bytes remain under the private `.local-evidence/gcdrnet-1.0.0/` tree, outside Git and both APKs; `evidence-manifest.json` there records the asset and study digests it lists, but it is not a complete digest list of every private artifact.
 
 ## 2. Graph contract inspection
 
@@ -104,7 +104,7 @@ No mode produced black clipping. The full-strength GC+DR output clips 71.4–96.
 
 ### Design follow-up
 
-The six-authored-page design study in [gcdrnet-illumination-design.md](gcdrnet-illumination-design.md) gives a **conditional go** for a protected GC-only field provider at strength 0.25–0.75 (default 0.50) and a **no-go** for full GC+DR and unprotected high-strength GC-only. The protected modes pass the proposed authored-page gates (zero new content/white/black clipping, faint retention 0.669–1.054, text retention 0.955–1.002, highlight lift ≤4.69, shadow lift 24.35–76.64, no color shift and no OCR regression). The proposed numeric gates are a coordinator decision, not an accepted threshold. The provider descriptor, recipe/persistence impact, UI activation plan and bounded acceptance plan are in that design document; no provider, registry entry, UI or persistence is activated.
+The eight-authored-page design study in [gcdrnet-illumination-design.md](gcdrnet-illumination-design.md) gives a **conditional go** for a protected GC-only field provider at strength 0.25–0.50 (default 0.50) and a **no-go** for full GC+DR, unprotected high-strength GC-only and the studied-but-unoffered 0.75 mode. The revised per-pixel protection (no blur, local-paper ink test, 8/8 chroma ramp) passes the proposed authored-page gates at 0.50: zero new content/white/black clipping, faint retention 0.774–1.306, text retention 0.883–1.023, color ΔE mean ≤0.41 and max ≤3.91, highlight lift ≤2.43, shadowed-paper lift 38.08–53.25, one-pixel text edge with 0.81-level excess beyond it, and no OCR regression. The 960×720 page exercises the 512×384 working raster. The earlier 0.50/0.75 mask produced a visible text-adjacent box and a boundary-only halo metric missed it; the revised profile and full radial/edge metrics are documented in the design record. The proposed numeric gates are a coordinator decision, not an accepted threshold. The frozen profile hash is `123ec9c3cd4cd725ec459d6d4455fd57135f50f5371d2f07123035dbf77ca9a5`; the rejected GC+DR bridge identity `gcdr_gcdr_sdcb_v1` is not reused for this GC-only variant. The provider descriptor, recipe/persistence impact, UI activation plan and bounded acceptance plan are in that design document; no provider, registry entry, UI or persistence is activated.
 
 ## 5. Android qualification path
 

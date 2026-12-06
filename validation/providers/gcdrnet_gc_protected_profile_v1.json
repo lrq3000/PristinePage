@@ -1,0 +1,54 @@
+{
+  "profileId": "gcdr_gc_mobile_protected_v1",
+  "baseFieldProfileId": "gcdr_gc_mobile_v1",
+  "providerId": "gcdr_gc",
+  "contractVersion": 1,
+  "role": "APPEARANCE_FIELD",
+  "field": "GC sigmoid shading S",
+  "workingLongEdge": 512,
+  "minDivisor": 0.00392156862745098,
+  "maxGain": 3.0,
+  "fieldResize": "HALF_PIXEL_BILINEAR",
+  "fieldSmoothing": "NONE",
+  "inputPadding": "TOP_LEFT_REPLICATE_32",
+  "inputPrecision": "FP32",
+  "byteConversion": "ROUND_BYTE_V1",
+  "protection": {
+    "algorithm": "PER_PIXEL_MAX_V1",
+    "high": {
+      "threshold": 195,
+      "span": 45
+    },
+    "edge": {
+      "operator": "CENTRAL_DIFFERENCE",
+      "threshold": 4,
+      "span": 20
+    },
+    "ink": {
+      "background": "MAX_FILTER_15_EDGE_REPLICATE",
+      "threshold": 35,
+      "span": 25
+    },
+    "black": {
+      "threshold": 20,
+      "span": 20
+    },
+    "chroma": {
+      "threshold": 8,
+      "span": 8
+    },
+    "compose": "MAX",
+    "border": "EDGE_REPLICATE",
+    "smoothing": "NONE"
+  },
+  "strength": {
+    "min": 0.25,
+    "max": 0.5,
+    "default": 0.5
+  },
+  "blend": "ONE_ALPHA_BLEND_V1",
+  "candidate": "ROUND_BYTE_GAIN_V1",
+  "protectionMask": "POST_APPEARANCE_BLEND",
+  "adapterArithmetic": "FLOAT32_PROTECTION_AND_GAIN",
+  "blendArithmetic": "BINARY64_SINGLE_BLEND"
+}
