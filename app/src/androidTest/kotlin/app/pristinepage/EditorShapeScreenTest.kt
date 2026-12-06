@@ -82,25 +82,28 @@ class EditorShapeScreenTest {
         compose.onNodeWithTag("editor-tool-shape").performClick()
         click(if (manual) "editor-shape-curve" else "editor-shape-bezier")
         waitForResult(session, if (manual) "manual_ruled_v1" else stage)
-        val sourceInCanvas = hasContentDescription(context.getString(R.string.editor_original_description)) and
-            hasAnyAncestor(hasTestTag("atelier-frame-canvas"))
-        compose.waitUntil(10_000) { compose.onAllNodes(sourceInCanvas, useUnmergedTree = true).fetchSemanticsNodes().size == 1 }
-        compose.onNodeWithTag("atelier-frame-canvas").performScrollTo().performTouchInput {
-            val scale = minOf(width / 101f, height / 81f)
-            val imageWidth = 101f * scale
-            val imageHeight = 81f * scale
-            // Start slightly inside the fitted bounds. The real canvas retains the anchor's offset from the touch.
-            val start = if (manual) Offset(center.x - imageWidth / 2 + 2f, center.y)
-                else Offset(center.x - imageWidth / 6, center.y - imageHeight / 2 + 2f)
-            val delta = if (manual) Offset(.4f * imageWidth, 0f) else Offset(0f, .9f * imageHeight)
-            down(start)
-            for (step in 1..8) moveTo(start + delta * (step / 8f), delayMillis = 16)
-            up()
+        // The landscape guest can clip the 260dp canvas. Use the actual accessible controls so the intended source coordinates do not depend on visible canvas bounds.
+        if (manual) {
+            selectPoint("LEFT_MIDPOINT")
+            coordinate("x", .4f)
+        } else {
+            val down = compose.onNodeWithTag("atelier-bezier-down").performScrollTo()
+            // The initially selected top outgoing tangent moves one source pixel per Down action; the source has 80 center-to-center vertical intervals.
+            repeat(72) {
+                down.performSemanticsAction(SemanticsActions.OnClick) { assertTrue(it()) }
+            }
         }
-        waitForResult(session, stage)
         val edited = checkNotNull(session.state.value.draft)
-        if (manual) assertTrue((edited.geometry as GeometryRecipe.ManualCurveFourSides).leftMidpoint.x in 0.39..0.41)
-        else assertTrue((edited.geometry as GeometryRecipe.Bezier).contour.top.segments.single().outgoing.y in 0.89..0.91)
+        if (manual) assertEquals(.4, (edited.geometry as GeometryRecipe.ManualCurveFourSides).leftMidpoint.x, 1e-12)
+        else assertEquals(.9, (edited.geometry as GeometryRecipe.Bezier).contour.top.segments.single().outgoing.y, 1e-12)
+        try {
+            waitForResult(session, stage)
+        } catch (timeout: ComposeTimeoutException) {
+            val preview = session.preview.value
+            Log.e("PristineCurveWitness", "$mode preview missing: failure=${preview.failure}, processing=${preview.processing}, previous=${preview.previous}")
+            curveEvidence("$mode-timeout")
+            throw timeout
+        }
         val bowedPixel = displayedSample(session, sampleX, sampleY)
         assertEquals(if (manual) 40.0 else 27.0, (bowedPixel - straightPixel).toDouble(), 1.0)
         curveEvidence("$mode-preview")
