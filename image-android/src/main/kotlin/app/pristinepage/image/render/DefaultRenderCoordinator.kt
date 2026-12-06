@@ -4,6 +4,7 @@ import app.pristinepage.core.geometry.GeometrySizing
 import app.pristinepage.core.pipeline.*
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.SourceBinding
+import app.pristinepage.core.recipe.PaddleUvDoc
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.PrivateImportStore.DefaultSourceRead
 import app.pristinepage.data.repository.ExportSourceBinding
@@ -12,6 +13,7 @@ import app.pristinepage.image.decode.ImageAllocationBudget
 import app.pristinepage.image.decode.SourceDecoder
 import app.pristinepage.image.decode.sourceParserBytes
 import app.pristinepage.image.preview.PreviewProcessing
+import app.pristinepage.image.provider.UvDocRenderer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
@@ -111,7 +113,12 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
                     }
                     inputSize = info.normalizedSize; outputSize = request.output.size
                     if (ocrIdleFits) ocrHeldBytes = decoded.chargedOn(geometry.budget)
-                    val shaped = try { geometry.render(decoded.image, actual, request.recipe.geometry, request.output, null, null, checkpoint) }
+                    val shaped = try {
+                        geometry.render(decoded.image, actual, request.recipe.geometry, request.output, null, null, {
+                            decoded.close()
+                            ocrHeldBytes = 0L
+                        }, checkpoint)
+                    }
                     catch (error: Exception) {
                         // A saved learned identity can never degrade to uncorrected pixels, even if a caller requested a fallback.
                         if (request.recipe.geometry is GeometryRecipe.RoughCropDewarp) throw error
@@ -157,8 +164,10 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
             val shaped = GeometryEngine.ordinaryCharge(request.recipe.geometry, size)
             val appearance = AppearanceEngine.ordinaryCharge(request.recipe, size)
             // Parser, decode+geometry, and geometry+appearance are sequential. The app's renderer uses one shared ledger for all three.
-            val retained = if (request.recipe.geometry is GeometryRecipe.RoughCropDewarp) app.pristinepage.image.provider.UvDocRenderer.retainedBytes(size) else shaped
-            val peak = maxOf(sourceParserBytes(encodedBytes), Math.addExact(decode.bytes, shaped), Math.addExact(retained, appearance))
+            val learned = request.recipe.geometry as? GeometryRecipe.RoughCropDewarp
+            val retained = if (learned != null) UvDocRenderer.retainedBytes(size) else shaped
+            val overlap = if (learned != null) retained + UvDocRenderer.inputBytes(PaddleUvDoc.workingSize(learned)) else shaped
+            val peak = maxOf(sourceParserBytes(encodedBytes), decode.bytes + overlap, shaped, retained + appearance)
             val budget = geometry.budget
             if (peak > budget.capacityBytes) throw ProvenIdleLimit(request)
             ocrGeometryCharge = retained

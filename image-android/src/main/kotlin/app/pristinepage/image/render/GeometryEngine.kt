@@ -43,7 +43,10 @@ class GeometryRaster internal constructor(val image: RgbImage, val protection: P
 /** Synchronous off-UI-thread primitive. NONE and exact full-frame permutations bypass lossy solves. Other perspective and direct manual maps require their actual-map admission proofs before RGB/mask output allocation; unavailable learned maps still refuse explicitly. */
 class GeometryEngine internal constructor(internal val budget: ImageAllocationBudget, private val uvdoc: UvDocRenderer?) {
     constructor(budget: ImageAllocationBudget) : this(budget, null)
-    fun render(source: RgbImage, binding: SourceBinding, recipe: GeometryRecipe, output: OutputSpec, protection: ProtectionMask?, coverage: CoverageMask?, checkpoint: () -> Unit): GeometryRaster {
+    fun render(source: RgbImage, binding: SourceBinding, recipe: GeometryRecipe, output: OutputSpec, protection: ProtectionMask?, coverage: CoverageMask?, checkpoint: () -> Unit): GeometryRaster =
+        render(source, binding, recipe, output, protection, coverage, {}, checkpoint)
+
+    internal fun render(source: RgbImage, binding: SourceBinding, recipe: GeometryRecipe, output: OutputSpec, protection: ProtectionMask?, coverage: CoverageMask?, releaseLearnedSource: () -> Unit, checkpoint: () -> Unit): GeometryRaster {
         checkpoint()
         val sourceSize = PixelSize(source.width, source.height)
         val target = try {
@@ -57,7 +60,7 @@ class GeometryEngine internal constructor(internal val budget: ImageAllocationBu
         validateOutput(target, output.size, recipe !is GeometryRecipe.None)
         if (recipe is GeometryRecipe.RoughCropDewarp) {
             requireLearnedGeometry(recipe, protection != null || coverage != null)
-            return checkNotNull(uvdoc).render(source, recipe, output.size, budget, checkpoint)
+            return checkNotNull(uvdoc).render(source, recipe, output.size, budget, releaseLearnedSource, checkpoint)
         }
         val q = recipe.outputQuarterTurns
         val (base, identitySize, manualStraight, manualDirect, controls, exactPermutation, needsPerspectiveProof, charge, cubicDirect) =
@@ -167,7 +170,7 @@ class GeometryEngine internal constructor(internal val budget: ImageAllocationBu
     companion object {
         /** The ordinary coordinator supplies neither protection nor coverage. The shared plan chooses the execution branch but does not prepare, solve or validate a map. */
         internal fun ordinaryCharge(recipe: GeometryRecipe, size: PixelSize): Long = if (recipe is GeometryRecipe.RoughCropDewarp)
-            UvDocRenderer.NATIVE_BYTES + UvDocRenderer.variableScratch(PixelSize(recipe.crop.width, recipe.crop.height)) + UvDocRenderer.retainedBytes(size)
+            UvDocRenderer.NATIVE_BYTES + UvDocRenderer.variableScratch(PaddleUvDoc.workingSize(recipe)) + UvDocRenderer.retainedBytes(size)
         else plan(recipe, size, false, false).charge
 
         private fun plan(recipe: GeometryRecipe, size: PixelSize, protection: Boolean, coverage: Boolean): Plan {

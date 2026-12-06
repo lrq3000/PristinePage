@@ -10,8 +10,11 @@
     <string name="neural_model_refused">Could not import the verified DocQuad model. Your frame is unchanged.</string>
     <string name="neural_curve_action">Neural curved correction</string>
     <string name="neural_curve_import">Import UVDoc correction model</string>
-    <string name="neural_curve_source">Neural curved correction uses the whole original page in place of the current frame.</string>
+    <string name="neural_curve_source">Neural curved correction replaces the current frame. It processes the whole original page at up to 712 pixels on the longer side, so fine text may soften.</string>
+    <string name="neural_curve_size">This correction preview does not fit the available image budget or page dimensions.</string>
+    <string name="neural_curve_repair">Re-import damaged UVDoc model</string>
     <string name="neural_curve_selected">Selected: Neural curved correction (UVDoc)</string>
+    <string name="neural_curve_native_selected">Selected: original-resolution UVDoc. To switch to the 712-pixel correction, choose it below and review the result.</string>
     <string name="neural_curve_rotation">Neural curved correction requires zero rotation. Use another shape to rotate this page.</string>
     <string name="neural_curve_unavailable">The UVDoc model or its runtime is unavailable.</string>
     <string name="neural_curve_refused">Could not import the pinned UVDoc model. Your page is unchanged.</string>

@@ -10,10 +10,14 @@ import app.pristinepage.image.decode.ImageAllocationBudget
 import java.io.InputStream
 import app.pristinepage.image.render.GeometryEngine
 import app.pristinepage.image.render.ClassicalRecipeAdmission
+import app.pristinepage.core.geometry.GeometrySizing
+import app.pristinepage.core.pipeline.RenderPurpose
+import app.pristinepage.core.recipe.PaddleUvDoc
+import app.pristinepage.core.recipe.SourceBinding
 
 /** Private optional asset; one store and one detector serialize leases and inference across all editors in the process. All I/O and bitmap work is called off Main. */
 class NeuralPageDetection private constructor(context: Context, private val budget: ImageAllocationBudget) {
-    enum class Availability { UNSUPPORTED, NEEDS_MODEL, READY, UNAVAILABLE }
+    enum class Availability { UNSUPPORTED, NEEDS_MODEL, INVALID_MODEL, READY, UNAVAILABLE }
 
     private val privateContext = context.applicationContext
     private val store by lazy {
@@ -28,8 +32,16 @@ class NeuralPageDetection private constructor(context: Context, private val budg
 
     fun geometryEngine() = GeometryEngine(budget, if (DocQuadCpuRuntime.supportedBuild) curvedRenderer else null)
     fun recipeAdmission() = ClassicalRecipeAdmission { curvedAvailability() == Availability.READY }
-    fun availability() = availability(manifest) { registry.states().single() }
-    fun curvedAvailability() = availability(curved) { curvedRegistry.states().single() }
+    fun availability(checkpoint: () -> Unit = {}) = availability(manifest) { registry.states(checkpoint).single() }
+    fun curvedAvailability(checkpoint: () -> Unit = {}) = availability(curved) { curvedRegistry.states(checkpoint).single() }
+
+    /** Geometry-stage feasibility for this editor's actual Result preview. The original decode and concurrent reservations remain independently guarded. */
+    fun curvedPreviewFits(source: SourceBinding): Boolean {
+        if (minOf(source.sourceSize.width, source.sourceSize.height) < 2) return false
+        val recipe = PaddleUvDoc.fullPage(source)
+        val output = try { GeometrySizing.output(recipe, RenderPurpose.PREVIEW, 1024) } catch (_: IllegalArgumentException) { return false }
+        return GeometryEngine.ordinaryCharge(recipe, output.size) <= budget.capacityBytes
+    }
 
     private fun availability(manifest: ProviderManifest, inspect: () -> ProviderCandidateState): Availability {
         if (!DocQuadCpuRuntime.supportedBuild) return Availability.UNSUPPORTED
@@ -38,12 +50,13 @@ class NeuralPageDetection private constructor(context: Context, private val budg
         return when {
             state.selectable && budget.capacityBytes >= (manifest.asset.peakInferenceBytes ?: Long.MAX_VALUE) -> Availability.READY
             state.assetStatus == ModelAssetStatus.ABSENT -> Availability.NEEDS_MODEL
+            state.assetStatus == ModelAssetStatus.INVALID && manifest == curved -> Availability.INVALID_MODEL
             else -> Availability.UNAVAILABLE
         }
     }
 
-    fun importModel(checkpoint: () -> Unit, source: () -> InputStream) = store.install(manifest.asset, checkpoint, source)
-    fun importCurvedModel(checkpoint: () -> Unit, source: () -> InputStream) = store.install(curved.asset, checkpoint, source)
+    fun importModel(checkpoint: () -> Unit, source: () -> InputStream) = store.install(manifest.asset, checkpoint, source = source)
+    fun importCurvedModel(checkpoint: () -> Unit, source: () -> InputStream) = store.install(curved.asset, checkpoint, repairInvalid = true, source = source)
 
     /** Output corners are pixels of the passed oriented preview. The editor converts them to source-normalized recipe coordinates exactly once. */
     fun detect(bitmap: Bitmap, checkpoint: () -> Unit): DetectionProposal {

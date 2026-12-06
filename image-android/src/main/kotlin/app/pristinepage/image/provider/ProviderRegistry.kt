@@ -37,9 +37,9 @@ internal class ProviderRegistry(
 ) {
     private val entries = manifests.toList()
 
-    fun states(): List<ProviderCandidateState> = entries.map { manifest ->
+    fun states(checkpoint: () -> Unit = {}): List<ProviderCandidateState> = entries.map { manifest ->
         val integrity = try {
-            store.status(manifest.asset)
+            store.status(manifest.asset, checkpoint)
         } catch (_: IOException) {
             null
         }

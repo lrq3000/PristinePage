@@ -173,6 +173,15 @@ class ModelAssetStoreTest {
         assertThrows(IOException::class.java) { store.acquire(spec) }
         assertThrows(IOException::class.java) { store.install(spec) { error("Do not overwrite corrupt assets") } }
         assertArrayEquals("HELLO".encodeToByteArray(), Files.readAllBytes(installed))
+        assertThrows(IOException::class.java) { store.install(spec, repairInvalid = true) { "wrong".byteInputStream() } }
+        assertArrayEquals("HELLO".encodeToByteArray(), Files.readAllBytes(installed))
+        store.install(spec, repairInvalid = true) { hello.inputStream() }
+        assertEquals(ModelAssetStatus.VERIFIED, store.status(spec))
+        // Checkpoint 2 is inside the digest loop, after status entry. An interrupted hash cannot leave a lease behind.
+        var calls = 0
+        assertThrows(CancellationException::class.java) { store.acquire(spec) { if (++calls == 2) throw CancellationException() } }
+        store.remove(spec)
+        assertEquals(ModelAssetStatus.ABSENT, store.status(spec))
     }
 
     @Test

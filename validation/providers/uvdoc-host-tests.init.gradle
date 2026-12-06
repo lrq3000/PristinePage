@@ -1,0 +1,10 @@
+// Opt-in host-only bridge: run the existing data repository fixture with the actual image module's save gate. No production dependency or source set is modified.
+gradle.beforeProject { project ->
+    if (project.path == ':data') {
+        project.plugins.withId('com.android.library') {
+            project.android.sourceSets.test.java.srcDir(project.rootProject.file('validation/providers/uvdoc-host-tests'))
+            // Only the compiled recipe policy is called. The data host test neither uses nor resolves image codecs or native providers.
+            project.dependencies.add('testImplementation', project.project(':image-android')) { transitive = false }
+        }
+    }
+}

@@ -13,6 +13,19 @@ EXPECTED_BYTES = 31_684_150
 EXPECTED_SHA256 = "54cab30dc2cf347b4f3d6971c833b1c3d84f5ef17280f1f6d15796bff20e63d6"
 
 
+def resize_rgb8(image, width, height):
+    """Independent half-pixel/clamped RGB8 oracle, binary64 weights and half-up quantization."""
+    h, w, _ = image.shape
+    x = np.clip((np.arange(width) + 0.5) * w / width - 0.5, 0, w - 1)
+    y = np.clip((np.arange(height) + 0.5) * h / height - 0.5, 0, h - 1)
+    i, j = x.astype(int), y.astype(int)
+    a, b = (x - i)[None, :, None], (y - j)[:, None, None]
+    ii, jj = np.minimum(i + 1, w - 1), np.minimum(j + 1, h - 1)
+    value = ((1-a)*(1-b)*image[j[:, None], i] + a*(1-b)*image[j[:, None], ii]
+             + (1-a)*b*image[jj[:, None], i] + a*b*image[jj[:, None], ii])
+    return np.floor(value + 0.5).clip(0, 255).astype(np.uint8)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("asset", type=Path)
@@ -69,15 +82,18 @@ def main():
     if ratio_error > 1e-6:
         raise SystemExit("Output changed channel order or failed constant-plane ratio")
     # This asymmetrical RGB8 source exercises the reviewed PaddleX wrapper convention through the real graph.
-    rgb = np.zeros((97, 131, 3), dtype=np.uint8)
-    rgb[:, :65, 0] = 255
-    rgb[:, 65:, 2] = 255
-    rgb[:, :, 1] = (np.arange(97)[:, None] * 2 + np.arange(131)[None, :]) % 256
-    bgr_chw = np.ascontiguousarray(rgb[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32) / 255
+    rgb = np.zeros((3000, 4000, 3), dtype=np.uint8)
+    rgb[:, :2000, 0] = 255
+    rgb[:, 2000:, 2] = 255
+    rgb[:, :, 1] = np.arange(3000, dtype=np.uint16)[:, None] * 2 + np.arange(4000, dtype=np.uint16)[None, :]
+    working = resize_rgb8(rgb, 712, 534)
+    bgr_chw = np.ascontiguousarray(working[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32) / 255
     (corrected,) = session.run(["fetch_name_0"], {"image": bgr_chw})
-    rgb_out = (corrected[0].transpose(1, 2, 0) * 255)[:, :, ::-1].astype(np.uint8)
-    left = rgb_out[48, 20].tolist()
-    right = rgb_out[48, -20].tolist()
+    if corrected.shape != bgr_chw.shape or not np.isfinite(corrected).all():
+        raise SystemExit("Incorrect bounded tensor result")
+    rgb_out = resize_rgb8((corrected[0].transpose(1, 2, 0) * 255).clip(0, 255)[:, :, ::-1].astype(np.uint8), 1024, 768)
+    left = rgb_out[384, 128].tolist()
+    right = rgb_out[384, -128].tolist()
     if left[::2] != [255, 0] or right[::2] != [0, 255]:
         raise SystemExit(f"Red/blue landmarks were lost or exchanged: {left}, {right}")
     if args.wrapper_fixture is not None:
@@ -87,6 +103,9 @@ def main():
         corrected.astype("<f4").tofile(args.wrapper_fixture / "output.f32le")
         rgb_out.tofile(args.wrapper_fixture / "rectified.rgb8")
     print(json.dumps({"runtime": ort.__version__, "providers": session.get_providers(), "asset_sha256": digest,
+                      "source_wh": [4000, 3000], "model_wh": [712, 534], "preview_wh": [1024, 768],
+                      "input_float_count": int(bgr_chw.size), "output_byte_count": int(rgb_out.size),
+                      "preview_sha256": hashlib.sha256(rgb_out.tobytes()).hexdigest(),
                       "red_marker_rgb": left, "blue_marker_rgb": right,
                       "load_ms": round(load_ms, 1), "max_constant_channel_ratio_error": float(ratio_error),
                       "observations": observations}, indent=2))

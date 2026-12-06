@@ -38,7 +38,7 @@ internal object DocQuadCpuRuntime {
         catch (_: DocQuadInferenceFailure) { false }
     }
 
-    /** One native session across both debug geometry models, including concurrent capture and library render requests. */
+    /** Serialize both models' native work. Each invocation opens and closes its own session before the next request can enter. */
     @Synchronized private fun <T> withSession(asset: Path, format: String, checkpoint: () -> Unit, action: (OrtEnvironment, OrtSession) -> T): T {
         checkpoint()
         val env = environment()

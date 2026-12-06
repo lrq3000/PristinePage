@@ -119,6 +119,15 @@ class ApplicationServices(context: Context, internal val budget: ImageAllocation
 
     private val context = context.applicationContext
     private val neuralGeometry by lazy { NeuralPageDetection.open(this.context, budget) }
+    internal suspend fun batchRecipeAdmission(pages: List<EditablePage>): app.pristinepage.image.render.ClassicalRecipeAdmission {
+        // Draft gestures are synchronous on Main. Take one capability snapshot for the draft; the actual repository save rechecks.
+        val available = pages.any { it.recipe.geometry is app.pristinepage.core.recipe.GeometryRecipe.RoughCropDewarp } &&
+            withContext(Dispatchers.IO) {
+                val job = currentCoroutineContext()
+                neuralGeometry.curvedAvailability { job.ensureActive() } == NeuralPageDetection.Availability.READY
+            }
+        return app.pristinepage.image.render.ClassicalRecipeAdmission { available }
+    }
     private val initialization = Mutex()
     private val atelierPhotoGate = Mutex()
     private data class AtelierPhoto(val draftId: String, val generation: Long, val request: PhotoImportRequest)

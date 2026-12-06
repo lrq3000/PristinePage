@@ -25,35 +25,48 @@ internal fun uvDocFailure(code: OperationErrorCode, key: String): Nothing =
     throw RepositoryFailure(OperationError(code, false, key, null))
 
 internal class UvDocRenderer(private val store: () -> ModelAssetStore, private val spec: ModelAssetSpec, private val inference: UvDocInference?) {
-    fun render(source: RgbImage, recipe: GeometryRecipe.RoughCropDewarp, output: PixelSize, budget: ImageAllocationBudget, checkpoint: () -> Unit): GeometryRaster {
+    fun render(source: RgbImage, recipe: GeometryRecipe.RoughCropDewarp, output: PixelSize, budget: ImageAllocationBudget, releaseSource: () -> Unit, checkpoint: () -> Unit): GeometryRaster {
+        if (recipe.provider.assetSha256 != spec.sha256) uvDocFailure(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_asset_identity_mismatch")
         val run = inference ?: uvDocFailure(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_runtime_unavailable")
         val nativeBytes = spec.peakInferenceBytes ?: uvDocFailure(OperationErrorCode.PROVIDER_UNAVAILABLE, "uvdoc_runtime_unavailable")
         val crop = recipe.crop
-        val size = PixelSize(crop.width, crop.height)
+        val size = PaddleUvDoc.workingSize(recipe)
         val destination = budget.reserve(retainedBytes(output))
         var image: RgbImage? = null
         var transferred = false
         try {
-            store().acquire(spec).use { asset ->
-                budget.reserve(nativeBytes + variableScratch(size)).use {
+            store().acquire(spec, checkpoint).use { asset ->
+                // The input tensor is the only working plane that must overlap the full authenticated decode.
+                budget.reserve(inputBytes(size)).use {
                     checkpoint()
                     val count = Math.toIntExact(size.pixelCount)
                     val bgr = FloatArray(Math.multiplyExact(3, count))
                     for (y in 0 until size.height) {
                         checkpoint()
-                        for (x in 0 until size.width) for (c in 0..2) {
-                            bgr[c * count + y * size.width + x] = source.getUnsigned(crop.x + x, crop.y + y, 2 - c) / 255f
+                        val sy = crop.y + Coordinates.halfPixelSource(y.toDouble(), crop.height, size.height)
+                        for (x in 0 until size.width) {
+                            val sx = crop.x + Coordinates.halfPixelSource(x.toDouble(), crop.width, size.width)
+                            for (c in 0..2) {
+                                val sample = if (size.width == crop.width && size.height == crop.height)
+                                    source.getUnsigned(crop.x + x, crop.y + y, 2 - c)
+                                else BilinearSampler.resizedRgb(source, sx, sy, 2 - c)
+                                bgr[c * count + y * size.width + x] = sample / 255f
+                            }
                         }
                     }
-                    // Node 9 of the pinned graph resizes to H712 x W488. Feeding that size here would discard source detail before its internal GridSample.
-                    val corrected = run.run(asset.path, bgr, size, checkpoint)
-                    checkpoint()
-                    image = decode(corrected, size, output, checkpoint)
+                    releaseSource()
+                    budget.reserve(nativeBytes + variableScratch(size) - inputBytes(size)).use {
+                        checkpoint()
+                        val corrected = run.run(asset.path, bgr, size, checkpoint)
+                        checkpoint()
+                        image = decode(corrected, size, output, checkpoint)
+                    }
                 }
             }
             checkpoint()
             val identity = ProviderIdentity(PaddleUvDoc.ID, 1, recipe.provider.assetSha256, "onnxruntime-android-1.32.0-cpu", "fp32")
-            val stage = StageRecord(PaddleUvDoc.ID, 1, identity, "OK", recipe.source.sourceSize, output, emptyList())
+            val stage = StageRecord(PaddleUvDoc.ID, 1, identity, "OK", PixelSize(crop.width, crop.height), output,
+                listOf("VARIANT_${recipe.provider.variantId}", "PROFILE_SHA256_${recipe.provider.profileSha256}", "MODEL_INPUT_${size.width}x${size.height}"))
             return GeometryRaster(checkNotNull(image), null, null, stage, destination).also { transferred = true }
         } catch (_: ModelAssetException) {
             checkpoint()
@@ -104,6 +117,7 @@ internal class UvDocRenderer(private val store: () -> ModelAssetStore, private v
     companion object {
         // Desktop single-threaded CPU measured ~71 MiB above baseline on the marker. Provisional fixed allowance plus explicit source-dependent native/JVM planes, grid and output copies.
         const val NATIVE_BYTES = 88L * 1024 * 1024
+        fun inputBytes(size: PixelSize) = 12L * size.pixelCount
         fun variableScratch(size: PixelSize) = 96L * size.pixelCount
         fun retainedBytes(output: PixelSize) = 65536L + 6L * output.pixelCount
         fun invalidOutput(): Nothing = uvDocFailure(OperationErrorCode.PROCESSING_FAILED, "uvdoc_invalid_output")

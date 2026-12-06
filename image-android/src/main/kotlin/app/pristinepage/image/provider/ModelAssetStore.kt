@@ -10,6 +10,7 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
@@ -53,25 +54,30 @@ internal class ModelAssetStore(private val root: Path) {
     private var pending: Path? = null
 
     @Synchronized
-    fun status(spec: ModelAssetSpec): ModelAssetStatus {
+    fun status(spec: ModelAssetSpec, checkpoint: () -> Unit = {}): ModelAssetStatus {
+        checkpoint()
         if (!hasRoot()) return ModelAssetStatus.ABSENT
         val path = target(spec)
         return attributes(path)?.let {
-            if (it.isRegularFile && it.size() == spec.byteCount && verify(path, spec)) ModelAssetStatus.VERIFIED
+            if (it.isRegularFile && it.size() == spec.byteCount && verify(path, spec, checkpoint)) ModelAssetStatus.VERIFIED
             else ModelAssetStatus.INVALID
         } ?: ModelAssetStatus.ABSENT
     }
 
     /** The caller supplies a nonblocking cancellation check. The closed, verified asset is committed at the atomic move. */
-    fun install(spec: ModelAssetSpec, checkpoint: () -> Unit = {}, source: () -> InputStream) {
+    fun install(spec: ModelAssetSpec, checkpoint: () -> Unit = {}, repairInvalid: Boolean = false, source: () -> InputStream) {
         checkpoint()
         val destination = target(spec)
         val staged = root.resolve(".stage-${UUID.randomUUID()}")
-        synchronized(this) {
+        val replacing = synchronized(this) {
             if (pending != null) throw ModelAssetException(ModelAssetFailure.IN_USE)
-            when (status(spec)) {
+            val status = status(spec, checkpoint)
+            when (status) {
                 ModelAssetStatus.VERIFIED -> return
-                ModelAssetStatus.INVALID -> throw ModelAssetException(ModelAssetFailure.INVALID_ASSET)
+                ModelAssetStatus.INVALID -> {
+                    if (!repairInvalid || attributes(destination)?.isRegularFile != true) throw ModelAssetException(ModelAssetFailure.INVALID_ASSET)
+                    if (leases.containsKey(destination)) throw ModelAssetException(ModelAssetFailure.IN_USE)
+                }
                 ModelAssetStatus.ABSENT -> Unit
             }
             if (!hasRoot()) {
@@ -83,6 +89,7 @@ internal class ModelAssetStore(private val root: Path) {
                 throw ModelAssetException(ModelAssetFailure.INSUFFICIENT_STORAGE)
             }
             pending = destination
+            status == ModelAssetStatus.INVALID
         }
         var ownsStage = false
         try {
@@ -106,10 +113,15 @@ internal class ModelAssetStore(private val root: Path) {
             }
             if (!verify(staged, spec, checkpoint)) throw ModelAssetException(ModelAssetFailure.INVALID_ASSET)
             synchronized(this) {
-                if (attributes(destination) != null) throw ModelAssetException(ModelAssetFailure.INVALID_ASSET)
+                if (replacing) {
+                    if (leases.containsKey(destination)) throw ModelAssetException(ModelAssetFailure.IN_USE)
+                    if (attributes(destination)?.isRegularFile != true || status(spec, checkpoint) != ModelAssetStatus.INVALID)
+                        throw ModelAssetException(ModelAssetFailure.INVALID_ASSET)
+                } else if (attributes(destination) != null) throw ModelAssetException(ModelAssetFailure.INVALID_ASSET)
                 // Observe cancellation immediately before publication. A finished move remains installed even if the caller is later canceled.
                 checkpoint()
-                Files.move(staged, destination, ATOMIC_MOVE)
+                if (replacing) Files.move(staged, destination, ATOMIC_MOVE, REPLACE_EXISTING)
+                else Files.move(staged, destination, ATOMIC_MOVE)
                 ownsStage = false
             }
         } catch (failure: Throwable) {
@@ -124,8 +136,8 @@ internal class ModelAssetStore(private val root: Path) {
     }
 
     @Synchronized
-    fun acquire(spec: ModelAssetSpec): Lease {
-        if (status(spec) != ModelAssetStatus.VERIFIED) throw ModelAssetException(ModelAssetFailure.NOT_VERIFIED)
+    fun acquire(spec: ModelAssetSpec, checkpoint: () -> Unit = {}): Lease {
+        if (status(spec, checkpoint) != ModelAssetStatus.VERIFIED) throw ModelAssetException(ModelAssetFailure.NOT_VERIFIED)
         val path = target(spec)
         leases[path] = Math.addExact(leases[path] ?: 0, 1)
         return Lease(path) { release(path) }
