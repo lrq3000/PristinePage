@@ -75,6 +75,7 @@ import kotlin.math.roundToInt
     onPointPlaced: () -> Unit = {},
     onSourceReady: (suspend (android.graphics.Bitmap) -> Unit)? = null,
     curveRequest: RenderRequest? = null,
+    modelPicker: NeuralModelPicker? = null,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val load by rememberUpdatedState(loadOriginal)
@@ -303,6 +304,7 @@ import kotlin.math.roundToInt
     }, modifier = Modifier.heightIn(min = 48.dp).testTag("atelier-detect-frame")) {
         Text(stringResource(if (finding) R.string.atelier_finding_edges else R.string.atelier_find_edges))
     }
+    if (modelPicker != null) key(image, geometry, session) { NeuralFrameAction(modelPicker, image, geometry, session, enabled && !finding && !findingCurve) }
     if (session.supportsCurveAnalysis) Button(enabled = enabled && !finding && !findingCurve && curveRequest != null, onClick = {
         val request = curveRequest ?: return@Button
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@Button

@@ -1,0 +1,11 @@
+<resources>
+    <string name="neural_detect_page">Detect page (neural)</string>
+    <string name="neural_import_model">Import neural page detector</string>
+    <string name="neural_review_corners">Review proposed corners</string>
+    <string name="neural_accept">Use these corners</string>
+    <string name="neural_discard">Keep current frame</string>
+    <string name="neural_no_page">No reliable page corners found. Your frame is unchanged.</string>
+    <string name="neural_unavailable">The neural detector is unavailable. You can still adjust the frame manually.</string>
+    <string name="neural_inference_failed">The neural detector could not finish. Your frame is unchanged.</string>
+    <string name="neural_model_refused">Could not import the verified DocQuad model. Your frame is unchanged.</string>
+</resources>
