@@ -29,10 +29,8 @@ import app.pristinepage.data.model.DocumentMutationResult
 import app.pristinepage.data.model.ExportFormat
 import app.pristinepage.data.model.ExportSettings
 import app.pristinepage.data.model.IngestResult
-import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.OrdinaryExportProfile
 import app.pristinepage.data.model.PageOutputSettings
-import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.model.SaveRecipeResult
 import app.pristinepage.data.repository.NamedExportDisposition
 import app.pristinepage.data.repository.NamedExportRequest
@@ -51,6 +49,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -316,46 +315,56 @@ class GcdrNetAppearancePersistenceTest {
 
             val settings = ExportSettings(
                 ExportFormat.JPEG,
-                listOf(PageOutputSettings(imported.pageId, OutputSpec(PixelSize(1024, 768), RenderPurpose.EXPORT))),
+                listOf(PageOutputSettings(imported.pageId, OutputSpec(PixelSize(4000, 3000), RenderPurpose.EXPORT))),
                 null, AlbumJpegQuality.BALANCED.settings, emptyList(),
-                AlbumExportScope("GCDRNet 12 MP synthetic", listOf(1)),
+                AlbumExportScope("GCDRNet appearance persistence", listOf(1)),
             )
             val exports = graph.store.albumExports
-            val ticket = graph.store.withDefaultSourceRead { loan ->
-                val encoder = AlbumArtifactEncoder.withAppearance(
-                    File(fixture.root, "12mp-parts"), loan, graph.sourceRenderer.usingDefaultSource(loan),
-                    fixture.budget, null, runtime, { false },
-                )
-                val request = NamedExportRequest()
-                exports.exportDurably(graph.activation, imported.documentId, documentRevision, settings,
-                    AlbumArtifactEncoder.PROFILE, encoder, loan, request) {}
-                checkNotNull(request.ticket)
-            }
-            exports.reopen(ticket).let { ready ->
+            val exportStarted = System.nanoTime()
+            val exportOutcome = runCatching {
+                val ticket = graph.store.withDefaultSourceRead { loan ->
+                    val encoder = AlbumArtifactEncoder.withAppearance(
+                        File(fixture.root, "12mp-parts"), loan, graph.sourceRenderer.usingDefaultSource(loan),
+                        fixture.budget, null, runtime, { false },
+                    )
+                    val request = NamedExportRequest()
+                    exports.exportDurably(graph.activation, imported.documentId, documentRevision, settings,
+                        AlbumArtifactEncoder.PROFILE, encoder, loan, request) {}
+                    checkNotNull(request.ticket)
+                }
+                val ready = exports.reopen(ticket)
                 exports.copy(ready) { input, _ ->
                     val jpeg = checkNotNull(BitmapFactory.decodeStream(input))
-                    try { assertEquals(PixelSize(1024, 768), PixelSize(jpeg.width, jpeg.height)) } finally { jpeg.recycle() }
+                    try { assertEquals(PixelSize(4000, 3000), PixelSize(jpeg.width, jpeg.height)) } finally { jpeg.recycle() }
                 }
-            }
-            val snapshot = SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
-                db.rawQuery("SELECT snapshotId FROM Job WHERE jobId=?", arrayOf(ticket.jobId.value)).use {
-                    check(it.moveToFirst()); it.getString(0)
+                val snapshot = SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                    db.rawQuery("SELECT snapshotId FROM Job WHERE jobId=?", arrayOf(ticket.jobId.value)).use {
+                        check(it.moveToFirst()); it.getString(0)
+                    }
                 }
+                SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                    val owner = "export-page-v1/$snapshot/0"
+                    val pins = db.rawQuery("SELECT COUNT(*) FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId=? AND assetSha256=? AND providerId=?",
+                        arrayOf(owner, GcdrNetGc.ASSET_SHA256, GcdrNetGc.PROVIDER_ID)).use { check(it.moveToFirst()); it.getInt(0) }
+                    assertEquals(1, pins)
+                    val revision = db.rawQuery("SELECT recipeRevision FROM ExportPage WHERE snapshotId=? AND originalPageId=?",
+                        arrayOf(snapshot, imported.pageId.value)).use { check(it.moveToFirst()); it.getInt(0) }
+                    assertEquals(mediumRevision.toInt(), revision)
+                }
+                val memory = android.os.Debug.MemoryInfo()
+                android.os.Debug.getMemoryInfo(memory)
+                ExportRun(ready.byteCount, (System.nanoTime() - exportStarted) / 1_000_000,
+                    memory.totalPss * 1024L, vmHwm())
             }
-            SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
-                val owner = "export-page-v1/$snapshot/0"
-                val pins = db.rawQuery("SELECT COUNT(*) FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId=? AND assetSha256=? AND providerId=?",
-                    arrayOf(owner, GcdrNetGc.ASSET_SHA256, GcdrNetGc.PROVIDER_ID)).use { check(it.moveToFirst()); it.getInt(0) }
-                assertEquals(1, pins)
-                val pages = db.rawQuery("SELECT recipeRevision FROM ExportPage WHERE snapshotId=? AND originalPageId=?",
-                    arrayOf(snapshot, imported.pageId.value)).use { check(it.moveToFirst()); it.getInt(0) }
-                assertEquals(mediumRevision.toInt(), pages)
-            }
+            val exportFailure = exportOutcome.exceptionOrNull()
+            assertTrue("12 MP full-resolution export failed: $exportFailure", exportFailure == null)
+            val export = exportOutcome.getOrThrow()
             File(output, "journey.tsv").writeText(
-                "page=4000x3000\tworking=512x384\tresearch=source-decode+compact\n" +
+                "page=4000x3000\tworking=512x384\tsource=full-resolution\n" +
                     "lightMillis=${lightPreview.millis}\tlightPss=${lightPreview.pss}\tlightVmHwm=${lightPreview.vmHwm}\n" +
                     "mediumMillis=${mediumPreview.millis}\tmediumPss=${mediumPreview.pss}\tmediumVmHwm=${mediumPreview.vmHwm}\n" +
-                    "budget=${fixture.budget.capacityBytes}\tcharge=${GcdrNetGc.workspaceBytes(1024, 768)}\n",
+                    "budget=${fixture.budget.capacityBytes}\tcharge=${GcdrNetGc.workspaceBytes(1024, 768)}\n" +
+                    "export=ok\texportBytes=${export.bytes}\texportMillis=${export.millis}\texportPss=${export.pss}\texportVmHwm=${export.vmHwm}\n",
             )
 
             val duplicate = graph.store.documents.duplicatePage(imported.pageId, page.documentRevision)
@@ -396,7 +405,7 @@ class GcdrNetAppearancePersistenceTest {
                 ExportFormat.JPEG,
                 listOf(PageOutputSettings(imported.pageId, OutputSpec(PixelSize(64, 48), RenderPurpose.EXPORT))),
                 null, AlbumJpegQuality.BALANCED.settings, emptyList(),
-                AlbumExportScope("GCDRNet safe failure", listOf(1)),
+                AlbumExportScope("GCDRNet appearance persistence", listOf(1)),
             )
             val exports = graph.store.albumExports
             val canceled = NamedExportRequest()
@@ -444,11 +453,12 @@ class GcdrNetAppearancePersistenceTest {
             (runtime as AutoCloseable).close()
             assertTrue(model.delete())
             assertEquals(ProviderAppearanceRuntime.Availability.NEEDS_MODEL, runtime.availability())
-            val unavailable = runCatching {
-                graph.renderer.render(previewRequest(graph, imported, recipe)).use { }
-            }.exceptionOrNull()
-            assertTrue("Missing model was not refused: $unavailable", unavailable is RepositoryFailure)
-            assertEquals(OperationErrorCode.PROVIDER_UNAVAILABLE, (unavailable as RepositoryFailure).error.code)
+            graph.renderer.render(previewRequest(graph, imported, recipe)).use { unavailable ->
+                assertEquals(RenderStatus.UNAVAILABLE, unavailable.status)
+                assertNull(unavailable.image)
+                assertTrue("Missing model did not produce the clean provider refusal: ${unavailable.warnings}",
+                    unavailable.warnings.contains("gcdr_model_unavailable"))
+            }
             fixture.reopen()
             val reopened = checkNotNull(fixture.graph).store.editablePages.load(imported.documentId, imported.pageId)
             assertEquals(recipe, reopened.recipe)
@@ -474,6 +484,8 @@ class GcdrNetAppearancePersistenceTest {
         val stageId: String?,
         val stages: List<String>,
     )
+
+    private data class ExportRun(val bytes: Long, val millis: Long, val pss: Long, val vmHwm: Long)
 
     private fun previewRequest(graph: ApplicationImports, imported: IngestResult.Committed, recipe: Recipe): RenderRequest =
         RenderRequest(imported.sourceId.value, recipe.geometry.source.sourcePixelHash, imported.pageId.value, 1,
