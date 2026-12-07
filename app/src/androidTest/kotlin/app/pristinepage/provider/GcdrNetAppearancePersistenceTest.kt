@@ -60,8 +60,10 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.FixMethodOrder
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.junit.runners.MethodSorters
 
 /**
  * Device-bound provider recipe save/reopen and named-JPEG provenance through the
@@ -72,6 +74,7 @@ import org.junit.runner.RunWith
  * source deletion is involved.
  */
 @RunWith(AndroidJUnit4::class)
+@FixMethodOrder(MethodSorters.NAME_ASCENDING)
 class GcdrNetAppearancePersistenceTest {
     @Test fun providerRecipeSavesReopensAndRendersThroughTheApplication() = runBlocking {
         val app = application()
