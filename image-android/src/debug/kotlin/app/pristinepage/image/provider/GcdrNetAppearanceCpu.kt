@@ -208,6 +208,18 @@ class GcdrNetAppearanceCpu(root: Path) : ProviderAppearanceRuntime, AutoCloseabl
     }
 
     @Synchronized
+    override fun releaseMemory() {
+        // The private model remains installed and selectable. Only the native
+        // session/lease are dropped before a large encoder allocation; a later
+        // render calls openSession() again.
+        session?.close()
+        lease?.close()
+        session = null
+        lease = null
+        environment = null
+    }
+
+    @Synchronized
     override fun close() {
         session?.close()
         lease?.close()

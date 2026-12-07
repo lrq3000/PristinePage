@@ -23,6 +23,12 @@ interface ProviderAppearanceRuntime {
     /** True only when render() returns a new packed image owned by the caller, not a retained/borrowed input. */
     val returnsDetachedImage: Boolean get() = false
 
+    /**
+     * Release optional native session/workspace memory without uninstalling the
+     * model or changing availability. The next render may reopen lazily.
+     */
+    fun releaseMemory() {}
+
     fun availability(checkpoint: () -> Unit = {}): Availability
 
     fun importModel(checkpoint: () -> Unit = {}, source: () -> InputStream)

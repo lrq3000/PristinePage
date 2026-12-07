@@ -139,6 +139,10 @@ class AlbumArtifactEncoder internal constructor(
                 val file = File.createTempFile("album-jpeg-", ".part", scratch).also(scratchFiles::add)
                 render.render(page, allowUvDoc = true).use { result ->
                     val image = checkNotNull(result.image)
+                    // The provider session is no longer needed while the JPEG
+                    // codec allocates its bitmap/readback buffers. Release the
+                    // optional native session here; a later render reopens it.
+                    appearance?.releaseMemory()
                     // The render's step workspace is gone. Keep only the retained
                     // packed raster charged while the JPEG codec allocates its own
                     // bitmap/readback buffers; otherwise a 12 MP export would
