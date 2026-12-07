@@ -141,6 +141,16 @@ class BatchAutoProcessorTest {
         assertTrue(checkpoint.recipes.single().geometry is GeometryRecipe.Perspective)
     }
 
+    @Test fun runStateUpdatesOnlyTheTargetPageAndKeepsTheDisplayedOrder() {
+        val first = page(1)
+        val second = page(2)
+        val initial = BatchRunState(listOf(BatchPageProgress(first.pageId, 1), BatchPageProgress(second.pageId, 2)))
+        val updated = initial.update(initial.pages[1].with(BatchStage.OCR, BatchStageStatus.QUEUED, BatchPageNote.OCR_QUEUED))
+        assertEquals(listOf(first.pageId, second.pageId), updated.pages.map { it.pageId })
+        assertEquals(BatchStageStatus.PENDING, updated.pages[0].stages[BatchStage.OCR])
+        assertEquals(BatchStageStatus.QUEUED, updated.pages[1].stages[BatchStage.OCR])
+    }
+
     @Test fun orientationOnlyChoiceSkipsTextEvidenceWithoutTurningThePage() = runTest {
         val page = page(1)
         val checkpoint = Checkpoint(page)

@@ -33,6 +33,8 @@ internal enum class BatchPageNote {
     RESOURCE_LIMIT,
     STORAGE_FAILED,
     OCR_QUEUED,
+    OCR_UNAVAILABLE,
+    OSD_UNAVAILABLE,
 }
 
 internal data class BatchPageProgress(
@@ -54,6 +56,12 @@ internal data class BatchPageResult(
     val recipeRevision: Long? = null,
     val note: BatchPageNote? = null,
 )
+
+/** Main-confined presentation snapshot. It owns no raster, page recipe or source reference. */
+internal data class BatchRunState(val pages: List<BatchPageProgress>, val saving: Boolean = false) {
+    fun update(progress: BatchPageProgress): BatchRunState =
+        copy(pages = pages.map { if (it.pageId == progress.pageId) progress else it })
+}
 
 internal data class BatchRunResult(val pages: List<BatchPageResult>) {
     val savedPageIds: List<PageId> = pages.filter { it.outcome != BatchPageOutcome.FAILED }.map { it.pageId }
@@ -155,8 +163,12 @@ internal class BatchAutoProcessor(
         if (geometry is GeometryRecipe.None && choices.geometry != AutomaticGeometryChoice.WHOLE_IMAGE && note != BatchPageNote.NEURAL_UNAVAILABLE) {
             note = BatchPageNote.NO_PAGE_BOUNDARY
         }
-        update(BatchStage.GEOMETRY, if (geometry is GeometryRecipe.None) BatchStageStatus.DEGRADED else BatchStageStatus.DONE, note)
-        if (geometry is GeometryRecipe.None) note = note ?: BatchPageNote.NO_PAGE_BOUNDARY
+        val geometryStatus = if (geometry is GeometryRecipe.None && choices.geometry != AutomaticGeometryChoice.WHOLE_IMAGE)
+            BatchStageStatus.DEGRADED else BatchStageStatus.DONE
+        update(BatchStage.GEOMETRY, geometryStatus, note)
+        if (geometry is GeometryRecipe.None && choices.geometry != AutomaticGeometryChoice.WHOLE_IMAGE) {
+            note = note ?: BatchPageNote.NO_PAGE_BOUNDARY
+        }
 
         update(BatchStage.ILLUMINATION, BatchStageStatus.RUNNING, note)
         val appearance = choices.appearance

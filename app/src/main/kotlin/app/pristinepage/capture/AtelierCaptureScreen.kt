@@ -12,6 +12,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.*
@@ -40,6 +41,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.pristinepage.R
+import app.pristinepage.batch.BatchPageNote
+import app.pristinepage.batch.BatchPageProgress
+import app.pristinepage.batch.BatchRunState
+import app.pristinepage.batch.BatchStage
+import app.pristinepage.batch.BatchStageStatus
 import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.DocumentPage
@@ -63,6 +69,11 @@ import kotlinx.coroutines.withTimeoutOrNull
     loadQueueTile: suspend (String) -> OriginalPreviewBitmap,
 ) {
     val draft = state.draft
+    val batch = state.batch
+    if (batch != null) {
+        BatchAutoProgressScreen(batch, owner::cancelBatch)
+        return
+    }
     var confirmExit by rememberSaveable { mutableStateOf(false) }
     var review by rememberSaveable { mutableStateOf(false) }
     var confirmSkip by rememberSaveable { mutableStateOf(false) }
@@ -146,12 +157,30 @@ import kotlinx.coroutines.withTimeoutOrNull
             Text(stringResource(R.string.atelier_review_import), style = MaterialTheme.typography.headlineSmall)
             Text(stringResource(R.string.atelier_import_count, draft.pages.size))
             AtelierImportStrip(draft.pages, loadQueueTile)
+            FilterChip(
+                selected = state.batchMode,
+                onClick = { owner.setBatchMode(!state.batchMode) },
+                enabled = !state.busy,
+                label = { Text(stringResource(R.string.batch_mode)) },
+                modifier = Modifier.heightIn(min = 48.dp).testTag("batch-mode-toggle"),
+            )
+            if (state.batchMode) Text(stringResource(R.string.batch_mode_description), style = MaterialTheme.typography.bodySmall)
             state.error?.let { Text(acquisitionError(it), color = MaterialTheme.colorScheme.error) }
+            if (state.batchCanceled) Text(stringResource(R.string.batch_canceled))
+            if (state.saveNeedsCheck) Button(owner::checkSave, enabled = !state.busy) { Text(stringResource(R.string.atelier_wizard_check_save)) }
             AtelierImportFeedback(state.importIssues)
             if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             OutlinedButton({ review = false }, enabled = !state.busy) { Text(stringResource(R.string.atelier_review_add_more)) }
-            Button(owner::finish, enabled = !state.busy && draft.pending == null && draft.pages.isNotEmpty(),
-                modifier = Modifier.testTag("atelier-finish-import")) { Text(stringResource(R.string.atelier_finish_import)) }
+            if (state.batchMode) TextButton({ owner.setBatchMode(false) }, enabled = !state.busy,
+                modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.batch_use_manual)) }
+            Button(
+                onClick = if (state.batchMode) owner::startBatch else owner::finish,
+                enabled = !state.busy && draft.pending == null && draft.pages.isNotEmpty() && !state.photoNeedsRefresh,
+                modifier = Modifier.testTag(if (state.batchMode) "batch-start" else "atelier-finish-import"),
+            ) {
+                Text(if (state.batchMode) stringResource(R.string.batch_start, draft.pages.size)
+                    else stringResource(R.string.atelier_finish_import))
+            }
         }
     } else {
         DisposableEffect(window) {
@@ -336,6 +365,78 @@ import kotlinx.coroutines.withTimeoutOrNull
         }
     }
 }
+
+@Composable private fun BatchAutoProgressScreen(batch: BatchRunState, cancel: () -> Unit) {
+    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(stringResource(R.string.batch_processing_title), style = MaterialTheme.typography.headlineSmall)
+        Text(stringResource(R.string.atelier_import_count, batch.pages.size))
+        LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (batch.saving) Text(stringResource(R.string.batch_saving))
+        LazyColumn(Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(batch.pages, key = { it.pageId.value }) { page -> BatchPageRow(page) }
+        }
+        if (!batch.saving) Button(cancel, Modifier.heightIn(min = 48.dp).testTag("batch-cancel")) {
+            Text(stringResource(R.string.batch_cancel))
+        }
+    }
+}
+
+@Composable private fun BatchPageRow(page: BatchPageProgress) {
+    Surface(shape = MaterialTheme.shapes.medium, tonalElevation = 1.dp, modifier = Modifier.fillMaxWidth().testTag("batch-page-${page.ordinal}")) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(stringResource(R.string.batch_page_label, page.ordinal), style = MaterialTheme.typography.titleSmall)
+            for (stage in BatchStage.entries) {
+                val status = page.stages[stage] ?: BatchStageStatus.PENDING
+                val color = when {
+                    status == BatchStageStatus.FAILED -> MaterialTheme.colorScheme.error
+                    status == BatchStageStatus.DEGRADED -> MaterialTheme.colorScheme.tertiary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                Text("${batchStageLabel(stage)}: ${batchStatusLabel(stage, status)}",
+                    style = MaterialTheme.typography.bodySmall, color = color)
+            }
+            page.note?.let { note ->
+                Text(batchNoteLabel(note), style = MaterialTheme.typography.bodySmall,
+                    color = if (page.stages.values.any { it == BatchStageStatus.FAILED }) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@Composable private fun batchStageLabel(stage: BatchStage): String = stringResource(when (stage) {
+    BatchStage.ORIENTATION -> R.string.batch_step_orientation
+    BatchStage.GEOMETRY -> R.string.batch_step_geometry
+    BatchStage.ILLUMINATION -> R.string.batch_step_illumination
+    BatchStage.OCR -> R.string.batch_step_ocr
+})
+
+@Composable private fun batchStatusLabel(stage: BatchStage, status: BatchStageStatus): String = stringResource(when {
+    stage == BatchStage.OCR && (status == BatchStageStatus.PENDING || status == BatchStageStatus.QUEUED) -> R.string.batch_status_queued
+    status == BatchStageStatus.PENDING -> R.string.batch_status_pending
+    status == BatchStageStatus.RUNNING -> R.string.batch_status_running
+    status == BatchStageStatus.DONE -> R.string.batch_status_done
+    status == BatchStageStatus.DEGRADED -> R.string.batch_status_degraded
+    status == BatchStageStatus.FAILED -> R.string.batch_status_failed
+    status == BatchStageStatus.SKIPPED -> R.string.batch_status_skipped
+    else -> R.string.batch_status_queued
+})
+
+@Composable private fun batchNoteLabel(note: BatchPageNote): String = stringResource(when (note) {
+    BatchPageNote.ORIENTATION_AMBIGUOUS -> R.string.batch_note_orientation_ambiguous
+    BatchPageNote.NEURAL_UNAVAILABLE -> R.string.batch_note_neural_unavailable
+    BatchPageNote.NO_PAGE_BOUNDARY -> R.string.batch_note_no_page_boundary
+    BatchPageNote.GEOMETRY_FALLBACK -> R.string.batch_note_geometry_fallback
+    BatchPageNote.APPEARANCE_FALLBACK -> R.string.batch_note_appearance_fallback
+    BatchPageNote.SOURCE_UNAVAILABLE -> R.string.batch_note_source_unavailable
+    BatchPageNote.CONFLICT -> R.string.batch_note_conflict
+    BatchPageNote.PROCESSING_FAILED -> R.string.batch_note_processing_failed
+    BatchPageNote.RESOURCE_LIMIT -> R.string.batch_note_resource_limit
+    BatchPageNote.STORAGE_FAILED -> R.string.batch_note_storage_failed
+    BatchPageNote.OCR_QUEUED -> R.string.batch_note_ocr_queued
+    BatchPageNote.OCR_UNAVAILABLE -> R.string.batch_note_ocr_unavailable
+    BatchPageNote.OSD_UNAVAILABLE -> R.string.batch_note_osd_unavailable
+})
 
 @Composable private fun AtelierImportFeedback(issues: List<AtelierImportIssue>) {
     var details by remember(issues) { mutableStateOf(false) }
