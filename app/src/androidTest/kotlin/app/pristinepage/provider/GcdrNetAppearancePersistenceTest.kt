@@ -287,7 +287,7 @@ class GcdrNetAppearancePersistenceTest {
         val runtime = runtime(app)
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val id = checkNotNull(InstrumentationRegistry.getArguments().getString("gcdrnetFixture"))
-        val output = File(checkNotNull(app.getExternalFilesDir(null)), "gcdrnet-12mp-$id").apply { check(mkdirs()) }
+        val output = File(checkNotNull(app.getExternalFilesDir(null)), "gcdrnet-12mp-$id").apply { check(isDirectory || mkdirs()) }
         Fixture(app.services.budget, runtime, 4000, 3000).use { fixture ->
             File(output, "source.png").writeBytes(fixture.png)
             val imported = fixture.ingest()
@@ -514,7 +514,7 @@ class GcdrNetAppearancePersistenceTest {
         val app = application()
         val runtime = runtime(app)
         val id = checkNotNull(InstrumentationRegistry.getArguments().getString("gcdrnetFixture"))
-        val output = File(checkNotNull(app.getExternalFilesDir(null)), "gcdrnet-camera-$id").apply { check(mkdirs()) }
+        val output = File(checkNotNull(app.getExternalFilesDir(null)), "gcdrnet-camera-$id").apply { check(isDirectory || mkdirs()) }
         Fixture(app.services.budget, runtime, 4032, 3024).use { fixture ->
             File(output, "source.png").writeBytes(fixture.png)
             val imported = fixture.ingest()
@@ -558,7 +558,7 @@ class GcdrNetAppearancePersistenceTest {
         val app = application()
         val runtime = runtime(app)
         val id = checkNotNull(InstrumentationRegistry.getArguments().getString("gcdrnetFixture"))
-        val output = File(checkNotNull(app.getExternalFilesDir(null)), "gcdrnet-12mp-zip-$id").apply { check(mkdirs()) }
+        val output = File(checkNotNull(app.getExternalFilesDir(null)), "gcdrnet-12mp-zip-$id").apply { check(isDirectory || mkdirs()) }
         Fixture(app.services.budget, runtime, 4000, 3000).use { fixture ->
             File(output, "source.png").writeBytes(fixture.png)
             val imported = fixture.ingestMany(2)
