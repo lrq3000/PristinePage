@@ -17,10 +17,12 @@ import app.pristinepage.core.ocr.OcrLayout
 import app.pristinepage.core.ocr.OcrText
 import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.Recipe
+import app.pristinepage.core.recipe.AppearanceRecipe
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.core.recipe.SourceBinding
 import app.pristinepage.data.db.OcrResultRow
+import app.pristinepage.data.db.PageOrientationReviewRow
 import app.pristinepage.data.db.PristineDatabase
 import app.pristinepage.data.db.privateCatalogMigrations
 import app.pristinepage.data.files.SourceInspector
@@ -32,8 +34,11 @@ import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.model.SourceId
+import app.pristinepage.data.library.matchesPrivateSchemaEntry
 import app.pristinepage.data.repository.OcrJobInput
+import app.pristinepage.data.repository.OcrRerunBinding
 import app.pristinepage.data.repository.OcrSearchTerms
+import app.pristinepage.data.repository.orientationSignature
 import app.pristinepage.data.repository.AcquireLeaseResult
 import app.pristinepage.data.repository.JobLease
 import app.pristinepage.data.repository.LeaseOwnerLiveness
@@ -87,7 +92,7 @@ class RoomOcrIndexIntegrationTest {
     @get:Rule val migration = MigrationTestHelper(instrumentation, PristineDatabase::class.java)
 
     @Test fun populatedV1ToV8MigrateWithoutInventingWorkDatesConsentNamesOrReclaimsAndRetainTheIndexOnReopen() {
-        for (version in 1..8) {
+        for (version in 1..9) {
             val name = "ocr-migration-${UUID.randomUUID()}"
             assertFalse(context.getDatabasePath(name).exists())
             fun open() = Room.databaseBuilder(context, PristineDatabase::class.java, name)
@@ -99,7 +104,7 @@ class RoomOcrIndexIntegrationTest {
             val database = open()
             try {
                 val sql = database.openHelper.writableDatabase
-                assertEquals(9, sql.version)
+                assertEquals(10, sql.version)
                 assertEquals("010203", sql.scalar("SELECT hex(canonicalRecipe) FROM RecipeRevision"))
                 assertEquals("Existing album", sql.scalar("SELECT title FROM Document"))
                 assertEquals("0", sql.scalar("SELECT COUNT(*) FROM OcrPageWork"))
@@ -109,6 +114,7 @@ class RoomOcrIndexIntegrationTest {
                 assertEquals("0", sql.scalar("SELECT COUNT(*) FROM OcrTextPublication"))
                 assertEquals("0", sql.scalar("SELECT COUNT(*) FROM LibraryScanName"))
                 assertEquals("0", sql.scalar("SELECT COUNT(*) FROM IngestStageReclaim"))
+                assertEquals("0", sql.scalar("SELECT COUNT(*) FROM PageOrientationReview"))
                 assertEquals("1", sql.scalar("SELECT COUNT(*) FROM SourceBlob"))
                 if (version < 3) insertText(sql)
                 assertEquals("1", sql.scalar("SELECT COUNT(*) FROM OcrResultFts WHERE OcrResultFts MATCH 'ecole'"))
@@ -120,6 +126,54 @@ class RoomOcrIndexIntegrationTest {
                 assertEquals("1", reopened.openHelper.writableDatabase.scalar("SELECT COUNT(*) FROM OcrResultFts WHERE OcrResultFts MATCH 'replacement'"))
             } finally { reopened.close() }
             // Keep the distinct synthetic database under the self-target test package; device validation never deletes a guest database.
+        }
+    }
+
+    @Test fun migratedV10OrientationTableSpacingMatchesFreshAndLegacyRetirementComparators() {
+        val name = "ocr-review-migration-${UUID.randomUUID()}"
+        val migrated = Room.databaseBuilder(context, PristineDatabase::class.java, name)
+            .addMigrations(*privateCatalogMigrations()).build()
+        val fresh = Room.inMemoryDatabaseBuilder(context, PristineDatabase::class.java).build()
+        try {
+            migration.createDatabase(name, 9).use { seed(it) }
+            val sql = migrated.openHelper.writableDatabase
+            val migratedSql = sql.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='PageOrientationReview'")
+                .use { check(it.moveToFirst()); it.getString(0) }
+            val freshSql = fresh.openHelper.readableDatabase
+                .query("SELECT sql FROM sqlite_master WHERE type='table' AND name='PageOrientationReview'")
+                .use { check(it.moveToFirst()); it.getString(0) }
+            val expected = listOf("table", "PageOrientationReview", "PageOrientationReview", freshSql)
+            assertTrue(matchesPrivateSchemaEntry(
+                listOf("table", "PageOrientationReview", "PageOrientationReview", migratedSql), expected))
+            // The pre-v10 migration emitted no space before the closing parenthesis. A database already migrated by
+            // that build must still pass the Default retirement comparator.
+            val legacySql = migratedSql.replace("CASCADE )", "CASCADE)")
+            assertFalse(legacySql == migratedSql)
+            assertTrue(matchesPrivateSchemaEntry(
+                listOf("table", "PageOrientationReview", "PageOrientationReview", legacySql), expected))
+        } finally {
+            fresh.close()
+            migrated.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test fun portableExportRefusesWhileAPageOrientationReviewIsPending() = runBlocking {
+        val database = Room.inMemoryDatabaseBuilder(context, PristineDatabase::class.java).build()
+        try {
+            val sql = database.openHelper.writableDatabase
+            val page = seedQueuePage(sql)
+            database.pageOrientationReviews().insert(PageOrientationReviewRow(
+                PAGE, "orientation_unresolved", 1, page.recipeHash, orientationSignature(page.recipe), 0,
+            ))
+            val catalog = app.pristinepage.data.library.RoomLibrarySavedCatalog(database)
+            assertThrows(app.pristinepage.data.library.OrientationReviewPendingException::class.java) {
+                runBlocking { catalog.capture(requireNoOrientationReview = true) }
+            }
+            // A non-portable private read remains available; only the portable copy/move boundary is blocked.
+            assertTrue(catalog.capture().albums.isNotEmpty())
+        } finally {
+            database.close()
         }
     }
 
@@ -268,6 +322,144 @@ class RoomOcrIndexIntegrationTest {
             assertEquals("0", sql.scalar("SELECT COUNT(*) FROM SourceReference WHERE ownerType='JOB'"))
             assertEquals("2", sql.scalar("SELECT COUNT(*) FROM SourceReference"))
             assertEquals("2", sql.scalar("SELECT refCount FROM Source"))
+        } finally { database.close() }
+    }
+
+    @Test fun orientationMarkerBlocksBackfillQueueAndStatusUntilOrientationChanges() = runBlocking {
+        val database = Room.inMemoryDatabaseBuilder(context, PristineDatabase::class.java).build()
+        try {
+            val sql = database.openHelper.writableDatabase
+            val page = seedQueuePage(sql)
+            database.pageOrientationReviews().insert(PageOrientationReviewRow(
+                PAGE, "orientation_unresolved", 1, page.recipeHash, orientationSignature(page.recipe), 0,
+            ))
+            val config = queueConfig(OcrLayout.AUTOMATIC)
+            val queue = RoomOcrQueue(database)
+            val error = assertThrows(RepositoryFailure::class.java) {
+                runBlocking { queue.enqueue(page, config, rerun = false) }
+            }
+            assertEquals("ocr_orientation_review_required", error.error.safeMessageKey)
+            assertTrue(database.pageOrientationReviews().exists(PAGE))
+            assertNull(RoomOcrBackfill(database).reconcilePage(DocumentId(DOCUMENT), PageId(PAGE), config))
+            assertNull(RoomOcrBackfill(database).reconcile(config, null, 20).targets.firstOrNull())
+            val status = RoomOcrSearch(database, reviewExists = { database.pageOrientationReviews().exists(it) })
+                .readStatus(DocumentId(DOCUMENT), PageId(PAGE), 1)
+            assertEquals(SavedOcrWork.PagePhase.NEEDS_REVIEW, status?.phase)
+            assertEquals(OcrError.ORIENTATION_UNRESOLVED, status?.lastError)
+            assertNull(status?.binding)
+            assertEquals("0", sql.scalar("SELECT COUNT(*) FROM Job"))
+
+            // A color-only recipe revision has the same output turn. It is not an orientation proof and must not
+            // release the stop, even though its canonical hash changed.
+            val appearanceRecipe = page.recipe.copy(appearance = AppearanceRecipe.PaperGainV1())
+            val appearanceHash = RecipeCodec.hash(appearanceRecipe)
+            sql.execSQL("INSERT INTO RecipeRevision VALUES (?,2,?,1,?,?,1,0)",
+                arrayOf<Any>(PAGE, SOURCE, RecipeCodec.encode(appearanceRecipe), appearanceHash))
+            sql.execSQL("INSERT INTO SourceReference VALUES ('RECIPE_HISTORY',?,?,0)",
+                arrayOf("recipe-v1/$PAGE/2", SOURCE))
+            sql.execSQL("UPDATE Source SET refCount=3")
+            sql.execSQL("UPDATE Page SET currentRecipeRevision=2")
+            val appearancePage = page.copy(recipeRevision = 2, recipe = appearanceRecipe, recipeHash = appearanceHash)
+            val appearanceRefusal = assertThrows(RepositoryFailure::class.java) {
+                runBlocking { queue.enqueue(appearancePage, config, rerun = false) }
+            }
+            assertEquals("ocr_orientation_review_required", appearanceRefusal.error.safeMessageKey)
+            assertTrue(database.pageOrientationReviews().exists(PAGE))
+            assertEquals("0", sql.scalar("SELECT COUNT(*) FROM Job"))
+
+            // An output quarter turn is an orientation proof and clears the marker.
+            val turnedRecipe = appearanceRecipe.copy(geometry = appearanceRecipe.geometry.withOutputQuarterTurns(1))
+            val turnedHash = RecipeCodec.hash(turnedRecipe)
+            sql.execSQL("INSERT INTO RecipeRevision VALUES (?,3,?,1,?,?,2,0)",
+                arrayOf<Any>(PAGE, SOURCE, RecipeCodec.encode(turnedRecipe), turnedHash))
+            sql.execSQL("INSERT INTO SourceReference VALUES ('RECIPE_HISTORY',?,?,0)",
+                arrayOf("recipe-v1/$PAGE/3", SOURCE))
+            // No ordinary job/pin was created before the marker, so the source has PAGE + three history refs.
+            sql.execSQL("UPDATE Source SET refCount=4")
+            sql.execSQL("UPDATE Page SET currentRecipeRevision=3")
+            val turned = page.copy(recipeRevision = 3, recipe = turnedRecipe, recipeHash = turnedHash)
+            queue.enqueue(turned, config, rerun = false)
+            assertFalse(database.pageOrientationReviews().exists(PAGE))
+            assertEquals("1", sql.scalar("SELECT COUNT(*) FROM Job"))
+        } finally { database.close() }
+    }
+
+    @Test fun orientationConfirmationClearsTheMarkerAndCreatesAFreshGeneration() = runBlocking {
+        val database = Room.inMemoryDatabaseBuilder(context, PristineDatabase::class.java).build()
+        try {
+            val sql = database.openHelper.writableDatabase
+            val page = seedQueuePage(sql)
+            database.pageOrientationReviews().insert(PageOrientationReviewRow(
+                PAGE, "orientation_unresolved", 1, page.recipeHash, orientationSignature(page.recipe), 0,
+            ))
+            val job = RoomOcrQueue(database).enqueue(page, queueConfig(OcrLayout.AUTOMATIC),
+                rerun = true, confirmOrientation = true)
+            assertTrue(job.value.isNotBlank())
+            assertFalse(database.pageOrientationReviews().exists(PAGE))
+            assertEquals("1", sql.scalar("SELECT COUNT(*) FROM Job"))
+            assertEquals("1", sql.scalar("SELECT COUNT(*) FROM OcrPageWork"))
+        } finally { database.close() }
+    }
+
+    @Test fun canceledLegacyOrientationWithoutMarkerBlocksOrdinaryRerunUntilTurnOrConfirmation() = runBlocking {
+        val database = Room.inMemoryDatabaseBuilder(context, PristineDatabase::class.java).build()
+        try {
+            val sql = database.openHelper.writableDatabase
+            val page = seedQueuePage(sql)
+            val config = queueConfig(OcrLayout.AUTOMATIC)
+            val queue = RoomOcrQueue(database)
+            // Pre-v10 devices already contain this terminal without the page marker.
+            assertTrue(queue.refuse(page, config, OcrError.ORIENTATION_UNRESOLVED))
+            val current = RoomMetadataAccess(database).transaction {
+                RoomOcrCurrentWork(database).readInTransaction(PageId(PAGE))
+            }
+            val observed = OcrRerunBinding(JobId(checkNotNull(current).job.jobId), current.intent)
+            val refused = assertThrows(RepositoryFailure::class.java) {
+                runBlocking { queue.enqueue(page, config, rerun = true, observed = observed) }
+            }
+            assertEquals("ocr_orientation_review_required", refused.error.safeMessageKey)
+            val status = RoomOcrSearch(database, reviewExists = { false })
+                .readStatus(DocumentId(DOCUMENT), PageId(PAGE), 1)
+            assertEquals(SavedOcrWork.PagePhase.NEEDS_REVIEW, status?.phase)
+            assertEquals(OcrError.ORIENTATION_UNRESOLVED, status?.lastError)
+
+            // The same legacy terminal becomes an ordinary rerun only after a real output-turn proof.
+            val turnedRecipe = page.recipe.copy(geometry = page.recipe.geometry.withOutputQuarterTurns(1))
+            val turnedHash = RecipeCodec.hash(turnedRecipe)
+            sql.execSQL("INSERT INTO RecipeRevision VALUES (?,2,?,1,?,?,1,0)",
+                arrayOf<Any>(PAGE, SOURCE, RecipeCodec.encode(turnedRecipe), turnedHash))
+            sql.execSQL("INSERT INTO SourceReference VALUES ('RECIPE_HISTORY',?,?,0)",
+                arrayOf("recipe-v1/$PAGE/2", SOURCE))
+            sql.execSQL("UPDATE Source SET refCount=3")
+            sql.execSQL("UPDATE Page SET currentRecipeRevision=2")
+            assertNull(RoomOcrSearch(database, reviewExists = { false })
+                .readStatus(DocumentId(DOCUMENT), PageId(PAGE), 2)?.takeIf { it.phase == SavedOcrWork.PagePhase.NEEDS_REVIEW })
+            queue.enqueue(page.copy(recipeRevision = 2, recipe = turnedRecipe, recipeHash = turnedHash), config, rerun = false)
+            assertEquals("2", sql.scalar("SELECT COUNT(*) FROM Job"))
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test fun orientationMarkerCascadesWithPageDeletion() {
+        val database = Room.inMemoryDatabaseBuilder(context, PristineDatabase::class.java).build()
+        try {
+            val sql = database.openHelper.writableDatabase
+            val page = seedQueuePage(sql)
+            database.pageOrientationReviews().insert(PageOrientationReviewRow(
+                PAGE, "orientation_unresolved", 1, page.recipeHash, orientationSignature(page.recipe), 0,
+            ))
+            sql.beginTransaction()
+            try {
+                sql.execSQL("DELETE FROM SourceReference WHERE ownerId=? OR ownerId=?", arrayOf(PAGE, "recipe-v1/$PAGE/1"))
+                sql.execSQL("DELETE FROM RecipeRevision WHERE pageId=?", arrayOf(PAGE))
+                sql.execSQL("DELETE FROM Page WHERE pageId=?", arrayOf(PAGE))
+                sql.setTransactionSuccessful()
+            } finally {
+                sql.endTransaction()
+            }
+            assertFalse(database.pageOrientationReviews().exists(PAGE))
+            assertEquals("0", sql.scalar("SELECT COUNT(*) FROM PageOrientationReview"))
         } finally { database.close() }
     }
 
@@ -903,7 +1095,7 @@ class RoomOcrIndexIntegrationTest {
         val prior = "Receipt from the first run"
         f.results.publish(f.request, f.start(), OcrText(prior))
         val observed = checkNotNull(work.readStatus(document, page, 1))
-        val effective = observed.configuration.copy(layout = OcrLayout.SPARSE_TEXT)
+        val effective = checkNotNull(observed.configurationOrNull).copy(layout = OcrLayout.SPARSE_TEXT)
         val next = work.requestRerun(observed, effective)
         assertEquals(page, next.page)
         assertNotEquals(f.request.jobId, next.job)

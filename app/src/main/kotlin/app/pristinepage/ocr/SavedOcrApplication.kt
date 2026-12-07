@@ -43,6 +43,13 @@ internal class SavedOcrApplication(
         return opened.reconcile(configuration)
     }
 
+    /** Resolve the current verified default packs for an explicit confirmation that has no saved job settings. */
+    suspend fun resolveDefaultConfiguration(): OcrConfiguration? {
+        val runtime = activeRuntime() ?: return null
+        val requested = defaults()
+        return resolveOrdered(runtime, requested.orderedCodes, requested.layout)
+    }
+
     suspend fun resolveRerunConfiguration(saved: OcrConfiguration, useDefaults: Boolean): OcrConfiguration? {
         val runtime = activeRuntime() ?: return null
         if (useDefaults) {

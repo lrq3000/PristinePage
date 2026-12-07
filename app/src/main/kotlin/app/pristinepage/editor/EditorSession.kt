@@ -5,6 +5,7 @@ import app.pristinepage.core.geometry.AtelierEdgeDetector
 import app.pristinepage.core.geometry.GeometrySizing
 import app.pristinepage.core.geometry.QuadValidation
 import app.pristinepage.core.pipeline.*
+import app.pristinepage.core.recipe.AutomaticGeometryChoice
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.data.model.*
@@ -16,10 +17,17 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+/** A deliberate editor choice that the next batch may reuse. It carries no page points, source binding or title. */
+sealed interface EditorAutomaticChoice {
+    data class Appearance(val recipe: Recipe) : EditorAutomaticChoice
+    data class Geometry(val choice: AutomaticGeometryChoice) : EditorAutomaticChoice
+}
+
 /** Main-confined retained editor state. Only immutable recipes enter history; every image request starts from the same retained source via the Application renderer. UI recreation may retain this session, but close is terminal and fences privately finishing IO. */
 class EditorSession @JvmOverloads constructor(documentId: String, pageId: String, private val actions: EditorActions, renderer: RenderCoordinator,
     private val scope: CoroutineScope, converter: RenderedPreviewBitmaps? = null, private val imageBudget: ImageAllocationBudget? = null,
     private val onPagesSaved: (DocumentId, List<PageId>) -> Unit = { _, _ -> },
+    private val onAutomaticChoice: ((EditorAutomaticChoice) -> Unit)? = null,
 ) : AutoCloseable {
     private val document = DocumentId(documentId)
     private val selected = PageId(pageId)
@@ -102,8 +110,17 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         if (draft.geometry is GeometryRecipe.RoughCropDewarp) return
         edit(draft.copy(geometry = draft.geometry.withOutputQuarterTurns(Math.floorMod(draft.geometry.outputQuarterTurns + quarters, 4))))
     }
-    fun chooseLook(id: String) { editable()?.current?.let { edit(EditorLooks.select(it, id)) } }
-    internal fun resetShape() = editShape(EditorShapes::reset)
+    fun chooseLook(id: String) {
+        val saved = editable()?.current ?: return
+        val next = EditorLooks.select(saved, id)
+        edit(next)
+        onAutomaticChoice?.invoke(EditorAutomaticChoice.Appearance(next))
+    }
+    internal fun resetShape() {
+        if (editable() == null) return
+        editShape(EditorShapes::reset)
+        onAutomaticChoice?.invoke(EditorAutomaticChoice.Geometry(AutomaticGeometryChoice.WHOLE_IMAGE))
+    }
     internal fun selectPerspective() = editShape(EditorShapes::perspective)
     internal fun selectManualCurve() = editShape(EditorShapes::manualCurve)
     internal fun selectBezier() = editShape(EditorShapes::bezier)
@@ -209,7 +226,7 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         if (frameAnalysis === analysis) frameAnalysis = null
     }
 
-    internal fun useDetectedFrame(analysis: FrameAnalysis, quad: QuadPx): Boolean {
+    internal fun useDetectedFrame(analysis: FrameAnalysis, quad: QuadPx, method: AutomaticGeometryChoice? = null): Boolean {
         if (frameAnalysis !== analysis || !mayUseFrame(analysis.geometry)) return false
         val edits = editable() ?: return false
         val geometry = EditorShapes.perspective(analysis.geometry) as? GeometryRecipe.Perspective ?: return false
@@ -217,6 +234,7 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         if (!validFrame(candidate)) return false
         endFrameAnalysis(analysis)
         edit(edits.current.copy(geometry = candidate))
+        method?.let { onAutomaticChoice?.invoke(EditorAutomaticChoice.Geometry(it)) }
         return true
     }
 

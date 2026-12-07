@@ -53,7 +53,7 @@ class LocalOcrManualRerunTest {
         assertEquals(OcrError.INTERRUPTED, failed.lastError)
         val original = listOf("eng", "fra")
         val reversed = original.reversed()
-        assertEquals(original, failed.configuration.languagePacks?.ordered?.map { it.code })
+        assertEquals(original, checkNotNull(failed.configurationOrNull).languagePacks?.ordered?.map { it.code })
         val preferences = app.atelierPreferences
         assertEquals(original, preferences.settings.value.ocrLanguages.map { it.packCode })
         val english = OcrLanguage.entries.single { it.packCode == "eng" }
@@ -85,7 +85,8 @@ class LocalOcrManualRerunTest {
                 compose.onNodeWithText(context.getString(label)).performScrollTo().performClick()
                 val ready = withTimeout(120_000) {
                     var current = status()
-                    while (current.phase != SavedOcrWork.PagePhase.READY || current.configuration.languagePacks?.ordered?.map { it.code } != order) {
+                    while (current.phase != SavedOcrWork.PagePhase.READY ||
+                        current.configurationOrNull?.languagePacks?.ordered?.map { it.code } != order) {
                         delay(150)
                         current = status()
                     }

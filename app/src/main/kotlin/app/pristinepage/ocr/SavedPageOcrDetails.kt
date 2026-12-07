@@ -57,6 +57,7 @@ class SavedPageOcrReader internal constructor(
     private val readStatus: (suspend (EditablePage) -> SavedOcrWork.PageStatus?)? = null,
     internal val rerunInFlight: StateFlow<Boolean>? = null,
     internal val requestRerun: (suspend (SavedOcrWork.PageStatus, Boolean) -> RerunOutcome)? = null,
+    internal val confirmOrientation: (suspend () -> RerunOutcome)? = null,
     internal val requestSave: ((SavedOcrWork.TextExportObservation) -> Boolean)? = null,
 ) {
     internal class Text(val text: OcrText, val configuration: OcrConfiguration, val previousGeneration: Boolean,
@@ -67,8 +68,10 @@ class SavedPageOcrReader internal constructor(
 
     internal constructor(open: suspend () -> SavedOcrWork, rerunInFlight: StateFlow<Boolean>,
         requestRerun: suspend (SavedOcrWork.PageStatus, Boolean) -> RerunOutcome,
+        confirmOrientation: suspend () -> RerunOutcome,
     ) : this({ page -> open().readText(page.documentId, page.pageId, page.recipeRevision)?.let { Text(it) } },
-        { page -> open().readStatus(page.documentId, page.pageId, page.recipeRevision) }, rerunInFlight, requestRerun)
+        { page -> open().readStatus(page.documentId, page.pageId, page.recipeRevision) }, rerunInFlight, requestRerun,
+        confirmOrientation)
 
     internal val hasProcessingDetails get() = readStatus != null
     internal suspend fun status(page: EditablePage) = readStatus?.invoke(page)
@@ -130,14 +133,14 @@ internal fun SavedPageOcrDetails(
             }
         }
     }
-    fun submit(status: SavedOcrWork.PageStatus, defaults: Boolean) {
-        val rerun = reader.requestRerun ?: return
+    /** One serialized command path for ordinary rerun and the explicit orientation confirmation. */
+    fun perform(block: suspend () -> RerunOutcome) {
         if (submitting || reader.rerunInFlight?.value == true || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
         submitting = true
         notice = R.string.ocr_rerun_submitting
         ui.launch {
             try {
-                val outcome = rerun(status, defaults)
+                val outcome = block()
                 ensureActive()
                 notice = ocrRerunLabel(outcome)
                 if (outcome == RerunOutcome.ENROLLED || outcome == RerunOutcome.WAKE_DEFERRED) {
@@ -146,6 +149,14 @@ internal fun SavedPageOcrDetails(
                 }
             } catch (canceled: CancellationException) {
                 throw canceled
+            } catch (failure: RepositoryFailure) {
+                ensureActive()
+                notice = when (failure.error.safeMessageKey) {
+                    "ocr_orientation_review_required" -> R.string.ocr_rerun_orientation_review_required
+                    else -> R.string.ocr_rerun_refused
+                }
+                result = Reading.Loading
+                refresh++
             } catch (_: Exception) {
                 ensureActive()
                 notice = R.string.ocr_rerun_refused
@@ -155,6 +166,16 @@ internal fun SavedPageOcrDetails(
                 submitting = false
             }
         }
+    }
+
+    fun submit(status: SavedOcrWork.PageStatus, defaults: Boolean) {
+        val rerun = reader.requestRerun ?: return
+        perform { rerun(status, defaults) }
+    }
+
+    fun confirm() {
+        val confirm = reader.confirmOrientation ?: return
+        perform { confirm() }
     }
     // Read the snapshot in the host composition, not only in the dialog's separate window composition.
     val displayed = result
@@ -178,13 +199,23 @@ internal fun SavedPageOcrDetails(
                         if (status != null) Text(stringResource(R.string.ocr_details_attempts, status.attemptsStarted))
                         Text(stringResource(ocrErrorLabel(status?.lastError)))
                         if (status != null) {
-                            OcrSettingsSummary(status.configuration)
+                            status.configurationOrNull?.let { OcrSettingsSummary(it) }
                             planned?.let { plan ->
                                 plan.input?.let { Text(stringResource(R.string.ocr_details_planned_input, it.width, it.height)) }
                                 Text(stringResource(R.string.ocr_details_planned_appearance, stringResource(plan.appearance)))
                                 for (stage in plan.finishing) Text(stringResource(R.string.ocr_details_planned_finishing, stringResource(stage)))
                             }
-                            if (reader.requestRerun != null) {
+                            if (status.phase == SavedOcrWork.PagePhase.NEEDS_REVIEW && reader.confirmOrientation != null) {
+                                // A false-positive upright page has no geometry proof to clear the marker. This is the
+                                // explicit user confirmation path; it resolves current defaults instead of requiring a
+                                // prior job configuration.
+                                TextButton(onClick = { confirm() }, enabled = !submitting && !processBusy,
+                                    modifier = Modifier.heightIn(min = 48.dp)) {
+                                    Text(stringResource(R.string.ocr_confirm_orientation))
+                                }
+                            }
+                            if (reader.requestRerun != null && status.configurationOrNull != null &&
+                                status.phase != SavedOcrWork.PagePhase.NEEDS_REVIEW) {
                                 TextButton(onClick = { submit(status, defaults = true) }, enabled = !submitting && !processBusy, modifier = Modifier.heightIn(min = 48.dp)) {
                                     Text(stringResource(R.string.ocr_rerun_defaults))
                                 }
@@ -305,7 +336,8 @@ internal fun ocrPhaseLabel(phase: PagePhase?, error: OcrError? = null) = when (p
     PagePhase.RUNNING -> R.string.ocr_details_running
     PagePhase.READY -> R.string.ocr_details_ready
     PagePhase.FAILED -> if (error == OcrError.PREPARATION_RESOURCE_LIMIT) R.string.ocr_details_preparation_blocked else R.string.ocr_details_failed
-    PagePhase.CANCELED -> R.string.ocr_details_canceled
+    PagePhase.CANCELED -> if (error == OcrError.ORIENTATION_UNRESOLVED) R.string.ocr_details_needs_review else R.string.ocr_details_canceled
+    PagePhase.NEEDS_REVIEW -> R.string.ocr_details_needs_review
 }
 
 internal fun ocrErrorLabel(error: OcrError?) = when (error) {
@@ -315,6 +347,7 @@ internal fun ocrErrorLabel(error: OcrError?) = when (error) {
     OcrError.PREPARATION_RESOURCE_LIMIT -> R.string.ocr_details_input_too_large
     OcrError.INVALID_OUTPUT -> R.string.ocr_details_invalid_output
     OcrError.INTERRUPTED -> R.string.ocr_details_interrupted
+    OcrError.ORIENTATION_UNRESOLVED -> R.string.ocr_details_orientation_needs_review
 }
 
 internal fun ocrRerunLabel(outcome: RerunOutcome) = when (outcome) {

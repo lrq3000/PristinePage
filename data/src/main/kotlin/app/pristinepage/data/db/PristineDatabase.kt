@@ -28,13 +28,14 @@ abstract class CatalogRoomDatabase : RoomDatabase() {
     AssetPinRow::class, RenderReferenceRow::class, ExportSnapshotRow::class, ExportPageRow::class, JobRow::class, RenderedPageRow::class,
     ExportArtifactRow::class, FileTransactionRow::class, PublicationRow::class, ShareLeaseRow::class, AtelierDraftRow::class,
     OcrResultRow::class, OcrResultFtsRow::class, OcrPageWorkRow::class, SourceCaptureDayRow::class, OcrTextPublicationRow::class,
-    LibraryScanNameRow::class, IngestStageReclaimRow::class,
+    LibraryScanNameRow::class, IngestStageReclaimRow::class, PageOrientationReviewRow::class,
 ], version = PRIVATE_CATALOG_SCHEMA, exportSchema = true)
 abstract class PristineDatabase : CatalogRoomDatabase() {
     internal abstract fun ingestStageReclaims(): IngestStageReclaimDao
+    internal abstract fun pageOrientationReviews(): PageOrientationReviewDao
 }
 
-internal const val PRIVATE_CATALOG_SCHEMA = 9
+internal const val PRIVATE_CATALOG_SCHEMA = 10
 
 /** Pinned to the original fresh-v8 shape and identity. Closed portable and mutable Selected v8 have separate row policies. */
 @Database(entities = [
@@ -53,4 +54,5 @@ internal const val PORTABLE_V8_ROOM_IDENTITY = "651bb494aea4ddf4c27c21a98d1289fb
 internal fun privateCatalogMigrations() = arrayOf(
     AtelierDraftMigration, OcrIndexMigration, OcrWorkMigration, SourceCaptureDayMigration,
     OcrTextPublicationMigration, OcrTextPublicationRetryMigration, LibraryScanNameMigration, IngestStageReclaimMigration,
+    PageOrientationReviewMigration,
 )

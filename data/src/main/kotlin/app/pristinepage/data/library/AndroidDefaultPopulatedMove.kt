@@ -36,7 +36,10 @@ internal class DefaultPopulatedMoveSource(
     }
 
     fun capture(checkpoint: () -> Unit): RoomLibrarySavedCatalog.Snapshot =
-        RoomMetadataAccess(database).transaction { RoomLibrarySavedCatalog(database).captureInTransaction(checkpoint) }
+        RoomMetadataAccess(database).transaction {
+            // A portable move cannot carry the private orientation stop; refuse while any page still needs review.
+            RoomLibrarySavedCatalog(database).captureInTransaction(checkpoint, requireNoOrientationReview = true)
+        }
 
     fun verifyProjection(stage: File, checkpoint: () -> Unit) = reader.verifyStagedProjection(stage, capture(checkpoint), checkpoint)
 

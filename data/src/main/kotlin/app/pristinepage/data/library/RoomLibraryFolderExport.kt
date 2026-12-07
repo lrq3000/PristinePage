@@ -36,7 +36,8 @@ internal class RoomLibraryFolderExport(
         val attempt = RoomLibraryFolderBackupAttempt(files, request, checkpoint, ::checkSelection)
         val destination = AndroidLibraryWritableFolder(app)
         val observed = destination.availableBytes(tree, request.access)
-        val snapshot = RoomLibrarySavedCatalog(database).capture()
+        // The portable catalog cannot carry the private orientation stop; refuse rather than restore a marked page.
+        val snapshot = RoomLibrarySavedCatalog(database).capture(requireNoOrientationReview = true)
         // A never-used Default library has no original store. Reserve its existing private parent as the separation anchor.
         val expectedRoot = files.resolve("store")
         val source = if (snapshot.originals.isEmpty() && originalRoot.toPath() == expectedRoot &&

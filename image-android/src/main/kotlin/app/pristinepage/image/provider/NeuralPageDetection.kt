@@ -75,6 +75,9 @@ class NeuralPageDetection internal constructor(modelsDirectory: () -> Path, priv
     fun importModel(checkpoint: () -> Unit, source: () -> InputStream) = store.install(manifest.asset, checkpoint, source = source)
     fun importCurvedModel(checkpoint: () -> Unit, source: () -> InputStream) = store.install(curved.asset, checkpoint, repairInvalid = true, source = source)
 
+    /** Same detector on a borrowed oriented preview already owned by a pipeline caller; corners are pixels of this image. */
+    fun detect(rgb: RgbImage, checkpoint: () -> Unit = {}): DetectionProposal = detector.detect(rgb, checkpoint)
+
     /** Output corners are pixels of the passed oriented preview. The editor converts them to source-normalized recipe coordinates exactly once. */
     fun detect(bitmap: Bitmap, checkpoint: () -> Unit): DetectionProposal {
         val w = bitmap.width

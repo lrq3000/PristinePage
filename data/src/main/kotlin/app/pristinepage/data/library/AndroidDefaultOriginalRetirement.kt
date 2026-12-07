@@ -75,7 +75,7 @@ internal class AndroidDefaultOriginalRetirement(private val app: Context, privat
                 }
                 // This fingerprint-verified clone belongs to the old Default root under the source loan. Check it before either comparing the review fingerprint or spending confirmation.
                 requireClearDefaultRetirementLedger(sql)
-                val projection = RoomLibrarySavedCatalog(room).capture()
+                val projection = RoomLibrarySavedCatalog(room).capture(requireNoOrientationReview = true)
                 val blob = projection.originals.singleOrNull() ?: unavailable()
                 val source = projection.sources.singleOrNull() ?: unavailable()
                 val page = projection.albums.singleOrNull()?.pages?.singleOrNull() ?: unavailable()

@@ -4,9 +4,24 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.pristinepage.ApplicationServices
+import app.pristinepage.batch.AutomaticRecipePreferences
+import app.pristinepage.batch.BatchAutoProcessor
+import app.pristinepage.batch.BatchPageNote
+import app.pristinepage.batch.BatchPageProgress
+import app.pristinepage.batch.BatchPreviewAnalyzer
+import app.pristinepage.batch.BatchRunState
+import app.pristinepage.batch.BatchStageStatus
+import app.pristinepage.batch.NeuralProbe
+import app.pristinepage.batch.NeuralQuadProbe
+import app.pristinepage.batch.RecipeCheckpoint
+import app.pristinepage.image.provider.NeuralPageDetection
+import app.pristinepage.editor.EditorAutomaticChoice
+import app.pristinepage.core.pipeline.PointPx
+import app.pristinepage.core.pipeline.QuadPx
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderCoordinator
 import app.pristinepage.core.pipeline.RenderRequest
+import app.pristinepage.core.pipeline.RenderResult
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.AtelierDraftView
 import app.pristinepage.data.repository.AtelierSavedPages
@@ -17,6 +32,7 @@ import app.pristinepage.image.preview.RenderedPreviewBitmapLoader
 import app.pristinepage.library.ApplicationLibraryActions
 import app.pristinepage.library.LibraryPhotoResult
 import app.pristinepage.ocr.sendCommittedOcrHint
+import app.pristinepage.ocr.sendCommittedOcrHintWithRefusals
 import app.pristinepage.data.library.LibraryActivation
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,6 +57,9 @@ internal data class AtelierCaptureState(
     val selectedFolder: Boolean = false,
     val publishedFrom: LibraryActivation? = null,
     val frozenReview: Boolean = false,
+    val batchMode: Boolean = false,
+    val batch: BatchRunState? = null,
+    val batchCanceled: Boolean = false,
 ) {
     fun withImportResults(batch: ImportSessionId, results: List<IngestResult>): AtelierCaptureState =
         copy(importIssues = results.mapIndexedNotNull { index, result ->
@@ -58,13 +77,18 @@ internal class AtelierCaptureViewModel(
     context: Context,
     private val services: ApplicationServices,
     private val onPagesSaved: (LibraryActivation, DocumentId, List<PageId>) -> Unit,
+    private val automaticRecipes: AutomaticRecipePreferences? = null,
+    /** Carries both the pages eligible for recognition and the pages deliberately refused for orientation review. */
+    private val onPagesSavedWithRefusals: ((LibraryActivation, DocumentId, List<PageId>, List<PageId>) -> Unit)? = null,
 ) : ViewModel() {
-    private val imports = ApplicationLibraryActions(context.applicationContext, null, services)
+    private val appContext = context.applicationContext
+    private val imports = ApplicationLibraryActions(appContext, null, services)
     private val current = MutableStateFlow(AtelierCaptureState())
     val state = current.asStateFlow()
     private var dispatched: PhotoImportRequest? = null
     private var unconfirmedSave: ApplicationServices.AtelierSave? = null
     private var frozenSelectedSave: ApplicationServices.AtelierSave? = null
+    private var batchJob: Job? = null
     fun acknowledgeSave() { if (!current.value.open) current.value = AtelierCaptureState() }
 
     fun open(issuedAt: LibraryActivation, title: String, target: DocumentSummary?, selectedFolder: Boolean = false) {
@@ -146,6 +170,213 @@ internal class AtelierCaptureViewModel(
     fun refreshPhoto() {
         val draft = current.value.draft ?: return
         if (current.value.photoNeedsRefresh) run { issuedAt -> reconcilePhoto(issuedAt, draft) }
+    }
+
+    fun setBatchMode(enabled: Boolean) {
+        val value = current.value
+        if (value.busy || value.batch != null) return
+        current.value = value.copy(batchMode = enabled, batchCanceled = false)
+    }
+
+    /**
+     * Process every accepted draft page before one publish. A page failure is reported and does not prevent the rest;
+     * a cancel or final-save failure leaves the private draft and every original recoverable.
+     */
+    fun startBatch() {
+        val value = current.value
+        val draft = value.draft ?: return
+        val issuedAt = value.activation ?: return
+        if (!value.batchMode || value.busy || value.request != null || value.photoNeedsRefresh || value.saveNeedsCheck ||
+            draft.pending != null || draft.pages.isEmpty() || value.editor != null || draft.editing) return
+        val initial = draft.pages.mapIndexed { index, page -> BatchPageProgress(page.pageId, index + 1) }
+        current.value = value.copy(busy = true, error = null, batchCanceled = false, batch = BatchRunState(initial))
+        batchJob = viewModelScope.launch {
+            try {
+                runBatch(issuedAt, draft)
+            } catch (canceled: CancellationException) {
+                throw canceled
+            } catch (failure: RepositoryFailure) {
+                failBatch(issuedAt, failure.error.copy(affectedId = null))
+            } catch (_: Exception) {
+                failBatch(issuedAt, OperationError(OperationErrorCode.STORAGE_FAILED, true, "batch_processing_failed", null))
+            }
+        }
+    }
+
+    fun cancelBatch() {
+        val value = current.value
+        if (!value.busy || value.batch == null || value.batch.saving) return
+        val issuedAt = value.activation ?: return
+        val draft = value.draft ?: return
+        batchJob?.cancel()
+        batchJob = null
+        current.value = value.copy(busy = true, batch = null, batchCanceled = true)
+        viewModelScope.launch {
+            try {
+                if (!draft.editing) {
+                    current.value = current.value.copy(busy = false)
+                    return@launch
+                }
+                // Return to acquisition instead of leaving an EDITING draft whose camera/picker controls are inert.
+                if (reopenAcquisition(issuedAt, draft)) {
+                    current.value = current.value.copy(busy = false)
+                } else {
+                    // If the acquisition transition cannot be verified, the regular wizard is still a usable recovery.
+                    try {
+                        show(issuedAt, refreshDraft(issuedAt, draft))
+                        current.value = current.value.copy(busy = false)
+                    } catch (canceled: CancellationException) {
+                        throw canceled
+                    } catch (_: Exception) {
+                        current.value = current.value.copy(busy = false, resumeChoice = true,
+                            error = OperationError(OperationErrorCode.STORAGE_FAILED, true, "batch_cancel_recovery_failed", null))
+                    }
+                }
+            } catch (canceled: CancellationException) {
+                throw canceled
+            } catch (_: Exception) {
+                current.value = current.value.copy(busy = false, resumeChoice = true,
+                    error = OperationError(OperationErrorCode.STORAGE_FAILED, true, "batch_cancel_recovery_failed", null))
+            }
+        }
+    }
+
+    /** A failure after `finish` must not leave a step-2 editing draft with no editor and no way back to acquisition. */
+    private fun failBatch(issuedAt: LibraryActivation, error: OperationError) {
+        val value = current.value
+        if (!value.busy) return
+        val editingDraft = value.draft?.takeIf { it.editing }
+        current.value = value.copy(busy = false, batch = null, error = error)
+        if (editingDraft != null) {
+            viewModelScope.launch {
+                if (!reopenAcquisition(issuedAt, editingDraft)) {
+                    current.value = current.value.copy(resumeChoice = true)
+                }
+            }
+        }
+    }
+
+    private suspend fun runBatch(issuedAt: LibraryActivation, draft: AtelierDraftView) {
+        val finished = useDraft({ finish(issuedAt, draft) }) { services.finishDefaultAtelier(issuedAt, draft) }
+        if (!finished.editing) throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT, false, "draft_preview_changed", null))
+        current.value = current.value.copy(draft = finished)
+        val choices = automaticRecipes?.load() ?: app.pristinepage.core.recipe.AutomaticRecipe.DEFAULT
+        val pages = finished.pages.map { loadDraftPage(issuedAt, finished, it.pageId) }
+        val neuralProbe = if (choices.geometry == app.pristinepage.core.recipe.AutomaticGeometryChoice.NEURAL_DOC_QUAD) {
+            val detector = NeuralPageDetection.open(appContext, services.budget)
+            NeuralQuadProbe { image ->
+                withContext(Dispatchers.Default) {
+                    val job = currentCoroutineContext()
+                    val proposal = detector.detect(image) { job.ensureActive() }
+                    NeuralProbe(
+                        // A missing runtime, resource refusal, failed session or I/O error means the chosen method did
+                        // not run. Only a completed inference, including low confidence or invalid geometry, is available.
+                        available = proposal.detected || proposal.reason in setOf(null, "LOW_CONFIDENCE", "INVALID_GEOMETRY"),
+                        quad = proposal.quad?.takeIf { proposal.detected }?.let { normalize(it, image.width, image.height) },
+                    )
+                }
+            }
+        } else null
+        val analyzer = BatchPreviewAnalyzer(
+            render = { _, request -> renderBatchPreview(issuedAt, finished, request) },
+            neural = neuralProbe,
+        )
+        val checkpoint = RecipeCheckpoint { page, recipe ->
+            checkpointDraft(issuedAt, finished, page.pageId, page.recipeRevision, recipe)
+        }
+        val result = BatchAutoProcessor(pages, choices, analyzer, checkpoint) { progress ->
+            if (current.value.busy) current.value = current.value.copy(batch = current.value.batch?.update(progress))
+        }.process()
+        if (!current.value.busy) return
+        // The publication contract requires the wizard's final review step. Batch mode still edits every page's own
+        // recipe, but it must advance the draft through steps 1 and 2 before the single guarded publish.
+        val lastPage = finished.pages.last().pageId
+        val reviewDraft = try {
+            val stepOne = navigateDraft(issuedAt, finished, lastPage, 1)
+            navigateDraft(issuedAt, stepOne, lastPage, 2)
+        } catch (failure: Exception) {
+            reopenAcquisition(issuedAt, finished)
+            throw failure
+        }
+        current.value = current.value.copy(draft = reviewDraft)
+        val input = if (current.value.selectedFolder) services.freezeSelectedAtelierBatchSave(issuedAt, reviewDraft)
+            else services.freezeDefaultAtelierBatchSave(issuedAt, reviewDraft, result.ocrRefusedPageIds.toSet())
+        current.value = current.value.copy(batch = current.value.batch?.copy(saving = true))
+        if (current.value.selectedFolder) {
+            markOcr(result.pages.map { it.pageId }, BatchStageStatus.SKIPPED, BatchPageNote.OCR_UNAVAILABLE)
+            try {
+                publishBatchSelected(input)
+            } catch (canceled: CancellationException) {
+                throw canceled
+            } catch (failure: Exception) {
+                val code = (failure as? RepositoryFailure)?.error?.code
+                val uncertain = code != null && code in setOf(OperationErrorCode.STORAGE_FAILED,
+                    OperationErrorCode.INTEGRITY_FAILED, OperationErrorCode.PROCESSING_FAILED)
+                if (!uncertain && !reopenAcquisition(issuedAt, reviewDraft)) {
+                    current.value = current.value.copy(resumeChoice = true)
+                }
+                throw failure
+            }
+        } else {
+            unconfirmedSave = input
+            try {
+                val saved = services.saveDefaultAtelier(input)
+                // A saved page whose orientation is unresolved is not an OCR input. Say refused for that page and
+                // never send it through the ordinary committed-page hint as if its orientation were trusted.
+                markOcr(result.ocrEligiblePageIds, BatchStageStatus.QUEUED, BatchPageNote.OCR_QUEUED)
+                markOcr(result.ocrRefusedPageIds, BatchStageStatus.REFUSED, BatchPageNote.OCR_NEEDS_REVIEW)
+                acceptSave(issuedAt, saved, result.ocrRefusedPageIds)
+            } catch (canceled: CancellationException) {
+                throw canceled
+            } catch (failure: Exception) {
+                val error = (failure as? RepositoryFailure)?.error?.copy(affectedId = null)
+                    ?: OperationError(OperationErrorCode.STORAGE_FAILED, true, "batch_save_failed", null)
+                // Only a storage/integrity/processing refusal can hide a committed receipt. A definite revision, input or
+                // render conflict is shown directly and does not invite a pointless save-status check.
+                val uncertain = error.code in setOf(OperationErrorCode.STORAGE_FAILED, OperationErrorCode.INTEGRITY_FAILED,
+                    OperationErrorCode.PROCESSING_FAILED)
+                if (!uncertain) {
+                    unconfirmedSave = null
+                    // A definite refusal cannot have published. Put the draft back where its controls work instead of
+                    // leaving a step-2 EDITING draft with no editor and an enabled batch action that must fail.
+                    if (!reopenAcquisition(issuedAt, reviewDraft)) {
+                        current.value = current.value.copy(resumeChoice = true)
+                    }
+                }
+                current.value = current.value.copy(busy = false, batch = null, saveNeedsCheck = uncertain, error = error)
+                throw failure
+            }
+        }
+    }
+
+    private suspend fun reopenAcquisition(issuedAt: LibraryActivation, draft: AtelierDraftView): Boolean = try {
+        val live = refreshDraft(issuedAt, draft)
+        val reopened = useDraft({ addMore(issuedAt, live) }) { services.addToDefaultAtelier(issuedAt, live) }
+        current.value = current.value.copy(draft = reopened)
+        true
+    } catch (canceled: CancellationException) {
+        throw canceled
+    } catch (_: Exception) {
+        false
+    }
+
+    private suspend fun renderBatchPreview(issuedAt: LibraryActivation, draft: AtelierDraftView, request: RenderRequest): RenderResult =
+        useDraft({ render(issuedAt, draft, request) }) { services.renderDefaultAtelier(issuedAt, draft, request) }
+
+    private fun normalize(quad: QuadPx, width: Int, height: Int): QuadPx {
+        if (width < 2 || height < 2) return quad
+        fun point(value: PointPx) = PointPx(value.x / (width - 1), value.y / (height - 1))
+        return QuadPx(point(quad.tl), point(quad.tr), point(quad.br), point(quad.bl))
+    }
+
+    private fun markOcr(pageIds: List<PageId>, status: BatchStageStatus, note: BatchPageNote) {
+        val batch = current.value.batch ?: return
+        var next = batch
+        for (pageId in pageIds) {
+            val page = next.pages.firstOrNull { it.pageId == pageId } ?: continue
+            next = next.update(page.withOcr(status, note))
+        }
+        current.value = current.value.copy(batch = next)
     }
 
     private suspend fun reconcilePhoto(issuedAt: LibraryActivation, draft: AtelierDraftView) {
@@ -249,6 +480,15 @@ internal class AtelierCaptureViewModel(
             else {
                 clearSaveCheck()
                 current.value = current.value.copy(error = OperationError(OperationErrorCode.STORAGE_FAILED, false, "atelier_save_not_found", null))
+                val draft = current.value.draft
+                val activation = current.value.activation
+                if (draft != null && activation != null && draft.editing) {
+                    viewModelScope.launch {
+                        if (!reopenAcquisition(activation, draft)) {
+                            current.value = current.value.copy(resumeChoice = true)
+                        }
+                    }
+                }
             }
         }
     }
@@ -262,6 +502,30 @@ internal class AtelierCaptureViewModel(
         val review = frozenSelectedSave ?: return
         if (current.value.saveNeedsCheck || !current.value.frozenReview) return
         run { if (it == review.issuedAt) publishSelected(review) }
+    }
+
+    /** Batch publish has no editor. A spent-but-undelivered save keeps the exact frozen review instead of guessing. */
+    private suspend fun publishBatchSelected(input: ApplicationServices.AtelierSave) {
+        val spent = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun fence() {
+            frozenSelectedSave = input
+            current.value = current.value.copy(editor = null, busy = false, batch = null, frozenReview = true, saveNeedsCheck = true)
+        }
+        val saved = try {
+            services.saveSelectedAtelier(input) { spent.set(true) }
+        } catch (canceled: CancellationException) {
+            if (spent.get()) fence()
+            throw canceled
+        } catch (failure: Exception) {
+            if (spent.get()) {
+                fence()
+                throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, false, "selected_atelier_save_unconfirmed", null))
+            }
+            throw failure
+        }
+        frozenSelectedSave = null
+        current.value = AtelierCaptureState(activation = saved.activation, saved = saved.saved.document,
+            selectedFolder = true, publishedFrom = input.issuedAt)
     }
 
     private suspend fun publishSelected(input: ApplicationServices.AtelierSave) {
@@ -289,11 +553,25 @@ internal class AtelierCaptureViewModel(
             selectedFolder = true, publishedFrom = input.issuedAt)
     }
 
-    private fun acceptSave(issuedAt: LibraryActivation, saved: AtelierSavedPages) {
+    private fun acceptSave(issuedAt: LibraryActivation, saved: AtelierSavedPages,
+        refusedOcrPageIds: List<PageId> = emptyList()) {
         unconfirmedSave = null
         current.value.editor?.close()
         current.value = AtelierCaptureState(activation = issuedAt, saved = saved.document)
-        sendCommittedOcrHint(saved.document, saved.pageIds) { album, pages -> onPagesSaved(issuedAt, album, pages) }
+        // Append publication creates new durable page IDs. The refusal set and the eligible set must both use those
+        // destination IDs; the draft IDs are valid only for the batch progress rows still shown to the user.
+        val refusedSaved = refusedOcrPageIds.mapNotNull(saved::savedIdFor)
+        val refused = refusedSaved.toSet()
+        val eligible = saved.pageIds.filterNot { it in refused }
+        val withRefusals = onPagesSavedWithRefusals
+        if (withRefusals != null) {
+            sendCommittedOcrHintWithRefusals(saved.document, eligible, refusedSaved) { album, pages, refusedPages ->
+                withRefusals(issuedAt, album, pages, refusedPages)
+            }
+        } else {
+            // A caller without the refusal channel still must not enroll the unresolved pages as trusted inputs.
+            sendCommittedOcrHint(saved.document, eligible) { album, pages -> onPagesSaved(issuedAt, album, pages) }
+        }
     }
 
     private fun afterCheckpoint(action: suspend (LibraryActivation) -> Unit) {
@@ -331,7 +609,8 @@ internal class AtelierCaptureViewModel(
                     loadDraftPage(issuedAt, view, pageId, selectedFolder)
                 override suspend fun save(pageId: PageId, expectedRevision: Long, recipe: Recipe) =
                     checkpointDraft(issuedAt, view, pageId, expectedRevision, recipe, selectedFolder)
-            }, renderer, viewModelScope, RenderedPreviewBitmapLoader(services.budget), services.budget).also { it.setActive(false) }
+            }, renderer, viewModelScope, RenderedPreviewBitmapLoader(services.budget), services.budget,
+                onAutomaticChoice = ::rememberAutomaticChoice).also { it.setActive(false) }
         } else null
         val old = current.value.editor
         current.value = current.value.copy(draft = view, editor = editor)
@@ -384,7 +663,14 @@ internal class AtelierCaptureViewModel(
         services.checkpointDefaultAtelier(issuedAt, draft, page, revision, recipe)
     }
 
-    override fun onCleared() { current.value.editor?.close() }
+    private fun rememberAutomaticChoice(choice: EditorAutomaticChoice) {
+        when (choice) {
+            is EditorAutomaticChoice.Appearance -> automaticRecipes?.rememberAppearance(choice.recipe)
+            is EditorAutomaticChoice.Geometry -> automaticRecipes?.rememberGeometry(choice.choice)
+        }
+    }
+
+    override fun onCleared() { batchJob?.cancel(); current.value.editor?.close() }
 }
 
 /** A later page can fail after an earlier private reset has committed. Reload before returning the original failure. */

@@ -1,5 +1,6 @@
 package app.pristinepage.data.repository
 
+import app.pristinepage.core.ocr.OcrError
 import app.pristinepage.data.db.AlbumDeletionFact
 import app.pristinepage.data.db.AlbumDeletionQueries
 import app.pristinepage.data.library.LibraryActivation
@@ -24,7 +25,8 @@ internal class RoomAlbumDeletion(
         val facts: List<AlbumDeletionFact>,
     )
     private data class Offer(val album: DocumentId, val issued: Long, val inventory: Inventory, val intent: ByteArray)
-    private data class OcrOwner(val page: String, val state: String, val generation: Long, val digest: String, val extent: Int)
+    private data class OcrOwner(val page: String, val state: String, val generation: Long, val digest: String, val extent: Int,
+        val refused: Boolean = false)
 
     // All accesses are serialized by the Room writer transaction; the insert-only Confirmation PK is the durable one-time spend.
     private val offers = LinkedHashMap<ConfirmationId, Offer>()
@@ -155,7 +157,12 @@ internal class RoomAlbumDeletion(
         val unsettled = count("IMPORT") { it !in SETTLED } + count("INGEST") { it !in SETTLED } +
             count("DRAFT") { it !in setOf("COMMITTED", "ABANDONED") }
         val unknown = groups["OCR"].orEmpty().size - currentOcr.size +
-            count("OCR_PRODUCER") { historicalOcr[it.substringBefore('/')]?.state != "SUCCEEDED" || it.substringAfter('/') != "1" } +
+            count("OCR_PRODUCER") {
+                // An explicit orientation refusal is terminal work by design, not an unknown producer that must block
+                // album deletion until it somehow succeeds.
+                val owner = historicalOcr[it.substringBefore('/')]
+                owner == null || (owner.state != "SUCCEEDED" && !owner.refused) || it.substringAfter('/') != "1"
+            } +
             count("EXPORT_JOB") { it.substringBefore('/') !in EXPORT_JOBS || it.substringAfter('/') !in JOB_STATES } +
             count("JOB_PIN") { it.substringAfter('/') !in JOB_STATES } + count("SNAPSHOT") { it !in SNAPSHOT_STATES } +
             count("UNDO") { it !in setOf("AVAILABLE", "APPLIED", "EXPIRED") } +
@@ -189,7 +196,8 @@ internal class RoomAlbumDeletion(
         require(intent.documentId == album && intent.sourceId.value == source &&
             job.state == state && job.canonicalInputSha256 == digest && RoomOcrAttempts.hasConsistentStoredState(job) &&
             sql.hasOcrInput(album.value, page, source, intent.input.recipeRevision, intent.recipeSha256, intent.input.sourcePixelSha256))
-        return OcrOwner(page, state, generation, digest, extent)
+        return OcrOwner(page, state, generation, digest, extent,
+            refused = job.state == "CANCELED" && job.errorCode == OcrError.ORIENTATION_UNRESOLVED.name)
     }
 
     private fun encode(album: DocumentId, id: ConfirmationId, inventory: Inventory): ByteArray = ByteArrayOutputStream().also { bytes ->

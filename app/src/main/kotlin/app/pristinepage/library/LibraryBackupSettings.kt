@@ -110,6 +110,7 @@ internal fun LibraryBackupSettings(session: LibraryBackupSession, allowExport: B
             LibraryBackupSession.Notice.CAPACITY -> R.string.library_backup_no_space
             LibraryBackupSession.Notice.NEEDS_VERIFICATION -> R.string.library_backup_needs_verification
             LibraryBackupSession.Notice.RETENTION_INCOMPLETE -> R.string.library_backup_retention_incomplete
+            LibraryBackupSession.Notice.ORIENTATION_REVIEW -> R.string.library_backup_orientation_review
         }
         Text(stringResource(label))
     }

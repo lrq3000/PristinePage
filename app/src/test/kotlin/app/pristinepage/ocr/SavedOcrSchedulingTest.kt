@@ -5,6 +5,7 @@ import app.pristinepage.data.model.JobId
 import app.pristinepage.data.model.PageId
 import app.pristinepage.data.repository.SavedOcrWork
 import app.pristinepage.core.ocr.OcrConfiguration
+import app.pristinepage.core.ocr.OcrError
 import app.pristinepage.core.ocr.OcrLayout
 import app.pristinepage.data.library.LibraryActivation
 import kotlinx.coroutines.CompletableDeferred
@@ -180,6 +181,43 @@ class SavedOcrSchedulingTest {
         val configuration = OcrConfiguration("fixture", 1, OcrLayout.SPARSE_TEXT)
         val schedule = SavedOcrScheduling(resolve = { error("Must not reconcile") }) { throw AssertionError("Must not wake") }
         assertSame(error, runCatching { schedule.requestRerun({ configuration }, activeLibrary) { throw error } }.exceptionOrNull())
+    }
+
+    @Test fun orientationRefusalsAreStoredBeforeEligiblePagesAreEnrolled() = runBlocking {
+        val events = mutableListOf<String>()
+        val store = object : SavedOcrScheduling.QualifiedSession {
+            override val activation = activeLibrary
+            override val canCreateJobs = true
+            override suspend fun refusePage(document: DocumentId, page: PageId, error: OcrError): Boolean {
+                assertEquals(this@SavedOcrSchedulingTest.document, document)
+                assertEquals(second.page, page)
+                assertEquals(OcrError.ORIENTATION_UNRESOLVED, error)
+                events += "refused"
+                return true
+            }
+            override suspend fun reconcilePage(document: DocumentId, page: PageId): SavedOcrWork.Target? {
+                assertEquals(this@SavedOcrSchedulingTest.document, document)
+                assertEquals(this@SavedOcrSchedulingTest.page, page)
+                events += "enrolled"
+                return first
+            }
+            override fun pendingPages(): Flow<SavedOcrWork.Target> = throw AssertionError("Save must not scan")
+        }
+        val schedule = SavedOcrScheduling(resolve = { store }) { events += "wake" }
+        assertTrue(schedule.onPagesSaved(activeLibrary, document, listOf(page), listOf(second.page)))
+        assertEquals(listOf("refused", "enrolled", "wake"), events)
+    }
+
+    @Test fun aFailedOrientationRefusalMakesTheNotificationIncomplete() = runBlocking {
+        val store = object : SavedOcrScheduling.QualifiedSession {
+            override val activation = activeLibrary
+            override val canCreateJobs = true
+            override suspend fun refusePage(document: DocumentId, page: PageId, error: OcrError): Boolean = false
+            override suspend fun reconcilePage(document: DocumentId, page: PageId): SavedOcrWork.Target? = first
+            override fun pendingPages(): Flow<SavedOcrWork.Target> = throw AssertionError("Save must not scan")
+        }
+        val schedule = SavedOcrScheduling(resolve = { store }) { }
+        assertFalse(schedule.onPagesSaved(activeLibrary, document, listOf(page), listOf(second.page)))
     }
 
     private fun onlyFirst(): SavedOcrScheduling.QualifiedSession =
