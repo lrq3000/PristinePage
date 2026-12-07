@@ -89,3 +89,13 @@ The independent reviewer confirmed the device-visible truthfulness evidence: the
 - **I4 (Important):** upright fully justified/centered pages now show Needs review/Refused and lose OCR. The copy is truthful, but the coverage loss is significant.
 - **Minor:** the progress list still requires scrolling; the cancellation outcome is not a polite live region and does not name the retry; the first Back remains a no-op.
 - **Limits:** the independent review was read-only and did not run Compose, TalkBack or the C1 device fixture. The rerun panel was not exercised.
+
+## C2 durable marker recheck (4ca69694)
+
+Date: 2026-12-07. Implementer recheck of the C2 device probe in `.local-evidence/c2-osd-2026-12-07/`; independent persistence review is pending on `4ca69694`.
+
+- **Critical/Important UI reachability: none.** No review/progress layout changed. The batch progress now shows OCR `Waiting` before the publish and `Refused` only after the atomic save. `progress/p020.png` shows Page 2 `Orientation: Needs review`, `Text recognition: Waiting` while "Saving the album"; the marker is written in that save, and the ViewModel marks Refused after it returns.
+- **Review-only status:** `RoomOcrSearch` returns `NEEDS_REVIEW` with `ORIENTATION_UNRESOLVED` and no configuration. The OCR details hide the ordinary rerun buttons and show the orientation-review message; the user is directed to the editor to rotate/crop the page. The explicit confirmation button was not added in this cycle; the re-evaluation path is the editor's geometry change, which clears the marker and allows a new generation.
+- **Device matrix:** upright resolves and is the only OCR success; seven unresolved pages, including `page_180_right_aligned.jpg`, have markers and no OCR result. Album deletion reports `Unresolved work at review: 0`.
+- **Remaining Minor:** the review-only status still has no explicit "I reviewed the orientation" confirmation action; the user must edit geometry. The cancel/scroll/announcement Minors from the truthfulness review are unchanged.
+- **Limits:** no live Compose/TalkBack/large-font run; no device exercise of the explicit confirmation or a color-only edit (store tests cover both). The nine-page selection was rejected by the allowance, so the vertical fixture was omitted from the C2 probe.
