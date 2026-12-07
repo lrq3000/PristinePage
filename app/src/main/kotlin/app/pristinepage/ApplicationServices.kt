@@ -747,6 +747,25 @@ class ApplicationServices internal constructor(context: Context, internal val bu
     internal suspend fun freezeSelectedAtelierSave(issuedAt: LibraryActivation, draft: AtelierDraftView, selected: EditablePage): AtelierSave =
         useSelectedAtelier { freezeAtelierReview(issuedAt, draft, selected) { load(issuedAt, draft, it) } }
 
+    /**
+     * Batch mode has no selected wizard page and does not require step 2. It still reloads every live page and keeps the
+     * existing publish witnesses, renderer proof and single-revision publication. A changed draft, pending import or
+     * non-editing draft refuses before any review list is returned.
+     */
+    internal suspend fun freezeDefaultAtelierBatchSave(issuedAt: LibraryActivation, draft: AtelierDraftView): AtelierSave =
+        useDefaultAtelier(issuedAt) { atelier, _ ->
+            val live = atelier.refresh(draft)
+            if (live.generation != draft.generation || live.pending != null || !live.editing) atelierReviewChanged()
+            AtelierSave(issuedAt, live, live.pages.map { atelier.load(live, it.pageId) })
+        }
+
+    internal suspend fun freezeSelectedAtelierBatchSave(issuedAt: LibraryActivation, draft: AtelierDraftView): AtelierSave =
+        useSelectedAtelier {
+            val live = refresh(issuedAt, draft)
+            if (live.generation != draft.generation || live.pending != null || !live.editing) atelierReviewChanged()
+            AtelierSave(issuedAt, live, live.pages.map { load(issuedAt, live, it.pageId) })
+        }
+
     private suspend fun freezeAtelierReview(issuedAt: LibraryActivation, draft: AtelierDraftView, selected: EditablePage,
         load: suspend (PageId) -> EditablePage,
     ): AtelierSave {
