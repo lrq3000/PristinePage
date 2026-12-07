@@ -39,3 +39,16 @@ Date: 2026-12-07. Independent read-only reviewer. Reviewed tip `8d07ea67` (orien
 - **Limits:** no independent live Room transaction or process-death run; the supplied guest dumps and screenshots are the device evidence; the raw preference file is an evidence limit.
 
 The default-library batch import and publish journey is persistence-sound for the reviewed scope. The Minor latent fallback and the explicit limits are recorded in the handoff; the coordinator owns acceptance.
+
+## Bounded-polish recheck (eacf38b6)
+
+Date: 2026-12-07. Independent read-only reviewer. Reviewed tip `eacf38b6` (orientation gate `8fade886`, review-pane scroll `eacf38b6`), the diff `8d07ea67..eacf38b6` (no persistence-layer file), the prior review and the device evidence. No file was modified and no build/test/device command was run.
+
+- **Critical/Important: none in the persistence layer.** The strict automatic-recipe record and codec, process-owned preference adapter, step 0→1→2 transition, append-only revisions and single witnessed publication remain sound. The new UI/orientation code changes only transient presentation and the computed quarter-turn evidence written into the existing recipe.
+- **Minor M-1:** the named `recipes-polish-main.txt` is a pre-edit snapshot (090 at revision 2, paper gain); the final polish 090 revision 3 (none + grayscale) and the polish album's document revision are not in a retained DB extract. The revision mechanism is proven by the earlier page history; this is an evidence-record gap.
+- **Minor M-2:** the grayscale preference XML was not retained; only the post-reversal XML (none/binary null) is present. The two-page recipes prove the preference was none+grayscale at 09:25 because the fresh default is paper gain.
+- **Minor M-3:** the prior compound provider/geometry fallback can still skip the whole-image plus stored-classical rung; latent because provider appearance is refused at the data layer. Page, original and history remain intact.
+- **Notes:** the appearance memory is written on look selection before Apply (selection-as-confirmation should be documented); the batch freeze itself does not check step 2 (the repository refuses it); the preference uses asynchronous `apply`; the tracked final-tip records/fingerprint were stale (closed by the bounded-polish documentation commit); selected-folder, process death, TalkBack and native neural paths remain unrun; three main OCR pages were pending at capture.
+- **Device evidence:** the two-page album both pages `appearance=none_v1` + `binary=grayscale_v1` and zero turns; the main eight-page album published once and the OCR enrollment rows are complete. The exact polish final main-page revision and preference XML are the remaining evidence-record gaps.
+
+The persistence boundary is sound for the default-library batch path. The Minor evidence gaps and the latent fallback are recorded in the handoff; the coordinator owns acceptance.

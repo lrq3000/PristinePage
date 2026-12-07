@@ -52,3 +52,14 @@ Date: 2026-12-07. Independent read-only reviewer. Reviewed tip `8d07ea67` (orien
 - **Limits:** source plus screenshots; no live Compose test, TalkBack, large-font, narrow, keyboard or inset run. The APK hash matches the commit message; no rebuild was performed under this review.
 
 The tested default cancel/retry path passes. The reflow residual is recorded in the handoff for a later slice.
+
+## Bounded-polish recheck (eacf38b6)
+
+Date: 2026-12-07. Independent read-only reviewer. Reviewed tip `eacf38b6` (scroll fix), the diff `8d07ea67..eacf38b6`, the prior review and the device evidence. No file was modified and no build/test/device command was run.
+
+- **Prior Important UI-I1: resolved for reachability.** The review pane now applies `verticalScroll(rememberScrollState())` to the whole `Column`; `safeDrawingPadding()` is outside the scroll, so larger insets reduce the viewport and extend the scroll range instead of hiding the last child. At 1.5 font the initial state clips the primary, one upward swipe reveals `Process pages (8)` fully at `[60,636][331,684]`, and the cancel state is reachable through the same container. The accepted "scrollable content" remedy is implemented.
+- **Important R-1 (record):** the tracked handoff/validation/design/build fingerprint still named `8d07ea67`/`318D…`; the bounded-polish documentation commit refreshes them to `eacf38b6`/`B6F7603C…`.
+- **New Minor UI-M4:** the pane has no scroll affordance or scrollbar; in the 1.5-font cancel state the primary is entirely below the fold until scrolled. This is discoverability, not unreachability. The prior Minor M1 (no polite live region), M2 (the outcome does not name the retry) and M3 (first Back is a no-op) remain. UI-M5 note: the frozen-review and resume-choice panes remain non-scrolling.
+- **Device evidence:** `polish-review-large.png` (clipped primary), `polish-review-large-scrolled.png` (fully visible after one swipe), `polish-cancel-large.png` (cancel outcome at 1.5 font), `polish-rejected-large.png` (page/memory allowance rejection), `polish-album-large.png` and `polish-newcases.png`. The rejected-import screenshot is the acquisition error, not the review-pane issue row; a review-pane issue row, nonzero bottom inset, 2.0 font, TalkBack and a scrolled cancel capture remain unrun. The retained lint report predates the final tip; the final host suite reports 0 errors/30 warnings.
+
+No Critical or Important UI reachability defect remains. The remaining UI items are discoverability and announcement Minor items.

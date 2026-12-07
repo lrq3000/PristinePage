@@ -47,3 +47,18 @@ Date: 2026-12-07. Independent read-only reviewer. Reviewed tip `8d07ea67` (orien
 - **Limits:** no native neural inference, camera, RTL/vertical-script/skewed device fixture, selected-folder OCR or accessibility run. The 12.354 s timing is the warm post-cancel retry; the first uncached pass was not separately instrumented.
 
 The Important residuals are recorded in the handoff; the design note and candidate record are corrected. The coordinator owns acceptance.
+
+## Bounded-polish recheck (eacf38b6)
+
+Date: 2026-12-07. Independent read-only reviewer. Reviewed tip `eacf38b6` (orientation gate `8fade886`), the diff `8d07ea67..eacf38b6`, the prior review, the design note, the validation/handoff and the device evidence. No file was modified and no build/test/device command was run.
+
+- **Critical: none.**
+- **Important P-1:** a right-leading RTL page whose larger margin is the leading margin still gets the confident 180-degree-wrong turn. The gate now refuses an RTL page with a larger *trailing* margin (the committed test and device fixture), but `rightAligned(leftMargin = 30, rightMargin = 60)` is not covered and would return turn 1 instead of 3 after a clockwise rotation. Text-line evidence alone cannot prove the script.
+- **Important P-2:** fully justified/centered text now returns `AMBIGUOUS` because both band ends have equal spread. The earlier fully justified 090/270 device fixtures would no longer rotate; the new device evidence uses regenerated ragged-edge fixtures, so it does not prove the old justified path is preserved. If justified documents are in acceptance, this is a functional regression.
+- **Important P-3:** the 180-degree no-guess decision is correct, but an upside-down page is still reported as Orientation `Done` and its garbled OCR is enrolled and marked `SUCCEEDED`. The per-page status claims uprightness that the text-line evidence cannot establish.
+- **Important P-4:** the 95% landscape-column gate rejects near-full-bleed vertical script (96% device, 95.8% host) but not a normal-margin vertical page at 80-90% coverage. The prior I-2 is only partially closed.
+- **Important R-1:** the tracked handoff/validation/design/fingerprint still name `8d07ea67` and the old APK; this bounded-polish documentation commit refreshes them.
+- **Minor:** the 95% gate can falsely reject a legitimate sideways page with a near-full-height line or retained table edge; the max-min spread is sensitive to one outlier line; tests lack RTL-leading, justified/centered, normal-margin vertical and near-threshold cases; the app's page/memory allowance limited the device coverage to 8 + 2 pages.
+- **Device soundness:** the ragged LTR eight-page album records `0/3/0/1/0/0/0/0`; the 090 OCR reads upright `ZERO`; the 270 was still pending at capture. The two-page RTL-trailing and landscape-vertical album is 0/0 with the remembered grayscale; the 180 remains 0 with garbled OCR.
+
+The exact OSD need: `osd.traineddata` from the pinned `tessdata_fast` 4.1.0 source, commit `65727574dfcd264acbb0c3e07860e4e9e9b22185`, 10,562,727 bytes, with publisher provenance/notice, SHA-256, private-pack inventory, catalog update and bundled-OCR verification receipt. The current 124-pack approval excludes OSD; a separate asset approval is required. The 180, the RTL leading side and justified/centered direction cannot be made safe without OSD/script evidence or a dedicated orientation classifier. The 180 no-guess decision should remain; the robust fix is the verified OSD path, not another text-line-only guess.
