@@ -3,6 +3,7 @@ package app.pristinepage.editor
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.recipe.AppearanceRecipe
 import app.pristinepage.core.recipe.BinaryRecipe
+import app.pristinepage.core.recipe.GcdrNetGc
 
 /** These are documented complete presets, not labels for one hidden filter. The geometry/source binding is preserved; UI must disclose finishing changes and never substitute a recipe for an unknown/gated method. */
 object EditorLooks {
@@ -15,6 +16,20 @@ object EditorLooks {
         "color-boost" -> recipe.copy(appearance = recipe.appearance as? AppearanceRecipe.ColorBoostV1 ?: AppearanceRecipe.ColorBoostV1(), binary = null)
         "gray" -> recipe.copy(appearance = AppearanceRecipe.NoneV1, binary = BinaryRecipe.GrayscaleV1)
         "binary" -> recipe.copy(appearance = AppearanceRecipe.NoneV1, detail = null, binary = BinaryRecipe.SauvolaV1())
+        "neural-light" -> neural(recipe, GcdrNetGc.LIGHT)
+        "neural-medium" -> neural(recipe, GcdrNetGc.MEDIUM)
         else -> throw IllegalArgumentException("Unknown editor Look")
+    }
+
+    private fun neural(recipe: Recipe, strength: Double): Recipe {
+        val reference = GcdrNetGc.reference
+        return recipe.copy(
+            appearance = AppearanceRecipe.ProviderAppearanceV1(
+                reference.providerId, reference.contractVersion, reference.assetSha256, reference.variantId, reference.profileSha256, strength,
+            ),
+            denoise = null,
+            detail = null,
+            binary = null,
+        )
     }
 }

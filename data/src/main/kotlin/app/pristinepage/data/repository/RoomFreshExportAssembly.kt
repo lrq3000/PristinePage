@@ -36,6 +36,12 @@ internal class RoomFreshExportAssembly private constructor(
     private val leases = RoomJobLeases(store, store, liveness, auditClock, leaseClock, dispatcher)
     private val namedDao get() = (store as RoomStore).database.exportSnapshots()
 
+    /** Close a started attempt's journal when its job becomes terminal; the row remains as evidence. */
+    private fun closeTerminalJournal(jobId: String, state: String, error: String, now: Long) {
+        val room = store as? RoomStore ?: return
+        room.database.exportSnapshots().closeNamedExportJournal(jobId, state, error, now)
+    }
+
     /** All reads and writes, including the lease CAS, run in this participant's transaction. */
     sealed class Store : MetadataAccess, ExportSnapshotQueries, JobLeaseQueries {
         abstract fun assemblyBounds(id: String): Boolean?
@@ -115,12 +121,14 @@ internal class RoomFreshExportAssembly private constructor(
                     val row = read()
                     if (!sameRow(observed, row) || (oldOwner != null && liveness.state(oldOwner) != LeaseOwnerState.ENDED)) conflict(id)
                     val audit = auditClock()
-                    val retainedOwner = oldOwner.takeIf { refusal != null }
-                    val retainedDeadline = row.leaseUntil.takeIf { refusal != null }
+                    val hold = refusal != null && next != "FAILED"
+                    val retainedOwner = oldOwner.takeIf { hold }
+                    val retainedDeadline = row.leaseUntil.takeIf { hold }
                     active()
                     if (namedDao.transitionNamedJob(id, scope, row.state, row.attempt, oldOwner, row.leaseUntil, row.updatedAt,
                             row.errorCode, next, retainedOwner, retainedDeadline, refusal?.code?.name, audit) != 1
                     ) conflict(id)
+                    if (next == "FAILED") closeTerminalJournal(id, next, refusal?.code?.name ?: "FAILED", audit)
                     val expected = row.copy(state = next, leaseOwner = retainedOwner, leaseUntil = retainedDeadline,
                         errorCode = refusal?.code?.name, updatedAt = audit)
                     if (!sameRow(expected, store.job(id) ?: invalid(id))) invalid(id)
@@ -209,10 +217,19 @@ internal class RoomFreshExportAssembly private constructor(
                 val formatAccepted = if (service.namedAlbum) snapshot.settings.albumScope != null &&
                     snapshot.settings.format in setOf(ExportFormat.JPEG, ExportFormat.IMAGE_ZIP, ExportFormat.PDF)
                     else snapshot.settings.albumScope == null && snapshot.settings.format == ExportFormat.PNG
+                val providerAssetSets = setOf(
+                    OrdinaryExportProfile.uvDocAssetSetHash,
+                    OrdinaryExportProfile.gcAssetSetHash,
+                    OrdinaryExportProfile.uvDocGcAssetSetHash,
+                )
                 if (!formatAccepted || snapshot.settings.acceptedDegraded.isNotEmpty() ||
-                    snapshot.pages.any { it.fallbackPolicy != FallbackPolicy.FAIL || !it.masks.contentEquals("[]".encodeToByteArray()) ||
-                        it.assetSetHash != OrdinaryExportProfile.emptyAssetSetHash && !(service.namedAlbum &&
-                            snapshot.settings.format == ExportFormat.JPEG && it.assetSetHash == OrdinaryExportProfile.uvDocAssetSetHash) }
+                    snapshot.pages.any { page ->
+                        val providerAssetSet = service.namedAlbum &&
+                            snapshot.settings.format in setOf(ExportFormat.JPEG, ExportFormat.IMAGE_ZIP) &&
+                            page.assetSetHash in providerAssetSets
+                        page.fallbackPolicy != FallbackPolicy.FAIL || !page.masks.contentEquals("[]".encodeToByteArray()) ||
+                            page.assetSetHash != OrdinaryExportProfile.emptyAssetSetHash && !providerAssetSet
+                    }
                 ) reject(id.value, OperationErrorCode.PROVIDER_UNAVAILABLE, "export_assembly_ordinary_png_required")
                 val (jobId, references) = service.assembly.loadForSnapshot(snapshot, service.namedAlbum)
                 Prepared(snapshot, references, jobId, captured, service.store, service.lifetime, service.namedAlbum, service.namedScope)
@@ -293,9 +310,15 @@ internal class RoomFreshExportAssembly private constructor(
                 if (!sameRow(row, running)) conflict(lease.jobId.value)
                 checkTerminalClocks(live, context)
                 val now = service.auditClock()
+                // A terminal job has no live writer that may still publish. The
+                // journal row is retained as evidence but must not stay in a
+                // retryable/active state, or the terminal gate can never retire
+                // a started attempt that failed after a retryable attempt.
+                val terminal = state == "FAILED" || state == "CANCELED"
                 write(now)
+                if (terminal) service.closeTerminalJournal(prepared.jobId.value, state, error.name, now)
                 checkTerminalClocks(live, context)
-                val held = service.namedScope != null // Preserve positive owner proof for any staged evidence after this unwind.
+                val held = service.namedScope != null && !terminal
                 if (service.store.updateLease(row.copy(state = state, leaseOwner = row.leaseOwner.takeIf { held },
                         leaseUntil = row.leaseUntil.takeIf { held }, errorCode = error.name, updatedAt = now),
                         lease.generation) != 1) conflict(lease.jobId.value)

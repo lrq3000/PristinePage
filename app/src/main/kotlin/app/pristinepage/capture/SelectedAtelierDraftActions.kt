@@ -2,6 +2,7 @@ package app.pristinepage.capture
 
 import android.content.Context
 import android.net.Uri
+import app.pristinepage.PristinePageApplication
 import app.pristinepage.core.pipeline.FallbackPolicy
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderPurpose
@@ -134,7 +135,7 @@ internal class SelectedAtelierDraftActions(
     suspend fun original(
         issuedAt: LibraryActivation, draft: AtelierDraftView, sourceId: String, longEdge: Int,
     ): OriginalPreviewBitmap = useDraft(issuedAt) { scope ->
-        val decoder = SourceDecoder(scope.originals(draft), inspector)
+        val decoder = SourceDecoder(scope.originals(draft), inspector, budget)
         decodeQueue.withLock { OriginalPreviewBitmapLoader(OriginalPreviewLoader(decoder, budget), budget).load(sourceId, longEdge) }
     }
 
@@ -213,9 +214,11 @@ internal class SelectedAtelierDraftActions(
     private fun invalidSelection() =
         PhotoSelection.Rejected(OperationError(OperationErrorCode.INVALID_INPUT, false, "invalid_photo_selection", null))
 
-    private fun renderer(originals: ScopedCommittedOriginals) =
-        DefaultRenderCoordinator(SourceDecoder(originals, inspector),
-            NeuralPageDetection.open(app, budget).geometryEngine(), AppearanceEngine(budget), queue = decodeQueue)
+    private fun renderer(originals: ScopedCommittedOriginals): DefaultRenderCoordinator {
+        val neural = NeuralPageDetection.open(app, budget, (app as? PristinePageApplication)?.services?.providerAppearanceRuntime())
+        return DefaultRenderCoordinator(SourceDecoder(originals, inspector, budget), neural.geometryEngine(),
+            AppearanceEngine(budget, neural.appearanceRuntime()), queue = decodeQueue)
+    }
 
     private suspend fun <T : Any> useDraft(
         issuedAt: LibraryActivation, operation: suspend (SelectedAtelierDraftStore.Scope) -> T,

@@ -44,6 +44,8 @@ class DerivedFilesTest {
             val root = root(); val store = store(root); val tx = UUID.randomUUID().toString(); val destination = target()
             assertThrows(Exception::class.java) { stage(store,destination,tx,writer = write) }
             assertNull(call(store,"recover",tx,null)); assertFalse(File(root,"renders").exists()); assertFalse(File(root,"staging/$tx/derived-seal.json").exists())
+            val partial = File(root,"staging/$tx/derived.part")
+            assertTrue("The retained partial must stay within the admitted derived extent", !partial.exists() || partial.length() <= 4)
         }
     }
 

@@ -51,7 +51,9 @@ internal fun curveActionDisplay(selected: Boolean, status: Availability, needed:
     return CurveActionDisplay(showAction, fits, budget)
 }
 
-internal class NeuralModelPicker(val service: NeuralPageDetection) {
+internal enum class NeuralPickerKind { DETECTION, CURVED, APPEARANCE }
+
+internal class NeuralModelPicker(val service: NeuralPageDetection, val kind: NeuralPickerKind) {
     var imports by mutableIntStateOf(0)
     var importing by mutableStateOf(false)
     var failed by mutableStateOf(false)
@@ -59,10 +61,15 @@ internal class NeuralModelPicker(val service: NeuralPageDetection) {
 }
 
 /** Register at the editor screen, not on its preview bitmap: Android stops that preview while Files owns the foreground. */
-@Composable internal fun rememberNeuralModelPicker(curved: Boolean = false): NeuralModelPicker? {
+@Composable internal fun rememberNeuralModelPicker(curved: Boolean = false): NeuralModelPicker? =
+    rememberNeuralModelPicker(if (curved) NeuralPickerKind.CURVED else NeuralPickerKind.DETECTION)
+
+@Composable internal fun rememberNeuralModelPicker(kind: NeuralPickerKind): NeuralModelPicker? {
     val context = LocalContext.current
     val app = context.applicationContext as? PristinePageApplication ?: return null
-    val model = remember(app, curved) { NeuralModelPicker(NeuralPageDetection.open(app, app.services.budget)) }
+    val model = remember(app, kind) {
+        NeuralModelPicker(NeuralPageDetection.open(app, app.services.budget, app.services.providerAppearanceRuntime()), kind)
+    }
     val scope = rememberCoroutineScope()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -73,8 +80,11 @@ internal class NeuralModelPicker(val service: NeuralPageDetection) {
                 withContext(Dispatchers.IO) {
                     val job = currentCoroutineContext()
                     val source = { app.contentResolver.openInputStream(uri) ?: throw IOException() }
-                    if (curved) model.service.importCurvedModel({ job.ensureActive() }, source)
-                    else model.service.importModel({ job.ensureActive() }, source)
+                    when (kind) {
+                        NeuralPickerKind.CURVED -> model.service.importCurvedModel({ job.ensureActive() }, source)
+                        NeuralPickerKind.APPEARANCE -> model.service.importAppearanceModel({ job.ensureActive() }, source)
+                        NeuralPickerKind.DETECTION -> model.service.importModel({ job.ensureActive() }, source)
+                    }
                 }
                 model.failed = false
             } catch (_: IOException) { model.failed = true }
@@ -84,6 +94,61 @@ internal class NeuralModelPicker(val service: NeuralPageDetection) {
     }
     SideEffect { model.launch = { picker.launch(arrayOf("*/*")) } }
     return model
+}
+
+/** Candidate card for the protected GC-only look. It never substitutes a classical result when unavailable. */
+@Composable internal fun NeuralIlluminationPanel(
+    model: NeuralModelPicker,
+    draft: Recipe?,
+    enabled: Boolean,
+    choose: (String) -> Unit,
+) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var status by remember(model) { mutableStateOf<Availability?>(null) }
+    LaunchedEffect(model, model.imports, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            status = withContext(Dispatchers.IO) {
+                val context = currentCoroutineContext()
+                model.service.appearanceAvailability { context.ensureActive() }
+            }
+        }
+    }
+    Text(stringResource(R.string.neural_illumination_title), style = androidx.compose.material3.MaterialTheme.typography.titleSmall)
+    Text(stringResource(R.string.neural_illumination_description), style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
+    val appearance = draft?.appearance as? app.pristinepage.core.recipe.AppearanceRecipe.ProviderAppearanceV1
+    when (status) {
+        Availability.READY -> {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for ((id, label, strength) in listOf(
+                    Triple("neural-light", R.string.neural_illumination_light, app.pristinepage.core.recipe.GcdrNetGc.LIGHT),
+                    Triple("neural-medium", R.string.neural_illumination_medium, app.pristinepage.core.recipe.GcdrNetGc.MEDIUM),
+                )) {
+                    androidx.compose.material3.FilterChip(
+                        selected = appearance != null && appearance.strength == strength && app.pristinepage.core.recipe.GcdrNetGc.supports(appearance),
+                        onClick = { choose(id) },
+                        enabled = enabled && !model.importing,
+                        label = { Text(stringResource(label)) },
+                        modifier = Modifier.testTag("editor-look-$id"),
+                    )
+                }
+            }
+            if (appearance != null && app.pristinepage.core.recipe.GcdrNetGc.supports(appearance)) {
+                Text(stringResource(R.string.neural_illumination_selected,
+                    if (appearance.strength == app.pristinepage.core.recipe.GcdrNetGc.LIGHT) stringResource(R.string.neural_illumination_light)
+                    else stringResource(R.string.neural_illumination_medium)))
+            } else Text(stringResource(R.string.neural_illumination_off), style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
+        }
+        Availability.NEEDS_MODEL, Availability.INVALID_MODEL -> {
+            Text(stringResource(R.string.neural_illumination_needs_model), style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
+            TextButton(onClick = model.launch, enabled = enabled && !model.importing) {
+                Text(stringResource(if (status == Availability.INVALID_MODEL) R.string.neural_illumination_repair else R.string.neural_illumination_import))
+            }
+        }
+        Availability.UNSUPPORTED, Availability.INSUFFICIENT_MEMORY, Availability.UNAVAILABLE ->
+            Text(stringResource(R.string.neural_illumination_unavailable), style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
+        null -> Unit
+    }
+    if (model.failed) Text(stringResource(R.string.neural_illumination_refused), style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
 }
 
 @Composable internal fun NeuralCurveAction(model: NeuralModelPicker, draft: Recipe, encodedBytes: Long?, enabled: Boolean, choose: () -> Unit) {

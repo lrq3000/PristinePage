@@ -22,7 +22,8 @@ import app.pristinepage.core.recipe.GeometryRecipe
 
 /** Private optional asset; one store and one detector serialize leases and inference across all editors in the process. All I/O and bitmap work is called off Main. */
 class NeuralPageDetection internal constructor(modelsDirectory: () -> Path, private val budget: ImageAllocationBudget,
-    private val supportedBuild: () -> Boolean, cpuAvailable: () -> Boolean) {
+    private val supportedBuild: () -> Boolean, cpuAvailable: () -> Boolean,
+    private val appearanceRuntime: ProviderAppearanceRuntime? = null) {
     enum class Availability { UNSUPPORTED, NEEDS_MODEL, INVALID_MODEL, INSUFFICIENT_MEMORY, READY, UNAVAILABLE }
 
     private val store by lazy {
@@ -36,9 +37,22 @@ class NeuralPageDetection internal constructor(modelsDirectory: () -> Path, priv
     private val curvedRenderer by lazy { UvDocRenderer({ spec, checkpoint -> store.acquire(spec, checkpoint) }, curved.asset, DocQuadCpuRuntime.uvdocInference) }
 
     fun geometryEngine() = GeometryEngine(budget, if (supportedBuild()) curvedRenderer else null)
-    fun recipeAdmission() = ClassicalRecipeAdmission { curvedAvailability() == Availability.READY }
+    fun recipeAdmission() = ClassicalRecipeAdmission(appearanceRuntime) { curvedAvailability() == Availability.READY }
     fun availability(checkpoint: () -> Unit = {}) = availability(manifest) { registry.states(checkpoint).single() }
     fun curvedAvailability(checkpoint: () -> Unit = {}) = availability(curved) { curvedRegistry.states(checkpoint).single() }
+    fun appearanceRuntime(): ProviderAppearanceRuntime? = appearanceRuntime
+    fun appearanceReference(): app.pristinepage.core.recipe.ProviderReference? = appearanceRuntime?.reference
+    fun appearanceAvailability(checkpoint: () -> Unit = {}): Availability =
+        when (appearanceRuntime?.availability(checkpoint)) {
+            ProviderAppearanceRuntime.Availability.READY -> Availability.READY
+            ProviderAppearanceRuntime.Availability.NEEDS_MODEL -> Availability.NEEDS_MODEL
+            ProviderAppearanceRuntime.Availability.INVALID_MODEL -> Availability.INVALID_MODEL
+            ProviderAppearanceRuntime.Availability.INSUFFICIENT_MEMORY -> Availability.INSUFFICIENT_MEMORY
+            ProviderAppearanceRuntime.Availability.UNAVAILABLE -> Availability.UNAVAILABLE
+            ProviderAppearanceRuntime.Availability.UNSUPPORTED, null -> Availability.UNSUPPORTED
+        }
+    fun importAppearanceModel(checkpoint: () -> Unit, source: () -> InputStream) =
+        (appearanceRuntime ?: throw java.io.IOException("appearance_runtime_unavailable")).importModel(checkpoint, source)
 
     val availableBytes get() = budget.availableBytes
     val capacityBytes get() = budget.capacityBytes
@@ -112,10 +126,13 @@ class NeuralPageDetection internal constructor(modelsDirectory: () -> Path, priv
 
     companion object {
         private var instance: NeuralPageDetection? = null
-        @Synchronized fun open(context: Context, budget: ImageAllocationBudget): NeuralPageDetection {
+        @Synchronized fun open(context: Context, budget: ImageAllocationBudget,
+            appearanceRuntime: ProviderAppearanceRuntime? = null): NeuralPageDetection {
             val app = context.applicationContext
-            return instance ?: NeuralPageDetection({ app.noBackupFilesDir.toPath().resolve("geometry-models") }, budget,
-                { DocQuadCpuRuntime.supportedBuild }, DocQuadCpuRuntime::available).also { instance = it }
+            val existing = instance
+            if (existing != null && (appearanceRuntime == null || existing.appearanceRuntime() != null)) return existing
+            return NeuralPageDetection({ app.noBackupFilesDir.toPath().resolve("geometry-models") }, budget,
+                { DocQuadCpuRuntime.supportedBuild }, DocQuadCpuRuntime::available, appearanceRuntime).also { instance = it }
         }
     }
 }

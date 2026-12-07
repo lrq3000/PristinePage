@@ -55,7 +55,7 @@ class UvDocNamedExportJourneyTest {
             val original = try {
                 ByteArrayOutputStream().use { out -> check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)); out.toByteArray() }
             } finally { bitmap.recycle() }
-            val graph = ApplicationServices(context, budget, { original.inputStream() }) { _, _ -> neural }.imports()
+            val graph = ApplicationServices(context, budget, { original.inputStream() }) { _, _, _ -> neural }.imports()
             graph.store.use { store ->
                 val title = "Synthetic curve"
                 val document = store.documents.createDocument(title)

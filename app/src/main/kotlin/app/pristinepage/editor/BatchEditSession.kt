@@ -7,6 +7,7 @@ import app.pristinepage.core.pipeline.RenderPurpose
 import app.pristinepage.core.pipeline.RenderRequest
 import app.pristinepage.core.recipe.AppearanceRecipe
 import app.pristinepage.core.recipe.BinaryRecipe
+import app.pristinepage.core.recipe.GcdrNetGc
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.data.model.*
 import kotlinx.coroutines.CancellationException
@@ -16,7 +17,8 @@ import kotlinx.coroutines.ensureActive
 internal enum class BatchLook(val card: EditorLookCard) {
     NONE(EditorLookCard.NONE), PAPER(EditorLookCard.PAPER), NATURAL(EditorLookCard.NATURAL),
     GRAY(EditorLookCard.GRAY), BINARY(EditorLookCard.BINARY), DOCUMENT_COLOR(EditorLookCard.DOCUMENT_COLOR),
-    PAPER_SHADOW(EditorLookCard.PAPER_SHADOW), COLOR_BOOST(EditorLookCard.COLOR_BOOST);
+    PAPER_SHADOW(EditorLookCard.PAPER_SHADOW), COLOR_BOOST(EditorLookCard.COLOR_BOOST),
+    NEURAL_LIGHT(EditorLookCard.NEURAL_LIGHT), NEURAL_MEDIUM(EditorLookCard.NEURAL_MEDIUM);
 
     val recipeId: String get() = card.id
 }
@@ -111,9 +113,11 @@ internal class BatchEditSession(pages: List<EditablePage>,
     fun appearanceStrength(): BatchValue<Double?> = selectedValue(Recipe::batchStrength)
     val canSetAppearanceStrength: Boolean get() {
         val first = selected.firstOrNull()?.let(current::getValue) ?: return false
+        if (first.appearance is AppearanceRecipe.ProviderAppearanceV1) return false
         return selected.all {
             val recipe = current.getValue(it)
-            recipe.batchStrength() != null && recipe.appearance::class == first.appearance::class
+            recipe.appearance !is AppearanceRecipe.ProviderAppearanceV1 &&
+                recipe.batchStrength() != null && recipe.appearance::class == first.appearance::class
         }
     }
 
@@ -267,6 +271,15 @@ internal fun Recipe.batchCorrection(): BatchCorrection = when (binary) {
         is AppearanceRecipe.DocumentColorV1 -> BatchCorrection(BatchLook.DOCUMENT_COLOR)
         is AppearanceRecipe.PaperShadowV1 -> BatchCorrection(BatchLook.PAPER_SHADOW)
         is AppearanceRecipe.ColorBoostV1 -> BatchCorrection(BatchLook.COLOR_BOOST)
+        is AppearanceRecipe.ProviderAppearanceV1 -> {
+            val provider = appearance as AppearanceRecipe.ProviderAppearanceV1
+            when {
+                !GcdrNetGc.supports(provider) -> BatchCorrection(null)
+                provider.strength == GcdrNetGc.LIGHT -> BatchCorrection(BatchLook.NEURAL_LIGHT)
+                provider.strength == GcdrNetGc.MEDIUM -> BatchCorrection(BatchLook.NEURAL_MEDIUM)
+                else -> BatchCorrection(null)
+            }
+        }
         else -> BatchCorrection(null)
     }
 }
@@ -277,5 +290,6 @@ internal fun Recipe.batchStrength(): Double? = if (binary is BinaryRecipe.Sauvol
     is AppearanceRecipe.DocumentColorV1 -> method.strength
     is AppearanceRecipe.PaperShadowV1 -> method.strength
     is AppearanceRecipe.ColorBoostV1 -> method.strength
+    is AppearanceRecipe.ProviderAppearanceV1 -> if (GcdrNetGc.supports(method)) method.strength else null
     else -> null
 }

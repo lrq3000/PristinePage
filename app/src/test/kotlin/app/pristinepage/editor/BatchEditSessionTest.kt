@@ -6,6 +6,7 @@ import app.pristinepage.core.recipe.AppearanceRecipe
 import app.pristinepage.core.recipe.BinaryRecipe
 import app.pristinepage.core.recipe.DenoiseRecipe
 import app.pristinepage.core.recipe.DetailRecipe
+import app.pristinepage.core.recipe.GcdrNetGc
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.core.recipe.SourceBinding
@@ -342,6 +343,25 @@ class BatchEditSessionTest {
         assertTrue(session.recipes.values.all { it == f.original })
         assertEquals(0, f.saves)
     }
+
+    @Test fun neuralPresetsShowTheirCorrectionButRefuseAnArbitraryBatchStrength() = runTest {
+        val f = Fixture()
+        val light = f.original.copy(appearance = neural(GcdrNetGc.LIGHT))
+        val session = f.session(initialSelection = setOf(f.ids[0]), initialRecipes = listOf(light))
+        assertEquals(BatchValue.Shared(BatchCorrection(BatchLook.NEURAL_LIGHT)), session.correction())
+        assertEquals(BatchValue.Shared(GcdrNetGc.LIGHT), session.appearanceStrength())
+        assertFalse(session.canSetAppearanceStrength)
+        assertNotNull(session.setAppearanceStrength(50))
+        assertEquals(light, session.recipes.getValue(f.ids[0]))
+        assertNull(session.chooseLook(BatchLook.NEURAL_MEDIUM))
+        assertEquals(neural(GcdrNetGc.MEDIUM), session.recipes.getValue(f.ids[0]).appearance)
+        assertEquals(BatchValue.Shared(BatchCorrection(BatchLook.NEURAL_MEDIUM)), session.correction())
+    }
+
+    private fun neural(strength: Double) = AppearanceRecipe.ProviderAppearanceV1(
+        GcdrNetGc.PROVIDER_ID, GcdrNetGc.CONTRACT_VERSION, GcdrNetGc.ASSET_SHA256,
+        GcdrNetGc.VARIANT_ID, GcdrNetGc.PROFILE_SHA256, strength,
+    )
 
     private class Fixture {
         private val document = DocumentId(UUID.randomUUID().toString())

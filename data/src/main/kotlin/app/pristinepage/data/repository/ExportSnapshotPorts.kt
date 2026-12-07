@@ -12,7 +12,7 @@ interface ExportSnapshotQueries {
     fun insertSnapshot(row: ExportSnapshotRow)
     fun insertExportPage(row: ExportPageRow)
     fun insertExportAssetPin(row: AssetPinRow): Unit = throw UnsupportedOperationException("Export asset pins unavailable")
-    fun matchesExportAssetPin(owner: String, hash: String, provider: String, manifest: ByteArray): Boolean = false
+    fun matchesExportAssetPin(owner: String, hash: String, provider: String, manifest: ByteArray, expectedCount: Int = 1): Boolean = false
     /** Null is an exact key miss; an invalid matched ID is returned as a non-null sentinel. */
     fun renderJobIdByKey(key: String): String?
     fun renderJobReadIsBounded(jobId: String, expectedInputBytes: Int): Boolean?

@@ -19,6 +19,16 @@ import java.io.OutputStream
 import java.util.UUID
 import kotlinx.coroutines.*
 
+/** A cancellation may release a lease only when there is no owner or that owner is positively ENDED. */
+internal fun cancellationMayClearLease(owner: String?, state: LeaseOwnerState?): Boolean =
+    owner == null || state == LeaseOwnerState.ENDED
+
+/** The ENDED decision is valid only for the exact lease row observed before the decision. */
+internal fun cancellationLeaseStillCurrent(
+    observedOwner: String?, observedUntil: Long?, observedAttempt: Long,
+    currentOwner: String?, currentUntil: Long?, currentAttempt: Long,
+): Boolean = observedOwner == currentOwner && observedUntil == currentUntil && observedAttempt == currentAttempt
+
 /** Foreground and resumed production of one named artifact through the same private readiness transaction. */
 class NamedAlbumExports internal constructor(private val store: PrivateImportStore.ExportComposition) {
     interface Encoder {
@@ -158,19 +168,40 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
                 }
                 val (observed, captured) = observation
                 if (captured == null) return@retain checkNotNull(terminalDisposition(observed))
+                // A cancellation requested after a process death can retire only
+                // when the named writer is positively ENDED. A live writer keeps
+                // the lease until its own unwind clears it after the terminal
+                // journal; UNKNOWN remains conservative and is not released.
+                val ownerState = observed.leaseOwner?.let { store.owners.refresh(it) }
+                if (!cancellationMayClearLease(observed.leaseOwner, ownerState)) {
+                    return@retain NamedExportDisposition.UNSETTLED
+                }
+                val endedOwner = observed.leaseOwner != null && ownerState == LeaseOwnerState.ENDED
                 val frozen = captured.authenticate()
                 val id = frozen.snapshotId
                 metadata.transaction {
                     val job = readScopedJob(ticket)
                     terminalDisposition(job)?.let { return@transaction it }
+                    // Tie the ENDED decision to the exact observed lease. A retry
+                    // may have reclaimed the slot between the two reads; a new
+                    // live owner must never be cleared with the old decision.
+                    if (!cancellationLeaseStillCurrent(observed.leaseOwner, observed.leaseUntil, observed.attempt,
+                            job.leaseOwner, job.leaseUntil, job.attempt)
+                    ) refuse(id.value, OperationErrorCode.REVISION_CONFLICT, "named_export_cancellation_race")
                     verifyJob(ticket, frozen, job)
                     captured.requireSameContent(RoomExportSnapshots.SnapshotRead.capture(dao, id, System::currentTimeMillis, freshOnly = true))
                     context.ensureActive()
+                    val now = System.currentTimeMillis()
                     if (dao.transitionNamedJob(job.jobId, namedExportScope(ticket.activation), job.state, job.attempt,
                             job.leaseOwner, job.leaseUntil, job.updatedAt, job.errorCode, "CANCELED",
-                            job.leaseOwner, job.leaseUntil, OperationErrorCode.CANCELED.name, System.currentTimeMillis()) != 1 ||
+                            job.leaseOwner.takeUnless { endedOwner }, job.leaseUntil.takeUnless { endedOwner },
+                            OperationErrorCode.CANCELED.name, now) != 1 ||
                         dao.failNamedAlbumSnapshot(id.value, captured.record.snapshotSha256, "CANCELED") != 1
                     ) refuse(id.value, OperationErrorCode.REVISION_CONFLICT, "named_export_snapshot_changed")
+                    // A previous retryable attempt leaves a RETRYABLE journal.
+                    // The job is now terminal, so close that evidence row in the
+                    // same transaction; the row is retained, never deleted.
+                    dao.closeNamedExportJournal(job.jobId, "CANCELED", OperationErrorCode.CANCELED.name, now)
                     context.ensureActive()
                     NamedExportDisposition.CANCELED
                 }
@@ -189,7 +220,42 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
      * Explicit, metadata-only retirement of an unstarted canceled request. Ready exports, attempted jobs and all filesystem evidence are outside this command.
      * Its snapshot header and canonical job remain as no-replay evidence. Other owners' source pins are neither removed nor reinterpreted.
      */
-    suspend fun retireUnstarted(ticket: NamedExportTicket): Boolean = withContext(Dispatchers.IO) {
+    suspend fun retireUnstarted(ticket: NamedExportTicket): Boolean = retire(ticket, terminal = false)
+
+    /**
+     * Terminal retirement of a failed, interrupted or started-canceled named request
+     * after its lease is gone and before any ready artifact exists. It releases the
+     * exact export-page/source pins, deletes the export pages and expires the
+     * snapshot; the terminal job and journal rows remain as evidence. It refuses a
+     * live lease, a ready artifact, a rendered page or a job pin it does not own.
+     */
+    suspend fun retireTerminal(ticket: NamedExportTicket): Boolean = retire(ticket, terminal = true)
+
+    /**
+     * Durable discovery for the case where the in-memory retained ticket is
+     * gone after process death. It names only bounded terminal jobs that still
+     * pass the exact lease/artifact/rendered/pin gates and retries each through
+     * the same atomic [retireTerminal]. It never invents a new export or grants
+     * access to an unverified artifact.
+     */
+    suspend fun retireTerminalOrphans(activation: LibraryActivation): Int = withContext(Dispatchers.IO) {
+        val scope = namedExportScope(activation)
+        val candidates = metadata.transaction { dao.terminalNamedRetirementCandidates(scope) }
+        var retired = 0
+        for (id in candidates) {
+            try {
+                if (retireTerminal(NamedExportTicket(activation, JobId(id)))) retired++
+            } catch (canceled: CancellationException) { throw canceled }
+            catch (_: Exception) {
+                // One damaged candidate must not prevent later exact gates from
+                // retiring. The failure remains observable through the unchanged
+                // candidate row and the returned count.
+            }
+        }
+        retired
+    }
+
+    private suspend fun retire(ticket: NamedExportTicket, terminal: Boolean): Boolean = withContext(Dispatchers.IO) {
         val context = currentCoroutineContext()
         val key = ticket.jobId
         storage(key.value) {
@@ -197,12 +263,21 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
                 store.owners.withOrdinaryDerivedLane(key) retirement@{
                     val scope = namedExportScope(ticket.activation)
                     val owner = artifactOwner(key)
+                    fun allowed(): Boolean {
+                        val current = readScopedJob(ticket)
+                        val snapshot = current.snapshotId ?: return false
+                        return if (terminal) {
+                            dao.terminalNamedRetirementAllowed(key.value, snapshot, scope)
+                        } else {
+                            dao.unstartedNamedRetirementAllowed(key.value, snapshot, owner, scope)
+                        }
+                    }
                     val captured = metadata.transaction {
                         val job = readScopedJob(ticket)
                         val id = ExportSnapshotId(checkNotNull(job.snapshotId))
-                        if (!dao.unstartedNamedRetirementAllowed(key.value, id.value, owner, scope)) return@transaction null
+                        if (!allowed()) return@transaction null
                         job to RoomExportSnapshots.SnapshotRead.capture(dao, id, System::currentTimeMillis,
-                            detach = true, canceledRetirement = true)
+                            detach = true, canceledRetirement = !terminal, terminalRetirement = terminal)
                     } ?: return@retirement false
                     val (job, before) = captured
                     val frozen = before.authenticate()
@@ -210,18 +285,27 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
                     val now = System.currentTimeMillis()
                     metadata.transaction {
                         context.ensureActive()
-                        if (!dao.unstartedNamedRetirementAllowed(key.value, id.value, owner, scope) ||
-                            !sameJob(job, readScopedJob(ticket))) return@transaction false
+                        if (!allowed() || !sameJob(job, readScopedJob(ticket))) return@transaction false
                         verifyJob(ticket, frozen, job)
-                        before.requireSameContent(RoomExportSnapshots.SnapshotRead.capture(dao, id, { now }, canceledRetirement = true))
+                        before.requireSameContent(RoomExportSnapshots.SnapshotRead.capture(dao, id, { now },
+                            canceledRetirement = !terminal, terminalRetirement = terminal))
                         val pins = frozen.pages.map { page ->
                             val pageOwner = "export-page-v1/${id.value}/${page.ordinal}"
                             val source = page.sourceId.value
-                            if (page.assetSetHash == OrdinaryExportProfile.uvDocAssetSetHash) {
-                                // Capture validated the singleton pin. Remove it only in this atomic retirement of its exact owner.
-                                if (frozen.settings.format != ExportFormat.JPEG || dao.releaseExportAssetPin(pageOwner,
+                            val hasUv = page.assetSetHash == OrdinaryExportProfile.uvDocAssetSetHash ||
+                                page.assetSetHash == OrdinaryExportProfile.uvDocGcAssetSetHash
+                            val hasGc = page.assetSetHash == OrdinaryExportProfile.gcAssetSetHash ||
+                                page.assetSetHash == OrdinaryExportProfile.uvDocGcAssetSetHash
+                            if (hasUv) {
+                                // Capture validated the exact pin. Remove it only in this atomic retirement of its owner.
+                                if (frozen.settings.format !in setOf(ExportFormat.JPEG, ExportFormat.IMAGE_ZIP) || dao.releaseExportAssetPin(pageOwner,
                                         app.pristinepage.core.recipe.PaddleUvDoc.SHA256, app.pristinepage.core.recipe.PaddleUvDoc.ID, page.providers) != 1) integrity(id.value)
-                            } else if (page.assetSetHash != OrdinaryExportProfile.emptyAssetSetHash) integrity(id.value)
+                            }
+                            if (hasGc) {
+                                if (frozen.settings.format !in setOf(ExportFormat.JPEG, ExportFormat.IMAGE_ZIP) || dao.releaseExportAssetPin(pageOwner,
+                                        app.pristinepage.core.recipe.GcdrNetGc.ASSET_SHA256, app.pristinepage.core.recipe.GcdrNetGc.PROVIDER_ID, page.providers) != 1) integrity(id.value)
+                            }
+                            if (!hasUv && !hasGc && page.assetSetHash != OrdinaryExportProfile.emptyAssetSetHash) integrity(id.value)
                             if (page.acceptedRenderId != null || !page.masks.contentEquals("[]".encodeToByteArray()) ||
                                 !dao.exactNamedExportPin(pageOwner, source) || dao.namedRetirementHasOtherPin(pageOwner)
                             ) integrity(id.value)
@@ -239,8 +323,12 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
                                 metadata.queries.setSourceRefCount(source, remaining) != 1 || dao.namedSourceCounter(source) != remaining
                             ) integrity(id.value)
                         }
-                        if (dao.deleteRetiredNamedPages(id.value) != pins.size ||
-                            dao.expireCanceledNamedSnapshot(id.value, frozen.snapshotHash) != 1) integrity(id.value)
+                        val expired = if (terminal) {
+                            dao.expireTerminalNamedSnapshot(id.value, frozen.snapshotHash)
+                        } else {
+                            dao.expireCanceledNamedSnapshot(id.value, frozen.snapshotHash)
+                        }
+                        if (dao.deleteRetiredNamedPages(id.value) != pins.size || expired != 1) integrity(id.value)
                         context.ensureActive()
                         true
                     }

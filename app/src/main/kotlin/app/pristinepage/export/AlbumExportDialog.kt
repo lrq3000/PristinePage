@@ -130,6 +130,7 @@ import java.util.Locale
                     ExportNotice.PARTIAL_OUTPUT -> R.string.album_export_partial
                     ExportNotice.CHOOSER_OPEN_FAILED -> R.string.album_export_chooser_failed
                     ExportNotice.STOPPED_SHARING -> R.string.album_export_stopped
+                    ExportNotice.RETIREMENT_PENDING -> R.string.album_export_cleanup_pending
                 })) }
             }
         },

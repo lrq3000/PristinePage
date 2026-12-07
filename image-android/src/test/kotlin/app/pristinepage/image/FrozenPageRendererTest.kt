@@ -6,6 +6,8 @@ import app.pristinepage.core.recipe.*
 import app.pristinepage.data.db.ExportPageRow
 import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.*
+import app.pristinepage.image.export.OrdinaryFrozenPageRequest
+import app.pristinepage.image.provider.ProviderAppearanceRuntime
 import java.io.File
 import java.lang.reflect.InvocationTargetException
 import java.security.MessageDigest
@@ -40,6 +42,43 @@ class FrozenPageRendererTest {
             return kind.getConstructor(CommittedSources::class.java,RenderCoordinator::class.java,String::class.java,String::class.java,String::class.java,String::class.java,CoroutineDispatcher::class.java).newInstance(sources,renderer,"classical-v1","lossless-rgb-v1","cpu-reference","RGB8",dispatcher)
         }
     }
+    private class ReadyProvider : ProviderAppearanceRuntime {
+        override val reference = GcdrNetGc.reference
+        override val runtime = GcdrNetGc.RUNTIME
+        override val precision = GcdrNetGc.PRECISION
+        override val assetBytes = GcdrNetGc.ASSET_BYTES
+        override fun availability(checkpoint: () -> Unit) = ProviderAppearanceRuntime.Availability.READY
+        override fun importModel(checkpoint: () -> Unit, source: () -> java.io.InputStream) = Unit
+        override fun workspaceBytes(width: Int, height: Int) = GcdrNetGc.workspaceBytes(width, height)
+        override fun render(input: RgbImage, recipe: AppearanceRecipe.ProviderAppearanceV1,
+            protection: app.pristinepage.core.image.ProtectionMask?, checkpoint: () -> Unit): RgbImage =
+            error("request admission test must not render")
+    }
+
+    @Test fun providerContainingPdfOrZipRequestNeedsTheVerifiedAssetGate() = runTest {
+        val f = Fixture()
+        val profile = OrdinaryExportProfile("classical-v1", "lossless-rgb-v1", "cpu-reference", "RGB8")
+        val gc = AppearanceRecipe.ProviderAppearanceV1(
+            GcdrNetGc.PROVIDER_ID, GcdrNetGc.CONTRACT_VERSION, GcdrNetGc.ASSET_SHA256,
+            GcdrNetGc.VARIANT_ID, GcdrNetGc.PROFILE_SHA256, GcdrNetGc.MEDIUM,
+        )
+        val recipe = Recipe(geometry = GeometryRecipe.None(f.binding), appearance = gc)
+        val row = f.row.copy(
+            recipe = RecipeCodec.encode(recipe),
+            recipeSha256 = RecipeCodec.hash(recipe),
+            providers = profile.providerDescriptor(null, gc),
+            assetSetSha256 = profile.assetSetHash(null, gc),
+            outputWidth = 3, outputHeight = 2,
+            requestedOutputWidth = 3, requestedOutputHeight = 2,
+        )
+        val page = f.snapshot(row)
+        val requests = OrdinaryFrozenPageRequest(profile, ReadyProvider())
+        rejected(OperationErrorCode.PROVIDER_UNAVAILABLE) { requests.build(page, allowUvDoc = false) }
+        val allowed = requests.build(page, allowUvDoc = true)
+        assertEquals(recipe, allowed.recipe)
+        assertEquals(OutputSpec(PixelSize(3, 2), RenderPurpose.EXPORT), allowed.output)
+    }
+
     private suspend fun render(consumer: Any, page: ExportPageSnapshot): RenderResult = suspendCoroutineUninterceptedOrReturn { continuation ->
         try { consumer.javaClass.getMethod("render",ExportPageSnapshot::class.java,Continuation::class.java).invoke(consumer,page,continuation) }
         catch (error: InvocationTargetException) { throw error.targetException }

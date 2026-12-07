@@ -50,12 +50,28 @@ internal class AlbumExportViewModel(application: Application, private val servic
 
     fun show(issuedAt: LibraryActivation?) {
         if (activation == issuedAt) return
+        val previousActivation = activation
+        val previousTicket = current.value.retainedTicket
         activation = issuedAt
         completed = null
         generating = null
         picker?.result?.complete(null) // Let the issuing lease finish its own journal, without binding a target.
         share = null
         current.value = AlbumExportState(busy = current.value.busy)
+        // A library/activation switch must not silently drop a terminal ticket
+        // and make its pins unreachable. Retry the same durable, gated cleanup
+        // for the old activation without binding the new dialog to it.
+        if (previousActivation != null && previousTicket != null) {
+            viewModelScope.launch {
+                try {
+                    services.useDefaultAlbumExport(previousActivation) { store, confirm ->
+                        confirm()
+                        store.retireTerminalOrphans(previousActivation)
+                    }
+                } catch (canceled: CancellationException) { throw canceled }
+                catch (_: Exception) { /* Best-effort; the durable candidate remains for a later open. */ }
+            }
+        }
     }
 
     fun review(issuedAt: LibraryActivation, overview: DocumentOverview, selected: Set<PageId>?) {
@@ -71,6 +87,17 @@ internal class AlbumExportViewModel(application: Application, private val servic
         val format = if (review.pages.size == 1) ExportFormat.JPEG else ExportFormat.IMAGE_ZIP
         current.value = AlbumExportState(review = review, visible = true, format = format)
         run(issuedAt) {
+            // A terminal job whose ticket was lost on process death still owns
+            // export-page/provider pins. Retry the exact durable cleanup when the
+            // export dialog is opened; a failure here must not block a fresh
+            // review, so the gated service remains the authority.
+            try {
+                services.useDefaultAlbumExport(issuedAt) { store, confirm ->
+                    confirm()
+                    store.retireTerminalOrphans(issuedAt)
+                }
+            } catch (canceled: CancellationException) { throw canceled }
+            catch (_: Exception) { /* Cleanup is best-effort on open; the gated service remains the authority. */ }
             val pages = services.loadDefaultAlbumExport(issuedAt, review)
             if (activation == issuedAt) current.value = current.value.copy(pages = pages)
         }
@@ -119,24 +146,75 @@ internal class AlbumExportViewModel(application: Application, private val servic
 
     fun checkExport() {
         if (!current.value.visible) return
-        val request = generating ?: return
         val issuedAt = activation ?: return
-        run(issuedAt) { withContext(NonCancellable) { refresh(issuedAt, request, retryUnsettled = true) } }
+        val request = generating
+        if (request != null) {
+            run(issuedAt) { withContext(NonCancellable) { refresh(issuedAt, request, retryUnsettled = true) } }
+            return
+        }
+        // A terminal disposition clears `generating`, but keeps the ticket when
+        // retirement failed. The dialog's Check action must be able to retry that
+        // exact cleanup instead of silently doing nothing.
+        val ticket = current.value.retainedTicket ?: return
+        run(issuedAt) { withContext(NonCancellable) { retryRetained(issuedAt, ticket) } }
     }
+
+    /**
+     * Retry terminal cleanup without inventing a new export attempt. The ticket
+     * is cleared only after the exact retirement succeeds; otherwise the durable
+     * job and its ticket stay visible for another Check.
+     */
+    private suspend fun retryRetained(issuedAt: LibraryActivation, ticket: NamedExportTicket) {
+        val settled = try {
+            services.useDefaultAlbumExport(issuedAt) { store, confirm ->
+                confirm()
+                val disposition = store.status(ticket)
+                val retired = when (disposition) {
+                    NamedExportDisposition.CANCELED ->
+                        retirementAttempt { store.retireUnstarted(ticket) } ||
+                            retirementAttempt { store.retireTerminal(ticket) }
+                    NamedExportDisposition.FAILED -> retirementAttempt { store.retireTerminal(ticket) }
+                    else -> false
+                }
+                disposition to retired
+            }
+        } catch (canceled: CancellationException) { throw canceled }
+        catch (_: Exception) { null }
+        if (activation != issuedAt || generating != null) return
+        val retired = settled?.second == true
+        current.value = current.value.copy(
+            retainedTicket = ticket.takeUnless { retired },
+            notice = if (retired) null else ExportNotice.RETIREMENT_PENDING,
+        )
+    }
+
+    private suspend fun retirementAttempt(block: suspend () -> Boolean): Boolean =
+        try { block() } catch (canceled: CancellationException) { throw canceled } catch (_: Exception) { false }
 
     private suspend fun refresh(issuedAt: LibraryActivation, request: NamedExportRequest, retryUnsettled: Boolean) {
         val ticket = checkNotNull(request.ticket)
-        val observed = try {
+        val settled = try {
             services.useDefaultAlbumExport(issuedAt) { store, confirm ->
                 confirm()
                 val outcome = request.settle(retryUnsettled, store::settleCancellation) ?: store.status(ticket)
                 // A Cancel may arrive during the status read after a foreground error.
-                request.settle(cancel = store::settleCancellation) ?: outcome
+                val observed = request.settle(cancel = store::settleCancellation) ?: outcome
+                val retired = when (observed) {
+                    NamedExportDisposition.CANCELED ->
+                        retirementAttempt { store.retireUnstarted(ticket) } ||
+                            retirementAttempt { store.retireTerminal(ticket) }
+                    NamedExportDisposition.FAILED -> retirementAttempt { store.retireTerminal(ticket) }
+                    else -> false
+                }
+                observed to retired
             }
-        } catch (_: Exception) { NamedExportDisposition.UNSETTLED }
+        } catch (_: Exception) { NamedExportDisposition.UNSETTLED to false }
+        val observed = settled.first
+        val retired = settled.second
         if (generating !== request || activation != issuedAt) return
         val finished = observed == NamedExportDisposition.CANCELED || observed == NamedExportDisposition.FAILED
-        current.value = current.value.copy(disposition = observed, retainedTicket = ticket.takeUnless { finished })
+        current.value = current.value.copy(disposition = observed,
+            retainedTicket = ticket.takeUnless { finished && retired })
         when (observed) {
             NamedExportDisposition.READY -> {
                 deliver(issuedAt, services.reopenDefaultNamedExport(ticket))

@@ -17,9 +17,9 @@ internal data class NamedWakeRow(val position: Long, val jobId: String?)
     @Insert(onConflict = OnConflictStrategy.ABORT)
     abstract override fun insertExportAssetPin(row: AssetPinRow)
 
-    @Query("""SELECT COUNT(*)=1 AND COUNT(CASE WHEN assetSha256=:hash AND providerId=:provider AND manifest=:manifest THEN 1 END)=1
+    @Query("""SELECT COUNT(*)=:expectedCount AND COUNT(CASE WHEN assetSha256=:hash AND providerId=:provider AND manifest=:manifest THEN 1 END)=1
         FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner""")
-    abstract override fun matchesExportAssetPin(owner: String, hash: String, provider: String, manifest: ByteArray): Boolean
+    abstract override fun matchesExportAssetPin(owner: String, hash: String, provider: String, manifest: ByteArray, expectedCount: Int): Boolean
 
     @Query("""DELETE FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner AND assetSha256=:hash AND providerId=:provider AND manifest=:manifest""")
     internal abstract fun releaseExportAssetPin(owner: String, hash: String, provider: String, manifest: ByteArray): Int
@@ -463,6 +463,45 @@ internal data class NamedWakeRow(val position: Long, val jobId: String?)
         AND NOT EXISTS(SELECT 1 FROM SourceReference WHERE ownerType='JOB' AND ownerId=:jobId)""")
     internal abstract fun unstartedNamedRetirementAllowed(jobId: String, snapshot: String, owner: String, scope: ByteArray): Boolean
 
+    @Query("""SELECT EXISTS(SELECT 1 FROM Job j JOIN ExportSnapshot s ON s.snapshotId=j.snapshotId
+        WHERE j.jobId=:jobId AND s.snapshotId=:snapshot AND j.kind='ALBUM_ARTIFACT' AND j.checkpoint=:scope
+            AND j.state IN ('CANCELED','FAILED','INTERRUPTED')
+            AND j.leaseOwner IS NULL AND j.leaseUntil IS NULL
+            AND s.state IN ('CANCELED','FAILED','FROZEN'))
+        AND NOT EXISTS(SELECT 1 FROM Job WHERE snapshotId=:snapshot AND jobId<>:jobId)
+        AND NOT EXISTS(SELECT 1 FROM FileTransaction WHERE kind='EXPORT' AND ownerId='named-album-v1:'||:jobId
+            AND state NOT IN ('FAILED','CANCELED','COMMITTED','RETRYABLE'))
+        AND NOT EXISTS(SELECT 1 FROM ExportArtifact WHERE snapshotId=:snapshot)
+        AND NOT EXISTS(SELECT 1 FROM RenderedPage WHERE jobId=:jobId)
+        AND NOT EXISTS(SELECT 1 FROM SourceReference WHERE ownerType='JOB' AND ownerId=:jobId)""")
+    internal abstract fun terminalNamedRetirementAllowed(jobId: String, snapshot: String, scope: ByteArray): Boolean
+
+    /** Close a terminal attempt's journal without erasing its evidence row. */
+    @Query("""UPDATE FileTransaction SET state=:next, errorCode=:error, updatedAt=:now
+        WHERE kind='EXPORT' AND ownerId='named-album-v1:'||:jobId
+        AND state NOT IN ('COMMITTED','FAILED','CANCELED')""")
+    internal abstract fun closeNamedExportJournal(jobId: String, next: String, error: String, now: Long): Int
+
+    /**
+     * Discovery of terminal named jobs whose exact retirement is still legal.
+     * The filters match the atomic gate so non-retirable rows cannot starve a
+     * later candidate; the caller still retries each gate atomically. This query
+     * only names candidates and grants no file or artifact authority.
+     */
+    @Query("""SELECT j.jobId FROM Job j JOIN ExportSnapshot s ON s.snapshotId=j.snapshotId
+        WHERE j.kind='ALBUM_ARTIFACT' AND j.checkpoint=:scope
+            AND j.state IN ('CANCELED','FAILED','INTERRUPTED')
+            AND j.leaseOwner IS NULL AND j.leaseUntil IS NULL
+            AND s.state IN ('CANCELED','FAILED','FROZEN')
+            AND NOT EXISTS(SELECT 1 FROM Job WHERE snapshotId=s.snapshotId AND jobId<>j.jobId)
+            AND NOT EXISTS(SELECT 1 FROM FileTransaction WHERE kind='EXPORT' AND ownerId='named-album-v1:'||j.jobId
+                AND state NOT IN ('FAILED','CANCELED','COMMITTED','RETRYABLE'))
+            AND NOT EXISTS(SELECT 1 FROM ExportArtifact WHERE snapshotId=s.snapshotId)
+            AND NOT EXISTS(SELECT 1 FROM RenderedPage WHERE jobId=j.jobId)
+            AND NOT EXISTS(SELECT 1 FROM SourceReference WHERE ownerType='JOB' AND ownerId=j.jobId)
+        ORDER BY j.updatedAt""")
+    internal abstract fun terminalNamedRetirementCandidates(scope: ByteArray): List<String>
+
     @Query("""SELECT EXISTS(SELECT 1 FROM MaskReference WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner)
         OR EXISTS(SELECT 1 FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner)
         OR EXISTS(SELECT 1 FROM RenderReference WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner)""")
@@ -479,6 +518,10 @@ internal data class NamedWakeRow(val position: Long, val jobId: String?)
 
     @Query("""UPDATE ExportSnapshot SET state='EXPIRED' WHERE snapshotId=:snapshot AND state='CANCELED' AND snapshotSha256=:hash""")
     internal abstract fun expireCanceledNamedSnapshot(snapshot: String, hash: String): Int
+
+    @Query("""UPDATE ExportSnapshot SET state='EXPIRED' WHERE snapshotId=:snapshot
+        AND state IN ('CANCELED','FAILED','FROZEN') AND snapshotSha256=:hash""")
+    internal abstract fun expireTerminalNamedSnapshot(snapshot: String, hash: String): Int
 
     // Guard every variable-width field and the raw page count before a generated Room adapter materializes this row.
     @Query("""SELECT * FROM ExportArtifact WHERE artifactId=:artifact AND snapshotId=:snapshot

@@ -1,6 +1,8 @@
 package app.pristinepage.data
 
 import app.pristinepage.core.pipeline.*
+import app.pristinepage.core.recipe.GcdrNetGc
+import app.pristinepage.core.recipe.PaddleUvDoc
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.data.db.*
 import app.pristinepage.data.files.SourceFiles
@@ -53,6 +55,83 @@ class ExportSnapshotTest {
         h.assets.clear()
         try { h.load(); fail("Missing asset pin was accepted") }
         catch (failure: RepositoryFailure) { assertEquals("export_uvdoc_pin_invalid", failure.error.safeMessageKey) }
+    }
+
+    @Test fun namedJpegFreezesTheGcAppearanceIdentityAndPinsItsExactAsset() = runTest {
+        val h = Harness(1)
+        val recipe = h.f.initial.copy(appearance = app.pristinepage.core.recipe.AppearanceRecipe.ProviderAppearanceV1(
+            app.pristinepage.core.recipe.GcdrNetGc.PROVIDER_ID,
+            app.pristinepage.core.recipe.GcdrNetGc.CONTRACT_VERSION,
+            app.pristinepage.core.recipe.GcdrNetGc.ASSET_SHA256,
+            app.pristinepage.core.recipe.GcdrNetGc.VARIANT_ID,
+            app.pristinepage.core.recipe.GcdrNetGc.PROFILE_SHA256,
+            app.pristinepage.core.recipe.GcdrNetGc.MEDIUM,
+        ))
+        val bytes = RecipeCodec.encode(recipe)
+        assertTrue(h.f.repository.saveRecipe(h.f.pageIds.single(), 1, recipe) is SaveRecipeResult.Saved)
+        val document = h.f.metadata.documents.getValue(h.f.document.value)
+        h.settings = ExportSettings(ExportFormat.JPEG, h.settings.pages, null, namedJpeg.copy(encoderVersion = 2), emptyList(), AlbumExportScope(document.title, listOf(1)))
+        val activation = app.pristinepage.data.library.LibraryActivation(java.util.UUID.randomUUID().toString(), 1)
+        h.freezeNamed(document.documentRevision, activation)
+        val frozen = h.load()
+        val page = frozen.pages.single()
+        assertEquals(2L, page.recipeRevision)
+        assertArrayEquals(bytes, page.canonicalRecipe)
+        assertEquals(OrdinaryExportProfile.gcAssetSetHash, page.assetSetHash)
+        assertEquals(true, page.providers.decodeToString().contains("\"providerId\":\"gcdr_gc\""))
+        assertEquals(true, page.providers.decodeToString().contains("\"strength\":0.5"))
+        val pin = h.assets.single()
+        assertEquals("EXPORT_PAGE", pin.ownerType)
+        assertEquals("export-page-v1/${frozen.snapshotId.value}/0", pin.ownerId)
+        assertEquals(app.pristinepage.core.recipe.GcdrNetGc.ASSET_SHA256, pin.assetSha256)
+        assertEquals(app.pristinepage.core.recipe.GcdrNetGc.PROVIDER_ID, pin.providerId)
+        assertArrayEquals(page.providers, pin.manifest)
+        h.assets.clear()
+        try { h.load(); fail("Missing appearance asset pin was accepted") }
+        catch (failure: RepositoryFailure) { assertEquals(OperationErrorCode.INTEGRITY_FAILED, failure.error.code) }
+    }
+
+    @Test fun namedJpegFreezesBothCombinedProviderPinsAndRejectsAMissingGcPin() = runTest {
+        val h = Harness(1)
+        val recipe = h.f.initial.copy(
+            geometry = PaddleUvDoc.fullPage(h.f.binding),
+            appearance = app.pristinepage.core.recipe.AppearanceRecipe.ProviderAppearanceV1(
+                GcdrNetGc.PROVIDER_ID, GcdrNetGc.CONTRACT_VERSION, GcdrNetGc.ASSET_SHA256,
+                GcdrNetGc.VARIANT_ID, GcdrNetGc.PROFILE_SHA256, GcdrNetGc.MEDIUM,
+            ),
+        )
+        assertTrue(h.f.repository.saveRecipe(h.f.pageIds.single(), 1, recipe) is SaveRecipeResult.Saved)
+        val document = h.f.metadata.documents.getValue(h.f.document.value)
+        h.settings = ExportSettings(ExportFormat.JPEG, h.settings.pages, null, namedJpeg.copy(encoderVersion = 2), emptyList(), AlbumExportScope(document.title, listOf(1)))
+        val activation = app.pristinepage.data.library.LibraryActivation(java.util.UUID.randomUUID().toString(), 1)
+        h.freezeNamed(document.documentRevision, activation)
+        val frozen = h.load()
+        val page = frozen.pages.single()
+        assertEquals(OrdinaryExportProfile.uvDocGcAssetSetHash, page.assetSetHash)
+        assertEquals(2, h.assets.size)
+        assertTrue(h.assets.any { it.assetSha256 == PaddleUvDoc.SHA256 && it.providerId == PaddleUvDoc.ID })
+        assertTrue(h.assets.any { it.assetSha256 == GcdrNetGc.ASSET_SHA256 && it.providerId == GcdrNetGc.PROVIDER_ID })
+        h.assets.removeAll { it.providerId == GcdrNetGc.PROVIDER_ID }
+        try { h.load(); fail("Missing combined GC asset pin was accepted") }
+        catch (failure: RepositoryFailure) { assertEquals(OperationErrorCode.INTEGRITY_FAILED, failure.error.code) }
+    }
+
+    @Test fun imageZipFreezesProviderAssetsForEverySelectedPage() = runTest {
+        val h = Harness(2)
+        val gc = app.pristinepage.core.recipe.AppearanceRecipe.ProviderAppearanceV1(
+            GcdrNetGc.PROVIDER_ID, GcdrNetGc.CONTRACT_VERSION, GcdrNetGc.ASSET_SHA256,
+            GcdrNetGc.VARIANT_ID, GcdrNetGc.PROFILE_SHA256, GcdrNetGc.MEDIUM,
+        )
+        val recipe = h.f.initial.copy(appearance = gc)
+        for (page in h.f.pageIds) assertTrue(h.f.repository.saveRecipe(page, 1, recipe) is SaveRecipeResult.Saved)
+        val document = h.f.metadata.documents.getValue(h.f.document.value)
+        h.settings = ExportSettings(ExportFormat.IMAGE_ZIP, h.settings.pages, null, namedJpeg, emptyList(),
+            AlbumExportScope(document.title, listOf(1, 2)))
+        val frozen = h.freeze(document.documentRevision) as ExportSnapshot
+        assertEquals(2, frozen.pages.size)
+        assertTrue(frozen.pages.all { it.assetSetHash == OrdinaryExportProfile.gcAssetSetHash })
+        assertEquals(2, h.assets.size)
+        assertEquals(2, h.assets.count { it.providerId == GcdrNetGc.PROVIDER_ID })
     }
 
     @Test fun namedSubsetFreezesOnlyReviewedPagesAndRetainsTheirOriginalPositions() = runTest {
@@ -197,7 +276,7 @@ class ExportSnapshotTest {
                 if (method.name.startsWith("insert")) writes += method.name
                 when (method.name) {
                     "insertExportAssetPin" -> { assets.add(args[0] as AssetPinRow); Unit }
-                    "matchesExportAssetPin" -> assets.count { it.ownerId == args[0] } == 1 && assets.any {
+                    "matchesExportAssetPin" -> assets.count { it.ownerId == args[0] } == (args[4] as Int) && assets.any {
                         it.ownerId == args[0] && it.assetSha256 == args[1] && it.providerId == args[2] && it.manifest.contentEquals(args[3] as ByteArray)
                     }
                     "snapshotMetadataIsBounded" -> if (args[0] in snapshots) snapshotBounded else null

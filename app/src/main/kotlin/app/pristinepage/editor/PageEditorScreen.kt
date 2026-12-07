@@ -70,6 +70,7 @@ class PageEditorScreen(
     @Composable override fun Content(session: EditorSession, onExit: () -> Unit) {
         val modelPicker = rememberNeuralModelPicker()
         val curveModel = rememberNeuralModelPicker(curved = true)
+        val appearancePicker = rememberNeuralModelPicker(NeuralPickerKind.APPEARANCE)
         val state by session.state.collectAsStateWithLifecycle()
         val preview by session.preview.collectAsStateWithLifecycle()
         var chosenPanel by rememberSaveable { mutableStateOf("") }
@@ -332,6 +333,7 @@ class PageEditorScreen(
             }
             if (panel == "looks") {
                 Text(stringResource(R.string.editor_looks_sample_notice), style = MaterialTheme.typography.bodySmall)
+                appearancePicker?.let { NeuralIlluminationPanel(it, state.draft, editable, session::chooseLook) }
                 EditorLookCarousel(selectedLook, editable, session::chooseLook)
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     listOf("result" to R.string.editor_view_result, "input" to R.string.editor_view_input, "original" to R.string.editor_view_original).forEach { (id, label) ->

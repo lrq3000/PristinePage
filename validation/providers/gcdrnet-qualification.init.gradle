@@ -1,0 +1,21 @@
+// Local GCDRNet qualification build recipe. This script is not applied to an
+// ordinary build; it changes only the package identity and signer path for the
+// explicit qualification invocation. The existing S-01/I-01 keystore is supplied
+// by GCDRNET_S01_KEY so no workstation path enters the repository.
+gradle.beforeProject { project ->
+    if (project.path == ':app') {
+        project.plugins.withId('com.android.application') {
+            project.androidComponents.finalizeDsl { dsl ->
+                def qualificationId = System.getenv('GCDRNET_QUALIFICATION_ID')
+                if (qualificationId) {
+                    dsl.defaultConfig.applicationId = qualificationId
+                    dsl.defaultConfig.testApplicationId = qualificationId + '.test'
+                }
+                def signer = System.getenv('GCDRNET_S01_KEY')
+                if (signer) {
+                    dsl.signingConfigs.getByName('localDevelopment').storeFile = new File(signer)
+                }
+            }
+        }
+    }
+}

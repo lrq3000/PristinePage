@@ -6,9 +6,33 @@ import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.RepositoryFailure
 
 /** Full-source identity never downscales to make admission pass. Keep the permit until every estimated bitmap/workspace/output lease has closed or ownership has transferred explicitly. */
-class DecodePermit internal constructor(val size: PixelSize, val reservedBytes: Long, private val reservation: AutoCloseable, private val ledger: ImageAllocationBudget) : AutoCloseable {
+class DecodePermit internal constructor(val size: PixelSize, reservedBytes: Long, reservation: AutoCloseable, private val ledger: ImageAllocationBudget) : AutoCloseable {
+    var reservedBytes: Long = reservedBytes
+        private set
+    private var reservation: AutoCloseable = reservation
+
     internal fun chargedOn(budget: ImageAllocationBudget): Long = if (ledger === budget) reservedBytes else 0L
-    override fun close() = reservation.close()
+
+    /**
+     * Replace the conservative bitmap/native/workspace estimate with the bytes
+     * that are actually retained after the codec has returned. The owner must
+     * still hold exactly the returned raster. The old permit is closed before the
+     * smaller reservation is attempted; a failed replacement leaves the ledger
+     * empty and the permit closed, so no uncharged raster can escape.
+     */
+    internal fun reaccount(retainedBytes: Long) {
+        require(retainedBytes > 0 && retainedBytes < reservedBytes) { "Retained decode accounting must reduce a positive permit" }
+        reservation.close()
+        reservedBytes = 0
+        reservation = AutoCloseable { }
+        reservation = ledger.reserve(retainedBytes)
+        reservedBytes = retainedBytes
+    }
+
+    override fun close() {
+        reservation.close()
+        reservedBytes = 0
+    }
 }
 
 class DecodeAdmission(private val budget: ImageAllocationBudget) {

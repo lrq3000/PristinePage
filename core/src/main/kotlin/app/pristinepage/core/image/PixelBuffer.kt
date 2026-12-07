@@ -52,6 +52,19 @@ class RgbImage private constructor(val width: Int, val height: Int, val rowStrid
     }
 
     companion object {
+        /**
+         * Adopt a freshly allocated, caller-owned buffer without a defensive copy.
+         * Internal callers must never expose or reuse the array after this call.
+         */
+        internal fun owned(width: Int, height: Int, rowStride: Int, pixels: ByteArray): RgbImage {
+            require(width > 0 && height > 0) { "Image dimensions must be positive" }
+            val activeRow = width.toLong() * 3
+            require(activeRow <= Int.MAX_VALUE && rowStride.toLong() >= activeRow) { "Invalid RGB row stride" }
+            val extent = (height.toLong() - 1) * rowStride + activeRow
+            require(extent <= pixels.size.toLong()) { "RGB storage is too short" }
+            return RgbImage(width, height, rowStride, SharedStorage(pixels))
+        }
+
         private fun checkedStorage(width: Int, height: Int, stride: Int, pixels: ByteArray): SharedStorage<ByteArray> {
             require(width > 0 && height > 0) { "Image dimensions must be positive" }
             val activeRow = width.toLong() * 3
