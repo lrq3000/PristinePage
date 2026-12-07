@@ -191,7 +191,7 @@ Commit: `feat(app): add batch stage orchestration and safe fallbacks`.
 
 - [ ] **Step 1: Implement the batch review loaders**
 
-Refresh the exact draft, require no pending import and the same generation, load every page live, and build the existing `AtelierSave`. Do not require wizard step 2 or a selected editor page. Let the existing publish path perform its own final witness and render checks.
+Refresh the exact draft, require no pending import and the same generation, load every page live, and build the existing `AtelierSave`. The caller advances the draft through steps 1 and 2 because the repository's publication snapshot requires step 2; this method itself has no selected editor page. Let the existing publish path perform its own final witness and render checks.
 
 - [ ] **Step 2: Compile**
 
@@ -225,7 +225,7 @@ Expected: compilation failure on the missing state/actions.
 
 - [ ] **Step 3: Implement the ViewModel flow and screen**
 
-Finish acquisition, build the preview analyzer and checkpoint ports from the existing draft helpers, run `BatchAutoProcessor`, publish once, send the existing committed OCR signal, and set `saved`. On page failures, keep the draft and report per-page notes. On cancel, clear the run and keep the draft. Add the review toggle, primary/secondary actions, progress rows and cancel action with 48dp targets and non-color status text.
+Finish acquisition, build the preview analyzer and checkpoint ports from the existing draft helpers, run `BatchAutoProcessor`, advance to the review step, publish once, send the existing committed OCR signal, and set `saved`. On page failures, publish the untouched original and report per-page notes. On cancel, clear the run and reopen acquisition (or offer Resume/wizard recovery). Add the review toggle, primary/secondary actions, progress rows and cancel action with 48dp targets and non-color status text.
 
 - [ ] **Step 4: Compile and run the app tests**
 

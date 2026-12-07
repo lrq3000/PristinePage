@@ -56,7 +56,7 @@ For each page the processor reports four stages: `ORIENTATION`, `GEOMETRY`, `ILL
 
 The classical proposal is the existing `AtelierEdgeDetector.detectRgb` on a bounded sample grid derived from the preview raster. The detector returns normalized corners or no proposal. A proposal becomes `GeometryRecipe.Perspective` with the page's existing `SourceBinding` and `TargetRule.EdgeExtents`; no proposal becomes `GeometryRecipe.None`. Page-specific corners are never read from another page or from the last-used record.
 
-The last-used geometry choice is an enum: `CLASSICAL_EDGES`, `NEURAL_DOC_QUAD`, or `WHOLE_IMAGE`. This slice implements `CLASSICAL_EDGES` and `WHOLE_IMAGE`. `NEURAL_DOC_QUAD` is accepted and persisted, but if the neural detector is not available it uses the classical proposal for that page and reports `NEURAL_UNAVAILABLE`; it never substitutes a classical result under a neural label. A later neural detector plugs into the same analyzer port without changing the batch, persistence or UI contracts.
+The last-used geometry choice is an enum: `CLASSICAL_EDGES`, `NEURAL_DOC_QUAD`, or `WHOLE_IMAGE`. `NEURAL_DOC_QUAD` asks the existing DocQuad detector through a provider-neutral probe when the runtime and model are available; its pixel proposal is normalized exactly once before the ordinary perspective recipe is built. If the detector is absent, resource-refused, failed or returns no usable frame, the processor uses the classical proposal and reports `NEURAL_UNAVAILABLE` or the no-boundary note; it never substitutes a classical result under a neural label. The saved recipe is a normal deterministic perspective and does not retain provider identity, which is recorded as a limit. A later detector plugs into the same probe without changing the batch, persistence or UI contracts.
 
 Recipe checkpoint fallback order:
 
@@ -120,7 +120,7 @@ Boundary reviews: one independent UI review of the capture/progress contract and
 
 - No `osd.traineddata` is bundled; OSD remains an explicit, unavailable option.
 - 180° and symmetric sideways cases are not auto-flipped. A page that was already landscape before a sideways rotation remains portrait after the guess and is therefore left unrotated by the conservative landscape check.
-- `NEURAL_DOC_QUAD` falls back to the classical detector in this build; the neural detector adapter is a follow-up behind the same port.
+- `NEURAL_DOC_QUAD` uses the existing DocQuad detector when it is installed and runnable; no model was installed or exercised in this slice. A saved automatic perspective does not record whether the corners came from the classical or neural proposal.
 - OCR enrollment is asynchronous; batch progress ends at `QUEUED`, and the album/editor shows actual recognition state. The selected-folder path saves the pages but marks OCR unavailable because that durable recognizer is currently bound to the default library.
 - A failed page is still published with its whole-image/original recipe so the user does not lose it; the failure is visible in the batch pass, not as a second destructive action.
 - Real LDPlayer execution of this candidate is not claimed by the host-test evidence alone.
