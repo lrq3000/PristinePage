@@ -437,6 +437,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 @Composable private fun batchNoteLabel(note: BatchPageNote): String = stringResource(when (note) {
     BatchPageNote.ORIENTATION_AMBIGUOUS -> R.string.batch_note_orientation_ambiguous
     BatchPageNote.NEURAL_UNAVAILABLE -> R.string.batch_note_neural_unavailable
+    BatchPageNote.NEURAL_NO_PROPOSAL -> R.string.batch_note_neural_no_proposal
     BatchPageNote.NO_PAGE_BOUNDARY -> R.string.batch_note_no_page_boundary
     BatchPageNote.GEOMETRY_FALLBACK -> R.string.batch_note_geometry_fallback
     BatchPageNote.APPEARANCE_FALLBACK -> R.string.batch_note_appearance_fallback

@@ -26,6 +26,7 @@ internal enum class BatchStageStatus { PENDING, RUNNING, DONE, DEGRADED, FAILED,
 internal enum class BatchPageNote {
     ORIENTATION_AMBIGUOUS,
     NEURAL_UNAVAILABLE,
+    NEURAL_NO_PROPOSAL,
     NO_PAGE_BOUNDARY,
     GEOMETRY_FALLBACK,
     APPEARANCE_FALLBACK,
@@ -162,8 +163,9 @@ internal class BatchAutoProcessor(
             choices.geometry == AutomaticGeometryChoice.NEURAL_DOC_QUAD -> analysis.neuralQuad ?: analysis.classicalQuad
             else -> analysis.classicalQuad
         }
-        if (choices.geometry == AutomaticGeometryChoice.NEURAL_DOC_QUAD && analysis.neuralQuad == null && analysis.neuralUnavailable) {
-            note = BatchPageNote.NEURAL_UNAVAILABLE
+        if (choices.geometry == AutomaticGeometryChoice.NEURAL_DOC_QUAD && analysis.neuralQuad == null) {
+            note = if (analysis.neuralUnavailable) BatchPageNote.NEURAL_UNAVAILABLE
+                else BatchPageNote.NEURAL_NO_PROPOSAL
         }
         val geometry = when {
             quad == null -> GeometryRecipe.None(source, outputQuarterTurns = analysis.turns)
@@ -176,7 +178,8 @@ internal class BatchAutoProcessor(
         if (geometry is GeometryRecipe.None && choices.geometry != AutomaticGeometryChoice.WHOLE_IMAGE && note != BatchPageNote.NEURAL_UNAVAILABLE) {
             note = BatchPageNote.NO_PAGE_BOUNDARY
         }
-        val geometryStatus = if (note == BatchPageNote.NEURAL_UNAVAILABLE ||
+        val neuralSubstitution = note == BatchPageNote.NEURAL_UNAVAILABLE || note == BatchPageNote.NEURAL_NO_PROPOSAL
+        val geometryStatus = if (neuralSubstitution ||
             geometry is GeometryRecipe.None && choices.geometry != AutomaticGeometryChoice.WHOLE_IMAGE)
             BatchStageStatus.DEGRADED else BatchStageStatus.DONE
         update(BatchStage.GEOMETRY, geometryStatus, note)
@@ -237,7 +240,8 @@ internal class BatchAutoProcessor(
         when (saved) {
             is SaveRecipeResult.Saved -> {
                 val degraded = usedFallback || analysis.orientationNote != null || analysis.neuralUnavailable ||
-                    note == BatchPageNote.NEURAL_UNAVAILABLE || !analysis.orientationConfident ||
+                    note == BatchPageNote.NEURAL_UNAVAILABLE || note == BatchPageNote.NEURAL_NO_PROPOSAL ||
+                    !analysis.orientationConfident ||
                     geometry is GeometryRecipe.None && choices.geometry != AutomaticGeometryChoice.WHOLE_IMAGE
                 // Orientation or geometry degradation does not mean the selected color/light method failed.
                 update(BatchStage.ILLUMINATION, if (appearanceFallback) BatchStageStatus.DEGRADED else BatchStageStatus.DONE, note)

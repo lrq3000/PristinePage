@@ -173,6 +173,17 @@ class BatchAutoProcessorTest {
         assertEquals(BatchStageStatus.QUEUED, updated.pages[1].stages[BatchStage.OCR])
     }
 
+    @Test fun anAvailableNeuralDetectorWithoutAProposalStillSaysItSubstituted() = runTest {
+        val page = page(1)
+        val checkpoint = Checkpoint(page)
+        val choices = AutomaticRecipe.DEFAULT.withGeometry(AutomaticGeometryChoice.NEURAL_DOC_QUAD)
+        val result = BatchAutoProcessor(listOf(page), choices,
+            analyzer(SourceAnalysis(0, true, classicalQuad = quad, neuralUnavailable = false)), checkpoint).process()
+        assertEquals(BatchPageOutcome.DEGRADED, result.pages.single().outcome)
+        assertEquals(BatchPageNote.NEURAL_NO_PROPOSAL, result.pages.single().note)
+        assertTrue(checkpoint.recipes.single().geometry is GeometryRecipe.Perspective)
+    }
+
     @Test fun orientationOnlyChoiceSkipsTextEvidenceWithoutTurningThePage() = runTest {
         val page = page(1)
         val checkpoint = Checkpoint(page)

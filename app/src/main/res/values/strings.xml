@@ -447,6 +447,7 @@
     <string name="batch_status_queued">Queued</string>
     <string name="batch_note_orientation_ambiguous">Text direction was unclear; the page was left unrotated.</string>
     <string name="batch_note_neural_unavailable">The neural detector was not used; PristinePage used classical evidence or kept the whole image.</string>
+    <string name="batch_note_neural_no_proposal">The neural detector found no usable frame; classical evidence or the whole image was used.</string>
     <string name="batch_note_no_page_boundary">No reliable page boundary was found; the whole image was kept.</string>
     <string name="batch_note_geometry_fallback">The frame could not be rendered; the whole image was kept.</string>
     <string name="batch_note_appearance_fallback">The selected enhancement was unavailable; the page was saved with a safer result.</string>
