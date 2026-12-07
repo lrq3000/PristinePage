@@ -78,3 +78,19 @@ Date: 2026-12-07. Implementer recheck of tip `75cefb96` (core `892ccd8f`) agains
 - **Minor:** the 0.60/40% vertical thresholds are calibrated on synthetic fixtures, not a real-document corpus; the cancellation state still hides the primary until scrolled; the processing list requires scrolling; non-default last-used reuse was not re-exercised; the memory sampler missed the first 5.983 s.
 - **Device evidence:** first album `pristinepage_2026-12-07_12-33-53` revision 17, 10.822 s, page map upright/vertical/180/blank/RTL/270/justified/090; retry `pristinepage_2026-12-07_12-47-02` revision 17, 26.822 s tap-to-commit (9.82 s progress-to-album), page map vertical/upright/180/blank/RTL/270/justified/090. All turns 0; only upright has OCR. Originals 8/8 byte-identical. Memory 55 samples, 86,485-142,850 KB.
 - **Limits:** the implementer performed the recheck; independent review is pending. No real photo, OSD, selected-folder, process-death or album-deletion run. The OSD asset approval is not part of this recheck and no asset was acquired.
+
+### Independent review result and C1 correction
+
+The independent reviewer examined `75cefb96`, the queue/backfill/status/album-deletion invariants and the device DB. The original claim was **partially supported**:
+
+- **C1 (Critical), corrected at `37894a70`:** a right-aligned/RTL page rotated 180 presents a stable left line-start edge; alignment alone accepted it as upright and could enroll upside-down OCR. The detector now requires strong bottom-heavy vertical baseline evidence for a left-aligned resolution. A top-heavy page is `UPSIDE_DOWN`, weak evidence is `AMBIGUOUS`, both unresolved and OCR-refused. The real `page_180_right_aligned.jpg` probe returns `AMBIGUOUS`; the upright fixture still returns `TEXT_LINES`; the left-aligned 180 fixture still returns `UPSIDE_DOWN`. This is host-probed, not device-run.
+- **C2 (Critical), open:** the refusal is a fire-and-forget write after the save, not atomic with publication, and there is no durable page-level orientation marker. Process death, refusal-write failure, missing OCR configuration or a concurrent ordinary enrollment can leave the page enrollable at a later startup. The UI can already have shown `REFUSED`. A durable marker or atomic save-plus-refusal is required.
+- **I1:** the “needs review” OCR panel offers an ordinary rerun without orientation confirmation.
+- **I2:** batch-edit and editor saves send the ordinary hint after any recipe revision; an unrelated edit is not an orientation proof.
+- **I3:** `RoomOcrQueue.refuse` does not overwrite PENDING/ADMITTED/RUNNING, so a concurrent enrollment can win.
+- **I4:** ordinary upright fully justified/centered pages lose OCR; a significant conservative coverage trade-off.
+- **I5:** no executed store-level test for the canceled-job queue, backfill suppression, status without a pin, or album-deletion settlement.
+- **I6:** centered horizontal pages have no fixture; the IQR heuristic may return a side for some centered layouts.
+- **Minors:** `page_justified_090` is `VERTICAL_TEXT`; the vertical gate’s lower bound is `low >= 3` with 5% edge exclusion; `OSD_IF_AVAILABLE` does not call OSD; the implementation plan still names old orientation reasons; canceled-state validation is skipped by backfill; a prior OCR result can remain attached to a refused page.
+- **No-source-pin invariant:** the reviewer confirmed the committed canceled job is consistent with queue, backfill, status and album-deletion code; the device DB has 14 canceled jobs, no canceled job with a `JOB` source reference, no canceled `resultJobId`, and all `Source.refCount` values consistent. Album deletion itself was not executed.
+- **Limits:** independent review was read-only; C1 is analytical plus host-probed, not device-run; C2/I1-I3/I5 were not device-exercised.

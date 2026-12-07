@@ -65,3 +65,14 @@ Date: 2026-12-07. Implementer recheck of tip `75cefb96` (core `892ccd8f`) agains
 - **Remaining Important P-2:** the album-deletion settlement and the no-source-pin canceled job are not device-tested. The DB proves the job shape, but not deletion behavior.
 - **Minor:** both albums kept the default paper gain, so no `pristinepage.automatic.v1` preference XML was written and non-default last-used reuse was not re-exercised; the memory sampler is not a persistence measurement; the progress record is captured but the later page rows require scrolling.
 - **Limits:** implementer recheck; independent review pending. No process-death, selected-folder, album-deletion or missing-configuration run was performed.
+
+### Independent review result
+
+The independent reviewer examined the queue, backfill, status, job/pin and album-deletion invariants against the device DB.
+
+- **No-source-pin invariant: supported for the committed case.** The canceled job is `CANCELED`, attempt 0, no lease, no `resultJobId`, no `JOB` source reference; `RoomOcrAttempts.hasConsistentStoredState` accepts it, `readStatus` reads it without a pin, backfill returns no target, and album deletion treats it as settled. The DB has 14 canceled jobs, no canceled `JOB` pin, no canceled `resultJobId`, and all `Source.refCount` values consistent. `AlbumDeletionQueries` emits `OCR_PRODUCER` only when `resultJobId` is present, which the refusal does not set. Album deletion itself was not executed.
+- **C2 (Critical), open:** the refusal is not atomic with the save and there is no durable page-level marker. The save commits, then `acceptSave` sends a fire-and-forget refusal; if the process dies, the write fails, the configuration is missing, or a concurrent ordinary enrollment wins, no canceled job exists and a later startup backfill can enqueue the page. The UI has already shown `REFUSED`. A durable marker or atomic save-plus-refusal is required.
+- **I1/I2/I3 (Important):** explicit rerun, batch-edit/editor save and a concurrent producer can create a fresh generation without an orientation proof. `RoomOcrQueue.refuse` deliberately does not overwrite PENDING/ADMITTED/RUNNING.
+- **I5 (Important):** no executed store-level test for `RoomOcrQueue.refuse`, backfill suppression, `readStatus` without a pin, or album-deletion settlement. The device DB proves the job shape, not the lifecycle paths.
+- **Minor:** canceled-state consistency is not validated by backfill; a prior OCR result can remain attached to a refused page; the preference XML is absent because the run kept the default paper gain.
+- **Limits:** read-only; no album deletion, process death, missing-configuration or concurrent-enrollment run. The no-source-pin conclusion is code-read plus DB shape, not a full lifecycle test.

@@ -78,3 +78,14 @@ Date: 2026-12-07. Implementer recheck of tip `75cefb96` against the device evide
 - **Remaining Minor UI-M3:** the first Back on the batch review pane remains a visual no-op because the pane is also forced by batch mode.
 - **Remaining Minor UI-M5:** the frozen-review and resume-choice panes remain non-scrolling.
 - **Limits:** implementer recheck from screenshots and DB, not a live Compose/TalkBack/large-font run. The new labels were not exercised at 2.0 font or a nonzero bottom inset. No user-facing layout was added; the note and status strings are app-owned English.
+
+### Independent review result and C1 correction
+
+The independent reviewer confirmed the device-visible truthfulness evidence: the 180 page shows Needs review/Refused, the upright page succeeds, and the seven other pages have no OCR result. It also found:
+
+- **C1 (Critical), corrected at `37894a70`:** a 180-rotated right-aligned/RTL page could be accepted as upright. The fix is a core veto; the UI now receives `AMBIGUOUS`/unresolved for the real `page_180_right_aligned.jpg` probe, so it will show Needs review/Refused. The device re-run is pending.
+- **I1 (Important):** the “needs review” OCR panel offers “Rerun with defaults” and “Rerun with saved settings” directly below the warning. A one-tap rerun can create ordinary OCR for the unresolved page without orientation confirmation. The UI should require an explicit orientation review before rerun, or the consequence must be stated.
+- **I2 (Important):** a batch-edit or editor save can re-enroll the page after any recipe revision; the UI does not distinguish an orientation-correcting edit from an unrelated color/crop edit.
+- **I4 (Important):** upright fully justified/centered pages now show Needs review/Refused and lose OCR. The copy is truthful, but the coverage loss is significant.
+- **Minor:** the progress list still requires scrolling; the cancellation outcome is not a polite live region and does not name the retry; the first Back remains a no-op.
+- **Limits:** the independent review was read-only and did not run Compose, TalkBack or the C1 device fixture. The rerun panel was not exercised.
