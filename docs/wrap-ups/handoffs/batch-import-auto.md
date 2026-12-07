@@ -1,12 +1,18 @@
 # Batch import with automatic processing - handoff
 
-Date: 2026-12-07. Branch: `feat/batch-import-auto`. Final code tip: `eacf38b6` (orientation gate `8fade886`, review-pane scroll `eacf38b6`); this handoff, the validation record, the design note and the review records are a follow-up documentation commit with no production code change. Final debug APK: 255,206,363 bytes, SHA-256 `B6F7603C421770E2FEAA259F4A2F1777432A165DB0A88A13C6671368A4FCB831`, version `0.12.0-debug` (code 30), installed and byte-verified on LDPlayer guest `agent-pristinepage-batch-94ebea5ddec3` (index 1, serial `emulator-5556`, API 28). Guest 1 was stopped and released with `shutdown_ready` and `evidence_saved`; guest 8 `agent-pristinepage-uvdoc-5864224bedf6` was preserved stopped for the neural worker.
+Date: 2026-12-07. Branch: `feat/batch-import-auto`. Final code tip: `75cefb96` (`fix(batch): mark unproven orientation and refuse its OCR`); this handoff, the validation record, the design note and the review records are a follow-up documentation commit with no production code change. Final debug APK: 257,224,928 bytes, SHA-256 `185A0A6E09DD5AF374C87ACBDCBF7C33D1AE29FCE45BCD7D4B557C84ED47441E`, version `0.12.0-debug` (code 30), installed and byte-verified on LDPlayer guest `agent-pristinepage-batch-94ebea5ddec3` (index 1, serial `emulator-5556`, API 28). Guest 1 was stopped and released with verified player/VM exit and `evidence_saved`; guest 8 `agent-pristinepage-uvdoc-5864224bedf6` was preserved stopped for the neural worker.
 
 ## Scope and verdict
 
-**Device-verified bounded polish with recorded residuals; not release accepted.** The batch-mode entry, last-used stage memory, conservative orientation, per-page fallbacks, single guarded publish, cancellation recovery and durable OCR enrollment remain. The polish adds a scrollable review pane, line-start alignment evidence for sideways direction, landscape vertical-script rejection, and a documented 180-degree no-guess decision.
+**Device-verified truthfulness/refusal fix with recorded residuals; not release accepted.** The batch still performs the guarded automatic pipeline, per-page fallbacks, single publish, cancellation recovery and durable OCR enrollment. The fix removes the LTR/script guess and separates a completed orientation check from a proven orientation:
 
-The tested left-to-right default journey passes, including the 1.5-font review/cancel/retry and the two-page RTL/vertical last-used batch. One Important pipeline residual remains: a right-leading RTL page whose larger margin is the leading margin cannot be distinguished from the LTR 270 case without script evidence. The 180-degree case remains intentionally unrotated. The app's page/memory allowance accepted eight pages and rejected ten/eleven, so the new cases ran as a separate two-page batch. The coordinator owns acceptance.
+- A plausible sideways page is never quarter-turned; 090/270, normal right-leading RTL and justified pages remain unrotated and are marked Needs review.
+- A horizontal right-aligned page is marked `UPSIDE_DOWN`/unresolved; a left-aligned upright page still resolves. The 180 fixture is caught by the left/right line-start alignment swap.
+- The landscape vertical gate recognizes normal-margin columns at 0.60 coverage with at most 40% interior columns.
+- Unresolved pages get orientation `UNRESOLVED`, OCR `REFUSED`, outcome `NEEDS_REVIEW`, and are excluded from the immediate OCR hint. They receive a durable canceled OCR generation with `ORIENTATION_UNRESOLVED`, no result and no source pin; startup backfill does not enqueue them as ordinary inputs.
+- The upright page still resolves and is the only page with OCR text. The seven unresolved pages have no OCR result.
+
+The ordinary upright path passes. The app's page/memory allowance accepted eight pages in one batch. The previously automatic 090/270 correction is now deliberately refused until OSD/script evidence exists; the operator approved exactly one OSD asset on 7 December 2026, but acquisition and integration start only after this truthfulness batch is reported. The coordinator owns acceptance.
 
 Design: [batch design note](../../superpowers/specs/2026-12-07-batch-import-auto-design.md). Plan: [implementation plan](../../superpowers/plans/2026-12-07-batch-import-auto.md). Verification: [host and device record](../../../validation/ui/batch-import-auto.md).
 
@@ -14,35 +20,33 @@ Design: [batch design note](../../superpowers/specs/2026-12-07-batch-import-auto
 
 | ID | Start -> action | Expected outcome and invariants | Evidence | Status |
 | --- | --- | --- | --- | --- |
-| B1 | Eight pages -> review at 1.5 font -> scroll -> Process -> cancel -> retry | Primary reachable; eight pages analyzed and published once; originals unchanged | `09-15-40`, revision 17, 11.3 s, originals 11/11 byte-identical | Device pass |
-| B2 | No reliable boundary | Whole-image recipe; later pages continue | Host fallback tests | Host pass |
-| B3 | Provider-backed appearance unavailable | Classical fallback keeps geometry | Host tests | Host pass; no provider installed |
-| B4 | Checkpoint throw or conflict | Page fails; later pages continue; no retry | Host tests | Host pass |
-| B5 | Cancel during processing at 1.5 font | Outcome shown; draft kept; no album; retry reachable after scroll | Large-font cancel screenshot; draft `ACQUIRING`; retry scroll | Device pass |
-| B6/B7 | Publish refusal / uncertain outcome | Visible recovery; Check save | Source review | Unrun device |
-| B8 | Default-library OCR | Every page enrolled after publish; queue continues | Main 5/8, two-page 2/2; 090 upright text; 180 garbled | Device partial |
-| B9 | Selected-folder OCR | Pages saved; OCR unavailable | Source review | Known limitation |
-| B10 | 090/270 pages | Turns 3/1 | Main recipes `0/3/0/1/0/0/0/0` | Device pass |
-| B11 | 180 page | Never guessed; remains 0 | Host asymmetric-margin case; main 180 recipe 0 | Device/host pass (limit) |
-| B12 | Landscape rotated page | Left unrotated | Main recipe 0 | Device pass (limit) |
-| B13 | Last-used appearance | New batch reuses confirmed methods | Two-page `09-25-08`: both none+grayscale; preference retained | Device pass |
-| B14 | Reversal | Revisions remain reversible | Prior page history 1-4; current 090 revision 3 | Device pass (prior) |
-| B15 | Reopen | Saved pages and OCR overlays remain | `Saved pages: 8` and `2`; screenshots | Device pass |
-| B16 | Camera/picker | Picker works; camera limitation recorded | Camera access off; gallery import | Picker pass; camera blocked |
-| B17 | Larger trailing margin | Refuse the sideways turn | Host test; main/device only eight-page set | Host pass |
-| B18 | Right-aligned/RTL with larger trailing margin | Refuse the sideways turn | Two-page RTL page turns 0 | Device pass |
-| B19 | Landscape vertical script | Reject as vertical, no turn | Host test; two-page vertical page turns 0 | Device/host pass |
-| B20 | Large-font review pane | Scroll to reach primary | Process fully visible at `[60,636][331,684]` after one swipe | Device pass |
-| B21 | Ten/eleven-page selection | Clear allowance rejection | Large-font "selection exceeds the page or memory allowance"; eight accepted | Device pass (limit) |
-| B22 | Timing and memory | Measure the run | Main 11.3 s; two-page 5 s; 123 samples 61,347-193,032 KB | Measured |
+| T1 | Eight mixed-orientation pages -> Batch mode -> Process | One album, eight pages, originals unchanged | `12-33-53`, revision 17, 10.822 s; `12-47-02`, revision 17 | Device pass |
+| T2 | Upright LTR page | Orientation Done; OCR enrolled and correct | First album page 0, retry page 1 `SUCCEEDED`; correct `ZERO` / `SYNTHETIC LINE` text | Device pass |
+| T3 | 090/270 pages | No quarter-turn; Needs review; OCR refused | Both albums: 0 turns, `CANCELED/ORIENTATION_UNRESOLVED`, no result | Device pass |
+| T4 | Normal right-leading RTL | No quarter-turn; Needs review; OCR refused | Both albums: 0 turns, canceled, no result | Device pass |
+| T5 | 180 page | No flip; `UPSIDE_DOWN`; Needs review; OCR refused | Both albums: 0 turns, canceled; progress screenshot shows Page 3 Needs review/Refused | Device pass |
+| T6 | Justified/centered text | No turn; ambiguous/unresolved; OCR refused | Both albums: 0 turns, canceled, no result | Device pass |
+| T7 | Normal-margin vertical | `VERTICAL_TEXT`; no turn; Needs review; OCR refused | Both albums: 0 turns, canceled, no result | Device pass |
+| T8 | Blank page | `NO_TEXT`; unresolved; OCR refused | Both albums: 0 turns, canceled, no result | Device pass |
+| T9 | Cancel during processing | Outcome shown; draft kept; retry reachable | `27-canceled.png`; retry published `12-47-02` | Device pass |
+| T10 | Progress truthfulness | Statuses say Needs review/Refused, not Done/Queued | `26-progress-scrolled.png` | Device pass |
+| T11 | Reopen | Eight saved pages remain | `29-library-two.png`, `30-retry-reopen.png` | Device pass |
+| T12 | Originals | Byte-identical to pushed fixtures | 8/8 pulled hash match | Device pass |
+| T13 | OCR queue after startup/backfill | Refused pages stay terminal; no later success | DB `Job` rows CANCELED `ORIENTATION_UNRESOLVED`, no `OcrResult` | Device pass (within the run) |
+| T14 | Memory | Peak measured | 55 samples, 86,485-142,850 KB; first sample at 5.983 s | Measured (window limit) |
+| T15 | Last-used non-default reuse | New batch reuses a confirmed method | Both albums default paper gain; no preference XML | Not re-exercised |
+| T16 | Album deletion with a canceled orientation job | Deletion treats the refusal as settled | Source change only | Unrun |
+| T17 | Missing OCR configuration at save time | Refusal should remain durable | Source review | Unverified residual |
+| T18 | Ten/eleven-page selection | Clear allowance rejection | Prior polish evidence; eight accepted here | Prior device pass |
 
 ## Host verification
 
-- `:core:test`: 350 tests, 0 failures; `TextLineOrientationTest` has 12 cases.
-- `:app:testDebugUnitTest`: 397 tests, 0 failures.
-- `:app:lintDebug`: 0 errors, 30 warnings (31 reports including one informational).
+- `:core:test`: 355 tests, 0 failures; `TextLineOrientationTest` has 17 cases.
+- `:app:testDebugUnitTest`: 404 tests, 0 failures.
+- `:data:testDebugUnitTest --max-workers=1`: 1476 tests, 0 failures. The default parallel run hit unrelated Windows temp-folder cleanup failures; each failing test passed alone.
+- `:app:lintDebug`: 0 errors, 30 warnings, 1 hint.
 - `:app:compileDebugAndroidTestKotlin`: success.
-- Growth check before/after: passed; about 0.67 MB of report/test growth; the 255 MB APK is under the 1 GiB budget.
+- Growth snapshot: 1,231,594,890 logical bytes, 44,063,670,272 bytes free, no violation, no retained APK. No matching pre-batch baseline was captured for this batch.
 
 ## Commits
 
@@ -61,49 +65,48 @@ Design: [batch design note](../../superpowers/specs/2026-12-07-batch-import-auto
 - `8d07ea67` fix(capture): keep the batch retry action visible after cancel
 - `8fade886` fix(core): require line-start evidence for sideways orientation
 - `eacf38b6` fix(capture): scroll the batch review pane
+- `892ccd8f` fix(core): refuse unproven sideways turns and flag likely upside-down pages
+- `75cefb96` fix(batch): mark unproven orientation and refuse its OCR
 - The follow-up documentation commit contains this handoff, the validation record, the design-note correction and the review records.
 
 ## Independent reviews
 
-- [UI review](../../../validation/reviews/batch-import-auto-ui-review.md): the prior Important UI-I1 is resolved by the scroll on the tested state. Remaining Minor: no polite live region; the outcome does not name the retry; first Back is a visual no-op; the cancel state hides the primary entirely until scrolled and there is no scroll affordance. The review's Important stale-record finding is closed by this update.
-- [Persistence review](../../../validation/reviews/batch-import-auto-persistence-review.md): no Critical or Important finding; the new UI/orientation code does not touch persistence. The two-page recipes prove last-used reuse. The Minor evidence gaps are the unretained polish final revision-3 recipe and grayscale preference XML; the latent provider-fallback Minor remains.
-- [Pipeline review](../../../validation/reviews/batch-import-auto-pipeline-review.md): the trailing/RTL-with-trailing and near-full landscape-vertical cases are addressed, but four Important residuals remain. The right-leading RTL page with a larger leading margin still gets the wrong turn. Fully justified/centered text is now refused; the prior justified fixtures would no longer rotate, and the polish device set uses regenerated ragged fixtures. The 180 page is left unrotated but still reports orientation Done and its garbled OCR is marked succeeded. The 95% vertical gate does not cover a normal-margin vertical page. The exact OSD need is below.
+- [UI review](../../../validation/reviews/batch-import-auto-ui-review.md): no Critical or Important reachability regression. `Needs review` and `Refused` are text plus colour, with the orientation note. The progress list still requires scrolling; the cancellation outcome is not a polite live region and does not name the retry; the first Back remains a visual no-op. The prior UI-I1 scroll fix is unchanged.
+- [Pipeline review](../../../validation/reviews/batch-import-auto-pipeline-review.md): the truthfulness objective is supported on the exact device evidence. The 180, RTL, justified and vertical pages are unresolved; the upright page resolves; OCR succeeds only for upright. The residual functional cost is that automatic 090/270 correction is disabled for all pages until OSD/script evidence exists. The alignment check is conservative evidence, not proof.
+- [Persistence review](../../../validation/reviews/batch-import-auto-persistence-review.md): the canceled OCR generation is terminal with no result; the device DB proves seven refusals and one success. The canceled job has no source pin and the album-deletion inventory treats the explicit orientation refusal as settled rather than unknown producer work. That deletion path was not device-tested. A refused page is only durably excluded when OCR configuration is available at save time.
 
-## Known defects and limitations
+## Known defects and remaining Important residuals
 
-1. **Normal right-leading RTL remains indistinguishable.** A right-leading RTL page whose larger margin is the leading margin has the same text-line margin/alignment evidence as an LTR page rotated the other way. The detector refuses the tested trailing-margin/RTL-trailing cases but cannot prove the script; it can still choose the LTR-correct turn for the normal RTL geometry.
-2. **180° pages are never guessed.** They stay unrotated; the 180 device page's OCR is garbled. Safe detection requires an orientation/script model. The page is still reported as orientation Done and its garbled OCR is enrolled and marked succeeded; the status does not distinguish horizontal-line detection from verified uprightness.
-3. **Fully justified or centered text is now refused.** The line-start alignment is ambiguous when both ends align, so the page stays unrotated. The prior fully justified 090/270 fixtures would no longer rotate; the polish device eight-page fixtures were regenerated with ragged ends, so the polish 3/1 result does not prove the old justified path is preserved.
-4. **The app's page/memory allowance accepted eight pages.** Ten and eleven were rejected with a clear message. The RTL and landscape-vertical pages ran as a separate two-page batch; the LTR-trailing case is host-only.
-5. **The review pane is scrollable but has no scroll affordance.** At large font the primary is fully visible only after a scroll; the cancel state hides it entirely until scrolled.
-6. **The cancellation outcome is not a polite live region and does not name the retry.**
-7. **The first Back on the batch review pane is a visual no-op** because the pane is also forced by batch mode.
-8. **Landscape vertical detection requires near-full-page columns** (95% coverage); a normal-margin vertical page at 80-90% can remain ambiguous.
-9. **The frozen-review and resume-choice panes remain non-scrolling.**
-10. **Selected-folder OCR is unavailable**; the selected external save/recovery is unrun.
-11. **Neural geometry provenance is not persisted; no model was exercised.**
-12. **The page-interior crop is axis-aligned; the compound fallback can skip the classical rung; classical analysis runs on the main dispatcher; the single-band guard is unreachable.**
-13. **A failed page is published with its untouched original recipe; there is no batch-wide Undo.**
-14. **The memory sample covers the retry, the new-case batch and the OCR start; it is not a leak or thermal study.**
-15. **The first uncached eight-page pass was not separately instrumented.**
+1. **Automatic sideways correction is disabled for every page.** The 090/270 LTR pages stay unrotated until OSD/script evidence is available. This is the truthful cost of removing the LTR assumption.
+2. **The 180/RTL/justified/vertical pages remain unresolved and unrotated.** The 180 and normal right-leading RTL cannot be safely corrected from text-line evidence; the approved OSD/script route is required. The pages are saved, reviewable and OCR-refused.
+3. **The alignment heuristic is not an orientation proof.** A horizontal right-aligned page is marked `UPSIDE_DOWN` even when it may be upright RTL; a 180-rotated right-aligned page could look left-aligned and resolve. The tested left-aligned 180 case is covered, not every script/alignment combination.
+4. **Durable OCR refusal depends on an available OCR configuration.** If no configuration is available at save time, no canceled job is written; a later startup with a newly configured engine could enroll the unresolved page. The tested configuration was available.
+5. **The canceled OCR job and album-deletion settlement are not device-tested for deletion.** The DB proves the terminal canceled job and absence of OCR results; the deletion inventory path is source-reviewed only.
+6. **The memory window misses the first 5.983 seconds.** The measured peak is 142,850 KB over 55 samples; an earlier transient is possible. The window covered the retry processing, publish and OCR start.
+7. **The progress list requires scrolling.** Per-page statuses for later pages are not visible at once; the reviewed 180 status is visible after scrolling. The cancellation outcome is not a polite live region and does not name the retry.
+8. **Non-default last-used reuse was not re-exercised.** Both albums used the default paper gain; the earlier two-page grayscale evidence remains the last non-default reuse proof.
+9. **The app's page/memory allowance still limits a single batch.** Eight pages were accepted; the prior ten/eleven rejection remains a product-limit residual.
+10. **The prior latent provider/geometry fallback and the axis-aligned crop, main-dispatcher analysis and unreachable single-band guard remain** from the earlier pipeline review. They were not changed by this fix.
+11. **The selected-folder OCR, selected external save/recovery, TalkBack, 2.0 font, nonzero inset and process-death paths remain unrun.**
+12. **A failed page is published with its untouched original recipe; there is no batch-wide Undo.**
 
 ## Next actionable steps
 
-1. Decide whether the app should keep the conservative refusal of fully justified/centered text or add script evidence; if justified documents are in acceptance, this is a regression to resolve before accepting the slice.
-2. Decide whether to add a script hint (the exact OSD need below) or an OCR-language hint to refuse the normal right-leading RTL geometry; add the corresponding fixture.
-3. Decide whether the 180 page's Done status and garbled OCR success should be distinguished with a warning note before the OSD path is available.
-4. Decide whether the 95% landscape vertical threshold should be lowered or a layout/script classifier added for normal-margin vertical pages.
-5. Decide whether the app's eight-page allowance should be raised or documented as a product limit; the new-case coverage currently requires two batches.
-6. Add a scroll affordance or pin the primary action and consider naming "Try again" in the cancellation outcome; add a polite live region and fix the first-Back no-op. Recheck at 2.0 font, with a nonzero bottom inset and a review-pane import issue.
-7. Add a scrolled cancel screenshot and a TalkBack/Compose check for the review pane.
-8. Address the persistence Minor provider-fallback ladder and the prior pipeline Minor items in a hardening pass.
-9. Acquire and qualify `osd.traineddata` only under a separately recorded asset/provenance update. Obtain native DocQuad inference evidence only when a model is installed under its existing provider gates.
+1. Start the separately approved OSD work only after this batch is reported: record the exact approval in `docs/specs/OPERATIONAL_PLAN.md` before acquisition, acquire only `osd.traineddata`, keep bytes out of Git, and wire it behind the confidence/fallback gate.
+2. Resolve the 180 angle by OSD orientation, the RTL leading side by OSD script, and justified/centered by OSD orientation. Vertical script improves only behind the confidence gate; otherwise Needs review.
+3. Add the fake OSD adapter, exact four-orientation mapping tests (Tesseract reports the correction, not the current rotation), threshold/fallback tests, missing-file test and mixed/low-confidence script test.
+4. Run one real-file device batch: eight fixtures plus 180, RTL, justified and vertical. Upright/090/270 must not regress; 180/RTL/justified must correct; vertical handled or Needs review; blank Needs review; OCR truthfulness holds.
+5. Independently review the pipeline and asset/provenance on the exact OSD tip; update the inventory/catalog/notices and growth preflight.
+6. Decide whether the eight-page allowance should be raised or documented as a product limit.
+7. Address the persistence residual for the missing-OCR-configuration case and the untested album-deletion path.
+8. Add a scroll affordance or pin the primary, add a polite live region and fix the first-Back no-op; recheck at 2.0 font and a nonzero bottom inset.
+9. Address the latent provider-fallback ladder and prior pipeline Minor items in a hardening pass.
 10. Coordinator: refresh the canonical main documentation index and accept or defer the final candidate.
 
-## Exact asset need
+## Exact OSD approval and scope
 
-`osd.traineddata` from the pinned `tessdata_fast` 4.1.0 source, commit `65727574dfcd264acbb0c3e07860e4e9e9b22185`, exact length 10,562,727 bytes, with publisher provenance, notice, exact SHA-256, private-pack inventory pin, `ocr-app-standard-r28c` catalog update and bundled-OCR verification receipt. The current 124-pack approval explicitly excludes OSD; a separate recorded asset/provenance approval is required. No asset was acquired. A later OCR-language hint could alternatively provide script evidence, but that is a separate pipeline scope.
+On 7 December 2026 the operator approved exactly one asset: Tesseract `osd.traineddata` from pinned `tessdata_fast` 4.1.0, commit `65727574dfcd264acbb0c3e07860e4e9e9b22185`, 10,562,727 bytes, Apache-2.0. No other asset, dependency or language pack is authorised. The work starts only after this truthfulness batch is reported, must be recorded in `docs/specs/OPERATIONAL_PLAN.md` before acquisition, and must keep bytes out of Git. No asset was acquired or added by this batch; its SHA-256 is not yet measured and is not claimed here.
 
 ## Local evidence and guest
 
-The device evidence is retained locally in `.local-evidence/batch-device-2026-12-07/` and is not published: the large-font review/scroll/cancel/rejected-import screenshots, the large-font album, the two-page new-case album, the main-album reopen, the recipe/OCR extracts, the memory samples, the fixture hashes and the build fingerprint. Guest 1 was stopped and released with the app data and pending OCR queue retained; its status note is beside the allocator record. Guest 8 remains stopped and preserved for the neural worker.
+The device evidence is retained locally in `.local-evidence/batch-refusal-2026-12-07/` and is not published: the progress, cancel/retry, reopen and library screenshots, the DB extract, the pulled originals, the fixture manifest, the host fixture probe, the memory samples, the APK fingerprint and the guest record. Guest 1 was stopped and released with verified player/VM exit; its status note is beside the allocator record. Guest 8 remains stopped and preserved for the neural worker.

@@ -63,3 +63,18 @@ Date: 2026-12-07. Independent read-only reviewer. Reviewed tip `eacf38b6` (scrol
 - **Device evidence:** `polish-review-large.png` (clipped primary), `polish-review-large-scrolled.png` (fully visible after one swipe), `polish-cancel-large.png` (cancel outcome at 1.5 font), `polish-rejected-large.png` (page/memory allowance rejection), `polish-album-large.png` and `polish-newcases.png`. The rejected-import screenshot is the acquisition error, not the review-pane issue row; a review-pane issue row, nonzero bottom inset, 2.0 font, TalkBack and a scrolled cancel capture remain unrun. The retained lint report predates the final tip; the final host suite reports 0 errors/30 warnings.
 
 No Critical or Important UI reachability defect remains. The remaining UI items are discoverability and announcement Minor items.
+
+## Truthfulness/refusal recheck (75cefb96)
+
+Date: 2026-12-07. Implementer recheck of tip `75cefb96` against the device evidence in `.local-evidence/batch-refusal-2026-12-07/`; an independent reviewer was requested on the same tip. No new production UI file was changed by this recheck.
+
+- **Critical: none.**
+- **Important UI-I1 remains resolved:** the review pane is still scrollable and the primary is reachable at the tested font; the new status work did not change the review layout. `20-batch-review.png` shows Batch mode on and `Process pages (8)`.
+- **Truthful statuses:** the processing row now renders `Orientation: Needs review`, `Text recognition: Refused`, and the orientation note. `26-progress-scrolled.png` shows Page 3 (the 180 fixture) with this exact state; the DB confirms the same terminal state for the other six refused fixtures. The labels are text plus colour, not colour-only.
+- **Cancel/retry:** `27-canceled.png` shows the existing cancellation outcome and the retry action; the retry published a second eight-page album. The prior cancellation recovery is unchanged.
+- **Reopen:** `29-library-two.png` shows both albums with `Saved pages: 8`; `30-retry-reopen.png` shows the reopened retry album.
+- **Remaining Minor UI-M1:** the cancellation outcome is still not a polite live region and does not name the retry.
+- **Remaining Minor UI-M4:** the review pane has no scroll affordance; the processing list also requires scrolling to see later page rows. The later pages are not all visible at once.
+- **Remaining Minor UI-M3:** the first Back on the batch review pane remains a visual no-op because the pane is also forced by batch mode.
+- **Remaining Minor UI-M5:** the frozen-review and resume-choice panes remain non-scrolling.
+- **Limits:** implementer recheck from screenshots and DB, not a live Compose/TalkBack/large-font run. The new labels were not exercised at 2.0 font or a nonzero bottom inset. No user-facing layout was added; the note and status strings are app-owned English.

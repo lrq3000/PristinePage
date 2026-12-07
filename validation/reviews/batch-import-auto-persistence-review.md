@@ -52,3 +52,16 @@ Date: 2026-12-07. Independent read-only reviewer. Reviewed tip `eacf38b6` (orien
 - **Device evidence:** the two-page album both pages `appearance=none_v1` + `binary=grayscale_v1` and zero turns; the main eight-page album published once and the OCR enrollment rows are complete. The exact polish final main-page revision and preference XML are the remaining evidence-record gaps.
 
 The persistence boundary is sound for the default-library batch path. The Minor evidence gaps and the latent fallback are recorded in the handoff; the coordinator owns acceptance.
+
+## Truthfulness/refusal recheck (75cefb96)
+
+Date: 2026-12-07. Implementer recheck of tip `75cefb96` (core `892ccd8f`) against the device DB and evidence in `.local-evidence/batch-refusal-2026-12-07/`; an independent reviewer was requested on the same tip. No production persistence file was changed by this recheck beyond the reviewed `RoomOcrQueue` and `RoomAlbumDeletion` changes.
+
+- **Critical/Important: none in the tested path.** The strict recipe record, step 0→1→2 transition, append-only revisions and single witnessed publication are unchanged. Both albums are revision 17 with eight pages.
+- **Canceled OCR generation:** the first album has the upright page `SUCCEEDED` (one `OcrResult`) and seven `CANCELED` jobs with `ORIENTATION_UNRESOLVED`, attempt 0, no lease and no `resultJobId`. The retry album has the same pattern with upright at ordinal 1. The canceled jobs have no source pin and no result. The durable backfill did not turn them into ordinary OCR inputs within the run.
+- **Album deletion:** `RoomAlbumDeletion` now treats a canceled `ORIENTATION_UNRESOLVED` job as an explicit settled refusal rather than unknown producer work. This path was source-reviewed only and was not exercised by an album deletion. If the inventory/catalog persistence changes later for OSD, this must be rechecked.
+- **Schema:** no database migration or schema change. The canceled job uses the existing `Job`/`OcrPageWork` tables and the existing `OcrError` enum value; existing rows are unaffected.
+- **Remaining Important P-1:** the refusal is durable only when an OCR configuration is available at save time. `SavedOcrScheduling` writes the canceled generation through a qualified session; with no configuration it returns incomplete and no terminal row is written, so a later startup with a new configuration could enroll the unresolved page.
+- **Remaining Important P-2:** the album-deletion settlement and the no-source-pin canceled job are not device-tested. The DB proves the job shape, but not deletion behavior.
+- **Minor:** both albums kept the default paper gain, so no `pristinepage.automatic.v1` preference XML was written and non-default last-used reuse was not re-exercised; the memory sampler is not a persistence measurement; the progress record is captured but the later page rows require scrolling.
+- **Limits:** implementer recheck; independent review pending. No process-death, selected-folder, album-deletion or missing-configuration run was performed.
