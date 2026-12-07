@@ -75,7 +75,8 @@ object TextLineOrientation {
         val larger = max(topBlank, bottomBlank).toDouble()
         val smaller = minOf(topBlank, bottomBlank).toDouble()
         val ratio = if (smaller <= 0.0) larger.coerceAtLeast(1.0) else larger / smaller
-        if (larger < 3.0 || ratio < 1.15) return null
+        // Require a materially larger margin, not a few noisy rows: a wrong quarter-turn is worse than none.
+        if (larger < 4.0 || ratio < 1.35) return null
         // A larger top blank becomes the left margin after a counterclockwise turn; otherwise the clockwise turn is
         // the only candidate that keeps the line-start margin on the left.
         return (if (topBlank > bottomBlank) 3 else 1) to ratio
@@ -129,15 +130,12 @@ object TextLineOrientation {
         val medianAspect = aspects[aspects.size / 2]
         val lineLike = (bands.size >= 2 && medianAspect >= 1.8) || (bands.size == 1 && medianAspect >= 3.0)
         if (!lineLike) return null
-        val minimum = counts.minOrNull() ?: 0
-        val separation = (maximum - minimum).toDouble() / max(1, maximum)
-        if (separation < 0.35) return null
         val first = bands.first()[0]
         val end = bands.last()[1]
         // A broad ink block can satisfy the aspect ratio without repeated lines. Requiring more than one band, or one
         // band that spans less than the full candidate height, keeps single photographs from becoming "sideways text".
         if (bands.size == 1 && (end - first + 1) >= rows * 9 / 10) return null
-        return Candidate(sideways, separation * medianAspect)
+        return Candidate(sideways, medianAspect)
     }
 
     /** Sideways columns that are tall and narrow are vertical script or a column layout, not a page to rotate. */

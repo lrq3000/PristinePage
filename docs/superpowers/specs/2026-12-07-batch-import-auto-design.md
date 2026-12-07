@@ -6,7 +6,7 @@ Date: 2026-12-07. Branch: `feat/batch-import-auto`, based on `main` `dfeb7b5bda7
 
 A user can take many photographs or import several pictures, activate batch mode, and have PristinePage make a best-effort automatic pass over every page before opening the saved album. The pass reuses the last manual automatic choices for each stage, never reuses page-specific points, preserves every original, and keeps a failed page or stage from blocking the rest of the batch.
 
-Success for this slice: from the existing capture/import destination, a multi-page draft can be switched to batch mode, processed through orientation, geometry, illumination/color and OCR enrollment, saved as one album, and opened in the existing album view. Every page reports its current step. A page that cannot be processed remains in the draft with its original, and the rest continue.
+Success for this slice: from the existing capture/import destination, a multi-page draft can be switched to batch mode, processed through orientation, geometry, illumination/color and OCR enrollment, saved as one album, and opened in the existing album view. Every page reports its current step. A page that cannot be processed is published with its untouched original recipe, and the rest continue; the whole draft is published once, never a partial album.
 
 ## Common journeys and finish level
 
@@ -61,11 +61,12 @@ The last-used geometry choice is an enum: `CLASSICAL_EDGES`, `NEURAL_DOC_QUAD`, 
 Recipe checkpoint fallback order:
 
 1. Chosen geometry plus chosen appearance/finishing.
-2. Whole-image geometry plus chosen appearance/finishing, when a geometric recipe was rejected as `INVALID_MAP`, `PROCESSING_FAILED` or `PROVIDER_UNAVAILABLE`.
-3. Whole-image geometry plus the stored classical fallback appearance, when the selected appearance is provider-backed and rejects as unavailable or failed.
-4. Whole-image geometry plus no appearance, denoise, detail or binary.
+2. When the first failure is specifically a provider/version refusal and the appearance is provider-backed, the same geometry plus the stored classical fallback appearance. A missing provider is not evidence that the detected frame is wrong.
+3. Whole-image geometry plus the chosen appearance/finishing, when a geometric recipe was rejected as `INVALID_MAP`, `PROCESSING_FAILED` or another eligible attempted failure.
+4. Whole-image geometry plus the stored classical fallback appearance, when the selected appearance is provider-backed and still rejects as unavailable or failed.
+5. Whole-image geometry plus no appearance, denoise, detail or binary.
 
-The first saved attempt wins. Resource, storage, cancellation and integrity failures do not silently degrade; the page is marked failed and the batch continues. A `REVISION_CONFLICT` is reported as a conflict and is never retried with a guessed revision.
+The first saved attempt wins. Resource, storage, cancellation and integrity failures do not silently degrade; the page is marked failed and the batch continues. A `REVISION_CONFLICT` is reported as a conflict and is never retried with a guessed revision. Any appearance family outside the always-available classical set is treated as fallback-eligible, so a later provider-backed family needs no change here.
 
 ### Orientation
 
@@ -100,7 +101,7 @@ Manual corner points, curve handles and Bézier nodes are never stored in this r
 
 ## Reversibility and originals
 
-Automatic processing writes draft recipe revisions only. Source bytes are never opened for write. The draft publish path preserves the original and the recipe history as it does for wizard edits. Reopening a page in the editor still supports recipe Undo/Redo, whole-image reset, view comparisons and Apply/Discard. A canceled batch leaves the draft with any completed checkpoints, never a half-published album.
+Automatic processing writes draft recipe revisions only. Source bytes are never opened for write. The draft publish path preserves the original and the recipe history as it does for wizard edits. Reopening a page in the editor still supports recipe Undo/Redo, whole-image reset, view comparisons and Apply/Discard. A canceled batch reopens acquisition for the same draft, keeping any completed checkpoints, and never leaves a half-published album. A per-page failure does not hold back the other pages; the single publication includes the failed page with its untouched original recipe.
 
 ## UI contract
 
@@ -118,9 +119,10 @@ Boundary reviews: one independent UI review of the capture/progress contract and
 ## Known limits of this slice
 
 - No `osd.traineddata` is bundled; OSD remains an explicit, unavailable option.
-- 180° and symmetric sideways cases are not auto-flipped.
+- 180° and symmetric sideways cases are not auto-flipped. A page that was already landscape before a sideways rotation remains portrait after the guess and is therefore left unrotated by the conservative landscape check.
 - `NEURAL_DOC_QUAD` falls back to the classical detector in this build; the neural detector adapter is a follow-up behind the same port.
-- OCR enrollment is asynchronous; batch progress ends at `QUEUED`, and the album/editor shows actual recognition state.
+- OCR enrollment is asynchronous; batch progress ends at `QUEUED`, and the album/editor shows actual recognition state. The selected-folder path saves the pages but marks OCR unavailable because that durable recognizer is currently bound to the default library.
+- A failed page is still published with its whole-image/original recipe so the user does not lose it; the failure is visible in the batch pass, not as a second destructive action.
 - Real LDPlayer execution of this candidate is not claimed by the host-test evidence alone.
 
 ## Exact asset need

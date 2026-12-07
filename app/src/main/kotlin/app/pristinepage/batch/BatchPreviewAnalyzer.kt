@@ -2,6 +2,7 @@ package app.pristinepage.batch
 
 import app.pristinepage.core.geometry.AtelierEdgeDetector
 import app.pristinepage.core.geometry.GeometrySizing
+import app.pristinepage.core.image.RgbImage
 import app.pristinepage.core.image.SampleGrid
 import app.pristinepage.core.orientation.OrientationReason
 import app.pristinepage.core.orientation.TextLineOrientation
@@ -17,6 +18,8 @@ import app.pristinepage.core.recipe.AutomaticOrientationChoice
 import app.pristinepage.core.recipe.AutomaticRecipe
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.data.model.EditablePage
+import app.pristinepage.data.model.OperationErrorCode
+import app.pristinepage.data.model.RepositoryFailure
 
 /**
  * One detached analysis from the ordinary preview renderer.
@@ -25,8 +28,19 @@ import app.pristinepage.data.model.EditablePage
  * applying any page recipe twice. The result's pixels are closed before returning; only normalized corners and scalar
  * evidence escape.
  */
+internal data class NeuralProbe(val available: Boolean, val quad: QuadPx?)
+
+/**
+ * A provider-neutral proposal port. Corners are normalized source centers, not preview pixels; the production adapter
+ * performs that conversion once. A future model can implement the same port without changing the processor.
+ */
+internal fun interface NeuralQuadProbe {
+    suspend fun detect(image: RgbImage): NeuralProbe
+}
+
 internal class BatchPreviewAnalyzer(
     private val render: suspend (EditablePage, RenderRequest) -> RenderResult,
+    private val neural: NeuralQuadProbe? = null,
     private val osdAvailable: Boolean = false,
 ) : SourceAnalyzer {
     override suspend fun analyze(page: EditablePage, choices: AutomaticRecipe): SourceAnalysis? {
@@ -47,10 +61,22 @@ internal class BatchPreviewAnalyzer(
         )
         val result = try { render(page, request) }
         catch (canceled: kotlinx.coroutines.CancellationException) { throw canceled }
-        catch (_: Exception) { return null }
+        catch (failure: RepositoryFailure) {
+            if (failure.error.code == OperationErrorCode.CANCELED) {
+                throw kotlinx.coroutines.CancellationException("batch analysis canceled")
+            }
+            throw SourceAnalysisFailure(noteFor(failure.error.code), failure)
+        }
+        catch (failure: Exception) {
+            throw SourceAnalysisFailure(BatchPageNote.PROCESSING_FAILED, failure)
+        }
+        if (result.status == RenderStatus.CANCELED) {
+            result.close()
+            throw kotlinx.coroutines.CancellationException("batch analysis canceled")
+        }
         if (result.status != RenderStatus.OK || result.image == null) {
             result.close()
-            return null
+            throw SourceAnalysisFailure(noteFor(result.status))
         }
         return result.use { rendered ->
             val image = rendered.image ?: return@use null
@@ -70,19 +96,38 @@ internal class BatchPreviewAnalyzer(
                     OrientationStep(evidence.turns, evidence.confident, note)
                 }
             }
-            val quad = detectQuad(grid)
+            val quad = if (choices.geometry == AutomaticGeometryChoice.WHOLE_IMAGE) null else detectQuad(grid)
+            val probe = if (choices.geometry == AutomaticGeometryChoice.NEURAL_DOC_QUAD) {
+                try { neural?.detect(image) }
+                catch (canceled: kotlinx.coroutines.CancellationException) { throw canceled }
+                catch (failure: Exception) { throw SourceAnalysisFailure(BatchPageNote.PROCESSING_FAILED, failure) }
+            } else null
             SourceAnalysis(
                 turns = orientation.turns,
                 orientationConfident = orientation.confident,
                 orientationNote = orientation.note,
                 classicalQuad = quad,
-                neuralQuad = null,
-                neuralUnavailable = choices.geometry == AutomaticGeometryChoice.NEURAL_DOC_QUAD,
+                neuralQuad = probe?.quad,
+                neuralUnavailable = choices.geometry == AutomaticGeometryChoice.NEURAL_DOC_QUAD && probe?.available != true,
             )
         }
     }
 
     private data class OrientationStep(val turns: Int, val confident: Boolean, val note: BatchPageNote?)
+
+    private fun noteFor(code: OperationErrorCode): BatchPageNote = when (code) {
+        OperationErrorCode.RESOURCE_LIMIT -> BatchPageNote.RESOURCE_LIMIT
+        OperationErrorCode.STORAGE_FAILED, OperationErrorCode.INTEGRITY_FAILED,
+        OperationErrorCode.PERMISSION_LOST -> BatchPageNote.STORAGE_FAILED
+        OperationErrorCode.SOURCE_UNAVAILABLE, OperationErrorCode.SESSION_EXPIRED -> BatchPageNote.SOURCE_UNAVAILABLE
+        else -> BatchPageNote.PROCESSING_FAILED
+    }
+
+    private fun noteFor(status: RenderStatus): BatchPageNote = when (status) {
+        RenderStatus.RESOURCE_LIMIT -> BatchPageNote.RESOURCE_LIMIT
+        RenderStatus.STORAGE_FAILED -> BatchPageNote.STORAGE_FAILED
+        else -> BatchPageNote.PROCESSING_FAILED
+    }
 
     private fun detectQuad(grid: SampleGrid): QuadPx? = try {
         AtelierEdgeDetector.detectRgb(grid.width, grid.height) { x, y -> grid.packedRgb(x, y) }

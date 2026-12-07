@@ -63,7 +63,20 @@ import kotlinx.serialization.Serializable
 
     companion object {
         val DEFAULT = AutomaticRecipe()
-        private fun AppearanceRecipe.needsFallback(): Boolean =
-            this is AppearanceRecipe.ProviderAppearanceV1 || this is AppearanceRecipe.LocalMaxGainV1
+
+        /**
+         * Any appearance family outside the always-available classical set needs a fallback. The else branch is the
+         * forward-compatible seam: a later provider-backed family is treated as gated without changing this record or
+         * the batch processor.
+         */
+        private fun AppearanceRecipe.needsFallback(): Boolean = when (this) {
+            AppearanceRecipe.NoneV1,
+            is AppearanceRecipe.PaperGainV1,
+            is AppearanceRecipe.NaturalLV1,
+            is AppearanceRecipe.DocumentColorV1,
+            is AppearanceRecipe.PaperShadowV1,
+            is AppearanceRecipe.ColorBoostV1 -> false
+            else -> true
+        }
     }
 }

@@ -59,7 +59,7 @@ class TextLineOrientationTest {
         assertEquals(3, evidence.turns)
         assertTrue(evidence.confident)
         assertEquals(OrientationReason.SIDEWAYS_MARGIN, evidence.reason)
-        assertTrue(evidence.marginRatio >= 1.15)
+        assertTrue(evidence.marginRatio >= 1.35)
     }
 
     @Test fun counterclockwiseRotatedPortraitPageNeedsClockwiseTurn() {
@@ -78,6 +78,13 @@ class TextLineOrientationTest {
 
     @Test fun symmetricSidewaysMarginsRemainUnrotated() {
         val evidence = TextLineOrientation.detect(rotateClockwise(upright(leftMargin = 30, rightMargin = 30)))
+        assertEquals(0, evidence.turns)
+        assertFalse(evidence.confident)
+        assertEquals(OrientationReason.AMBIGUOUS, evidence.reason)
+    }
+
+    @Test fun marginsJustAboveTheOldRatioStayUnrotated() {
+        val evidence = TextLineOrientation.detect(rotateClockwise(upright(leftMargin = 30, rightMargin = 26)))
         assertEquals(0, evidence.turns)
         assertFalse(evidence.confident)
         assertEquals(OrientationReason.AMBIGUOUS, evidence.reason)

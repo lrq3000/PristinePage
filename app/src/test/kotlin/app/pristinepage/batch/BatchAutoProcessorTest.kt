@@ -17,6 +17,7 @@ import app.pristinepage.data.model.EditablePage
 import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.PageId
+import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.model.SaveRecipeResult
 import app.pristinepage.data.model.SourceId
 import kotlinx.coroutines.test.runTest
@@ -59,6 +60,7 @@ class BatchAutoProcessorTest {
             analyzer(SourceAnalysis(1, true, classicalQuad = quad)), checkpoint, progress::add).process()
         val saved = result.pages.single()
         assertEquals(BatchPageOutcome.SAVED, saved.outcome)
+        assertEquals(listOf(page.pageId), result.savedPageIds)
         assertEquals(1, checkpoint.recipes.size)
         val applied = checkpoint.recipes.single()
         assertEquals(1, applied.geometry.outputQuarterTurns)
@@ -73,12 +75,15 @@ class BatchAutoProcessorTest {
         checkpoint.reply = { index -> if (index == 0) SaveRecipeResult.Rejected(OperationError(OperationErrorCode.INVALID_MAP, false, "fixture", null)) else saved(page) }
         val progress = mutableListOf<BatchPageProgress>()
         val result = BatchAutoProcessor(listOf(page), AutomaticRecipe.DEFAULT,
-            analyzer(SourceAnalysis(0, true, classicalQuad = quad)), checkpoint, progress::add).process()
+            analyzer(SourceAnalysis(1, true, classicalQuad = quad)), checkpoint, progress::add).process()
         assertEquals(BatchPageOutcome.DEGRADED, result.pages.single().outcome)
         assertEquals(2, checkpoint.recipes.size)
         assertTrue(checkpoint.recipes[1].geometry is GeometryRecipe.None)
+        assertEquals(1, checkpoint.recipes[1].geometry.outputQuarterTurns)
         assertEquals(BatchPageNote.GEOMETRY_FALLBACK, result.pages.single().note)
-        assertEquals(BatchStageStatus.DEGRADED, progress.last { it.stages[BatchStage.ILLUMINATION] != BatchStageStatus.RUNNING }.stages[BatchStage.ILLUMINATION])
+        val finalPage = progress.last { it.stages[BatchStage.ILLUMINATION] != BatchStageStatus.RUNNING }
+        assertEquals(BatchStageStatus.DEGRADED, finalPage.stages[BatchStage.GEOMETRY])
+        assertEquals(BatchStageStatus.DONE, finalPage.stages[BatchStage.ILLUMINATION])
     }
 
     @Test fun missingProviderAppearanceUsesTheRememberedClassicalFallback() = runTest {
@@ -88,10 +93,11 @@ class BatchAutoProcessorTest {
         val provider = AppearanceRecipe.ProviderAppearanceV1("fixture", 1, "c".repeat(64), "v1", "d".repeat(64))
         val choices = AutomaticRecipe.DEFAULT.copy(appearance = AutomaticAppearance(provider, AppearanceRecipe.PaperShadowV1(.6)))
         val result = BatchAutoProcessor(listOf(page), choices,
-            analyzer(SourceAnalysis(0, true, classicalQuad = null)), checkpoint).process()
+            analyzer(SourceAnalysis(0, true, classicalQuad = quad)), checkpoint).process()
         assertEquals(BatchPageOutcome.DEGRADED, result.pages.single().outcome)
         assertEquals(2, checkpoint.recipes.size)
         assertEquals(AppearanceRecipe.PaperShadowV1(.6), checkpoint.recipes[1].appearance)
+        assertTrue(checkpoint.recipes[1].geometry is GeometryRecipe.Perspective)
         assertEquals(BatchPageNote.APPEARANCE_FALLBACK, result.pages.single().note)
     }
 
@@ -105,6 +111,22 @@ class BatchAutoProcessorTest {
         assertEquals(listOf(BatchPageOutcome.FAILED, BatchPageOutcome.SAVED), result.pages.map { it.outcome })
         assertEquals(BatchPageNote.SOURCE_UNAVAILABLE, result.pages[0].note)
         assertEquals(1, checkpoint.recipes.size)
+        assertEquals(2, calls)
+    }
+
+    @Test fun aThrownPageCheckpointFailureDoesNotStopLaterPages() = runTest {
+        val first = page(1)
+        val second = page(2)
+        var calls = 0
+        val checkpoint = RecipeCheckpoint { page, _ ->
+            calls++
+            if (page.pageId == first.pageId) throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, false, "fixture", null))
+            SaveRecipeResult.Saved(page.pageId, 2, 6, "b".repeat(64))
+        }
+        val result = BatchAutoProcessor(listOf(first, second), AutomaticRecipe.DEFAULT,
+            analyzer(SourceAnalysis(0, true, classicalQuad = quad)), checkpoint).process()
+        assertEquals(listOf(BatchPageOutcome.FAILED, BatchPageOutcome.SAVED), result.pages.map { it.outcome })
+        assertEquals(BatchPageNote.STORAGE_FAILED, result.pages[0].note)
         assertEquals(2, calls)
     }
 

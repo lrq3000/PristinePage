@@ -152,7 +152,7 @@ import kotlinx.coroutines.withTimeoutOrNull
                 }
             }
         }
-    } else if (review && draft != null) {
+    } else if ((review || state.batchMode || state.batchCanceled || state.saveNeedsCheck) && draft != null) {
         Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(stringResource(R.string.atelier_review_import), style = MaterialTheme.typography.headlineSmall)
             Text(stringResource(R.string.atelier_import_count, draft.pages.size))
@@ -171,11 +171,12 @@ import kotlinx.coroutines.withTimeoutOrNull
             AtelierImportFeedback(state.importIssues)
             if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             OutlinedButton({ review = false }, enabled = !state.busy) { Text(stringResource(R.string.atelier_review_add_more)) }
-            if (state.batchMode) TextButton({ owner.setBatchMode(false) }, enabled = !state.busy,
+            if (state.batchMode) TextButton({ review = true; owner.setBatchMode(false) }, enabled = !state.busy,
                 modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.batch_use_manual)) }
             Button(
                 onClick = if (state.batchMode) owner::startBatch else owner::finish,
-                enabled = !state.busy && draft.pending == null && draft.pages.isNotEmpty() && !state.photoNeedsRefresh,
+                enabled = !state.busy && !state.saveNeedsCheck && !draft.editing && draft.pending == null &&
+                    draft.pages.isNotEmpty() && !state.photoNeedsRefresh,
                 modifier = Modifier.testTag(if (state.batchMode) "batch-start" else "atelier-finish-import"),
             ) {
                 Text(if (state.batchMode) stringResource(R.string.batch_start, draft.pages.size)
@@ -200,7 +201,7 @@ import kotlinx.coroutines.withTimeoutOrNull
             }
         }
     }
-    LaunchedEffect(draft?.editing) { if (draft?.editing == true) review = false }
+    LaunchedEffect(draft?.editing) { if (draft?.editing == true && !state.batchMode) review = false }
     if (confirmSkip && draft?.editing == true && draft.step == 0) AlertDialog(
         onDismissRequest = { confirmSkip = false },
         title = { Text(stringResource(R.string.atelier_wizard_skip_frame_title)) },
@@ -367,9 +368,17 @@ import kotlinx.coroutines.withTimeoutOrNull
 }
 
 @Composable private fun BatchAutoProgressScreen(batch: BatchRunState, cancel: () -> Unit) {
+    // Back must not finish the Activity while the private draft is being checkpointed. A publish in progress is not cancelable.
+    BackHandler { if (!batch.saving) cancel() }
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(stringResource(R.string.batch_processing_title), style = MaterialTheme.typography.headlineSmall)
         Text(stringResource(R.string.atelier_import_count, batch.pages.size))
+        val terminal = setOf(BatchStageStatus.DONE, BatchStageStatus.DEGRADED, BatchStageStatus.FAILED,
+            BatchStageStatus.SKIPPED, BatchStageStatus.QUEUED)
+        val completed = batch.pages.count { page ->
+            page.stages.filterKeys { it != BatchStage.OCR }.values.all { it in terminal }
+        }
+        Text(stringResource(R.string.batch_progress_count, completed, batch.pages.size))
         LinearProgressIndicator(Modifier.fillMaxWidth())
         if (batch.saving) Text(stringResource(R.string.batch_saving))
         LazyColumn(Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -412,7 +421,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 })
 
 @Composable private fun batchStatusLabel(stage: BatchStage, status: BatchStageStatus): String = stringResource(when {
-    stage == BatchStage.OCR && (status == BatchStageStatus.PENDING || status == BatchStageStatus.QUEUED) -> R.string.batch_status_queued
+    stage == BatchStage.OCR && status == BatchStageStatus.QUEUED -> R.string.batch_status_queued
     status == BatchStageStatus.PENDING -> R.string.batch_status_pending
     status == BatchStageStatus.RUNNING -> R.string.batch_status_running
     status == BatchStageStatus.DONE -> R.string.batch_status_done

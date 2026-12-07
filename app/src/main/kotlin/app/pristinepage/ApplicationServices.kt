@@ -748,9 +748,10 @@ class ApplicationServices internal constructor(context: Context, internal val bu
         useSelectedAtelier { freezeAtelierReview(issuedAt, draft, selected) { load(issuedAt, draft, it) } }
 
     /**
-     * Batch mode has no selected wizard page and does not require step 2. It still reloads every live page and keeps the
-     * existing publish witnesses, renderer proof and single-revision publication. A changed draft, pending import or
-     * non-editing draft refuses before any review list is returned.
+     * Batch mode has no selected wizard page in its caller, but the repository still requires the final review step
+     * before publication. The caller advances the draft there; this method reloads every live page and keeps the existing
+     * publish witnesses, renderer proof and single-revision publication. A changed draft, pending import or non-editing
+     * draft refuses before any review list is returned.
      */
     internal suspend fun freezeDefaultAtelierBatchSave(issuedAt: LibraryActivation, draft: AtelierDraftView): AtelierSave =
         useDefaultAtelier(issuedAt) { atelier, _ ->

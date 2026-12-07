@@ -2,9 +2,14 @@ package app.pristinepage.batch
 
 import app.pristinepage.core.image.RgbImage
 import app.pristinepage.core.pipeline.PixelSize
+import app.pristinepage.core.pipeline.PointPx
+import app.pristinepage.core.pipeline.QuadPx
 import app.pristinepage.core.pipeline.Recipe
+import app.pristinepage.core.pipeline.RenderPurpose
 import app.pristinepage.core.pipeline.RenderResult
 import app.pristinepage.core.pipeline.RenderStatus
+import app.pristinepage.core.recipe.AppearanceRecipe
+import app.pristinepage.core.recipe.AutomaticGeometryChoice
 import app.pristinepage.core.recipe.AutomaticRecipe
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.RecipeCodec
@@ -15,6 +20,7 @@ import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.SourceId
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -62,6 +68,9 @@ class BatchPreviewAnalyzerTest {
         val page = EditablePage(DocumentId("00000000-0000-4000-8000-000000000012"), 5, pageId, source,
             7, RecipeCodec.hash(recipe), recipe)
         val analyzer = BatchPreviewAnalyzer(render = { _, request ->
+            assertEquals(RenderPurpose.PREVIEW, request.output.purpose)
+            assertEquals(AppearanceRecipe.NoneV1, request.recipe.appearance)
+            assertEquals(GeometryRecipe.None(binding), request.recipe.geometry)
             RenderResult(request, RenderStatus.OK, rotated, emptyList(), emptyList())
         })
         val analysis = analyzer.analyze(page, AutomaticRecipe.DEFAULT)
@@ -69,5 +78,22 @@ class BatchPreviewAnalyzerTest {
         assertEquals(3, analysis!!.turns)
         assertTrue(analysis.orientationConfident)
         assertEquals(null, analysis.orientationNote)
+        assertThrows(IllegalStateException::class.java) { rotated.getUnsigned(0, 0, 0) }
+    }
+
+    @Test fun neuralProposalIsCarriedDetachedAndUnavailableIsNotPretended() = runTest {
+        val rotated = upright().use { clockwise(it) }
+        val binding = SourceBinding("a".repeat(64), PixelSize(rotated.width, rotated.height), "fixture-srgb-v1")
+        val recipe = Recipe(geometry = GeometryRecipe.None(binding))
+        val page = EditablePage(DocumentId("00000000-0000-4000-8000-000000000012"), 5, pageId, source,
+            7, RecipeCodec.hash(recipe), recipe)
+        val quad = QuadPx(PointPx(.1, .1), PointPx(.9, .1), PointPx(.9, .9), PointPx(.1, .9))
+        val analyzer = BatchPreviewAnalyzer(
+            render = { _, request -> RenderResult(request, RenderStatus.OK, rotated, emptyList(), emptyList()) },
+            neural = NeuralQuadProbe { NeuralProbe(available = true, quad = quad) },
+        )
+        val analysis = analyzer.analyze(page, AutomaticRecipe.DEFAULT.withGeometry(AutomaticGeometryChoice.NEURAL_DOC_QUAD))
+        assertEquals(quad, analysis!!.neuralQuad)
+        assertEquals(false, analysis.neuralUnavailable)
     }
 }

@@ -18,7 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 class AutomaticRecipePreferences(context: Context, name: String = "pristinepage.automatic.v1") {
     private val storage = context.applicationContext.getSharedPreferences(name, Context.MODE_PRIVATE)
-    private val current = MutableStateFlow(read(storage.getString(KEY, null)))
+    private val current = MutableStateFlow(read(try { storage.getString(KEY, null) } catch (_: RuntimeException) { null }))
     val recipe = current.asStateFlow()
 
     fun load(): AutomaticRecipe = current.value
@@ -32,8 +32,12 @@ class AutomaticRecipePreferences(context: Context, name: String = "pristinepage.
     @Synchronized private fun update(transform: (AutomaticRecipe) -> AutomaticRecipe) {
         val next = transform(current.value)
         if (next == current.value) return
-        val encoded = AutomaticRecipeCodec.encode(next).toString(Charsets.UTF_8)
-        storage.edit { putString(KEY, encoded) }
+        // This is a convenience memory, never a reason to fail a save or a Compose click. A bounded-record refusal
+        // leaves the previous value in place.
+        val encoded = try { AutomaticRecipeCodec.encode(next).toString(Charsets.UTF_8) }
+        catch (_: IllegalArgumentException) { return }
+        try { storage.edit { putString(KEY, encoded) } }
+        catch (_: RuntimeException) { return }
         current.value = next
     }
 
