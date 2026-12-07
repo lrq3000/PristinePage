@@ -468,10 +468,29 @@ internal data class NamedWakeRow(val position: Long, val jobId: String?)
             AND j.state IN ('CANCELED','FAILED','INTERRUPTED')
             AND j.leaseOwner IS NULL AND j.leaseUntil IS NULL
             AND s.state IN ('CANCELED','FAILED','FROZEN'))
+        AND NOT EXISTS(SELECT 1 FROM Job WHERE snapshotId=:snapshot AND jobId<>:jobId)
+        AND NOT EXISTS(SELECT 1 FROM FileTransaction WHERE kind='EXPORT' AND ownerId='named-album-v1:'||:jobId
+            AND state NOT IN ('FAILED','CANCELED','COMMITTED'))
         AND NOT EXISTS(SELECT 1 FROM ExportArtifact WHERE snapshotId=:snapshot)
         AND NOT EXISTS(SELECT 1 FROM RenderedPage WHERE jobId=:jobId)
         AND NOT EXISTS(SELECT 1 FROM SourceReference WHERE ownerType='JOB' AND ownerId=:jobId)""")
     internal abstract fun terminalNamedRetirementAllowed(jobId: String, snapshot: String, scope: ByteArray): Boolean
+
+    /**
+     * Bounded discovery of terminal named jobs whose exact retirement is still
+     * legal. The caller retries each gate atomically; this query only names
+     * candidates and grants no file or artifact authority.
+     */
+    @Query("""SELECT j.jobId FROM Job j JOIN ExportSnapshot s ON s.snapshotId=j.snapshotId
+        WHERE j.kind='ALBUM_ARTIFACT' AND j.checkpoint=:scope
+            AND j.state IN ('CANCELED','FAILED','INTERRUPTED')
+            AND j.leaseOwner IS NULL AND j.leaseUntil IS NULL
+            AND s.state IN ('CANCELED','FAILED','FROZEN')
+            AND NOT EXISTS(SELECT 1 FROM ExportArtifact WHERE snapshotId=s.snapshotId)
+            AND NOT EXISTS(SELECT 1 FROM RenderedPage WHERE jobId=j.jobId)
+            AND NOT EXISTS(SELECT 1 FROM SourceReference WHERE ownerType='JOB' AND ownerId=j.jobId)
+        ORDER BY j.updatedAt LIMIT 32""")
+    internal abstract fun terminalNamedRetirementCandidates(scope: ByteArray): List<String>
 
     @Query("""SELECT EXISTS(SELECT 1 FROM MaskReference WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner)
         OR EXISTS(SELECT 1 FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner)

@@ -32,12 +32,18 @@ import kotlin.math.floor
 /** Classical source-to-raster composition with explicit FAIL/KEEP_STAGE_INPUT semantics. One application-owned instance serializes processing on the existing image dispatcher. Caller retains a durable source owner; this queue is not a GC lease, generation publisher or durable accepted-degraded export record. */
 class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: SourceDecoder, private val geometry: GeometryEngine, private val appearance: AppearanceEngine, private val dispatcher: CoroutineDispatcher = PreviewProcessing.dispatcher, private val queue: Mutex = Mutex()) : RenderCoordinator {
 
+    /**
+     * The provider full-frame settlement replaces the decode permit on the
+     * geometry ledger. Encoder admission may use that settled bound only when the
+     * same ledger is actually the one execution will use.
+     */
+    internal fun sharesLedger(budget: ImageAllocationBudget): Boolean = geometry.budget === budget
+
     override suspend fun render(request: RenderRequest): RenderResult = render(request, null)
 
-    fun usingDefaultSource(loan: DefaultSourceRead): RenderCoordinator = object : RenderCoordinator {
-        override suspend fun render(request: RenderRequest): RenderResult =
-            (this@DefaultRenderCoordinator).render(request, null, sourceDecoder = decoder.withCommittedSources(loan))
-    }
+    /** Ordinary export source binding without creating a second accounting ledger or weakening the coordinator's queue. */
+    fun usingDefaultSource(loan: DefaultSourceRead): RenderCoordinator =
+        DefaultRenderCoordinator(decoder.withCommittedSources(loan), geometry, appearance, dispatcher, queue)
 
     /** Expose the typed preflight refusal only to the OCR preparer using this same image ledger. */
     internal suspend fun renderForOcrPreparation(request: RenderRequest, ledger: ImageAllocationBudget, loan: DefaultSourceRead? = null): RenderResult {

@@ -38,6 +38,7 @@
     <string name="album_export_partial">The destination may contain an incomplete file. Your complete private export is still available.</string>
     <string name="album_export_chooser_failed">No app could open the requested action.</string>
     <string name="album_export_stopped">New reads from this share are blocked. Copies already made by the recipient cannot be recalled.</string>
+    <string name="album_export_cleanup_pending">Cleanup of this stopped export is still pending. Check again to retry.</string>
     <string name="album_export_share_retention">This link is readable for up to 24 hours. The receiving app controls what it does with a copy.</string>
     <string name="album_export_batch_unsaved">Use Done to save your changes before exporting edited pages.</string>
 </resources>

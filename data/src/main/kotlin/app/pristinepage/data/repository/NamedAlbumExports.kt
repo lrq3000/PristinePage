@@ -158,6 +158,11 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
                 }
                 val (observed, captured) = observation
                 if (captured == null) return@retain checkNotNull(terminalDisposition(observed))
+                // A cancellation requested after a process death can retire only
+                // when the named writer is positively ENDED. A live writer keeps
+                // the lease until its own unwind clears it after the terminal
+                // journal; UNKNOWN remains conservative and is not released.
+                val endedOwner = observed.leaseOwner?.let { store.owners.refresh(it) == LeaseOwnerState.ENDED } == true
                 val frozen = captured.authenticate()
                 val id = frozen.snapshotId
                 metadata.transaction {
@@ -168,7 +173,8 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
                     context.ensureActive()
                     if (dao.transitionNamedJob(job.jobId, namedExportScope(ticket.activation), job.state, job.attempt,
                             job.leaseOwner, job.leaseUntil, job.updatedAt, job.errorCode, "CANCELED",
-                            job.leaseOwner, job.leaseUntil, OperationErrorCode.CANCELED.name, System.currentTimeMillis()) != 1 ||
+                            job.leaseOwner.takeUnless { endedOwner }, job.leaseUntil.takeUnless { endedOwner },
+                            OperationErrorCode.CANCELED.name, System.currentTimeMillis()) != 1 ||
                         dao.failNamedAlbumSnapshot(id.value, captured.record.snapshotSha256, "CANCELED") != 1
                     ) refuse(id.value, OperationErrorCode.REVISION_CONFLICT, "named_export_snapshot_changed")
                     context.ensureActive()
@@ -199,6 +205,23 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
      * live lease, a ready artifact, a rendered page or a job pin it does not own.
      */
     suspend fun retireTerminal(ticket: NamedExportTicket): Boolean = retire(ticket, terminal = true)
+
+    /**
+     * Durable discovery for the case where the in-memory retained ticket is
+     * gone after process death. It names only bounded terminal jobs that still
+     * pass the exact lease/artifact/rendered/pin gates and retries each through
+     * the same atomic [retireTerminal]. It never invents a new export or grants
+     * access to an unverified artifact.
+     */
+    suspend fun retireTerminalOrphans(activation: LibraryActivation): Int = withContext(Dispatchers.IO) {
+        val scope = namedExportScope(activation)
+        val candidates = metadata.transaction { dao.terminalNamedRetirementCandidates(scope) }
+        var retired = 0
+        for (id in candidates) {
+            if (retireTerminal(NamedExportTicket(activation, JobId(id)))) retired++
+        }
+        retired
+    }
 
     private suspend fun retire(ticket: NamedExportTicket, terminal: Boolean): Boolean = withContext(Dispatchers.IO) {
         val context = currentCoroutineContext()

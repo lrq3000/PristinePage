@@ -24,7 +24,7 @@ import kotlinx.coroutines.ensureActive
 
 /** Consume only the already frozen pages through the shared renderer. The data owner journals and publishes the complete artifact. */
 class AlbumArtifactEncoder internal constructor(
-    private val scratch: File, sources: ScopedCommittedOriginals, renderer: RenderCoordinator, private val budget: ImageAllocationBudget,
+    private val scratch: File, sources: ScopedCommittedOriginals, private val renderer: RenderCoordinator, private val budget: ImageAllocationBudget,
     private val artifactVolume: File?, private val jpeg: AlbumJpegCodec,
     private val appearance: ProviderAppearanceRuntime? = null, private val uvDocAvailable: (() -> Unit) -> Boolean,
 ) : NamedAlbumExports.Encoder {
@@ -98,7 +98,7 @@ class AlbumArtifactEncoder internal constructor(
             // coordinator's reaccounted full-frame branch. Every other provider
             // export still pays the full decode, generic geometry and appearance
             // reservations, so its admission must include the geometry charge.
-            val fullFrame = providerFullFrame(recipe, size, normalized)
+            val fullFrame = fullFrameAdmission(recipe, size, normalized, renderer, budget)
             val geometryCharge = if (fullFrame) 0L else GeometryEngine.ordinaryCharge(recipe.geometry, size)
             return providerJpegPeakBytes(size, source.byteCount, encoded, source.inspection.exifOrientation,
                 appearanceCharge, normalized, fullFrame, geometryCharge)
@@ -216,7 +216,7 @@ class AlbumArtifactEncoder internal constructor(
             val codec = pngNativeBytes(size.width, size.height)
             val decode = DecodeAdmission.estimate(sourceBytes, encoded.width.toLong(), encoded.height.toLong(), exifOrientation)
             return maxOf(sourceParserBytes(sourceBytes), decode.bytes + geometryCharge + appearanceCharge,
-                appearanceCharge + codec + compressedJpegLimitBytes(size))
+                appearanceCharge + codec + compressedJpegRamBytes(size))
         }
 
         /** The coordinator's exact full-frame provider branch: None, no turn, output equal to the normalized source. */
@@ -225,6 +225,31 @@ class AlbumArtifactEncoder internal constructor(
                 recipe.geometry is GeometryRecipe.None &&
                 recipe.geometry.outputQuarterTurns == 0 &&
                 output == normalized
+
+        /**
+         * Admission may use the settled full-frame formula only when execution
+         * will take the same branch. That requires the exact coordinator and the
+         * same [ImageAllocationBudget] that the coordinator uses for decode and
+         * geometry; otherwise the generic decode-plus-geometry path runs and its
+         * higher charge is the only valid bound.
+         */
+        internal fun fullFrameAdmission(
+            recipe: Recipe, output: PixelSize, normalized: PixelSize,
+            renderer: RenderCoordinator?, budget: ImageAllocationBudget,
+        ): Boolean =
+            providerFullFrame(recipe, output, normalized) &&
+                renderer is app.pristinepage.image.render.DefaultRenderCoordinator &&
+                renderer.sharesLedger(budget)
+
+        /**
+         * A normal JPEG quality setting is far below this conservative RAM
+         * planning bound; the strict-reader bound above remains a disk/file cap.
+         * The verifier reserves the actual closed file length when it exists, so
+         * a pre-freeze estimate must not reject an ordinary page on a pathological
+         * worst-case file size that never materializes.
+         */
+        private fun compressedJpegRamBytes(size: PixelSize): Long =
+            minOf(compressedJpegLimitBytes(size), Math.addExact(1_048_576L, Math.multiplyExact(3L, size.pixelCount)))
 
         /** Stage-wise admission for a provider appearance on non-UVDoc geometry. */
         internal fun providerJpegPeakBytes(size: PixelSize, sourceBytes: Long, encoded: PixelSize,
@@ -246,7 +271,7 @@ class AlbumArtifactEncoder internal constructor(
             }
             return maxOf(sourceParserBytes(sourceBytes),
                 decode.bytes + genericGeometryCharge + appearanceCharge,
-                appearanceCharge + codec + compressedJpegLimitBytes(size))
+                appearanceCharge + codec + compressedJpegRamBytes(size))
         }
 
         fun withAppearance(

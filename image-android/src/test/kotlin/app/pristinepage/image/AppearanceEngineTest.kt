@@ -4,9 +4,12 @@ import app.pristinepage.core.image.ProtectionMask
 import app.pristinepage.core.image.RgbImage
 import app.pristinepage.core.pipeline.*
 import app.pristinepage.core.recipe.*
+import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.image.decode.ImageAllocationBudget
+import app.pristinepage.image.provider.ProviderAppearanceRuntime
+import app.pristinepage.image.render.AppearanceEngine
 import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.CancellationException
 import org.junit.Assert.*
@@ -318,5 +321,71 @@ class AppearanceEngineTest {
             assertThrows(IllegalStateException::class.java) { image(result).getUnsigned(0, 0, 0) }
             assertEquals(0L, budget.usedBytes); assertEquals(200, input.getUnsigned(0, 0, 0))
         }
+    }
+
+    /**
+     * The detached-provider optimization may transfer only a provider output that
+     * the provider explicitly owns. The caller's input remains caller-owned even
+     * when the provider is selected as the single appearance stage.
+     */
+    @Test fun detachedProviderSuccessOwnsOnlyItsOutputAndLeavesTheInputOpen() {
+        val budget = ImageAllocationBudget(192L * 1024 * 1024)
+        val provider = detachedProvider { input ->
+            RgbImage(input.width, input.height, input.rowStride, input.toPackedByteArray().also { it[0] = 201.toByte() })
+        }
+        val engine = AppearanceEngine(budget, provider)
+        neutrals(200).use { input ->
+            val result = engine.render(input, recipe(1, 1, providerRecipe()), null, FallbackPolicy.KEEP_STAGE_INPUT) {}
+            try {
+                assertNull(result.failure)
+                assertEquals(201, result.image.getUnsigned(0, 0, 0))
+                assertEquals(200, input.getUnsigned(0, 0, 0))
+            } finally { result.close() }
+            // Closing the transferred provider output must not close the caller's input.
+            assertEquals(200, input.getUnsigned(0, 0, 0))
+            assertEquals(0L, budget.usedBytes)
+        }
+    }
+
+    /**
+     * A detached-capable provider can fail under KEEP_STAGE_INPUT. The exact
+     * fallback input is the caller's borrowed raster, so transferring it would
+     * close the caller's lease when the AppearanceRaster closes. The fallback
+     * must retain an independent packed copy instead.
+     */
+    @Test fun detachedProviderKeepFallbackDoesNotTransferTheBorrowedInput() {
+        val budget = ImageAllocationBudget(192L * 1024 * 1024)
+        val provider = detachedProvider {
+            throw RepositoryFailure(OperationError(OperationErrorCode.PROCESSING_FAILED, true, "synthetic_provider_failed", null))
+        }
+        val engine = AppearanceEngine(budget, provider)
+        neutrals(200).use { input ->
+            val result = engine.render(input, recipe(1, 1, providerRecipe()), null, FallbackPolicy.KEEP_STAGE_INPUT) {}
+            try {
+                assertEquals(OperationErrorCode.PROCESSING_FAILED, result.failure?.code)
+                assertEquals(200, result.image.getUnsigned(0, 0, 0))
+            } finally { result.close() }
+            // The fallback raster is an independent copy; the source is still usable.
+            assertEquals(200, input.getUnsigned(0, 0, 0))
+            assertEquals(0L, budget.usedBytes)
+        }
+    }
+
+    private fun providerRecipe() = AppearanceRecipe.ProviderAppearanceV1(
+        GcdrNetGc.PROVIDER_ID, GcdrNetGc.CONTRACT_VERSION, GcdrNetGc.ASSET_SHA256,
+        GcdrNetGc.VARIANT_ID, GcdrNetGc.PROFILE_SHA256, GcdrNetGc.MEDIUM,
+    )
+
+    private fun detachedProvider(render: (RgbImage) -> RgbImage) = object : ProviderAppearanceRuntime {
+        override val reference = GcdrNetGc.reference
+        override val runtime = GcdrNetGc.RUNTIME
+        override val precision = GcdrNetGc.PRECISION
+        override val assetBytes = GcdrNetGc.ASSET_BYTES
+        override val returnsDetachedImage = true
+        override fun availability(checkpoint: () -> Unit) = ProviderAppearanceRuntime.Availability.READY
+        override fun importModel(checkpoint: () -> Unit, source: () -> java.io.InputStream) = Unit
+        override fun workspaceBytes(width: Int, height: Int) = GcdrNetGc.streamedWorkspaceBytes(width, height)
+        override fun render(input: RgbImage, recipe: AppearanceRecipe.ProviderAppearanceV1,
+            protection: ProtectionMask?, checkpoint: () -> Unit): RgbImage = render(input)
     }
 }

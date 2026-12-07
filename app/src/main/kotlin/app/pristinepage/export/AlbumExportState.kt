@@ -13,7 +13,7 @@ import app.pristinepage.image.export.AlbumJpegQuality
 import app.pristinepage.library.AlbumExportReview
 
 internal enum class ExportSize(val edge: Int?) { NORMAL(null), COMPACT(1024), SMALL(640) }
-internal enum class ExportNotice { SAVED, SENT_WITHOUT_READBACK, NEEDS_VERIFICATION, PARTIAL_OUTPUT, CHOOSER_OPEN_FAILED, STOPPED_SHARING }
+internal enum class ExportNotice { SAVED, SENT_WITHOUT_READBACK, NEEDS_VERIFICATION, PARTIAL_OUTPUT, CHOOSER_OPEN_FAILED, STOPPED_SHARING, RETIREMENT_PENDING }
 internal data class ExportPagePlan(val page: EditablePage, val position: Int)
 internal data class AlbumExportFailure(val code: OperationErrorCode, val diskCapacity: Boolean = false)
 

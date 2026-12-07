@@ -304,7 +304,13 @@ internal class RoomFreshExportAssembly private constructor(
                 val now = service.auditClock()
                 write(now)
                 checkTerminalClocks(live, context)
-                val held = service.namedScope != null // Preserve positive owner proof for any staged evidence after this unwind.
+                // A terminal job has no live writer that may still publish. Retaining
+                // the lease on FAILED/CANCELED made the exact terminal retirement
+                // impossible because its gate requires a released lease. The
+                // durable journal/attempt still prove which writer staged any
+                // evidence; retryable outcomes keep the owner proof for readmission.
+                val terminal = state == "FAILED" || state == "CANCELED"
+                val held = service.namedScope != null && !terminal
                 if (service.store.updateLease(row.copy(state = state, leaseOwner = row.leaseOwner.takeIf { held },
                         leaseUntil = row.leaseUntil.takeIf { held }, errorCode = error.name, updatedAt = now),
                         lease.generation) != 1) conflict(lease.jobId.value)

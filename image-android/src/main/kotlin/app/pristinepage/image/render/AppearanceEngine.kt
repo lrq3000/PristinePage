@@ -98,7 +98,13 @@ class AppearanceEngine(private val budget: ImageAllocationBudget, internal val p
             // step already owns a detached result. Transfer that image directly
             // instead of allocating a second packed copy and a third constructor
             // copy; the provider output remains owned by the AppearanceRaster.
-            if (steps.size == 1 && steps[0].kind == Kind.PROVIDER && provider?.returnsDetachedImage == true) {
+            // A KEEP_STAGE_INPUT fallback has no provider output: `current` is the
+            // caller's borrowed input, so it must go through the ordinary detached
+            // packing path below. The ownership flag is a provider success contract,
+            // not permission to adopt a fallback input.
+            if (failure == null && current !== input && steps.size == 1 &&
+                steps[0].kind == Kind.PROVIDER && provider?.returnsDetachedImage == true
+            ) {
                 checkpoint()
                 val output = current
                 // The delivered image is the intermediate reference; clear it so
