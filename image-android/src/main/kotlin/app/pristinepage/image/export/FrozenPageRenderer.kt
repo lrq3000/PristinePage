@@ -66,7 +66,7 @@ class FrozenPageRenderer private constructor(
                 val learned = request.recipe.geometry as? GeometryRecipe.RoughCropDewarp
                 if (learned != null) {
                     val expected = UvDocRenderer.completedStage(learned, page.output.size)
-                    val stage = result.stages.singleOrNull { it.stageId == expected.stageId || it.provider != null }
+                    val stage = result.stages.singleOrNull { it.stageId == expected.stageId }
                     if (stage == null || stage.copy(warningCodes = stage.warningCodes.sorted()) != expected.copy(warningCodes = expected.warningCodes.sorted())
                     ) refuse(OperationErrorCode.INTEGRITY_FAILED, "export_uvdoc_stage_mismatch", page)
                 }

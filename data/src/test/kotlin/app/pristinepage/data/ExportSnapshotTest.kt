@@ -231,7 +231,7 @@ class ExportSnapshotTest {
                 if (method.name.startsWith("insert")) writes += method.name
                 when (method.name) {
                     "insertExportAssetPin" -> { assets.add(args[0] as AssetPinRow); Unit }
-                    "matchesExportAssetPin" -> assets.count { it.ownerId == args[0] } == 1 && assets.any {
+                    "matchesExportAssetPin" -> assets.count { it.ownerId == args[0] } == (args[4] as Int) && assets.any {
                         it.ownerId == args[0] && it.assetSha256 == args[1] && it.providerId == args[2] && it.manifest.contentEquals(args[3] as ByteArray)
                     }
                     "snapshotMetadataIsBounded" -> if (args[0] in snapshots) snapshotBounded else null

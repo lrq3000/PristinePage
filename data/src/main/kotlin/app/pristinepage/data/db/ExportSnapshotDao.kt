@@ -17,9 +17,9 @@ internal data class NamedWakeRow(val position: Long, val jobId: String?)
     @Insert(onConflict = OnConflictStrategy.ABORT)
     abstract override fun insertExportAssetPin(row: AssetPinRow)
 
-    @Query("""SELECT COUNT(*)=1 AND COUNT(CASE WHEN assetSha256=:hash AND providerId=:provider AND manifest=:manifest THEN 1 END)=1
+    @Query("""SELECT COUNT(*)=:expectedCount AND COUNT(CASE WHEN assetSha256=:hash AND providerId=:provider AND manifest=:manifest THEN 1 END)=1
         FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner""")
-    abstract override fun matchesExportAssetPin(owner: String, hash: String, provider: String, manifest: ByteArray): Boolean
+    abstract override fun matchesExportAssetPin(owner: String, hash: String, provider: String, manifest: ByteArray, expectedCount: Int): Boolean
 
     @Query("""DELETE FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner AND assetSha256=:hash AND providerId=:provider AND manifest=:manifest""")
     internal abstract fun releaseExportAssetPin(owner: String, hash: String, provider: String, manifest: ByteArray): Int

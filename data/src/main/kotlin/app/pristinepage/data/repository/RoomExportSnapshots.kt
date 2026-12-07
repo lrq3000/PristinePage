@@ -134,10 +134,11 @@ class RoomExportSnapshots private constructor(
                         page.assetSetSha256 == OrdinaryExportProfile.uvDocGcAssetSetHash
                     val hasGc = page.assetSetSha256 == OrdinaryExportProfile.gcAssetSetHash ||
                         page.assetSetSha256 == OrdinaryExportProfile.uvDocGcAssetSetHash
-                    if (hasUv && !queries.matchesExportAssetPin(owner, PaddleUvDoc.SHA256, PaddleUvDoc.ID, page.providers)) {
+                    val expectedPins = if (hasUv && hasGc) 2 else 1
+                    if (hasUv && !queries.matchesExportAssetPin(owner, PaddleUvDoc.SHA256, PaddleUvDoc.ID, page.providers, expectedPins)) {
                         reject(id, OperationErrorCode.INTEGRITY_FAILED, "export_uvdoc_pin_invalid")
                     }
-                    if (hasGc && !queries.matchesExportAssetPin(owner, GcdrNetGc.ASSET_SHA256, GcdrNetGc.PROVIDER_ID, page.providers)) {
+                    if (hasGc && !queries.matchesExportAssetPin(owner, GcdrNetGc.ASSET_SHA256, GcdrNetGc.PROVIDER_ID, page.providers, expectedPins)) {
                         reject(id, OperationErrorCode.INTEGRITY_FAILED, "export_gc_pin_invalid")
                     }
                 }
