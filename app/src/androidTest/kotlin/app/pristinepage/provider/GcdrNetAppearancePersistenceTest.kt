@@ -647,7 +647,7 @@ class GcdrNetAppearancePersistenceTest {
                 ExportFormat.JPEG,
                 listOf(PageOutputSettings(imported.pageId, OutputSpec(PixelSize(3072, 2304), RenderPurpose.EXPORT))),
                 null, AlbumJpegQuality.BALANCED.settings, emptyList(),
-                AlbumExportScope("GCDRNet 7MP classical", listOf(1)),
+                AlbumExportScope("GCDRNet appearance persistence", listOf(1)),
             )
             val exports = graph.store.albumExports
             val request = NamedExportRequest()
