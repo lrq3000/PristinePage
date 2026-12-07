@@ -36,9 +36,13 @@ class BatchPreviewAnalyzerTest {
         val pixels = ByteArray(width * height * 3) { 0xFF.toByte() }
         for (y in 40 until 300) {
             val line = (y - 40) / 28
-            if ((y - 40) % 28 >= 12) continue
+            val row = (y - 40) % 28
+            if (row >= 14) continue
             val end = width - 30 - (line % 3) * 20
             for (x in 60 until end) {
+                // Flat cap edge and a two-pixel descender variation, matching the device fixture's stronger bottom
+                // spread. A 180 rotation reverses which side is flat.
+                if (row >= 12 + (x / 3) % 3) continue
                 val index = (y * width + x) * 3
                 pixels[index] = 0
                 pixels[index + 1] = 0

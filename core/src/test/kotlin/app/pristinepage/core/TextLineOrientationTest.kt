@@ -30,31 +30,30 @@ class TextLineOrientationTest {
     private fun upright(leftMargin: Int = 60, rightMargin: Int = 30): SampleGrid = grid(width, height) { x, y ->
         val line = (y - 40) / 28
         val lineTop = 40 + line * 28
-        val baseline = lineTop + 12
-        val glyphTop = lineTop + when ((x / 3) % 3) { 0 -> 0; 1 -> 1; else -> 2 }
+        // Flat cap edge and a slightly varying baseline/descender edge, matching the device fixture's stronger
+        // bottom spread. A 180 rotation reverses which side is flat.
+        val baseline = lineTop + 12 + when ((x / 3) % 3) { 0 -> 0; 1 -> 1; else -> 2 }
         val start = leftMargin
         val end = width - rightMargin - (line % 3) * 20
-        y in glyphTop until baseline && x in start until end
+        y in lineTop until baseline && x in start until end
     }
 
     /** Right-aligned lines: the right edge is the aligned line start; the left edge is the ragged end. */
     private fun rightAligned(leftMargin: Int = 60, rightMargin: Int = 30): SampleGrid = grid(width, height) { x, y ->
         val line = (y - 40) / 28
         val lineTop = 40 + line * 28
-        val baseline = lineTop + 12
-        val glyphTop = lineTop + when ((x / 3) % 3) { 0 -> 0; 1 -> 1; else -> 2 }
+        val baseline = lineTop + 12 + when ((x / 3) % 3) { 0 -> 0; 1 -> 1; else -> 2 }
         val start = leftMargin + (line % 3) * 20
         val end = width - rightMargin
-        y in glyphTop until baseline && x in start until end
+        y in lineTop until baseline && x in start until end
     }
 
     /** Fully justified text: both line ends are aligned, so a quarter-turn direction has no leading-side evidence. */
     private fun justified(): SampleGrid = grid(width, height) { x, y ->
         val line = (y - 40) / 28
         val lineTop = 40 + line * 28
-        val baseline = lineTop + 12
-        val glyphTop = lineTop + when ((x / 3) % 3) { 0 -> 0; 1 -> 1; else -> 2 }
-        y in glyphTop until baseline && x in 60 until width - 30
+        val baseline = lineTop + 12 + when ((x / 3) % 3) { 0 -> 0; 1 -> 1; else -> 2 }
+        y in lineTop until baseline && x in 60 until width - 30
     }
 
     private fun rotateClockwise(source: SampleGrid): SampleGrid = grid(source.height, source.width) { x, y ->
@@ -140,6 +139,15 @@ class TextLineOrientationTest {
         // A horizontal page whose lines align on the right could be ordinary right-aligned/RTL text or a 180-degree
         // rotation of a left-aligned page. Leave it unrotated and ask for review.
         val evidence = TextLineOrientation.detect(rightAligned(leftMargin = 60, rightMargin = 30))
+        assertEquals(0, evidence.turns)
+        assertFalse(evidence.confident)
+        assertEquals(OrientationReason.UPSIDE_DOWN, evidence.reason)
+    }
+
+    @Test fun upsideDownRightAlignedPageIsNotAcceptedAsUpright() {
+        // A right-aligned/RTL original rotated 180 presents a stable left edge after the flip, so line-start
+        // alignment alone would resolve it as upright. The vertical baseline veto must keep it unresolved.
+        val evidence = TextLineOrientation.detect(rotateHalf(rightAligned(leftMargin = 60, rightMargin = 30)))
         assertEquals(0, evidence.turns)
         assertFalse(evidence.confident)
         assertEquals(OrientationReason.UPSIDE_DOWN, evidence.reason)

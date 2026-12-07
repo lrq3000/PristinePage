@@ -59,10 +59,21 @@ object TextLineOrientation {
         // usable evidence for the common left-aligned page: a right-aligned horizontal page may be an upside-down
         // left-aligned page, or a right-aligned/RTL page. It is not proof, so a right-aligned page is unresolved and
         // never flipped. Justified/centered pages have no aligned side and are unresolved as well.
-        return when (alignmentSide(grid, ink, upright, checkpoint)) {
-            AlignmentSide.LEFT -> OrientationEvidence(0, true, OrientationReason.TEXT_LINES, upright.score, 1.0)
-            AlignmentSide.RIGHT -> OrientationEvidence(0, false, OrientationReason.UPSIDE_DOWN, upright.score, 1.0)
-            AlignmentSide.UNKNOWN -> OrientationEvidence(0, false, OrientationReason.AMBIGUOUS, upright.score, 1.0)
+        val alignment = alignmentSide(grid, ink, upright, checkpoint)
+        if (alignment == AlignmentSide.RIGHT) {
+            return OrientationEvidence(0, false, OrientationReason.UPSIDE_DOWN, upright.score, 1.0)
+        }
+        if (alignment == AlignmentSide.UNKNOWN) {
+            return OrientationEvidence(0, false, OrientationReason.AMBIGUOUS, upright.score, 1.0)
+        }
+        // A left-aligned page is necessary but not sufficient: a right-aligned/RTL page rotated 180 also presents a
+        // stable left edge. The vertical baseline is the independent veto. The resolved result needs both the left
+        // alignment and bottom-heavy evidence; a top-heavy page is the mirror 180 case and stays unresolved. Weak
+        // vertical evidence is also unresolved rather than a confident upright claim.
+        return when (verticalBaselineSide(grid, ink, upright, checkpoint)) {
+            BaselineSide.BOTTOM -> OrientationEvidence(0, true, OrientationReason.TEXT_LINES, upright.score, 1.0)
+            BaselineSide.TOP -> OrientationEvidence(0, false, OrientationReason.UPSIDE_DOWN, upright.score, 1.0)
+            BaselineSide.UNKNOWN -> OrientationEvidence(0, false, OrientationReason.AMBIGUOUS, upright.score, 1.0)
         }
     }
 
@@ -73,6 +84,76 @@ object TextLineOrientation {
     )
 
     private enum class AlignmentSide { LEFT, RIGHT, UNKNOWN }
+
+    private enum class BaselineSide { BOTTOM, TOP, UNKNOWN }
+
+    /**
+     * Compare the vertical spread of the first and last ink row inside each band. On the synthetic and device pages,
+     * the baseline/descender side has the larger spread; the cap/x-height side is flatter. A 180 rotation moves that
+     * evidence to the opposite side. This is a veto, not an uprightness proof: a page with no descenders or weak
+     * evidence returns UNKNOWN and is left unresolved.
+     */
+    private fun verticalBaselineSide(
+        grid: SampleGrid,
+        ink: BooleanArray,
+        candidate: Candidate,
+        checkpoint: () -> Unit,
+    ): BaselineSide {
+        val spreads = candidate.bands.mapNotNull { band -> bandSpread(grid, ink, band, checkpoint) }
+        if (spreads.size < 3) return BaselineSide.UNKNOWN
+        val top = spreads.map { it.first }.sorted()[spreads.size / 2]
+        val bottom = spreads.map { it.second }.sorted()[spreads.size / 2]
+        val larger = maxOf(top, bottom)
+        val smaller = minOf(top, bottom)
+        // A perfectly flat side is strong evidence, so zero is allowed; a weak larger spread or a small absolute
+        // difference is not. The ratio is only meaningful when the smaller spread is positive.
+        if (larger < 0.5 || larger - smaller < 0.35) return BaselineSide.UNKNOWN
+        if (smaller > 0.0 && larger < smaller * 1.15) return BaselineSide.UNKNOWN
+        return if (bottom > top) BaselineSide.BOTTOM else BaselineSide.TOP
+    }
+
+    /** Population standard deviations of the first and last ink row in every occupied column of one band. */
+    private fun bandSpread(
+        grid: SampleGrid,
+        ink: BooleanArray,
+        band: IntArray,
+        checkpoint: () -> Unit,
+    ): Pair<Double, Double>? {
+        val top = band[0]
+        val bottom = band[1]
+        if (bottom - top + 1 < 2) return null
+        var count = 0
+        var topSum = 0.0
+        var topSquares = 0.0
+        var bottomSum = 0.0
+        var bottomSquares = 0.0
+        for (x in 0 until grid.width) {
+            if (x % 32 == 0) checkpoint()
+            var first = -1
+            var last = -1
+            for (y in top..bottom) {
+                if (ink[y * grid.width + x]) {
+                    if (first < 0) first = y
+                    last = y
+                }
+            }
+            if (first < 0) continue
+            val firstOffset = (first - top).toDouble()
+            val lastOffset = (last - top).toDouble()
+            count++
+            topSum += firstOffset
+            topSquares += firstOffset * firstOffset
+            bottomSum += lastOffset
+            bottomSquares += lastOffset * lastOffset
+        }
+        if (count < max(20, grid.width / 5)) return null
+        checkpoint()
+        fun deviation(sum: Double, squares: Double): Double {
+            val mean = sum / count
+            return sqrt((squares / count) - mean * mean).coerceAtLeast(0.0)
+        }
+        return deviation(topSum, topSquares) to deviation(bottomSum, bottomSquares)
+    }
 
     /**
      * Compare the spread of the left and right band ends. The common left-aligned page has a stable left edge and a
