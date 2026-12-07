@@ -28,12 +28,15 @@ import app.pristinepage.data.model.BatchRecipeChange
 import app.pristinepage.data.model.DocumentMutationResult
 import app.pristinepage.data.model.ExportFormat
 import app.pristinepage.data.model.ExportSettings
+import app.pristinepage.data.model.ExportSnapshot
 import app.pristinepage.data.model.IngestResult
+import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OrdinaryExportProfile
 import app.pristinepage.data.model.PageOutputSettings
 import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.model.SaveRecipeResult
+import app.pristinepage.data.repository.NamedAlbumExports
 import app.pristinepage.data.repository.NamedExportDisposition
 import app.pristinepage.data.repository.NamedExportRequest
 import app.pristinepage.data.repository.SourceInput
@@ -47,6 +50,8 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -296,6 +301,7 @@ class GcdrNetAppearancePersistenceTest {
             graph = checkNotNull(fixture.graph)
             page = graph.store.editablePages.load(imported.documentId, imported.pageId)
             assertEquals(light, page.recipe)
+            resetVmHwm()
             val lightBaseline = memory()
             val lightPreview = preview(graph, page, "light", output, lightBaseline)
             assertEquals(RenderStatus.OK, lightPreview.status)
@@ -325,58 +331,66 @@ class GcdrNetAppearancePersistenceTest {
             )
             val exports = graph.store.albumExports
             val exportBaseline = memory()
+            val exportSampler = MemorySampler().also { it.start() }
             val exportStarted = System.nanoTime()
             val exportOutcome = runCatching {
-                val ticket = graph.store.withDefaultSourceRead { loan ->
-                    val encoder = AlbumArtifactEncoder.withAppearance(
-                        File(fixture.root, "12mp-parts"), loan, graph.sourceRenderer.usingDefaultSource(loan),
-                        fixture.budget, null, runtime, { false },
-                    )
-                    val request = NamedExportRequest()
-                    exports.exportDurably(graph.activation, imported.documentId, documentRevision, settings,
-                        AlbumArtifactEncoder.PROFILE, encoder, loan, request) {}
-                    checkNotNull(request.ticket)
-                }
-                val prepareMillis = (System.nanoTime() - exportStarted) / 1_000_000
-                val ready = exports.reopen(ticket)
-                // Measure the app after the complete export has released its
-                // render/encoder ownership and before the test reads back or
-                // decodes the artifact.
-                val exportMemory = memory()
-                val readbackStarted = System.nanoTime()
-                exports.copy(ready) { input, _ ->
-                    val jpeg = checkNotNull(BitmapFactory.decodeStream(input))
-                    try { assertEquals(PixelSize(4000, 3000), PixelSize(jpeg.width, jpeg.height)) } finally { jpeg.recycle() }
-                }
-                val readbackMillis = (System.nanoTime() - readbackStarted) / 1_000_000
-                val snapshot = SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
-                    db.rawQuery("SELECT snapshotId FROM Job WHERE jobId=?", arrayOf(ticket.jobId.value)).use {
-                        check(it.moveToFirst()); it.getString(0)
+                try {
+                    val ticket = graph.store.withDefaultSourceRead { loan ->
+                        val encoder = AlbumArtifactEncoder.withAppearance(
+                            File(fixture.root, "12mp-parts"), loan, graph.sourceRenderer.usingDefaultSource(loan),
+                            fixture.budget, null, runtime, { false },
+                        )
+                        val request = NamedExportRequest()
+                        exports.exportDurably(graph.activation, imported.documentId, documentRevision, settings,
+                            AlbumArtifactEncoder.PROFILE, encoder, loan, request) {}
+                        checkNotNull(request.ticket)
                     }
+                    val prepareMillis = (System.nanoTime() - exportStarted) / 1_000_000
+                    // Stop exactly after the complete export returns; the
+                    // readback/decode below is test-owned and must not enter the
+                    // measured application peak.
+                    val exportPeak = exportSampler.stop()
+                    val ready = exports.reopen(ticket)
+                    val readbackStarted = System.nanoTime()
+                    exports.copy(ready) { input, _ ->
+                        val jpeg = checkNotNull(BitmapFactory.decodeStream(input))
+                        try { assertEquals(PixelSize(4000, 3000), PixelSize(jpeg.width, jpeg.height)) } finally { jpeg.recycle() }
+                    }
+                    val readbackMillis = (System.nanoTime() - readbackStarted) / 1_000_000
+                    val snapshot = SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                        db.rawQuery("SELECT snapshotId FROM Job WHERE jobId=?", arrayOf(ticket.jobId.value)).use {
+                            check(it.moveToFirst()); it.getString(0)
+                        }
+                    }
+                    SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                        val owner = "export-page-v1/$snapshot/0"
+                        val pins = db.rawQuery("SELECT COUNT(*) FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId=? AND assetSha256=? AND providerId=?",
+                            arrayOf(owner, GcdrNetGc.ASSET_SHA256, GcdrNetGc.PROVIDER_ID)).use { check(it.moveToFirst()); it.getInt(0) }
+                        assertEquals(1, pins)
+                        val revision = db.rawQuery("SELECT recipeRevision FROM ExportPage WHERE snapshotId=? AND originalPageId=?",
+                            arrayOf(snapshot, imported.pageId.value)).use { check(it.moveToFirst()); it.getInt(0) }
+                        assertEquals(mediumRevision.toInt(), revision)
+                    }
+                    ExportRun(ready.byteCount, prepareMillis, readbackMillis, exportPeak.pss, exportPeak.vmHwm,
+                        (exportPeak.pss - exportBaseline.pss).coerceAtLeast(0),
+                        (exportPeak.vmHwm - exportBaseline.vmHwm).coerceAtLeast(0))
+                } finally {
+                    exportSampler.stop()
                 }
-                SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
-                    val owner = "export-page-v1/$snapshot/0"
-                    val pins = db.rawQuery("SELECT COUNT(*) FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId=? AND assetSha256=? AND providerId=?",
-                        arrayOf(owner, GcdrNetGc.ASSET_SHA256, GcdrNetGc.PROVIDER_ID)).use { check(it.moveToFirst()); it.getInt(0) }
-                    assertEquals(1, pins)
-                    val revision = db.rawQuery("SELECT recipeRevision FROM ExportPage WHERE snapshotId=? AND originalPageId=?",
-                        arrayOf(snapshot, imported.pageId.value)).use { check(it.moveToFirst()); it.getInt(0) }
-                    assertEquals(mediumRevision.toInt(), revision)
-                }
-                ExportRun(ready.byteCount, prepareMillis, readbackMillis, exportMemory.pss, exportMemory.vmHwm,
-                    (exportMemory.pss - exportBaseline.pss).coerceAtLeast(0),
-                    (exportMemory.vmHwm - exportBaseline.vmHwm).coerceAtLeast(0))
             }
             val exportFailure = exportOutcome.exceptionOrNull()
             assertTrue("12 MP full-resolution export failed: $exportFailure", exportFailure == null)
             val export = exportOutcome.getOrThrow()
-            val debugEnvelope = 384L * 1024 * 1024
+            val appLedger = 192L * 1024 * 1024
+            val processEnvelope = 384L * 1024 * 1024
             for ((name, run) in listOf("light" to lightPreview, "medium" to mediumPreview)) {
-                assertTrue("$name app-only PSS delta exceeds the debug envelope: ${run.pssDelta}", run.pssDelta <= debugEnvelope)
-                assertTrue("$name app-only VmHWM delta exceeds the debug envelope: ${run.vmHwmDelta}", run.vmHwmDelta <= debugEnvelope)
+                assertTrue("$name app-only PSS delta exceeds the 192 MiB ledger: ${run.pssDelta}", run.pssDelta <= appLedger)
+                assertTrue("$name process PSS exceeds the 384 MiB class: ${run.pss}", run.pss <= processEnvelope)
+                assertTrue("$name process VmHWM exceeds the 384 MiB class: ${run.vmHwm}", run.vmHwm <= processEnvelope)
             }
-            assertTrue("Export app-only PSS delta exceeds the debug envelope: ${export.pssDelta}", export.pssDelta <= debugEnvelope)
-            assertTrue("Export app-only VmHWM delta exceeds the debug envelope: ${export.vmHwmDelta}", export.vmHwmDelta <= debugEnvelope)
+            assertTrue("Export app-only PSS delta exceeds the 192 MiB ledger: ${export.pssDelta}", export.pssDelta <= appLedger)
+            assertTrue("Export process PSS exceeds the 384 MiB class: ${export.pss}", export.pss <= processEnvelope)
+            assertTrue("Export process VmHWM exceeds the 384 MiB class: ${export.vmHwm}", export.vmHwm <= processEnvelope)
             File(output, "journey.tsv").writeText(
                 "page=4000x3000\tworking=512x384\tsource=full-resolution\n" +
                     "lightMillis=${lightPreview.millis}\tlightPss=${lightPreview.pss}\tlightVmHwm=${lightPreview.vmHwm}\t" +
@@ -525,6 +539,89 @@ class GcdrNetAppearancePersistenceTest {
         }
     }
 
+    @Test fun twelveMegapixelZipAndClassicalBoundary() = runBlocking {
+        val app = application()
+        val runtime = runtime(app)
+        val id = checkNotNull(InstrumentationRegistry.getArguments().getString("gcdrnetFixture"))
+        val output = File(checkNotNull(app.getExternalFilesDir(null)), "gcdrnet-12mp-zip-$id").apply { check(mkdirs()) }
+        Fixture(app.services.budget, runtime, 4000, 3000).use { fixture ->
+            File(output, "source.png").writeBytes(fixture.png)
+            val imported = fixture.ingestMany(2)
+            val graph = checkNotNull(fixture.graph)
+            val pages = imported.map { graph.store.editablePages.load(it.documentId, it.pageId) }
+            val changes = pages.map { BatchRecipeChange(it.pageId, it.recipeRevision, Recipe(
+                geometry = GeometryRecipe.None(it.recipe.geometry.source), appearance = mediumAppearance(),
+            )) }
+            val batch = graph.store.documents.applyBatchRecipes(pages.first().documentId, pages.first().documentRevision, changes)
+            assertTrue("12 MP ZIP batch was refused: $batch", batch is DocumentMutationResult.Applied)
+            val documentRevision = (batch as DocumentMutationResult.Applied).documentRevision
+            val settings = ExportSettings(
+                ExportFormat.IMAGE_ZIP,
+                pages.map { PageOutputSettings(it.pageId, OutputSpec(PixelSize(4000, 3000), RenderPurpose.EXPORT)) },
+                null, AlbumJpegQuality.BALANCED.settings, emptyList(),
+                AlbumExportScope("GCDRNet appearance persistence", listOf(1, 2)),
+            )
+            val exports = graph.store.albumExports
+            val ticket = graph.store.withDefaultSourceRead { loan ->
+                val encoder = AlbumArtifactEncoder.withAppearance(
+                    File(fixture.root, "12mp-zip-parts"), loan, graph.sourceRenderer.usingDefaultSource(loan),
+                    fixture.budget, null, runtime, { false },
+                )
+                val request = NamedExportRequest()
+                exports.exportDurably(graph.activation, imported.first().documentId, documentRevision, settings,
+                    AlbumArtifactEncoder.PROFILE, encoder, loan, request) {}
+                checkNotNull(request.ticket)
+            }
+            val ready = exports.reopen(ticket)
+            var entries = 0
+            var zipBytes = 0L
+            exports.copy(ready) { input, _ ->
+                java.util.zip.ZipInputStream(input).use { zip ->
+                    while (true) {
+                        val entry = zip.nextEntry ?: break
+                        val bytes = zip.readBytes()
+                        entries++
+                        zipBytes += bytes.size.toLong()
+                        val jpeg = checkNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
+                        try { assertEquals(PixelSize(4000, 3000), PixelSize(jpeg.width, jpeg.height)) } finally { jpeg.recycle() }
+                    }
+                }
+            }
+            assertEquals("The 12 MP ZIP must contain two JPEG members", 2, entries)
+
+            val current = graph.store.editablePages.load(imported.first().documentId, imported.first().pageId)
+            val classical = Recipe(geometry = GeometryRecipe.None(current.recipe.geometry.source), appearance = AppearanceRecipe.NoneV1)
+            val saved = graph.store.documents.saveRecipe(current.pageId, current.recipeRevision, classical)
+            assertTrue("12 MP classical recipe save was refused: $saved", saved is SaveRecipeResult.Saved)
+            val classicalRevision = (saved as SaveRecipeResult.Saved).documentRevision
+            val classicalSettings = ExportSettings(
+                ExportFormat.JPEG,
+                listOf(PageOutputSettings(current.pageId, OutputSpec(PixelSize(4000, 3000), RenderPurpose.EXPORT))),
+                null, AlbumJpegQuality.BALANCED.settings, emptyList(),
+                AlbumExportScope("GCDRNet appearance persistence", listOf(1)),
+            )
+            val classicalFailure = runCatching {
+                graph.store.withDefaultSourceRead { loan ->
+                    val encoder = AlbumArtifactEncoder.withAppearance(
+                        File(fixture.root, "12mp-classical-parts"), loan, graph.sourceRenderer.usingDefaultSource(loan),
+                        fixture.budget, null, runtime, { false },
+                    )
+                    exports.exportDurably(graph.activation, imported.first().documentId, classicalRevision, classicalSettings,
+                        AlbumArtifactEncoder.PROFILE, encoder, loan, NamedExportRequest()) {}
+                }
+            }.exceptionOrNull()
+            assertTrue("12 MP classical export failed unusually: $classicalFailure", classicalFailure is RepositoryFailure)
+            assertEquals(OperationErrorCode.RESOURCE_LIMIT, (classicalFailure as RepositoryFailure).error.code)
+            assertEquals("export_jpeg_budget", classicalFailure.error.safeMessageKey)
+            assertEquals(classical, graph.store.editablePages.load(imported.first().documentId, imported.first().pageId).recipe)
+            File(output, "zip-classical.tsv").writeText(
+                "zipEntries=$entries\tzipBytes=$zipBytes\tclassical=refused:export_jpeg_budget\n",
+            )
+            evidence("12mp-zip-ok")
+            evidence("12mp-classical-refusal-ok")
+        }
+    }
+
     @Test fun providerZipExportsAndPdfUsesTheGlobalProfileGate() = runBlocking {
         val app = application()
         val runtime = runtime(app)
@@ -618,6 +715,64 @@ class GcdrNetAppearancePersistenceTest {
         }
     }
 
+    @Test fun providerZipPostFreezeFailureRetiresPins() = runBlocking {
+        val app = application()
+        val runtime = runtime(app)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val id = checkNotNull(InstrumentationRegistry.getArguments().getString("gcdrnetFixture"))
+        Fixture(app.services.budget, runtime).use { fixture ->
+            val imported = fixture.ingestMany(2)
+            val graph = checkNotNull(fixture.graph)
+            val pages = imported.map { graph.store.editablePages.load(it.documentId, it.pageId) }
+            val changes = pages.map { BatchRecipeChange(it.pageId, it.recipeRevision, Recipe(
+                geometry = GeometryRecipe.None(it.recipe.geometry.source), appearance = mediumAppearance(),
+            )) }
+            val batch = graph.store.documents.applyBatchRecipes(pages.first().documentId, pages.first().documentRevision, changes)
+            assertTrue("Post-freeze batch was refused: $batch", batch is DocumentMutationResult.Applied)
+            val documentRevision = (batch as DocumentMutationResult.Applied).documentRevision
+            val settings = ExportSettings(
+                ExportFormat.IMAGE_ZIP,
+                pages.map { PageOutputSettings(it.pageId, OutputSpec(PixelSize(64, 48), RenderPurpose.EXPORT)) },
+                null, AlbumJpegQuality.BALANCED.settings, emptyList(),
+                AlbumExportScope("GCDRNet appearance persistence", listOf(1, 2)),
+            )
+            val exports = graph.store.albumExports
+            val model = File(app.noBackupFilesDir, "appearance-models").walkTopDown()
+                .singleOrNull { it.isFile && it.name.startsWith("gcdrnet-gcnet-v1-") }
+                ?: error("GC model file is absent")
+            val request = NamedExportRequest()
+            val failure = runCatching {
+                graph.store.withDefaultSourceRead { loan ->
+                    val real = AlbumArtifactEncoder.withAppearance(
+                        File(fixture.root, "post-freeze"), loan, graph.sourceRenderer.usingDefaultSource(loan),
+                        fixture.budget, null, runtime, { false },
+                    )
+                    val encoder = FailAfterFreezeEncoder(real) {
+                        (runtime as AutoCloseable).close()
+                        assertTrue("GC model could not be removed after freeze", model.delete())
+                    }
+                    exports.exportDurably(graph.activation, imported.first().documentId, documentRevision, settings,
+                        AlbumArtifactEncoder.PROFILE, encoder, loan, request) {}
+                }
+            }.exceptionOrNull()
+            assertTrue("Post-freeze provider ZIP failed unusually: $failure", failure is RepositoryFailure)
+            val ticket = checkNotNull(request.ticket)
+            assertEquals(NamedExportDisposition.FAILED, exports.status(ticket))
+            assertEquals("FAILED", jobState(fixture, ticket))
+            assertEquals(2, pinCount(fixture, ticket))
+            assertEquals(2, sourcePinCount(fixture, ticket))
+            assertTrue("Terminal retirement was refused", exports.retireTerminal(ticket))
+            assertEquals(0, pinCount(fixture, ticket))
+            assertEquals(0, sourcePinCount(fixture, ticket))
+            assertEquals("EXPIRED", snapshotState(fixture, ticket))
+            assertEquals("FAILED", jobState(fixture, ticket))
+            assertEquals(changes[0].recipe, graph.store.editablePages.load(imported.first().documentId, imported.first().pageId).recipe)
+            runtime.importModel({}) { shellStream(instrumentation, "/data/local/tmp/gcdrnet-$id/gcdrnet_gcnet_sim.onnx") }
+            assertEquals(ProviderAppearanceRuntime.Availability.READY, runtime.availability())
+            evidence("zip-post-freeze-retire-ok")
+        }
+    }
+
     @Test fun ordinarySafeFailureMatrix() = runBlocking {
         val app = application()
         val runtime = runtime(app)
@@ -707,6 +862,20 @@ class GcdrNetAppearancePersistenceTest {
         }
     }
 
+    private class FailAfterFreezeEncoder(
+        private val delegate: NamedAlbumExports.Encoder,
+        private val fail: () -> Unit,
+    ) : NamedAlbumExports.Encoder {
+        private var fired = false
+        override suspend fun check(snapshot: ExportSnapshot): OperationError? {
+            val result = delegate.check(snapshot)
+            if (result == null && !fired) { fired = true; fail() }
+            return result
+        }
+        override suspend fun prepare(snapshot: ExportSnapshot): NamedAlbumExports.PreparedArtifact =
+            delegate.prepare(snapshot)
+    }
+
     private data class PreviewRun(
         val bytes: ByteArray,
         val millis: Long,
@@ -736,6 +905,28 @@ class GcdrNetAppearancePersistenceTest {
         val info = android.os.Debug.MemoryInfo()
         android.os.Debug.getMemoryInfo(info)
         return Memory(info.totalPss * 1024L, vmHwm())
+    }
+
+    /** Sample the whole process during the export so the peak is captured before render/encoder ownership is released. */
+    private inner class MemorySampler(private val intervalMillis: Long = 20) {
+        private val running = AtomicBoolean(true)
+        private val peakPss = AtomicLong(0)
+        private val peakVmHwm = AtomicLong(0)
+        private val thread = Thread {
+            while (running.get()) {
+                val sample = memory()
+                if (sample.pss > peakPss.get()) peakPss.set(sample.pss)
+                if (sample.vmHwm > peakVmHwm.get()) peakVmHwm.set(sample.vmHwm)
+                try { Thread.sleep(intervalMillis) } catch (_: InterruptedException) { break }
+            }
+        }
+        fun start() { thread.isDaemon = true; thread.start() }
+        fun stop(): Memory {
+            running.set(false)
+            thread.interrupt()
+            thread.join(1000)
+            return Memory(peakPss.get(), peakVmHwm.get())
+        }
     }
 
     private fun previewRequest(graph: ApplicationImports, imported: IngestResult.Committed, recipe: Recipe): RenderRequest =
@@ -787,13 +978,44 @@ class GcdrNetAppearancePersistenceTest {
         lines.firstOrNull { it.startsWith("VmHWM:") }?.split(Regex("\\s+"))?.getOrNull(1)?.toLongOrNull()?.times(1024) ?: 0L
     }
 
+    /** Reset the kernel's peak-RSS high-water so a prior large test does not inflate this test's process check. */
+    private fun resetVmHwm() {
+        runCatching { File("/proc/self/clear_refs").writeText("5\n") }
+    }
+
     private fun pinCount(fixture: Fixture, ticket: app.pristinepage.data.repository.NamedExportTicket): Int =
         SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
             val snapshot = db.rawQuery("SELECT snapshotId FROM Job WHERE jobId=?", arrayOf(ticket.jobId.value)).use {
                 check(it.moveToFirst()); it.getString(0)
             }
-            db.rawQuery("SELECT COUNT(*) FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId=?",
-                arrayOf("export-page-v1/$snapshot/0")).use { check(it.moveToFirst()); it.getInt(0) }
+            db.rawQuery("SELECT COUNT(*) FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId LIKE ?",
+                arrayOf("export-page-v1/$snapshot/%")).use { check(it.moveToFirst()); it.getInt(0) }
+        }
+
+    private fun sourcePinCount(fixture: Fixture, ticket: app.pristinepage.data.repository.NamedExportTicket): Int =
+        SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            val snapshot = db.rawQuery("SELECT snapshotId FROM Job WHERE jobId=?", arrayOf(ticket.jobId.value)).use {
+                check(it.moveToFirst()); it.getString(0)
+            }
+            db.rawQuery("SELECT COUNT(*) FROM SourceReference WHERE ownerType='EXPORT_PAGE' AND ownerId LIKE ?",
+                arrayOf("export-page-v1/$snapshot/%")).use { check(it.moveToFirst()); it.getInt(0) }
+        }
+
+    private fun snapshotState(fixture: Fixture, ticket: app.pristinepage.data.repository.NamedExportTicket): String =
+        SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            val snapshot = db.rawQuery("SELECT snapshotId FROM Job WHERE jobId=?", arrayOf(ticket.jobId.value)).use {
+                check(it.moveToFirst()); it.getString(0)
+            }
+            db.rawQuery("SELECT state FROM ExportSnapshot WHERE snapshotId=?", arrayOf(snapshot)).use {
+                check(it.moveToFirst()); it.getString(0)
+            }
+        }
+
+    private fun jobState(fixture: Fixture, ticket: app.pristinepage.data.repository.NamedExportTicket): String =
+        SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            db.rawQuery("SELECT state FROM Job WHERE jobId=?", arrayOf(ticket.jobId.value)).use {
+                check(it.moveToFirst()); it.getString(0)
+            }
         }
 
     private fun fixturePng(width: Int, height: Int): ByteArray {

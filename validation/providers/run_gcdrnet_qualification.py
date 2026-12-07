@@ -299,7 +299,7 @@ def main() -> None:
             self.path("instrumentation.txt").write_text(output, encoding="utf-8")
             logcat = self.adb("shell", "logcat", "-d", "-v", "time", "-s", "GcdrNetWitness:I", "GcdrNetAppearanceWitness:I", timeout=60)
             self.path("witness.txt").write_text(logcat, encoding="utf-8")
-            need("OK (10 tests)" in output, f"Instrumentation did not report ten passing tests: {output[-3000:]}")
+            need("OK (12 tests)" in output, f"Instrumentation did not report twelve passing tests: {output[-3000:]}")
             need("FAILURES!!!" not in output, "Instrumentation reported failures")
             memory_after = self.adb("shell", "dumpsys", "meminfo", APP, timeout=30, allowed=(0, 1))
             self.path("meminfo-after.txt").write_text(memory_after, encoding="utf-8")
@@ -352,6 +352,7 @@ def main() -> None:
                 "save-reopen-render OK", "named-jpeg-pin OK", "combined-uv-gc-export OK",
                 "batch-provider-ok", "12mp-ordinary-ok", "12mp-batch-ok", "12mp-safe-failure-ok",
                 "safe-failure-ok", "zip-pdf-boundary-ok", "camera-source-boundary-ok",
+                "12mp-zip-ok", "12mp-classical-refusal-ok", "zip-post-freeze-retire-ok",
             ]), f"Persistence evidence is incomplete: {persistence_evidence}")
             twelve_remote = f"/sdcard/Android/data/{APP}/files/gcdrnet-12mp-{fixture}"
             twelve_parent = raw / f"{prefix}-12mp"
@@ -372,6 +373,15 @@ def main() -> None:
             need(quality.returncode == 0, f"12 MP quality analysis failed: {quality.stderr}")
             quality_summary = host_json(quality_path)
             self.path("12mp-quality-summary.txt").write_text(quality.stdout, encoding="utf-8")
+            twelve_zip_remote = f"/sdcard/Android/data/{APP}/files/gcdrnet-12mp-zip-{fixture}"
+            twelve_zip_parent = raw / f"{prefix}-12mp-zip"
+            need(not twelve_zip_parent.exists(), "12 MP ZIP pull directory already exists")
+            twelve_zip_parent.mkdir(parents=True)
+            self.adb("pull", twelve_zip_remote, twelve_zip_parent, timeout=240)
+            twelve_zip_dir = twelve_zip_parent / f"gcdrnet-12mp-zip-{fixture}"
+            need(twelve_zip_dir.is_dir() and (twelve_zip_dir / "zip-classical.tsv").is_file(),
+                 "Pulled 12 MP ZIP evidence is missing")
+            twelve_zip_summary = (twelve_zip_dir / "zip-classical.tsv").read_text(encoding="utf-8")
             camera_remote = f"/sdcard/Android/data/{APP}/files/gcdrnet-camera-{fixture}"
             camera_parent = raw / f"{prefix}-camera"
             need(not camera_parent.exists(), "Camera boundary pull directory already exists")
@@ -418,11 +428,13 @@ def main() -> None:
                     "dr": {"bytes": DR_BYTES, "sha256": DR_SHA256},
                     "uvdoc": {"path": str(uvdoc), "bytes": UVDOC_BYTES, "sha256": UVDOC_SHA256},
                 },
-                "instrumentation": "OK (10 tests)",
+                "instrumentation": "OK (12 tests)",
                 "twelveMegapixel": str(twelve_dir),
                 "twelveMegapixelJourney": (twelve_dir / "journey.tsv").read_text(encoding="utf-8"),
                 "twelveMegapixelQuality": quality_summary,
                 "twelveMegapixelQualityFile": str(quality_path),
+                "twelveMegapixelZip": twelve_zip_summary,
+                "twelveMegapixelZipFile": str(twelve_zip_dir / "zip-classical.tsv"),
                 "cameraSourceBoundary": camera_summary,
                 "cameraSourceBoundaryFile": str(camera_dir / "camera.tsv"),
                 "parityWorstRgbMaxAbs": worst[0],
