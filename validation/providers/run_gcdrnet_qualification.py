@@ -316,35 +316,17 @@ def main() -> None:
             # must not compare against stale duplicate lines.
             self.adb("shell", "rm", "-f", f"/sdcard/Android/data/{APP}/files/gcdrnet-persistence-{fixture}.txt", allowed=(0, 1))
             self.adb("logcat", "-c", timeout=30)
-
-            def instrument(expression: str, label: str) -> str:
-                run_output = self.adb(
-                    "shell", "am", "instrument", "-w", "-r",
-                    "-e", "class", expression, "-e", "gcdrnetFixture", fixture,
-                    f"{TEST}/{RUNNER}",
-                    timeout=1800, allowed=(0,),
-                )
-                self.path(f"instrumentation-{label}.txt").write_text(run_output, encoding="utf-8")
-                return run_output
-
-            # Isolate the process-memory witness in a clean instrumentation
-            # process. The other eleven tests, including the 12 MP ZIP and
-            # 7.08 MP fixtures, are a separate process and have no absolute
-            # process-memory assertion.
-            j1_output = instrument(f"{PERSISTENCE_TEST_CLASS}#{J1_METHOD}", "j1")
-            need("OK (1 test)" in j1_output, f"The isolated J1 memory witness did not pass: {j1_output[-3000:]}")
-            need("FAILURES!!!" not in j1_output, "The isolated J1 memory witness reported failures")
-            remaining_expression = ",".join(
-                [TEST_CLASS, APPEARANCE_TEST_CLASS] +
-                [f"{PERSISTENCE_TEST_CLASS}#{method}" for method in OTHER_PERSISTENCE_METHODS]
+            output = self.adb(
+                "shell", "am", "instrument", "-w", "-r",
+                "-e", "class", f"{TEST_CLASS},{APPEARANCE_TEST_CLASS},{PERSISTENCE_TEST_CLASS}", "-e", "gcdrnetFixture", fixture,
+                f"{TEST}/{RUNNER}",
+                timeout=1800, allowed=(0,),
             )
-            remaining_output = instrument(remaining_expression, "remaining")
-            need("OK (11 tests)" in remaining_output, f"The remaining eleven tests did not pass: {remaining_output[-3000:]}")
-            need("FAILURES!!!" not in remaining_output, "The remaining eleven tests reported failures")
-            output = ("J1 isolated process:\n" + j1_output + "\nRemaining matrix:\n" + remaining_output)
             self.path("instrumentation.txt").write_text(output, encoding="utf-8")
             logcat = self.adb("shell", "logcat", "-d", "-v", "time", "-s", "GcdrNetWitness:I", "GcdrNetAppearanceWitness:I", timeout=60)
             self.path("witness.txt").write_text(logcat, encoding="utf-8")
+            need("OK (12 tests)" in output, f"Instrumentation did not report twelve passing tests: {output[-3000:]}")
+            need("FAILURES!!!" not in output, "Instrumentation reported failures")
             memory_after = self.adb("shell", "dumpsys", "meminfo", APP, timeout=30, allowed=(0, 1))
             self.path("meminfo-after.txt").write_text(memory_after, encoding="utf-8")
 
@@ -475,7 +457,7 @@ def main() -> None:
                     "dr": {"bytes": DR_BYTES, "sha256": DR_SHA256},
                     "uvdoc": {"path": str(uvdoc), "bytes": UVDOC_BYTES, "sha256": UVDOC_SHA256},
                 },
-                "instrumentation": "OK (1 test) + OK (11 tests)",
+                "instrumentation": "OK (12 tests)",
                 "twelveMegapixel": str(twelve_dir),
                 "twelveMegapixelJourney": (twelve_dir / "journey.tsv").read_text(encoding="utf-8"),
                 "twelveMegapixelQuality": quality_summary,

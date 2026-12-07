@@ -60,10 +60,8 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
-import org.junit.FixMethodOrder
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.junit.runners.MethodSorters
 
 /**
  * Device-bound provider recipe save/reopen and named-JPEG provenance through the
@@ -74,7 +72,6 @@ import org.junit.runners.MethodSorters
  * source deletion is involved.
  */
 @RunWith(AndroidJUnit4::class)
-@FixMethodOrder(MethodSorters.NAME_ASCENDING)
 class GcdrNetAppearancePersistenceTest {
     @Test fun providerRecipeSavesReopensAndRendersThroughTheApplication() = runBlocking {
         val app = application()
@@ -306,14 +303,6 @@ class GcdrNetAppearancePersistenceTest {
             graph = checkNotNull(fixture.graph)
             page = graph.store.editablePages.load(imported.documentId, imported.pageId)
             assertEquals(light, page.recipe)
-            // Warm the provider's native session before resetting the process
-            // high-water. A real app has already rendered a preview before a
-            // 12 MP export; without this, the session's one-time native
-            // allocation is incorrectly attributed to the measured preview.
-            val warm = RenderRequest(page.sourceId.value, page.recipe.geometry.source.sourcePixelHash,
-                page.pageId.value, page.recipeRevision, light,
-                OutputSpec(PixelSize(64, 48), RenderPurpose.PREVIEW), 1, null, FallbackPolicy.FAIL)
-            graph.renderer.render(warm).use { assertEquals(RenderStatus.OK, it.status) }
             assertTrue("VmHWM reset before the light preview failed", resetVmHwm() > 0)
             val lightBaseline = memory()
             val lightPreview = preview(graph, page, "light", output, lightBaseline)
