@@ -20,7 +20,20 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.ensureActive
 
 /** File/decode/render work is deliberately absent. Canonical/capability preflight finishes before a short metadata transaction, which rechecks every mutable pointer and publishes all revisions together. RoomMetadataAccess supplies actual Android rollback; host tests exercise this same business code through its database port. */
-class RoomDocumentRepository @JvmOverloads constructor(private val metadata: MetadataAccess, private val admission: RecipeAdmission, private val clock: () -> Long = System::currentTimeMillis, private val dispatcher: CoroutineDispatcher = Dispatchers.IO, private val recovery: RecoveryCoordinator? = null, private val snapshots: ExportSnapshots? = null) : DocumentRepository {
+/** Orientation-relevant state of the reviewed recipe, paired with the page identity before publication remapping. */
+data class OrientationReviewRecord(
+    val pageId: PageId,
+    val recipeRevision: Long,
+    val recipeSha256: String,
+    val orientationSignature: String,
+)
+
+/** Writes the durable page-level orientation stop inside the caller's publication transaction. */
+fun interface OrientationReviewWriter {
+    fun mark(records: List<OrientationReviewRecord>, createdAt: Long)
+}
+
+class RoomDocumentRepository @JvmOverloads constructor(private val metadata: MetadataAccess, private val admission: RecipeAdmission, private val clock: () -> Long = System::currentTimeMillis, private val dispatcher: CoroutineDispatcher = Dispatchers.IO, private val recovery: RecoveryCoordinator? = null, private val snapshots: ExportSnapshots? = null, private val orientationReview: OrientationReviewWriter? = null) : DocumentRepository {
     private val q: CatalogQueries get() = metadata.queries
     private val scanNames get() = (metadata as? RoomMetadataAccess)?.libraryScanNames
     private class Conflict(val actual: Long) : RuntimeException()
@@ -187,7 +200,8 @@ class RoomDocumentRepository @JvmOverloads constructor(private val metadata: Met
 
     /** Re-prove every requested page before publishing; never use a completed recipe hash alone as proof of available, current pixels. */
     internal suspend fun publishAtelierDraft(drafts: AtelierDraftDao, draftId: String, generation: Long,
-        witnessed: List<AtelierPageWitness>, renderer: RenderCoordinator): AtelierPublicationReceipt = withContext(dispatcher) {
+        witnessed: List<AtelierPageWitness>, renderer: RenderCoordinator,
+        orientationReviews: List<OrientationReviewRecord> = emptyList()): AtelierPublicationReceipt = withContext(dispatcher) {
         try {
             requireAtelierPublicationRequest(drafts, draftId, generation, witnessed)
             val inputs = witnessed.toList()
@@ -259,6 +273,22 @@ class RoomDocumentRepository @JvmOverloads constructor(private val metadata: Met
                     }
                     updateDocument(live.target.copy(documentRevision = next(live.target.documentRevision), updatedAt = now))
                     appended
+                }
+                if (orientationReviews.isNotEmpty()) {
+                    // The review record is keyed by the draft page, but an append creates new page IDs. Remap by the
+                    // witnessed ordinal and use the actual saved revision/hash, so the marker follows the page and
+                    // cannot be bypassed by a later append or OCR generation.
+                    val savedByDraft = inputs.mapIndexed { index, witness -> witness.page to saved[index] }.toMap()
+                    val remapped = orientationReviews.mapNotNull { record ->
+                        val savedId = savedByDraft[record.pageId] ?: return@mapNotNull null
+                        val index = inputs.indexOfFirst { it.page == record.pageId }
+                        if (index < 0) null else record.copy(
+                            pageId = savedId,
+                            recipeRevision = if (live.target == null) inputs[index].revision else 1L,
+                            recipeSha256 = prepared[index].prepared.hash,
+                        )
+                    }
+                    orientationReview?.mark(remapped, now)
                 }
                 val receipt = AtelierPublicationReceipt(generation, document, inputs, saved)
                 if (drafts.update(row.copy(state = "COMMITTED", generation = next(generation),

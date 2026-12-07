@@ -269,10 +269,10 @@ internal class BatchAutoProcessor(
                 }
                 // Orientation or geometry degradation does not mean the selected color/light method failed.
                 update(BatchStage.ILLUMINATION, if (appearanceFallback) BatchStageStatus.DEGRADED else BatchStageStatus.DONE, displayNote())
-                // A page whose orientation is unresolved is not enrolled as if its result were trusted.
-                update(BatchStage.OCR,
-                    if (orientationResolved) BatchStageStatus.PENDING else BatchStageStatus.REFUSED,
-                    displayNote())
+                // Pre-publish, no OCR decision is durable yet. A resolved page is waiting for its post-publish
+                // enrollment; an unresolved page is waiting for the atomic review marker plus the publish. The
+                // ViewModel marks Refused only after saveDefaultAtelier returned the durable marker.
+                update(BatchStage.OCR, BatchStageStatus.PENDING, displayNote())
                 return BatchPageResult(page.pageId, ordinal, outcome, saved.recipeRevision, displayNote(),
                     orientationNeedsReview = !orientationResolved)
             }

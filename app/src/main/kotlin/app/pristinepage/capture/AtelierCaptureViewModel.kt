@@ -300,7 +300,7 @@ internal class AtelierCaptureViewModel(
         }
         current.value = current.value.copy(draft = reviewDraft)
         val input = if (current.value.selectedFolder) services.freezeSelectedAtelierBatchSave(issuedAt, reviewDraft)
-            else services.freezeDefaultAtelierBatchSave(issuedAt, reviewDraft)
+            else services.freezeDefaultAtelierBatchSave(issuedAt, reviewDraft, result.ocrRefusedPageIds.toSet())
         current.value = current.value.copy(batch = current.value.batch?.copy(saving = true))
         if (current.value.selectedFolder) {
             markOcr(result.pages.map { it.pageId }, BatchStageStatus.SKIPPED, BatchPageNote.OCR_UNAVAILABLE)

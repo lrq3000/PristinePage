@@ -40,8 +40,10 @@ internal class RoomOcrQueue(
     private val work = database.ocrPageWork()
     private val catalog = database.catalog()
     private val current = RoomOcrCurrentWork(database)
+    private val reviews = database.pageOrientationReviews()
 
-    suspend fun enqueue(page: EditablePage, configuration: OcrConfiguration, rerun: Boolean, observed: OcrRerunBinding? = null): JobId = withContext(dispatcher) {
+    suspend fun enqueue(page: EditablePage, configuration: OcrConfiguration, rerun: Boolean,
+        observed: OcrRerunBinding? = null, confirmOrientation: Boolean = false): JobId = withContext(dispatcher) {
         val active = coroutineContext
         val id = page.pageId
         try {
@@ -56,6 +58,18 @@ internal class RoomOcrQueue(
             val result = metadata.transaction {
                 active.ensureActive()
                 if (!current.isSavedInputInTransaction(base)) refuse(OperationErrorCode.REVISION_CONFLICT, "ocr_input_changed", id)
+                // A page-level review marker outranks every job pointer. Only an explicit orientation confirmation or
+                // an orientation-relevant recipe change may clear it; a color/light edit must not.
+                val marker = reviews.read(id.value)
+                if (marker != null) {
+                    when {
+                        confirmOrientation -> reviews.clear(id.value)
+                        orientationSignature(page.recipe) != marker.orientationSignature -> reviews.clear(id.value)
+                        else -> throw RepositoryFailure(OperationError(
+                            OperationErrorCode.INVALID_INPUT, false, "ocr_orientation_review_required", id.value,
+                        ))
+                    }
+                }
                 val sourceId = page.sourceId.value
                 if (catalog.sourceReadIsBounded(sourceId) != true || catalog.recipeReadIsBounded(id.value, page.recipeRevision) != true) {
                     invalid(id)

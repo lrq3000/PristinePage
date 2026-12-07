@@ -11,6 +11,7 @@ import app.pristinepage.core.pipeline.RenderResult
 import app.pristinepage.core.pipeline.RenderStatus
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.data.db.AtelierDraftRow
+import app.pristinepage.data.db.PageOrientationReviewRow
 import app.pristinepage.data.db.PristineDatabase
 import app.pristinepage.data.db.AtelierDraftMigration
 import app.pristinepage.data.model.DocumentId
@@ -132,6 +133,59 @@ class RoomAtelierDraftIntegrationTest {
                 assertEquals(2, calls)
                 fixture.assertForeignKeys()
             }
+        }
+    }
+
+    @Test fun publicationWritesTheOrientationMarkerAtomicallyAndRollsItBackOnFailure() = runBlocking<Unit> {
+        fun record(page: PageId, recipeHash: String, recipe: app.pristinepage.core.pipeline.Recipe) =
+            app.pristinepage.data.repository.OrientationReviewRecord(page, 1, recipeHash, recipe.geometry.toString())
+        fun writer(db: PristineDatabase) = app.pristinepage.data.repository.OrientationReviewWriter { records, createdAt ->
+            for (item in records) db.pageOrientationReviews().insert(PageOrientationReviewRow(
+                item.pageId.value, "orientation_unresolved", item.recipeRevision, item.recipeSha256,
+                item.orientationSignature, createdAt,
+            ))
+        }
+        fun renderer() = object : RenderCoordinator {
+            override suspend fun render(request: RenderRequest) =
+                RenderResult(request, RenderStatus.OK, RgbImage(3, 2, 9, ByteArray(18)), emptyList(), emptyList())
+        }
+
+        RoomRepositoryIntegrationTest.Fixture().use { fixture ->
+            val db = fixture.database
+            val draftId = UUID.randomUUID().toString()
+            val dao = db.atelierDrafts()
+            val recipe = fixture.turned(0)
+            val inputs = fixture.pages.map { AtelierPageWitness(it, 1, RecipeCodec.hash(recipe)) }
+            val records = fixture.pages.map { record(it, RecipeCodec.hash(recipe), recipe) }
+            db.runInTransaction { dao.insert(AtelierDraftRow(draftId, fixture.document.value, null, null, "EDITING", 3, 2, fixture.pages.first().value, null, 0)) }
+            val repository = RoomDocumentRepository(RoomMetadataAccess(db), RecipeAdmission { _, _ -> null },
+                clock = { 300L }, orientationReview = writer(db))
+            val receipt = repository.publishAtelierDraft(dao, draftId, 3, inputs, renderer(), records)
+            assertEquals(fixture.document, receipt.document)
+            assertEquals(2L, fixture.count("PageOrientationReview"))
+            assertEquals("orientation_unresolved", db.openHelper.readableDatabase.query(
+                "SELECT reason FROM PageOrientationReview WHERE pageId=?", arrayOf(fixture.pages.first().value),
+            ).use { check(it.moveToFirst()); it.getString(0) })
+        }
+
+        RoomRepositoryIntegrationTest.Fixture().use { fixture ->
+            val db = fixture.database
+            val draftId = UUID.randomUUID().toString()
+            val dao = db.atelierDrafts()
+            val recipe = fixture.turned(0)
+            val inputs = fixture.pages.map { AtelierPageWitness(it, 1, RecipeCodec.hash(recipe)) }
+            val records = fixture.pages.map { record(it, RecipeCodec.hash(recipe), recipe) }
+            db.runInTransaction { dao.insert(AtelierDraftRow(draftId, fixture.document.value, null, null, "EDITING", 3, 2, fixture.pages.first().value, null, 0)) }
+            db.openHelper.writableDatabase.execSQL("""CREATE TRIGGER refuse_review BEFORE INSERT ON PageOrientationReview
+                BEGIN SELECT RAISE(ABORT,'test_review_refusal'); END""")
+            val repository = RoomDocumentRepository(RoomMetadataAccess(db), RecipeAdmission { _, _ -> null },
+                clock = { 300L }, orientationReview = writer(db))
+            val failure = assertThrows(RepositoryFailure::class.java) {
+                runBlocking { repository.publishAtelierDraft(dao, draftId, 3, inputs, renderer(), records) }
+            }
+            assertEquals(OperationErrorCode.STORAGE_FAILED, failure.error.code)
+            assertEquals("EDITING", dao.draft(draftId)?.state)
+            assertEquals(0L, fixture.count("PageOrientationReview"))
         }
     }
 

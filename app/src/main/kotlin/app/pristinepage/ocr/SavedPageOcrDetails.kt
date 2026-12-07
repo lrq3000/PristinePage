@@ -146,6 +146,14 @@ internal fun SavedPageOcrDetails(
                 }
             } catch (canceled: CancellationException) {
                 throw canceled
+            } catch (failure: RepositoryFailure) {
+                ensureActive()
+                notice = when (failure.error.safeMessageKey) {
+                    "ocr_orientation_review_required" -> R.string.ocr_rerun_orientation_review_required
+                    else -> R.string.ocr_rerun_refused
+                }
+                result = Reading.Loading
+                refresh++
             } catch (_: Exception) {
                 ensureActive()
                 notice = R.string.ocr_rerun_refused
@@ -178,13 +186,14 @@ internal fun SavedPageOcrDetails(
                         if (status != null) Text(stringResource(R.string.ocr_details_attempts, status.attemptsStarted))
                         Text(stringResource(ocrErrorLabel(status?.lastError)))
                         if (status != null) {
-                            OcrSettingsSummary(status.configuration)
+                            status.configurationOrNull?.let { OcrSettingsSummary(it) }
                             planned?.let { plan ->
                                 plan.input?.let { Text(stringResource(R.string.ocr_details_planned_input, it.width, it.height)) }
                                 Text(stringResource(R.string.ocr_details_planned_appearance, stringResource(plan.appearance)))
                                 for (stage in plan.finishing) Text(stringResource(R.string.ocr_details_planned_finishing, stringResource(stage)))
                             }
-                            if (reader.requestRerun != null) {
+                            if (reader.requestRerun != null && status.configurationOrNull != null &&
+                                status.phase != SavedOcrWork.PagePhase.NEEDS_REVIEW) {
                                 TextButton(onClick = { submit(status, defaults = true) }, enabled = !submitting && !processBusy, modifier = Modifier.heightIn(min = 48.dp)) {
                                     Text(stringResource(R.string.ocr_rerun_defaults))
                                 }
@@ -306,6 +315,7 @@ internal fun ocrPhaseLabel(phase: PagePhase?, error: OcrError? = null) = when (p
     PagePhase.READY -> R.string.ocr_details_ready
     PagePhase.FAILED -> if (error == OcrError.PREPARATION_RESOURCE_LIMIT) R.string.ocr_details_preparation_blocked else R.string.ocr_details_failed
     PagePhase.CANCELED -> if (error == OcrError.ORIENTATION_UNRESOLVED) R.string.ocr_details_needs_review else R.string.ocr_details_canceled
+    PagePhase.NEEDS_REVIEW -> R.string.ocr_details_needs_review
 }
 
 internal fun ocrErrorLabel(error: OcrError?) = when (error) {

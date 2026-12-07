@@ -747,8 +747,10 @@ class ApplicationServices internal constructor(context: Context, internal val bu
 
     internal class AtelierSave(
         val issuedAt: LibraryActivation, val draft: AtelierDraftView, reviewed: List<EditablePage>,
+        ocrReviewPageIds: Set<PageId> = emptySet(),
     ) {
         val reviewed: List<EditablePage> = java.util.Collections.unmodifiableList(reviewed.toList())
+        val ocrReviewPageIds: Set<PageId> = java.util.Collections.unmodifiableSet(ocrReviewPageIds.toSet())
     }
 
     internal suspend fun freezeDefaultAtelierSave(issuedAt: LibraryActivation, draft: AtelierDraftView, selected: EditablePage): AtelierSave =
@@ -765,11 +767,12 @@ class ApplicationServices internal constructor(context: Context, internal val bu
      * publish witnesses, renderer proof and single-revision publication. A changed draft, pending import or non-editing
      * draft refuses before any review list is returned.
      */
-    internal suspend fun freezeDefaultAtelierBatchSave(issuedAt: LibraryActivation, draft: AtelierDraftView): AtelierSave =
+    internal suspend fun freezeDefaultAtelierBatchSave(issuedAt: LibraryActivation, draft: AtelierDraftView,
+        ocrReviewPageIds: Set<PageId> = emptySet()): AtelierSave =
         useDefaultAtelier(issuedAt) { atelier, _ ->
             val live = atelier.refresh(draft)
             if (live.generation != draft.generation || live.pending != null || !live.editing) atelierReviewChanged()
-            AtelierSave(issuedAt, live, live.pages.map { atelier.load(live, it.pageId) })
+            AtelierSave(issuedAt, live, live.pages.map { atelier.load(live, it.pageId) }, ocrReviewPageIds)
         }
 
     internal suspend fun freezeSelectedAtelierBatchSave(issuedAt: LibraryActivation, draft: AtelierDraftView): AtelierSave =
@@ -796,7 +799,9 @@ class ApplicationServices internal constructor(context: Context, internal val bu
     }
 
     internal suspend fun saveDefaultAtelier(input: AtelierSave): AtelierSavedPages =
-        useDefaultAtelier(input.issuedAt) { atelier, renderer -> atelier.save(input.draft, input.reviewed, renderer) }
+        useDefaultAtelier(input.issuedAt) { atelier, renderer ->
+            atelier.save(input.draft, input.reviewed, renderer, input.ocrReviewPageIds)
+        }
 
     internal suspend fun recoverDefaultAtelierSave(input: AtelierSave): AtelierSavedPages? =
         useDefaultAtelier(input.issuedAt) { atelier, _ -> EditorValue(atelier.inspectSaved(input.draft, input.reviewed)) }.value

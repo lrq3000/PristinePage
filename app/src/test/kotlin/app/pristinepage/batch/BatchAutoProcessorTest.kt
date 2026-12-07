@@ -209,7 +209,9 @@ class BatchAutoProcessorTest {
         assertTrue(result.ocrEligiblePageIds.isEmpty())
         val finalPage = progress.last { it.stages[BatchStage.ILLUMINATION] != BatchStageStatus.RUNNING }
         assertEquals(BatchStageStatus.UNRESOLVED, finalPage.stages[BatchStage.ORIENTATION])
-        assertEquals(BatchStageStatus.REFUSED, finalPage.stages[BatchStage.OCR])
+        // Before publish the durable marker does not exist yet, so the OCR row says Waiting; the ViewModel marks
+        // Refused only after the atomic save returns.
+        assertEquals(BatchStageStatus.PENDING, finalPage.stages[BatchStage.OCR])
         assertEquals(BatchPageNote.ORIENTATION_UPSIDE_DOWN, finalPage.note)
     }
 

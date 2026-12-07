@@ -30,7 +30,7 @@ class SavedOcrWorkSurfaceTest {
         assertTrue(type.declaredConstructors.all { it.isSynthetic || Modifier.isPrivate(it.modifiers) })
         assertTrue(type.declaredMethods.none {
             !it.isSynthetic && !Modifier.isPrivate(it.modifiers) && it.name !in
-                setOf("getPhase", "getAttemptsStarted", "getLastError", "getConfiguration")
+                setOf("getPhase", "getAttemptsStarted", "getLastError", "getConfiguration", "getConfigurationOrNull")
         })
     }
 

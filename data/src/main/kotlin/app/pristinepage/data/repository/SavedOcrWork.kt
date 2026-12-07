@@ -23,7 +23,7 @@ class SavedOcrWork private constructor(store: PrivateImportStore.OcrComposition)
     private val lifetime = store.lifetime
     private val backfill = RoomOcrBackfill(store.database)
     private val execution = RoomOcrExecution(store.database, store.owners)
-    private val search = RoomOcrSearch(store.database)
+    private val search = RoomOcrSearch(store.database, reviewExists = { page -> store.database.pageOrientationReviews().exists(page) })
     private val textExport by lazy { RoomOcrTextExport(store, search) }
     private val textPublication by lazy { RoomOcrTextPublication(store, textExport) }
     private val editable = RoomEditablePages(RoomMetadataAccess(store.database), store.database.catalog())
@@ -96,17 +96,19 @@ class SavedOcrWork private constructor(store: PrivateImportStore.OcrComposition)
         }
     }
 
-    enum class PagePhase { QUEUED, RUNNING, READY, FAILED, CANCELED }
+    enum class PagePhase { QUEUED, RUNNING, READY, FAILED, CANCELED, NEEDS_REVIEW }
 
     /** Snapshot of the current durable generation. QUEUED/RUNNING do not prove scheduler or owner liveness. READY verifies producer metadata; a separate readText also decodes/validates the payload and may see a newer generation. */
     class PageStatus private constructor(private val issuer: SavedOcrWork, private val snapshot: RoomOcrSearch.Status) {
         val phase: PagePhase get() = snapshot.phase
         val attemptsStarted: Int get() = snapshot.attemptsStarted
         val lastError: OcrError? get() = snapshot.lastError
-        val configuration: OcrConfiguration get() = snapshot.binding.intent.configuration
+        /** Present for every ordinary status. A review-only marker can have no current job/configuration. */
+        val configuration: OcrConfiguration get() = requireNotNull(configurationOrNull) { "OCR review-only status has no configuration" }
+        val configurationOrNull: OcrConfiguration? get() = snapshot.binding?.intent?.configuration
 
         @JvmSynthetic
-        internal fun bindingFor(owner: SavedOcrWork): OcrRerunBinding? = snapshot.binding.takeIf { issuer === owner }
+        internal fun bindingFor(owner: SavedOcrWork): OcrRerunBinding? = snapshot.binding?.takeIf { issuer === owner }
 
         companion object {
             @JvmSynthetic
@@ -250,7 +252,8 @@ class SavedOcrWork private constructor(store: PrivateImportStore.OcrComposition)
             }
 
     /** Queue a successor to the observed job, not whatever happens to be current at delivery. The caller resolves a qualified local configuration before invoking this explicit command, then offers the returned ID-only wake. */
-    suspend fun requestRerun(observed: PageStatus, configuration: OcrConfiguration): Target {
+    suspend fun requestRerun(observed: PageStatus, configuration: OcrConfiguration,
+        confirmOrientation: Boolean = false): Target {
         val binding = observed.bindingFor(this) ?: invalid("ocr_rerun_invalid_observation")
         val input = binding.intent
         val page = PageId(input.input.pageId)
@@ -260,9 +263,18 @@ class SavedOcrWork private constructor(store: PrivateImportStore.OcrComposition)
             if (saved.recipeRevision != input.input.recipeRevision || saved.sourceId != input.sourceId ||
                 saved.recipeHash != input.recipeSha256 || saved.recipe.geometry.source.sourcePixelHash != input.input.sourcePixelSha256
             ) throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT, false, "ocr_rerun_observation_changed", page.value))
-            Target(page, queue.enqueue(saved, configuration, rerun = true, observed = binding))
+            Target(page, queue.enqueue(saved, configuration, rerun = true, observed = binding,
+                confirmOrientation = confirmOrientation))
         }
     }
+
+    /** Explicit user confirmation after reviewing a page that has no current OCR job. */
+    suspend fun confirmOrientationAndEnqueue(document: DocumentId, page: PageId, configuration: OcrConfiguration): Target =
+        retained(page.value, "ocr_store_rerun_failed") {
+            if (configuration.languagePacks == null) invalid("ocr_rerun_invalid_configuration")
+            val saved = editable.load(document, page)
+            Target(page, queue.enqueue(saved, configuration, rerun = true, observed = null, confirmOrientation = true))
+        }
 
     private fun Continuation?.position(scan: Scan): PageId? =
         this?.let { cursor -> cursor.positionFor(this@SavedOcrWork, scan) ?: invalid("ocr_invalid_continuation") }

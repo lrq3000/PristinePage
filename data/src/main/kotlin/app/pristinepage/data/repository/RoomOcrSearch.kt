@@ -26,6 +26,7 @@ import kotlinx.coroutines.withContext
 internal class RoomOcrSearch(
     private val database: CatalogRoomDatabase,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val reviewExists: ((String) -> Boolean)? = null,
 ) {
     private val metadata = RoomMetadataAccess(database)
     private val results = database.ocrResults()
@@ -35,7 +36,7 @@ internal class RoomOcrSearch(
 
     data class Hit(val document: DocumentId, val page: PageId, val source: SourceId, val recipeRevision: Long, val producingJob: JobId)
     data class Page(val hits: List<Hit>, val nextAfter: PageId?)
-    class Status(val phase: PagePhase, val attemptsStarted: Int, val lastError: OcrError?, val binding: OcrRerunBinding)
+    class Status(val phase: PagePhase, val attemptsStarted: Int, val lastError: OcrError?, val binding: OcrRerunBinding?)
     class TextSnapshot(val text: OcrText, val configuration: OcrConfiguration, val previousGeneration: Boolean, val binding: TextBinding)
 
     /** Capture a digest of the exact UTF-8 seen by the panel without retaining plaintext in its export token. */
@@ -159,7 +160,19 @@ internal class RoomOcrSearch(
         val status = metadata.transaction {
             active.ensureActive()
             if (!pageWork.visibleStatusPage(page.value, document.value) || metadata.isHiddenAtelierDraft(document.value)) return@transaction null
-            val current = work.readStoredInTransaction(page) ?: return@transaction null
+            val current = work.readStoredInTransaction(page)
+            if (reviewExists?.invoke(page.value) == true) {
+                if (current != null) {
+                    if (current.intent.documentId != document ||
+                        (expectedRevision != null && current.intent.input.recipeRevision != expectedRevision) ||
+                        !work.isSavedInputInTransaction(current.intent)
+                    ) return@transaction null
+                }
+                val binding = current?.let { OcrRerunBinding(JobId(it.job.jobId), it.intent) }
+                return@transaction Status(PagePhase.NEEDS_REVIEW, current?.job?.attempt?.toInt() ?: 0,
+                    OcrError.ORIENTATION_UNRESOLVED, binding)
+            }
+            if (current == null) return@transaction null
             if (current.intent.documentId != document || (expectedRevision != null && current.intent.input.recipeRevision != expectedRevision) ||
                 !work.isSavedInputInTransaction(current.intent)) return@transaction null
             val job = current.job

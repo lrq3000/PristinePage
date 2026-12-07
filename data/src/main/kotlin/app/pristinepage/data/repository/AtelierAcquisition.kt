@@ -52,9 +52,14 @@ class AtelierAcquisition internal constructor(
     suspend fun load(view: AtelierDraftView, page: PageId): EditablePage = pages.loadForDraft(view.id, view.generation, page)
     suspend fun checkpoint(view: AtelierDraftView, page: PageId, expectedRevision: Long, recipe: Recipe, renderer: RenderCoordinator): SaveRecipeResult =
         documents.checkpointDraftRecipe(view.id, view.generation, page, expectedRevision, recipe, renderer)
-    suspend fun save(view: AtelierDraftView, reviewed: List<EditablePage>, renderer: RenderCoordinator): AtelierSavedPages =
-        documents.publishAtelierDraft(rows, view.id, view.generation, witnesses(reviewed), renderer)
+    suspend fun save(view: AtelierDraftView, reviewed: List<EditablePage>, renderer: RenderCoordinator,
+        ocrReviewPageIds: Set<PageId> = emptySet()): AtelierSavedPages {
+        val reviews = reviewed.filter { it.pageId in ocrReviewPageIds }.map {
+            OrientationReviewRecord(it.pageId, it.recipeRevision, it.recipeHash, orientationSignature(it.recipe))
+        }
+        return documents.publishAtelierDraft(rows, view.id, view.generation, witnesses(reviewed), renderer, reviews)
             .let { AtelierSavedPages(it.document, it.saved) }
+    }
 
     suspend fun inspectSaved(view: AtelierDraftView, reviewed: List<EditablePage>): AtelierSavedPages? =
         documents.inspectAtelierPublication(rows, view.id, view.generation, witnesses(reviewed))

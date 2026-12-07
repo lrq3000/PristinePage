@@ -388,7 +388,7 @@ class MainActivity : ComponentActivity() {
                                    rerunInFlight = app.savedOcrSignals.rerunInFlight,
                                    requestRerun = { observed, defaults ->
                                        app.savedOcrSignals.onRerun(
-                                           qualify = { app.savedOcr.resolveRerunConfiguration(observed.configuration, defaults) },
+                                           qualify = { observed.configurationOrNull?.let { app.savedOcr.resolveRerunConfiguration(it, defaults) } },
                                            activation = issuing.issuedAt,
                                            commit = { services.rerunDefaultEditorOcr(issuing, observed, it) },
                                        )

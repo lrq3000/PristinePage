@@ -24,6 +24,7 @@ internal class RoomOcrBackfill(
     private val work = database.ocrPageWork()
     private val current = RoomOcrCurrentWork(database)
     private val queue = RoomOcrQueue(database, dispatcher)
+    private val reviews = database.pageOrientationReviews()
 
     data class Target(val page: PageId, val job: JobId)
     /** nextAfter is an internal scan position, not a result; it may name a locator rejected after decoding its visibility receipt. Do not display or navigate to it. */
@@ -52,6 +53,15 @@ internal class RoomOcrBackfill(
     }
 
     private suspend fun targetFor(document: DocumentId, page: PageId, configuration: OcrConfiguration?): Target? = try {
+        // The page-level marker is authoritative over any job state. A color/light edit leaves the orientation
+        // signature unchanged and stays blocked; a rotation/crop/other geometry proof clears it and allows a new
+        // generation. This check is inside the discovery path, so a later startup scan cannot bypass it.
+        val marker = reviews.read(page.value)
+        if (marker != null) {
+            val saved = editable.load(document, page)
+            if (orientationSignature(saved.recipe) == marker.orientationSignature) return null
+            reviews.clear(page.value)
+        }
         val existing = liveWork(document, page)
         when {
             existing != null -> existing.target()
