@@ -23,21 +23,38 @@ class TextLineOrientationTest {
         return SampleGrid(width, height, packed)
     }
 
+    /**
+     * Synthetic glyph rows with a flat baseline and a less uniform top edge. The asymmetry is what the conservative
+     * 180-degree check reads; solid rectangles have identical top and bottom spreads and are deliberately ambiguous.
+     */
     private fun upright(leftMargin: Int = 60, rightMargin: Int = 30): SampleGrid = grid(width, height) { x, y ->
         val line = (y - 40) / 28
-        val inLine = y in 40 until 300 && (y - 40) % 28 < 12
+        val lineTop = 40 + line * 28
+        val baseline = lineTop + 12
+        val glyphTop = lineTop + when ((x / 3) % 3) { 0 -> 0; 1 -> 1; else -> 2 }
         val start = leftMargin
         val end = width - rightMargin - (line % 3) * 20
-        inLine && x in start until end
+        y in glyphTop until baseline && x in start until end
     }
 
     /** Right-aligned lines: the right edge is the aligned line start; the left edge is the ragged end. */
     private fun rightAligned(leftMargin: Int = 60, rightMargin: Int = 30): SampleGrid = grid(width, height) { x, y ->
         val line = (y - 40) / 28
-        val inLine = y in 40 until 300 && (y - 40) % 28 < 12
+        val lineTop = 40 + line * 28
+        val baseline = lineTop + 12
+        val glyphTop = lineTop + when ((x / 3) % 3) { 0 -> 0; 1 -> 1; else -> 2 }
         val start = leftMargin + (line % 3) * 20
         val end = width - rightMargin
-        inLine && x in start until end
+        y in glyphTop until baseline && x in start until end
+    }
+
+    /** Fully justified text: both line ends are aligned, so a quarter-turn direction has no leading-side evidence. */
+    private fun justified(): SampleGrid = grid(width, height) { x, y ->
+        val line = (y - 40) / 28
+        val lineTop = 40 + line * 28
+        val baseline = lineTop + 12
+        val glyphTop = lineTop + when ((x / 3) % 3) { 0 -> 0; 1 -> 1; else -> 2 }
+        y in glyphTop until baseline && x in 60 until width - 30
     }
 
     private fun rotateClockwise(source: SampleGrid): SampleGrid = grid(source.height, source.width) { x, y ->
@@ -63,41 +80,42 @@ class TextLineOrientationTest {
         assertTrue(evidence.score > 0)
     }
 
-    @Test fun clockwiseRotatedPortraitPageNeedsCounterclockwiseTurn() {
+    @Test fun clockwiseRotatedPortraitPageIsNotTurnedWithoutScriptEvidence() {
         val evidence = TextLineOrientation.detect(rotateClockwise(upright()))
-        assertEquals(3, evidence.turns)
-        assertTrue(evidence.confident)
-        assertEquals(OrientationReason.SIDEWAYS_MARGIN, evidence.reason)
-        assertTrue(evidence.marginRatio >= 1.35)
+        assertEquals(0, evidence.turns)
+        assertFalse(evidence.confident)
+        assertEquals(OrientationReason.SIDEWAYS_UNPROVEN, evidence.reason)
     }
 
-    @Test fun counterclockwiseRotatedPortraitPageNeedsClockwiseTurn() {
+    @Test fun counterclockwiseRotatedPortraitPageIsNotTurnedWithoutScriptEvidence() {
         val evidence = TextLineOrientation.detect(rotateCounterclockwise(upright()))
-        assertEquals(1, evidence.turns)
-        assertTrue(evidence.confident)
-        assertEquals(OrientationReason.SIDEWAYS_MARGIN, evidence.reason)
+        assertEquals(0, evidence.turns)
+        assertFalse(evidence.confident)
+        assertEquals(OrientationReason.SIDEWAYS_UNPROVEN, evidence.reason)
     }
 
-    @Test fun upsideDownPageIsNeverFlippedByAGuess() {
+    @Test fun upsideDownPageIsMarkedUnresolvedAndNeverFlippedByAGuess() {
         val evidence = TextLineOrientation.detect(rotateHalf(upright()))
         assertEquals(0, evidence.turns)
-        assertTrue(evidence.confident)
-        assertEquals(OrientationReason.TEXT_LINES, evidence.reason)
+        assertFalse(evidence.confident)
+        assertEquals(OrientationReason.UPSIDE_DOWN, evidence.reason)
     }
 
-    @Test fun upsideDownPageWithAsymmetricVerticalMarginsIsStillNeverFlipped() {
+    @Test fun upsideDownPageWithAsymmetricVerticalMarginsIsStillMarkedUnresolved() {
         // The top and bottom page margins are deliberately different; row projection alone still cannot prove
-        // uprightness, so the conservative detector must not guess 180 degrees.
+        // uprightness, so the conservative detector must not guess 180 degrees and must ask for review.
         val asymmetric = grid(width, height) { x, y ->
             val line = (y - 20) / 28
-            val inLine = y in 20 until 260 && (y - 20) % 28 < 12
+            val lineTop = 20 + line * 28
+            val baseline = lineTop + 12
+            val glyphTop = lineTop + when ((x / 3) % 3) { 0 -> 0; 1 -> 1; else -> 2 }
             val end = width - 30 - (line % 3) * 20
-            inLine && x in 60 until end
+            y in glyphTop until baseline && x in 60 until end
         }
         val evidence = TextLineOrientation.detect(rotateHalf(asymmetric))
         assertEquals(0, evidence.turns)
-        assertTrue(evidence.confident)
-        assertEquals(OrientationReason.TEXT_LINES, evidence.reason)
+        assertFalse(evidence.confident)
+        assertEquals(OrientationReason.UPSIDE_DOWN, evidence.reason)
     }
 
     @Test fun largerTrailingMarginOnAClockwisePageStaysUnrotated() {
@@ -106,7 +124,7 @@ class TextLineOrientationTest {
         val evidence = TextLineOrientation.detect(rotateClockwise(upright(leftMargin = 30, rightMargin = 60)))
         assertEquals(0, evidence.turns)
         assertFalse(evidence.confident)
-        assertEquals(OrientationReason.AMBIGUOUS, evidence.reason)
+        assertTrue(evidence.reason in setOf(OrientationReason.SIDEWAYS_UNPROVEN, OrientationReason.AMBIGUOUS))
     }
 
     @Test fun rightAlignedTextWithALargerTrailingMarginStaysUnrotated() {
@@ -115,14 +133,50 @@ class TextLineOrientationTest {
         val evidence = TextLineOrientation.detect(rotateClockwise(rightAligned(leftMargin = 60, rightMargin = 30)))
         assertEquals(0, evidence.turns)
         assertFalse(evidence.confident)
-        assertEquals(OrientationReason.AMBIGUOUS, evidence.reason)
+        assertTrue(evidence.reason in setOf(OrientationReason.SIDEWAYS_UNPROVEN, OrientationReason.AMBIGUOUS))
+    }
+
+    @Test fun horizontalRightAlignedPageIsMarkedUnresolved() {
+        // A horizontal page whose lines align on the right could be ordinary right-aligned/RTL text or a 180-degree
+        // rotation of a left-aligned page. Leave it unrotated and ask for review.
+        val evidence = TextLineOrientation.detect(rightAligned(leftMargin = 60, rightMargin = 30))
+        assertEquals(0, evidence.turns)
+        assertFalse(evidence.confident)
+        assertEquals(OrientationReason.UPSIDE_DOWN, evidence.reason)
+    }
+
+    @Test fun normalRightLeadingRtlGeometryIsNeverTurned() {
+        // RTL text with the larger blank on the right leading side. This is the mirror of the LTR case the old
+        // direction rule accepted; line geometry alone cannot tell which script produced it.
+        val evidence = TextLineOrientation.detect(rotateClockwise(rightAligned(leftMargin = 30, rightMargin = 60)))
+        assertEquals(0, evidence.turns)
+        assertFalse(evidence.confident)
+        assertTrue(evidence.reason in setOf(OrientationReason.SIDEWAYS_UNPROVEN, OrientationReason.AMBIGUOUS))
+    }
+
+    @Test fun fullyJustifiedSidewaysTextIsRefused() {
+        val evidence = TextLineOrientation.detect(rotateClockwise(justified()))
+        assertEquals(0, evidence.turns)
+        assertFalse(evidence.confident)
+        assertTrue(evidence.reason in setOf(OrientationReason.SIDEWAYS_UNPROVEN, OrientationReason.AMBIGUOUS))
     }
 
     @Test fun landscapeVerticalColumnsAreRejected() {
         val columns = grid(320, 240) { x, y ->
-            // Near-full-height columns distinguish vertical script from ordinary sideways text lines, which span
-            // only the text width. The landscape gate requires 95% coverage.
+            // Near-full-height columns distinguish vertical script from ordinary sideways text lines.
             y in 5 until 235 && listOf(30, 80, 130, 180, 230).any { start -> x in start until start + 8 }
+        }
+        val evidence = TextLineOrientation.detect(columns)
+        assertEquals(0, evidence.turns)
+        assertFalse(evidence.confident)
+        assertEquals(OrientationReason.VERTICAL_TEXT, evidence.reason)
+    }
+
+    @Test fun normalMarginLandscapeVerticalColumnsAreRejected() {
+        // Ordinary top and bottom margins leave 75% of the sample height covered by the columns. The gate must not
+        // require full-bleed columns to recognize a vertical layout.
+        val columns = grid(320, 240) { x, y ->
+            y in 30 until 210 && listOf(40, 90, 140, 190, 240).any { start -> x in start until start + 8 }
         }
         val evidence = TextLineOrientation.detect(columns)
         assertEquals(0, evidence.turns)
@@ -134,14 +188,14 @@ class TextLineOrientationTest {
         val evidence = TextLineOrientation.detect(rotateClockwise(upright(leftMargin = 30, rightMargin = 30)))
         assertEquals(0, evidence.turns)
         assertFalse(evidence.confident)
-        assertEquals(OrientationReason.AMBIGUOUS, evidence.reason)
+        assertTrue(evidence.reason in setOf(OrientationReason.SIDEWAYS_UNPROVEN, OrientationReason.AMBIGUOUS))
     }
 
     @Test fun marginsJustAboveTheOldRatioStayUnrotated() {
         val evidence = TextLineOrientation.detect(rotateClockwise(upright(leftMargin = 30, rightMargin = 26)))
         assertEquals(0, evidence.turns)
         assertFalse(evidence.confident)
-        assertEquals(OrientationReason.AMBIGUOUS, evidence.reason)
+        assertTrue(evidence.reason in setOf(OrientationReason.SIDEWAYS_UNPROVEN, OrientationReason.AMBIGUOUS))
     }
 
     @Test fun blankPageAndVerticalColumnsAreNotRotated() {
