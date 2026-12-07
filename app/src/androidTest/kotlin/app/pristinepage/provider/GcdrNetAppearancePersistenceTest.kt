@@ -337,6 +337,10 @@ class GcdrNetAppearancePersistenceTest {
             val exports = graph.store.albumExports
             // Attribute the kernel high-water to this export, not to the earlier
             // 12 MP source/preview work in the same instrumentation process.
+            // Reclaim unreachable preview/test objects before taking the baseline;
+            // native bitmap memory may otherwise inflate the process high-water.
+            System.gc()
+            Thread.sleep(100)
             assertTrue("VmHWM reset before the export failed", resetVmHwm() > 0)
             val exportBaseline = memory()
             val exportSampler = MemorySampler(fixture.budget).also { it.start() }
