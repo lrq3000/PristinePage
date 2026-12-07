@@ -2,6 +2,10 @@
 
 Status: **design proposal, not an accepted provider**. This document determines whether the privately acquired GCDRNet GC graph can support a bounded, document-fidelity-preserving neural illumination/appearance correction, and if so defines the provider semantics and a bounded acceptance plan. It does not add a registry entry, activate a UI, persist a recipe, change the default APK, acquire a dependency, or authorize release. The accepted candidate profile and coordinator disposition remain in [gcdrnet-appearance-candidate.md](gcdrnet-appearance-candidate.md) and the [T08-GCDRNET-QUAL-01 ledger](../../docs/specs/OPERATIONAL_PLAN.md#t08-gcdrnet-qual-01---private-gcdrnet-appearance-candidate-qualification).
 
+## Candidate integration status, 7 December 2026
+
+The operator subsequently requested candidate integration in the debug app. The historical design-only statements above and in later sections remain true of that design checkpoint; they are not a claim that the candidate is accepted. The debug candidate now has the protected GC composition, the private ORT runtime, the opt-in editor panel, recipe save/reopen, batch presets, named-JPEG freeze/pin provenance and host/device witnesses. The release application still has no provider factory, no registry activation and no authority to distribute the model. Provider acceptance, representative real-page fidelity, physical-device performance, the measured 64 MiB reserve, desktop GC-only parity and rights clearance remain open gates.
+
 ## 1. Fidelity requirement and proposed coordinator threshold
 
 The PRD's NFR-01 requires that a result not erase test strokes, neutralize protected colored content, fold geometry or lose margins merely to improve a cleanliness score; quality acceptance is case-based and measurable. The photometric contract adds: inspect clipping before and after each stage, stroke survival/width, new halos, chroma changes and margin content, not mere global brightness. These documents state no numeric pass bar. The following is therefore a **coordinator decision proposed on 6 December 2026, not an accepted threshold**:

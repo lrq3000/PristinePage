@@ -2,6 +2,10 @@
 
 Status: **candidate, not accepted provider**. This record qualifies one privately acquired appearance/illumination model pair for a bounded T-08 evaluation. It does not add a registry-selectable provider, does not change the default APK, does not establish release rights, and does not claim document-fidelity or device-quality acceptance. The exact authority is the [T08-GCDRNET-QUAL-01 entry](../../docs/specs/OPERATIONAL_PLAN.md#t08-gcdrnet-qual-01---private-gcdrnet-appearance-candidate-qualification).
 
+## Candidate integration status, 7 December 2026
+
+The operator requested debug candidate integration. The debug application now contains the protected GC-only panel, private runtime, recipe persistence, batch presets and named-JPEG GC pin provenance. This does not change the accepted-provider status, the release factory, registry activation, model distribution or any open fidelity/rights gate in this record.
+
 ## Coordinator disposition, 6 December 2026
 
 The coordinator accepted the documented **ONNX Runtime 1.26.0 desktop / exact 1.32.0 Android** cross-version substitute for candidate qualification only. The approved target runtime is the Android 1.32.0 AAR, and that exact runtime produced the five device outputs; all five final RGB images are byte-identical to the desktop oracle and the worst raw difference is 2.3246e-6, at float-noise scale. Acquiring a desktop 1.32 package would expand the operator's bounded “no other dependency” exception without adding target-runtime evidence. This disposition does not accept the provider, does not waive the publisher-golden, representative-page fidelity, rights or upstream-weight-authority gaps, and does not authorize any new dependency. A future provider-acceptance gate must either run desktop ONNX Runtime 1.32 with the exact package and hash, or explicitly renew this waiver.
