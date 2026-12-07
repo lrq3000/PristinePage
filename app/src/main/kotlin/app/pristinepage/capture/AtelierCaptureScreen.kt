@@ -164,7 +164,11 @@ import kotlinx.coroutines.withTimeoutOrNull
                 label = { Text(stringResource(R.string.batch_mode)) },
                 modifier = Modifier.heightIn(min = 48.dp).testTag("batch-mode-toggle"),
             )
-            if (state.batchMode) Text(stringResource(R.string.batch_mode_description), style = MaterialTheme.typography.bodySmall)
+            // The cancellation outcome and the long mode description occupy the same band on a 1280x720 screen.
+            // Showing both pushed the retry action below the safe area; the outcome message alone explains the state.
+            if (state.batchMode && !state.batchCanceled) {
+                Text(stringResource(R.string.batch_mode_description), style = MaterialTheme.typography.bodySmall)
+            }
             state.error?.let { Text(acquisitionError(it), color = MaterialTheme.colorScheme.error) }
             if (state.batchCanceled) Text(stringResource(R.string.batch_canceled))
             if (state.saveNeedsCheck) Button(owner::checkSave, enabled = !state.busy) { Text(stringResource(R.string.atelier_wizard_check_save)) }
