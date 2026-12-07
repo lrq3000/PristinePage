@@ -126,17 +126,29 @@ internal class AlbumExportViewModel(application: Application, private val servic
 
     private suspend fun refresh(issuedAt: LibraryActivation, request: NamedExportRequest, retryUnsettled: Boolean) {
         val ticket = checkNotNull(request.ticket)
-        val observed = try {
+        val settled = try {
             services.useDefaultAlbumExport(issuedAt) { store, confirm ->
                 confirm()
                 val outcome = request.settle(retryUnsettled, store::settleCancellation) ?: store.status(ticket)
                 // A Cancel may arrive during the status read after a foreground error.
-                request.settle(cancel = store::settleCancellation) ?: outcome
+                val observed = request.settle(cancel = store::settleCancellation) ?: outcome
+                val retired = try {
+                    when (observed) {
+                        NamedExportDisposition.CANCELED -> store.retireUnstarted(ticket)
+                        NamedExportDisposition.FAILED -> store.retireTerminal(ticket)
+                        else -> false
+                    }
+                } catch (canceled: CancellationException) { throw canceled }
+                catch (_: Exception) { false }
+                observed to retired
             }
-        } catch (_: Exception) { NamedExportDisposition.UNSETTLED }
+        } catch (_: Exception) { NamedExportDisposition.UNSETTLED to false }
+        val observed = settled.first
+        val retired = settled.second
         if (generating !== request || activation != issuedAt) return
         val finished = observed == NamedExportDisposition.CANCELED || observed == NamedExportDisposition.FAILED
-        current.value = current.value.copy(disposition = observed, retainedTicket = ticket.takeUnless { finished })
+        current.value = current.value.copy(disposition = observed,
+            retainedTicket = ticket.takeUnless { finished && retired })
         when (observed) {
             NamedExportDisposition.READY -> {
                 deliver(issuedAt, services.reopenDefaultNamedExport(ticket))

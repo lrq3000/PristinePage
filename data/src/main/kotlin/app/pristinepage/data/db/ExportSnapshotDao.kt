@@ -463,6 +463,16 @@ internal data class NamedWakeRow(val position: Long, val jobId: String?)
         AND NOT EXISTS(SELECT 1 FROM SourceReference WHERE ownerType='JOB' AND ownerId=:jobId)""")
     internal abstract fun unstartedNamedRetirementAllowed(jobId: String, snapshot: String, owner: String, scope: ByteArray): Boolean
 
+    @Query("""SELECT EXISTS(SELECT 1 FROM Job j JOIN ExportSnapshot s ON s.snapshotId=j.snapshotId
+        WHERE j.jobId=:jobId AND s.snapshotId=:snapshot AND j.kind='ALBUM_ARTIFACT' AND j.checkpoint=:scope
+            AND j.state IN ('CANCELED','FAILED','INTERRUPTED')
+            AND j.leaseOwner IS NULL AND j.leaseUntil IS NULL
+            AND s.state IN ('CANCELED','FAILED','FROZEN'))
+        AND NOT EXISTS(SELECT 1 FROM ExportArtifact WHERE snapshotId=:snapshot)
+        AND NOT EXISTS(SELECT 1 FROM RenderedPage WHERE jobId=:jobId)
+        AND NOT EXISTS(SELECT 1 FROM SourceReference WHERE ownerType='JOB' AND ownerId=:jobId)""")
+    internal abstract fun terminalNamedRetirementAllowed(jobId: String, snapshot: String, scope: ByteArray): Boolean
+
     @Query("""SELECT EXISTS(SELECT 1 FROM MaskReference WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner)
         OR EXISTS(SELECT 1 FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner)
         OR EXISTS(SELECT 1 FROM RenderReference WHERE ownerType='EXPORT_PAGE' AND ownerId=:owner)""")
@@ -479,6 +489,10 @@ internal data class NamedWakeRow(val position: Long, val jobId: String?)
 
     @Query("""UPDATE ExportSnapshot SET state='EXPIRED' WHERE snapshotId=:snapshot AND state='CANCELED' AND snapshotSha256=:hash""")
     internal abstract fun expireCanceledNamedSnapshot(snapshot: String, hash: String): Int
+
+    @Query("""UPDATE ExportSnapshot SET state='EXPIRED' WHERE snapshotId=:snapshot
+        AND state IN ('CANCELED','FAILED','FROZEN') AND snapshotSha256=:hash""")
+    internal abstract fun expireTerminalNamedSnapshot(snapshot: String, hash: String): Int
 
     // Guard every variable-width field and the raw page count before a generated Room adapter materializes this row.
     @Query("""SELECT * FROM ExportArtifact WHERE artifactId=:artifact AND snapshotId=:snapshot

@@ -189,7 +189,18 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
      * Explicit, metadata-only retirement of an unstarted canceled request. Ready exports, attempted jobs and all filesystem evidence are outside this command.
      * Its snapshot header and canonical job remain as no-replay evidence. Other owners' source pins are neither removed nor reinterpreted.
      */
-    suspend fun retireUnstarted(ticket: NamedExportTicket): Boolean = withContext(Dispatchers.IO) {
+    suspend fun retireUnstarted(ticket: NamedExportTicket): Boolean = retire(ticket, terminal = false)
+
+    /**
+     * Terminal retirement of a failed, interrupted or started-canceled named request
+     * after its lease is gone and before any ready artifact exists. It releases the
+     * exact export-page/source pins, deletes the export pages and expires the
+     * snapshot; the terminal job and journal rows remain as evidence. It refuses a
+     * live lease, a ready artifact, a rendered page or a job pin it does not own.
+     */
+    suspend fun retireTerminal(ticket: NamedExportTicket): Boolean = retire(ticket, terminal = true)
+
+    private suspend fun retire(ticket: NamedExportTicket, terminal: Boolean): Boolean = withContext(Dispatchers.IO) {
         val context = currentCoroutineContext()
         val key = ticket.jobId
         storage(key.value) {
@@ -197,12 +208,21 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
                 store.owners.withOrdinaryDerivedLane(key) retirement@{
                     val scope = namedExportScope(ticket.activation)
                     val owner = artifactOwner(key)
+                    fun allowed(): Boolean {
+                        val current = readScopedJob(ticket)
+                        val snapshot = current.snapshotId ?: return false
+                        return if (terminal) {
+                            dao.terminalNamedRetirementAllowed(key.value, snapshot, scope)
+                        } else {
+                            dao.unstartedNamedRetirementAllowed(key.value, snapshot, owner, scope)
+                        }
+                    }
                     val captured = metadata.transaction {
                         val job = readScopedJob(ticket)
                         val id = ExportSnapshotId(checkNotNull(job.snapshotId))
-                        if (!dao.unstartedNamedRetirementAllowed(key.value, id.value, owner, scope)) return@transaction null
+                        if (!allowed()) return@transaction null
                         job to RoomExportSnapshots.SnapshotRead.capture(dao, id, System::currentTimeMillis,
-                            detach = true, canceledRetirement = true)
+                            detach = true, canceledRetirement = !terminal, terminalRetirement = terminal)
                     } ?: return@retirement false
                     val (job, before) = captured
                     val frozen = before.authenticate()
@@ -210,10 +230,10 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
                     val now = System.currentTimeMillis()
                     metadata.transaction {
                         context.ensureActive()
-                        if (!dao.unstartedNamedRetirementAllowed(key.value, id.value, owner, scope) ||
-                            !sameJob(job, readScopedJob(ticket))) return@transaction false
+                        if (!allowed() || !sameJob(job, readScopedJob(ticket))) return@transaction false
                         verifyJob(ticket, frozen, job)
-                        before.requireSameContent(RoomExportSnapshots.SnapshotRead.capture(dao, id, { now }, canceledRetirement = true))
+                        before.requireSameContent(RoomExportSnapshots.SnapshotRead.capture(dao, id, { now },
+                            canceledRetirement = !terminal, terminalRetirement = terminal))
                         val pins = frozen.pages.map { page ->
                             val pageOwner = "export-page-v1/${id.value}/${page.ordinal}"
                             val source = page.sourceId.value
@@ -248,8 +268,12 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
                                 metadata.queries.setSourceRefCount(source, remaining) != 1 || dao.namedSourceCounter(source) != remaining
                             ) integrity(id.value)
                         }
-                        if (dao.deleteRetiredNamedPages(id.value) != pins.size ||
-                            dao.expireCanceledNamedSnapshot(id.value, frozen.snapshotHash) != 1) integrity(id.value)
+                        val expired = if (terminal) {
+                            dao.expireTerminalNamedSnapshot(id.value, frozen.snapshotHash)
+                        } else {
+                            dao.expireCanceledNamedSnapshot(id.value, frozen.snapshotHash)
+                        }
+                        if (dao.deleteRetiredNamedPages(id.value) != pins.size || expired != 1) integrity(id.value)
                         context.ensureActive()
                         true
                     }

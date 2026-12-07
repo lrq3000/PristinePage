@@ -109,6 +109,7 @@ class RoomExportSnapshots private constructor(
             /** Call only inside the transaction of the supplied same-store queries. */
             fun capture(queries: ExportSnapshotQueries, id: ExportSnapshotId, clock: () -> Long,
                 freshOnly: Boolean = false, detach: Boolean = false, canceledRetirement: Boolean = false,
+                terminalRetirement: Boolean = false,
             ): SnapshotRead {
                 val bounded = queries.snapshotMetadataIsBounded(id.value) ?: reject(id, OperationErrorCode.SOURCE_UNAVAILABLE, "export_snapshot_unavailable")
                 if (!bounded) invalidMetadata(id)
@@ -116,12 +117,15 @@ class RoomExportSnapshots private constructor(
                 if (row.snapshotId != id.value) reject(id, OperationErrorCode.INTEGRITY_FAILED, "export_snapshot_identity_mismatch")
                 when (row.state) {
                     "FROZEN", "RENDERING", "ASSEMBLING", "PRIVATE_READY" -> Unit
-                    "CANCELED" -> if (!canceledRetirement) reject(id, OperationErrorCode.CANCELED, "export_snapshot_canceled")
-                    "FAILED" -> reject(id, OperationErrorCode.PROCESSING_FAILED, "export_snapshot_failed")
+                    "CANCELED" -> if (!canceledRetirement && !terminalRetirement) reject(id, OperationErrorCode.CANCELED, "export_snapshot_canceled")
+                    "FAILED" -> if (!terminalRetirement) reject(id, OperationErrorCode.PROCESSING_FAILED, "export_snapshot_failed")
                     "EXPIRED" -> expired(id)
                     else -> reject(id, OperationErrorCode.UNSUPPORTED_VERSION, "export_snapshot_state_unsupported")
                 }
                 if (canceledRetirement && row.state != "CANCELED") {
+                    reject(id, OperationErrorCode.REVISION_CONFLICT, "named_export_retirement_refused")
+                }
+                if (terminalRetirement && row.state !in setOf("CANCELED", "FAILED", "FROZEN")) {
                     reject(id, OperationErrorCode.REVISION_CONFLICT, "named_export_retirement_refused")
                 }
                 if (row.retainedUntil <= clock()) expired(id)
