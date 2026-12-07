@@ -283,6 +283,7 @@ class DocQuadEditorJourneyTest {
             assertEquals(docQuadRecipe.geometry, applied.geometry)
             val appearanceDigest = digest(checkNotNull(rendered.display).bitmap)
             assertNotEquals("Neural appearance must change the DocQuad-derived preview", docQuadDigest, appearanceDigest)
+            click("editor-tool-shape", false)
             compose.onNodeWithTag("atelier-detect-frame").assertExists()
             compose.onNodeWithTag("atelier-detect-curve").assertExists()
             Log.i("DocQuadAppearanceWitness", "docquad+gc preview changed: ${docQuadDigest.take(16)} -> ${appearanceDigest.take(16)}")
