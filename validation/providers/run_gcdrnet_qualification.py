@@ -43,6 +43,8 @@ PAGE_NAMES = {
 }
 GC_SHA256 = "403e576a9bdee9bb2c19de9933cd6476046264b87b5f700fac4805d7b2767dc3"
 DR_SHA256 = "98be60c14440ac7ea1a422de2e0b1edd9bb6b9a6060d57f22a96edaf19849b94"
+UVDOC_SHA256 = "54cab30dc2cf347b4f3d6971c833b1c3d84f5ef17280f1f6d15796bff20e63d6"
+UVDOC_BYTES = 31_684_150
 GC_BYTES = 5_958_076
 DR_BYTES = 16_015_066
 
@@ -72,7 +74,11 @@ def load_allocator(root: Path, guest: str, raw: Path, owner: str):
         ('assert re.fullmatch(r"picker-adapter-[a-z0-9-]+", prefix)', 'assert re.fullmatch(r"gcdrnet-[0-9a-f]+", prefix)', 1),
         ('record["installation"] == str(CONSOLE.parent) and record["name"] == NAME and record["index"] == 2',
          'record["installation"] == str(CONSOLE.parent) and record["name"] == NAME and record["index"] == self.index', 1),
-        ('"--index", "2"', '"--index", str(self.index)', 5),
+        ('                        lines = [line.strip() for line in self.command([CONSOLE, "adb", "--index", "2", "--command", "get-serialno"]).splitlines() if line.strip()]\n                        serial = lines[0] if len(lines) == 1 and lines[0].startswith("emulator-") else None',
+         '                        serial = self.serial_or_none()', 1),
+        ('                        state = self.command([ADB, "-s", serial, "get-state"], allowed=(0, 1)).strip()\n                        boot = self.command([ADB, "-s", serial, "shell", "getprop", "sys.boot_completed"], allowed=(0, 1)).strip()\n                        package = self.command([ADB, "-s", serial, "shell", "pm", "path", "android"], allowed=(0, 1)).strip()',
+         '                        ready = self.adb_ready(serial)\n                        if ready is None:\n                            time.sleep(2)\n                            continue\n                        state, boot, package = ready', 1),
+        ('"--index", "2"', '"--index", str(self.index)', 4),
     ):
         need(code.count(old) == count, f"Shared allocator adapter no longer matches: {old!r}")
         code = code.replace(old, new)
@@ -130,6 +136,7 @@ def main() -> None:
     parser.add_argument("--models", type=Path, default=ROOT / ".local-evidence/gcdrnet-1.0.0/graphs")
     parser.add_argument("--pages", type=Path, default=ROOT / ".local-evidence/gcdrnet-1.0.0/design-pages")
     parser.add_argument("--desktop-reference", type=Path, default=ROOT / ".local-evidence/gcdrnet-1.0.0/desktop-reference")
+    parser.add_argument("--uvdoc-model", type=Path, required=True, help="Exact private UVDoc ONNX model for the combined witness")
     options = parser.parse_args()
     APP = options.app_package
     TEST = options.test_package
@@ -148,6 +155,8 @@ def main() -> None:
     dr = options.models / "gcdrnet_drnet_sim.onnx"
     need(gc.stat().st_size == GC_BYTES and sha(gc) == GC_SHA256, "GC graph identity changed")
     need(dr.stat().st_size == DR_BYTES and sha(dr) == DR_SHA256, "DR graph identity changed")
+    uvdoc = options.uvdoc_model
+    need(uvdoc.stat().st_size == UVDOC_BYTES and sha(uvdoc) == UVDOC_SHA256, "UVDoc graph identity changed")
     app = inspect_apk(options.app_apk)
     test = inspect_apk(options.test_apk)
     need(app["package"] == APP and test["package"] == TEST, "APK package identity changed")
@@ -190,13 +199,7 @@ def main() -> None:
             return observed
 
         def record_nat(self):
-            """Record the per-instance NAT helper established by the normal LDPlayer launch.
-
-            Starting the helper before the guest exists fails on a cold host because
-            the LDPlayer VBox service has not registered the network. The normal
-            launch starts it and installs the ADB forwarding rule, as the probe and
-            the earlier qualified run both observed.
-            """
+            """Record the per-instance NAT helper established by the normal LDPlayer launch."""
             network = f"LdNatNetwork{self.index}"
             query = ("$rows = @(Get-CimInstance Win32_Process -Filter \"Name='VBoxNetNAT.exe'\" | "
                      "ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }); "
@@ -209,6 +212,23 @@ def main() -> None:
                     self.save(self.path("nat.json"), self.nat)
                     return
             raise RuntimeError("LDPlayer did not start the expected NAT engine")
+
+        def serial_or_none(self):
+            try:
+                output = self.command([CONSOLE, "adb", "--index", str(self.index), "--command", "get-serialno"], timeout=15)
+            except subprocess.TimeoutExpired:
+                return None
+            lines = [line.strip() for line in output.splitlines() if line.strip()]
+            return lines[0] if len(lines) == 1 and lines[0].startswith("emulator-") else None
+
+        def adb_ready(self, serial):
+            try:
+                state = self.command([ADB, "-s", serial, "get-state"], allowed=(0, 1)).strip()
+                boot = self.command([ADB, "-s", serial, "shell", "getprop", "sys.boot_completed"], allowed=(0, 1)).strip()
+                package = self.command([ADB, "-s", serial, "shell", "pm", "path", "android"], allowed=(0, 1)).strip()
+            except subprocess.TimeoutExpired:
+                return None
+            return state, boot, package
 
         def adb(self, *arguments, timeout=30, allowed=(0,)):
             return self.command([str(ADB), "-s", self.serial, *map(str, arguments)], timeout=timeout, allowed=allowed)
@@ -258,10 +278,11 @@ def main() -> None:
             self.adb("shell", "rm", "-rf", remote, allowed=(0, 1))
             self.adb("shell", "mkdir", "-p", remote)
             self.adb("shell", "mkdir", "-p", f"{remote}/pages")
-            for local, name, digest in ((gc, "gcdrnet_gcnet_sim.onnx", GC_SHA256), (dr, "gcdrnet_drnet_sim.onnx", DR_SHA256)):
-                self.adb("push", local, f"{remote}/{name}", timeout=120)
+            for local, name, digest in ((gc, "gcdrnet_gcnet_sim.onnx", GC_SHA256), (dr, "gcdrnet_drnet_sim.onnx", DR_SHA256),
+                                        (uvdoc, "inference.onnx", UVDOC_SHA256)):
+                self.adb("push", local, f"{remote}/{name}", timeout=180)
                 staged = self.adb("shell", "sha256sum", f"{remote}/{name}").split()
-                need(len(staged) == 2 and staged[0] == digest, f"Staged graph changed: {name}")
+                need(len(staged) == 2 and staged[0] == digest, f"Staged model changed: {name}")
             for page in sorted(options.pages.glob("*-source.png")):
                 self.adb("push", page, f"{remote}/pages/{page.name}", timeout=120)
                 staged = self.adb("shell", "sha256sum", f"{remote}/pages/{page.name}").split()
@@ -278,7 +299,7 @@ def main() -> None:
             self.path("instrumentation.txt").write_text(output, encoding="utf-8")
             logcat = self.adb("shell", "logcat", "-d", "-v", "time", "-s", "GcdrNetWitness:I", "GcdrNetAppearanceWitness:I", timeout=60)
             self.path("witness.txt").write_text(logcat, encoding="utf-8")
-            need("OK (4 tests)" in output, f"Instrumentation did not report four passing tests: {output[-2500:]}")
+            need("OK (6 tests)" in output, f"Instrumentation did not report six passing tests: {output[-3000:]}")
             need("FAILURES!!!" not in output, "Instrumentation reported failures")
             memory_after = self.adb("shell", "dumpsys", "meminfo", APP, timeout=30, allowed=(0, 1))
             self.path("meminfo-after.txt").write_text(memory_after, encoding="utf-8")
@@ -302,13 +323,32 @@ def main() -> None:
                  "Appearance result does not contain sixteen runs")
             worst_millis = max(int(line.split("\t")[3]) for line in appearance_result.read_text(encoding="utf-8").splitlines())
             worst_pss = max(int(line.split("\t")[5]) for line in appearance_result.read_text(encoding="utf-8").splitlines())
+            memory_result = appearance_dir / "memory.tsv"
+            need(memory_result.is_file() and len(memory_result.read_text(encoding="utf-8").splitlines()) == 16,
+                 "Appearance memory result does not contain sixteen runs")
+            memory_rows = [line.split("\t") for line in memory_result.read_text(encoding="utf-8").splitlines()]
+            worst_charge = max(int(row[3]) for row in memory_rows)
+            reserves = {int(row[4]) for row in memory_rows}
+            need(reserves == {64 * 1024 * 1024}, f"Appearance reserve changed: {sorted(reserves)}")
+            worst_pss_delta = max(int(row[6]) for row in memory_rows)
+            worst_native_delta = max(int(row[8]) for row in memory_rows)
+            gc_parity = raw / f"{prefix}-gc-parity.json"
+            gc_comparison = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "validation/providers/compare_gcdrnet_gc_parity.py"),
+                 "--android", str(appearance_dir), "--design", str(options.pages), "--output", str(gc_parity)],
+                check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            need(gc_comparison.returncode == 0, f"GC-only parity comparison failed: {gc_comparison.stderr}")
+            gc_summary = host_json(gc_parity)
+            need(gc_summary["worstMaxAbs"] <= 1, f"GC-only parity differs by {gc_summary['worstMaxAbs']} levels")
+            self.path("gc-parity-summary.txt").write_text(gc_comparison.stdout, encoding="utf-8")
             persistence_remote = f"/sdcard/Android/data/{APP}/files/gcdrnet-persistence-{fixture}.txt"
             persistence_local = raw / f"{prefix}-persistence.txt"
             need(not persistence_local.exists(), "Persistence evidence file already exists")
             self.adb("pull", persistence_remote, persistence_local, timeout=60)
             need(persistence_local.is_file(), "Pulled persistence evidence is missing")
             persistence_evidence = persistence_local.read_text(encoding="utf-8").splitlines()
-            need(sorted(persistence_evidence) == sorted(["save-reopen-render OK", "named-jpeg-pin OK"]),
+            need(sorted(persistence_evidence) == sorted(["save-reopen-render OK", "named-jpeg-pin OK", "combined-uv-gc-export OK", "batch-provider-ok"]),
                  f"Persistence evidence is incomplete: {persistence_evidence}")
             parity = raw / f"{prefix}-parity.json"
             comparison = subprocess.run(
@@ -341,8 +381,12 @@ def main() -> None:
                 "installed": installed,
                 "cleanup": cleanup,
                 "nat": self.nat,
-                "models": {"gc": {"bytes": GC_BYTES, "sha256": GC_SHA256}, "dr": {"bytes": DR_BYTES, "sha256": DR_SHA256}},
-                "instrumentation": "OK (4 tests)",
+                "models": {
+                    "gc": {"bytes": GC_BYTES, "sha256": GC_SHA256},
+                    "dr": {"bytes": DR_BYTES, "sha256": DR_SHA256},
+                    "uvdoc": {"path": str(uvdoc), "bytes": UVDOC_BYTES, "sha256": UVDOC_SHA256},
+                },
+                "instrumentation": "OK (6 tests)",
                 "parityWorstRgbMaxAbs": worst[0],
                 "parityWorstRgbMeanAbs": worst[1],
                 "parityFixture": worst[2],
@@ -351,6 +395,17 @@ def main() -> None:
                 "appearanceRuns": 16,
                 "appearanceWorstMillis": worst_millis,
                 "appearanceWorstPssBytes": worst_pss,
+                "appearanceWorstChargeBytes": worst_charge,
+                "appearanceReserveBytes": next(iter(reserves)),
+                "appearanceWorstPssDeltaBytes": worst_pss_delta,
+                "appearanceWorstNativeHeapDeltaBytes": worst_native_delta,
+                "appearanceMemoryOutput": str(memory_result),
+                "gcParityRuns": gc_summary["runs"],
+                "gcParityExactRuns": gc_summary["exactRuns"],
+                "gcParityWorstMaxAbs": gc_summary["worstMaxAbs"],
+                "gcParityWorstMeanAbs": gc_summary["worstMeanAbs"],
+                "gcParityWorstFixture": gc_summary["worstFixture"],
+                "gcParity": str(gc_parity),
                 "persistenceEvidence": persistence_evidence,
                 "persistenceEvidenceFile": str(persistence_local),
                 "parity": str(parity),

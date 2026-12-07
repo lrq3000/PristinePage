@@ -54,7 +54,12 @@ class GcdrNetAppearanceProviderTest {
         assertEquals(8, sourceNames.size)
         val output = File(checkNotNull(app.getExternalFilesDir(null)), "gcdrnet-appearance-$id").apply { check(mkdirs()) }
         val record = StringBuilder()
+        val memoryRecord = StringBuilder()
+        val baseline = memorySample()
         var worstRss = 0L
+        var worstCharge = 0L
+        var worstPssDelta = 0L
+        var worstNativeDelta = 0L
         for (name in sourceNames) {
             val sourcePath = "/data/local/tmp/gcdrnet-$id/pages/$name-source.png"
             val bitmap = shellStream(instrumentation, sourcePath).use { BitmapFactory.decodeStream(it) }
@@ -98,9 +103,19 @@ class GcdrNetAppearanceProviderTest {
                     val memory = Debug.MemoryInfo()
                     Debug.getMemoryInfo(memory)
                     val rss = memory.totalPss * 1024L
+                    val sample = memorySample()
+                    val charge = GcdrNetGc.workspaceBytes(image.width, image.height)
+                    val reserve = charge - GcdrNetGc.BYTES_PER_PIXEL * image.width.toLong() * image.height
+                    val pssDelta = maxOf(0L, sample.pssBytes - baseline.pssBytes)
+                    val nativeDelta = sample.nativeHeapBytes - baseline.nativeHeapBytes
+                    val javaDelta = sample.javaHeapBytes - baseline.javaHeapBytes
                     worstRss = maxOf(worstRss, rss)
+                    worstCharge = maxOf(worstCharge, charge)
+                    worstPssDelta = maxOf(worstPssDelta, pssDelta)
+                    worstNativeDelta = maxOf(worstNativeDelta, nativeDelta)
                     record.appendLine("$name\t$strength\t${image.width}x${image.height}\t$millis\t${digest(firstBytes)}\t$rss")
-                    Log.i("GcdrNetAppearanceWitness", "page=$name strength=$strength millis=$millis width=${image.width} height=${image.height} sha256=${digest(firstBytes)} pss=$rss")
+                    memoryRecord.appendLine("$name\t$strength\t${image.width}x${image.height}\t$charge\t$reserve\t${sample.pssBytes}\t$pssDelta\t${sample.nativeHeapBytes}\t$nativeDelta\t${sample.javaHeapBytes}\t$javaDelta")
+                    Log.i("GcdrNetAppearanceWitness", "page=$name strength=$strength millis=$millis width=${image.width} height=${image.height} sha256=${digest(firstBytes)} pss=$rss charge=$charge reserve=$reserve pssDelta=$pssDelta nativeDelta=$nativeDelta")
                 }
                 assertThrows(RepositoryFailure::class.java) {
                     active.render(image, AppearanceRecipe.ProviderAppearanceV1(
@@ -113,7 +128,25 @@ class GcdrNetAppearanceProviderTest {
             }
         }
         File(output, "result.tsv").writeText(record.toString())
-        File(output, "summary.txt").writeText("pages=${sourceNames.size} strengths=2 worstPssBytes=$worstRss\n")
+        File(output, "memory.tsv").writeText(memoryRecord.toString())
+        assertEquals(GcdrNetGc.RESERVE_BYTES, GcdrNetGc.workspaceBytes(1000, 500) - GcdrNetGc.BYTES_PER_PIXEL * 1000 * 500)
+        File(output, "summary.txt").writeText(
+            "pages=${sourceNames.size} strengths=2 worstPssBytes=$worstRss worstChargeBytes=$worstCharge " +
+                "reserveBytes=${GcdrNetGc.RESERVE_BYTES} worstPssDeltaBytes=$worstPssDelta worstNativeHeapDeltaBytes=$worstNativeDelta\n",
+        )
+    }
+
+    private data class MemorySample(val pssBytes: Long, val nativeHeapBytes: Long, val javaHeapBytes: Long)
+
+    private fun memorySample(): MemorySample {
+        val info = Debug.MemoryInfo()
+        Debug.getMemoryInfo(info)
+        val runtime = Runtime.getRuntime()
+        return MemorySample(
+            pssBytes = info.totalPss * 1024L,
+            nativeHeapBytes = Debug.getNativeHeapAllocatedSize(),
+            javaHeapBytes = runtime.totalMemory() - runtime.freeMemory(),
+        )
     }
 
     private fun shellStream(instrumentation: android.app.Instrumentation, path: String): ParcelFileDescriptor.AutoCloseInputStream {
