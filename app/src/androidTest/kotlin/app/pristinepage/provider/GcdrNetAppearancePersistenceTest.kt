@@ -29,11 +29,15 @@ import app.pristinepage.data.model.DocumentMutationResult
 import app.pristinepage.data.model.ExportFormat
 import app.pristinepage.data.model.ExportSettings
 import app.pristinepage.data.model.IngestResult
+import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.OrdinaryExportProfile
 import app.pristinepage.data.model.PageOutputSettings
+import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.model.SaveRecipeResult
+import app.pristinepage.data.repository.NamedExportDisposition
 import app.pristinepage.data.repository.NamedExportRequest
 import app.pristinepage.data.repository.SourceInput
+import app.pristinepage.editor.EditorLooks
 import app.pristinepage.image.decode.ImageAllocationBudget
 import app.pristinepage.image.export.AlbumArtifactEncoder
 import app.pristinepage.image.export.AlbumJpegQuality
@@ -42,8 +46,11 @@ import app.pristinepage.image.provider.ProviderAppearanceRuntime
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.MessageDigest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -267,6 +274,281 @@ class GcdrNetAppearancePersistenceTest {
         }
     }
 
+    @Test fun twelveMegapixelOrdinaryJourneyAndBatch() = runBlocking {
+        val app = application()
+        val runtime = runtime(app)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val id = checkNotNull(InstrumentationRegistry.getArguments().getString("gcdrnetFixture"))
+        val output = File(checkNotNull(app.getExternalFilesDir(null)), "gcdrnet-12mp-$id").apply { check(mkdirs()) }
+        Fixture(app.services.budget, runtime, 4000, 3000).use { fixture ->
+            File(output, "source.png").writeBytes(fixture.png)
+            val imported = fixture.ingest()
+            var graph = checkNotNull(fixture.graph)
+            var page = graph.store.editablePages.load(imported.documentId, imported.pageId)
+            assertEquals(PixelSize(4000, 3000), page.recipe.geometry.source.sourceSize)
+            assertEquals(PixelSize(512, 384), GcdrNetGc.workingSize(4000, 3000))
+
+            val light = EditorLooks.select(page.recipe, "neural-light")
+            val lightSave = graph.store.documents.saveRecipe(imported.pageId, page.recipeRevision, light)
+            assertTrue("12 MP Light save was refused: $lightSave", lightSave is SaveRecipeResult.Saved)
+            fixture.reopen()
+            graph = checkNotNull(fixture.graph)
+            page = graph.store.editablePages.load(imported.documentId, imported.pageId)
+            assertEquals(light, page.recipe)
+            val lightPreview = preview(graph, page, "light", output)
+            assertEquals(RenderStatus.OK, lightPreview.status)
+            assertEquals("gcdr_gc", lightPreview.stageId)
+            assertEquals(ProviderAppearanceRuntime.Availability.READY, runtime.availability())
+
+            val medium = EditorLooks.select(page.recipe, "neural-medium")
+            val mediumSave = graph.store.documents.saveRecipe(imported.pageId, page.recipeRevision, medium)
+            assertTrue("12 MP Medium save was refused: $mediumSave", mediumSave is SaveRecipeResult.Saved)
+            val mediumRevision = (mediumSave as SaveRecipeResult.Saved).recipeRevision
+            val documentRevision = mediumSave.documentRevision
+            fixture.reopen()
+            graph = checkNotNull(fixture.graph)
+            page = graph.store.editablePages.load(imported.documentId, imported.pageId)
+            assertEquals(medium, page.recipe)
+            val mediumPreview = preview(graph, page, "medium", output)
+            assertEquals(RenderStatus.OK, mediumPreview.status)
+            assertTrue("12 MP source decode path did not produce a preview", mediumPreview.bytes.isNotEmpty())
+            assertEquals(1, mediumPreview.stages.count { it == "gcdr_gc" })
+
+            val settings = ExportSettings(
+                ExportFormat.JPEG,
+                listOf(PageOutputSettings(imported.pageId, OutputSpec(PixelSize(1024, 768), RenderPurpose.EXPORT))),
+                null, AlbumJpegQuality.BALANCED.settings, emptyList(),
+                AlbumExportScope("GCDRNet 12 MP synthetic", listOf(1)),
+            )
+            val exports = graph.store.albumExports
+            val ticket = graph.store.withDefaultSourceRead { loan ->
+                val encoder = AlbumArtifactEncoder.withAppearance(
+                    File(fixture.root, "12mp-parts"), loan, graph.sourceRenderer.usingDefaultSource(loan),
+                    fixture.budget, null, runtime, { false },
+                )
+                val request = NamedExportRequest()
+                exports.exportDurably(graph.activation, imported.documentId, documentRevision, settings,
+                    AlbumArtifactEncoder.PROFILE, encoder, loan, request) {}
+                checkNotNull(request.ticket)
+            }
+            exports.reopen(ticket).let { ready ->
+                exports.copy(ready) { input, _ ->
+                    val jpeg = checkNotNull(BitmapFactory.decodeStream(input))
+                    try { assertEquals(PixelSize(1024, 768), PixelSize(jpeg.width, jpeg.height)) } finally { jpeg.recycle() }
+                }
+            }
+            val snapshot = SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                db.rawQuery("SELECT snapshotId FROM Job WHERE jobId=?", arrayOf(ticket.jobId.value)).use {
+                    check(it.moveToFirst()); it.getString(0)
+                }
+            }
+            SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                val owner = "export-page-v1/$snapshot/0"
+                val pins = db.rawQuery("SELECT COUNT(*) FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId=? AND assetSha256=? AND providerId=?",
+                    arrayOf(owner, GcdrNetGc.ASSET_SHA256, GcdrNetGc.PROVIDER_ID)).use { check(it.moveToFirst()); it.getInt(0) }
+                assertEquals(1, pins)
+                val pages = db.rawQuery("SELECT recipeRevision FROM ExportPage WHERE snapshotId=? AND originalPageId=?",
+                    arrayOf(snapshot, imported.pageId.value)).use { check(it.moveToFirst()); it.getInt(0) }
+                assertEquals(mediumRevision.toInt(), pages)
+            }
+            File(output, "journey.tsv").writeText(
+                "page=4000x3000\tworking=512x384\tresearch=source-decode+compact\n" +
+                    "lightMillis=${lightPreview.millis}\tlightPss=${lightPreview.pss}\tlightVmHwm=${lightPreview.vmHwm}\n" +
+                    "mediumMillis=${mediumPreview.millis}\tmediumPss=${mediumPreview.pss}\tmediumVmHwm=${mediumPreview.vmHwm}\n" +
+                    "budget=${fixture.budget.capacityBytes}\tcharge=${GcdrNetGc.workspaceBytes(1024, 768)}\n",
+            )
+
+            val duplicate = graph.store.documents.duplicatePage(imported.pageId, page.documentRevision)
+            assertTrue("12 MP duplicate was refused: $duplicate", duplicate is DocumentMutationResult.Applied)
+            val duplicateId = (duplicate as DocumentMutationResult.Applied).affectedPageIds.single()
+            val pages = listOf(graph.store.editablePages.load(imported.documentId, imported.pageId),
+                graph.store.editablePages.load(imported.documentId, duplicateId))
+            val changes = pages.mapIndexed { index, item ->
+                BatchRecipeChange(item.pageId, item.recipeRevision,
+                    EditorLooks.select(item.recipe, if (index == 0) "neural-light" else "neural-medium"))
+            }
+            val batch = graph.store.documents.applyBatchRecipes(imported.documentId, pages.first().documentRevision, changes)
+            assertTrue("12 MP batch was refused: $batch", batch is DocumentMutationResult.Applied)
+            val updated = listOf(imported.pageId, duplicateId).map { graph.store.editablePages.load(imported.documentId, it) }
+            assertEquals(GcdrNetGc.LIGHT, (updated[0].recipe.appearance as AppearanceRecipe.ProviderAppearanceV1).strength, 0.0)
+            assertEquals(GcdrNetGc.MEDIUM, (updated[1].recipe.appearance as AppearanceRecipe.ProviderAppearanceV1).strength, 0.0)
+            evidence("12mp-ordinary-ok")
+            evidence("12mp-batch-ok")
+        }
+    }
+
+    @Test fun ordinarySafeFailureMatrix() = runBlocking {
+        val app = application()
+        val runtime = runtime(app)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val id = checkNotNull(InstrumentationRegistry.getArguments().getString("gcdrnetFixture"))
+        Fixture(app.services.budget, runtime).use { fixture ->
+            val imported = fixture.ingest()
+            val graph = checkNotNull(fixture.graph)
+            val page = graph.store.editablePages.load(imported.documentId, imported.pageId)
+            val recipe = Recipe(geometry = GeometryRecipe.None(page.recipe.geometry.source), appearance = mediumAppearance())
+            val saved = graph.store.documents.saveRecipe(imported.pageId, page.recipeRevision, recipe)
+            assertTrue("Safe-failure recipe save was refused: $saved", saved is SaveRecipeResult.Saved)
+            val savedRevision = (saved as SaveRecipeResult.Saved).recipeRevision
+            val documentRevision = saved.documentRevision
+
+            val settings = ExportSettings(
+                ExportFormat.JPEG,
+                listOf(PageOutputSettings(imported.pageId, OutputSpec(PixelSize(64, 48), RenderPurpose.EXPORT))),
+                null, AlbumJpegQuality.BALANCED.settings, emptyList(),
+                AlbumExportScope("GCDRNet safe failure", listOf(1)),
+            )
+            val exports = graph.store.albumExports
+            val canceled = NamedExportRequest()
+            val aborted = runCatching {
+                graph.store.withDefaultSourceRead { loan ->
+                    val encoder = AlbumArtifactEncoder.withAppearance(
+                        File(fixture.root, "cancel-parts"), loan, graph.sourceRenderer.usingDefaultSource(loan),
+                        fixture.budget, null, runtime, { false },
+                    )
+                    exports.exportDurably(graph.activation, imported.documentId, documentRevision, settings,
+                        AlbumArtifactEncoder.PROFILE, encoder, loan, canceled) { ticket ->
+                        assertEquals(1, pinCount(fixture, ticket))
+                        canceled.requestCancel()
+                        throw CancellationException("cancel after freeze")
+                    }
+                }
+            }.exceptionOrNull()
+            assertTrue("Export cancellation was not observed: $aborted", aborted is CancellationException)
+            val ticket = checkNotNull(canceled.ticket)
+            assertEquals(NamedExportDisposition.CANCELED, exports.status(ticket))
+            assertTrue(exports.retireUnstarted(ticket))
+            assertEquals(0, pinCount(fixture, ticket))
+            assertTrue("Page was lost after canceled export", graph.store.editablePages.load(imported.documentId, imported.pageId).recipe == recipe)
+
+            val two = fixture.ingestMany(2)
+            val pages = two.map { graph.store.editablePages.load(it.documentId, it.pageId) }
+            val before = pages.map { it.recipe }
+            val changes = pages.map { BatchRecipeChange(it.pageId, it.recipeRevision, Recipe(
+                geometry = GeometryRecipe.None(it.recipe.geometry.source), appearance = mediumAppearance(),
+            )) }
+            val stale = graph.store.documents.applyBatchRecipes(pages.first().documentId, pages.first().documentRevision + 1, changes)
+            assertTrue("Stale batch was not refused: $stale", stale !is DocumentMutationResult.Applied)
+            assertEquals(before, two.map { graph.store.editablePages.load(it.documentId, it.pageId).recipe })
+            val applied = graph.store.documents.applyBatchRecipes(pages.first().documentId, pages.first().documentRevision, changes)
+            assertTrue("Batch apply was refused: $applied", applied is DocumentMutationResult.Applied)
+            val appliedResult = applied as DocumentMutationResult.Applied
+            val undoId = checkNotNull(appliedResult.undoId)
+            val undone = graph.store.documents.undoDocumentEdit(undoId, appliedResult.documentRevision)
+            assertTrue("Batch Undo was refused: $undone", undone is DocumentMutationResult.Applied)
+            assertEquals(before, two.map { graph.store.editablePages.load(it.documentId, it.pageId).recipe })
+
+            val model = File(app.noBackupFilesDir, "appearance-models").walkTopDown()
+                .singleOrNull { it.isFile && it.name.startsWith("gcdrnet-gcnet-v1-") }
+                ?: error("GC model file is absent")
+            (runtime as AutoCloseable).close()
+            assertTrue(model.delete())
+            assertEquals(ProviderAppearanceRuntime.Availability.NEEDS_MODEL, runtime.availability())
+            val unavailable = runCatching {
+                graph.renderer.render(previewRequest(graph, imported, recipe)).use { }
+            }.exceptionOrNull()
+            assertTrue("Missing model was not refused: $unavailable", unavailable is RepositoryFailure)
+            assertEquals(OperationErrorCode.PROVIDER_UNAVAILABLE, (unavailable as RepositoryFailure).error.code)
+            fixture.reopen()
+            val reopened = checkNotNull(fixture.graph).store.editablePages.load(imported.documentId, imported.pageId)
+            assertEquals(recipe, reopened.recipe)
+            assertTrue(runCatching {
+                runtime.importModel({}) { ByteArrayInputStream(ByteArray(64)) }
+            }.isFailure)
+            assertNotEquals(ProviderAppearanceRuntime.Availability.READY, runtime.availability())
+            runtime.importModel({}) { shellStream(instrumentation, "/data/local/tmp/gcdrnet-$id/gcdrnet_gcnet_sim.onnx") }
+            assertEquals(ProviderAppearanceRuntime.Availability.READY, runtime.availability())
+            checkNotNull(fixture.graph).renderer.render(previewRequest(checkNotNull(fixture.graph), imported, recipe)).use {
+                assertEquals(RenderStatus.OK, it.status)
+            }
+            evidence("safe-failure-ok")
+        }
+    }
+
+    private data class PreviewRun(
+        val bytes: ByteArray,
+        val millis: Long,
+        val pss: Long,
+        val vmHwm: Long,
+        val status: RenderStatus,
+        val stageId: String?,
+        val stages: List<String>,
+    )
+
+    private fun previewRequest(graph: ApplicationImports, imported: IngestResult.Committed, recipe: Recipe): RenderRequest =
+        RenderRequest(imported.sourceId.value, recipe.geometry.source.sourcePixelHash, imported.pageId.value, 1,
+            recipe, OutputSpec(PixelSize(64, 48), RenderPurpose.PREVIEW), 1, null, FallbackPolicy.FAIL)
+
+    private suspend fun preview(graph: ApplicationImports, page: app.pristinepage.data.model.EditablePage, name: String, output: File): PreviewRun {
+        val request = RenderRequest(page.sourceId.value, page.recipe.geometry.source.sourcePixelHash, page.pageId.value,
+            page.recipeRevision, page.recipe, OutputSpec(PixelSize(1024, 768), RenderPurpose.PREVIEW), 1, null, FallbackPolicy.FAIL)
+        val started = System.nanoTime()
+        return graph.renderer.render(request).use { result ->
+            val image = result.image
+            if (image == null) {
+                val detail = "preview $name failed status=${result.status} budget=${graph.budget.capacityBytes} " +
+                    "stages=${result.stages.map { "${it.stageId}:${it.outcome}" }}"
+                File(output, "$name-failure.txt").writeText(detail + "\n")
+                error(detail)
+            }
+            val bytes = image.toPackedByteArray()
+            val millis = (System.nanoTime() - started) / 1_000_000
+            val memory = android.os.Debug.MemoryInfo()
+            android.os.Debug.getMemoryInfo(memory)
+            File(output, "$name.png").writeBytes(png(bytes, 1024, 768))
+            PreviewRun(bytes, millis, memory.totalPss * 1024L, vmHwm(), result.status,
+                result.stages.singleOrNull { it.stageId == "gcdr_gc" }?.stageId, result.stages.map { it.stageId })
+        }
+    }
+
+    private fun png(rgb: ByteArray, width: Int, height: Int): ByteArray {
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        try {
+            val pixels = IntArray(width * height)
+            for (i in pixels.indices) {
+                val o = i * 3
+                pixels[i] = (0xff shl 24) or ((rgb[o].toInt() and 255) shl 16) or
+                    ((rgb[o + 1].toInt() and 255) shl 8) or (rgb[o + 2].toInt() and 255)
+            }
+            bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+            return ByteArrayOutputStream().also { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }.toByteArray()
+        } finally { bitmap.recycle() }
+    }
+
+    private fun vmHwm(): Long = File("/proc/self/status").useLines { lines ->
+        lines.firstOrNull { it.startsWith("VmHWM:") }?.split(Regex("\\s+"))?.getOrNull(1)?.toLongOrNull()?.times(1024) ?: 0L
+    }
+
+    private fun pinCount(fixture: Fixture, ticket: app.pristinepage.data.repository.NamedExportTicket): Int =
+        SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            val snapshot = db.rawQuery("SELECT snapshotId FROM Job WHERE jobId=?", arrayOf(ticket.jobId.value)).use {
+                check(it.moveToFirst()); it.getString(0)
+            }
+            db.rawQuery("SELECT COUNT(*) FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId=?",
+                arrayOf("export-page-v1/$snapshot/0")).use { check(it.moveToFirst()); it.getInt(0) }
+        }
+
+    private fun fixturePng(width: Int, height: Int): ByteArray {
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        try {
+            val row = IntArray(width)
+            for (y in 0 until height) {
+                val fy = y.toDouble() / height
+                for (x in 0 until width) {
+                    val fx = x.toDouble() / width
+                    var r = 235; var g = 235; var b = 235
+                    if (fx > 0.75) { val f = 1.0 - 0.35 * (fx - 0.75) / 0.25; r = (r * f).toInt(); g = (g * f).toInt(); b = (b * f).toInt() }
+                    if (fx in 0.25..0.35 && fy in 0.15..0.25) { r = 190; g = 190; b = 190 }
+                    if (fx in 0.25..0.35 && fy in 0.35..0.45) { r = 40; g = 40; b = 40 }
+                    if (fx in 0.55..0.65 && fy in 0.15..0.25) { r = 200; g = 80; b = 80 }
+                    row[x] = (0xff shl 24) or (r shl 16) or (g shl 8) or b
+                }
+                bitmap.setPixels(row, 0, width, 0, y, width, 1)
+            }
+            return ByteArrayOutputStream().also { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }.toByteArray()
+        } finally { bitmap.recycle() }
+    }
+
     private fun application(): PristinePageApplication =
         InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as PristinePageApplication
 
@@ -313,7 +595,7 @@ class GcdrNetAppearancePersistenceTest {
             override fun getFilesDir(): File = files
             override fun getDatabasePath(name: String): File = File(root, "databases/$name").also { it.parentFile!!.mkdirs() }
         }
-        val png: ByteArray = Bitmap.createBitmap(
+        val png: ByteArray = if (width == 4000 && height == 3000) ordinary12MpPng(width, height) else Bitmap.createBitmap(
             IntArray(width * height) { index ->
                 val x = index % width
                 val y = index / width
@@ -346,4 +628,29 @@ class GcdrNetAppearancePersistenceTest {
         fun databasePath(): String = context.getDatabasePath("pristinepage.db").path
         override fun close() { graph?.store?.close(); graph = null }
     }
+}
+
+
+private fun ordinary12MpPng(width: Int, height: Int): ByteArray {
+    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    try {
+        val row = IntArray(width)
+        for (y in 0 until height) {
+            val fy = y.toDouble() / height
+            for (x in 0 until width) {
+                val fx = x.toDouble() / width
+                var r = 235; var g = 235; var b = 235
+                if (fx > 0.75) {
+                    val f = 1.0 - 0.35 * (fx - 0.75) / 0.25
+                    r = (r * f).toInt(); g = (g * f).toInt(); b = (b * f).toInt()
+                }
+                if (fx in 0.25..0.35 && fy in 0.15..0.25) { r = 190; g = 190; b = 190 }
+                if (fx in 0.25..0.35 && fy in 0.35..0.45) { r = 40; g = 40; b = 40 }
+                if (fx in 0.55..0.65 && fy in 0.15..0.25) { r = 200; g = 80; b = 80 }
+                row[x] = (0xff shl 24) or (r shl 16) or (g shl 8) or b
+            }
+            bitmap.setPixels(row, 0, width, 0, y, width, 1)
+        }
+        return ByteArrayOutputStream().also { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }.toByteArray()
+    } finally { bitmap.recycle() }
 }

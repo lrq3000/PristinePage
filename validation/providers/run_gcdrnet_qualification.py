@@ -299,7 +299,7 @@ def main() -> None:
             self.path("instrumentation.txt").write_text(output, encoding="utf-8")
             logcat = self.adb("shell", "logcat", "-d", "-v", "time", "-s", "GcdrNetWitness:I", "GcdrNetAppearanceWitness:I", timeout=60)
             self.path("witness.txt").write_text(logcat, encoding="utf-8")
-            need("OK (6 tests)" in output, f"Instrumentation did not report six passing tests: {output[-3000:]}")
+            need("OK (8 tests)" in output, f"Instrumentation did not report eight passing tests: {output[-3000:]}")
             need("FAILURES!!!" not in output, "Instrumentation reported failures")
             memory_after = self.adb("shell", "dumpsys", "meminfo", APP, timeout=30, allowed=(0, 1))
             self.path("meminfo-after.txt").write_text(memory_after, encoding="utf-8")
@@ -348,8 +348,27 @@ def main() -> None:
             self.adb("pull", persistence_remote, persistence_local, timeout=60)
             need(persistence_local.is_file(), "Pulled persistence evidence is missing")
             persistence_evidence = persistence_local.read_text(encoding="utf-8").splitlines()
-            need(sorted(persistence_evidence) == sorted(["save-reopen-render OK", "named-jpeg-pin OK", "combined-uv-gc-export OK", "batch-provider-ok"]),
+            need(sorted(persistence_evidence) == sorted(["save-reopen-render OK", "named-jpeg-pin OK", "combined-uv-gc-export OK", "batch-provider-ok", "12mp-ordinary-ok", "12mp-batch-ok", "safe-failure-ok"]),
                  f"Persistence evidence is incomplete: {persistence_evidence}")
+            twelve_remote = f"/sdcard/Android/data/{APP}/files/gcdrnet-12mp-{fixture}"
+            twelve_parent = raw / f"{prefix}-12mp"
+            need(not twelve_parent.exists(), "12 MP pull directory already exists")
+            twelve_parent.mkdir(parents=True)
+            self.adb("pull", twelve_remote, twelve_parent, timeout=240)
+            twelve_dir = twelve_parent / f"gcdrnet-12mp-{fixture}"
+            need(twelve_dir.is_dir(), "Pulled 12 MP output directory is missing")
+            for name in ("source.png", "light.png", "medium.png", "journey.tsv"):
+                need((twelve_dir / name).is_file(), f"12 MP output is missing {name}")
+            quality_path = raw / f"{prefix}-12mp-quality.json"
+            quality = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "validation/providers/analyze_12mp_ordinary_quality.py"),
+                 "--source", str(twelve_dir / "source.png"), "--light", str(twelve_dir / "light.png"),
+                 "--medium", str(twelve_dir / "medium.png"), "--output", str(quality_path)],
+                check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            need(quality.returncode == 0, f"12 MP quality analysis failed: {quality.stderr}")
+            quality_summary = host_json(quality_path)
+            self.path("12mp-quality-summary.txt").write_text(quality.stdout, encoding="utf-8")
             parity = raw / f"{prefix}-parity.json"
             comparison = subprocess.run(
                 [sys.executable, "-B", str(ROOT / "validation/providers/compare_gcdrnet_parity.py"),
@@ -386,7 +405,11 @@ def main() -> None:
                     "dr": {"bytes": DR_BYTES, "sha256": DR_SHA256},
                     "uvdoc": {"path": str(uvdoc), "bytes": UVDOC_BYTES, "sha256": UVDOC_SHA256},
                 },
-                "instrumentation": "OK (6 tests)",
+                "instrumentation": "OK (8 tests)",
+                "twelveMegapixel": str(twelve_dir),
+                "twelveMegapixelJourney": (twelve_dir / "journey.tsv").read_text(encoding="utf-8"),
+                "twelveMegapixelQuality": quality_summary,
+                "twelveMegapixelQualityFile": str(quality_path),
                 "parityWorstRgbMaxAbs": worst[0],
                 "parityWorstRgbMeanAbs": worst[1],
                 "parityFixture": worst[2],
