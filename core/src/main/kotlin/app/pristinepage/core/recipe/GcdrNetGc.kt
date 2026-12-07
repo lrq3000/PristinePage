@@ -31,6 +31,15 @@ object GcdrNetGc {
     const val RESERVE_BYTES = 64L * 1024L * 1024L
     const val MAX_PIXELS = 48_000_000L
 
+    /** Rasters above this count use the strip composition instead of the full-frame gain buffer. */
+    const val STREAM_PIXELS = 4_000_000L
+    /** Row height of one streamed composition strip. The protection halo is added on both sides. */
+    const val STREAM_STRIP_ROWS = 64
+    /** Admission bound for the strip path: the packed output plus its constructor copy, strip scratch, working raster and model tensors. */
+    const val STREAM_BYTES_PER_PIXEL = 8L
+    /** ORT/native and object headroom retained by the strip path, separate from the counted raster bytes. */
+    const val STREAM_RESERVE_BYTES = 48L * 1024L * 1024L
+
     val reference: ProviderReference = ProviderReference(PROVIDER_ID, CONTRACT_VERSION, ASSET_SHA256, VARIANT_ID, PROFILE_SHA256)
 
     fun supports(recipe: AppearanceRecipe.ProviderAppearanceV1): Boolean =
@@ -62,6 +71,20 @@ object GcdrNetGc {
         val pixels = width.toLong() * height
         require(pixels <= MAX_PIXELS) { "GCDRNet raster exceeds the admitted pixel cap" }
         return Math.addExact(Math.multiplyExact(pixels, BYTES_PER_PIXEL), RESERVE_BYTES)
+    }
+
+    /**
+     * Conservative admission for the strip composition used by full-resolution
+     * export. It covers the packed result and its RgbImage constructor copy, the
+     * per-strip protection scratch, the fixed working raster/tensors and a smaller
+     * native/object reserve. A caller must still run the actual strip path at or
+     * below this bound.
+     */
+    fun streamedWorkspaceBytes(width: Int, height: Int): Long {
+        require(width > 0 && height > 0) { "GCDRNet dimensions must be positive" }
+        val pixels = width.toLong() * height
+        require(pixels <= MAX_PIXELS) { "GCDRNet raster exceeds the admitted pixel cap" }
+        return Math.addExact(Math.multiplyExact(pixels, STREAM_BYTES_PER_PIXEL), STREAM_RESERVE_BYTES)
     }
 
     fun profileSha256Of(canonicalJson: ByteArray): String =

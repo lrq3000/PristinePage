@@ -143,6 +143,81 @@ class GcdrNetGcFieldTest {
     }
 
     @Test
+    fun stripedCompositionIsByteExactAtEveryStripBoundary() {
+        // A 37x23 page exercises top, middle and bottom strips plus the 15x15
+        // replicated-edge max filter. The varied pattern includes paper, a dark
+        // block, a bright edge and chroma so automatic protection is non-trivial.
+        val width = 37
+        val height = 23
+        val pixels = ByteArray(width * height * 3) { index ->
+            val pixel = index / 3
+            val x = pixel % width
+            val y = pixel / width
+            val channel = index % 3
+            when {
+                x in 10..20 && y in 5..9 -> 30
+                x == 36 -> 245
+                (x + y) % 7 == 0 -> 200 + channel * 15
+                else -> (40 + (x * 7 + y * 11 + channel * 13) % 200)
+            }.toByte()
+        }
+        val field = FloatArray(3 * 5 * 4) { index ->
+            val pixel = index / 3
+            val x = pixel % 5
+            val y = pixel / 5
+            val channel = index % 3
+            (0.08 + 0.9 * ((x * 3 + y * 5 + channel * 7) % 11) / 10.0).toFloat()
+        }
+        RgbImage(width, height, width * 3, pixels).use { input ->
+            GcdrNetGcField.compose(input, field, 5, 4, 0.5, autoProtect = true).use { full ->
+                val expected = full.toPackedByteArray()
+                for (rows in listOf(1, 7, 8, 22, 23, 64)) {
+                    GcdrNetGcField.composeStriped(
+                        input, field, 5, 4, 0.5, autoProtect = true, rowsPerStrip = rows,
+                    ).use { striped ->
+                        assertArrayEquals("strip rows=$rows", expected, striped.toPackedByteArray())
+                    }
+                }
+            }
+            ProtectionMask(width, height, FloatArray(width * height) { index -> if (index % 9 == 0) 1f else 0f }).use { mask ->
+                GcdrNetGcField.compose(input, field, 5, 4, 0.5, mask, autoProtect = false).use { full ->
+                    val expected = full.toPackedByteArray()
+                    for (rows in listOf(2, 9, 64)) {
+                        GcdrNetGcField.composeStriped(
+                            input, field, 5, 4, 0.5, mask, autoProtect = false, rowsPerStrip = rows,
+                        ).use { striped -> assertArrayEquals("masked strip rows=$rows", expected, striped.toPackedByteArray()) }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun imageResizeMatchesThePackedByteArrayResizeExactly() {
+        val width = 19
+        val height = 13
+        val pixels = ByteArray(width * height * 3) { (it * 37 + 11).toByte() }
+        RgbImage(width, height, width * 3, pixels).use { input ->
+            for ((outWidth, outHeight) in listOf(8 to 5, 19 to 13, 5 to 11)) {
+                assertArrayEquals(
+                    GcdrNetGcField.resizeRgb8(pixels, width, height, outWidth, outHeight),
+                    GcdrNetGcField.resizeRgb8(input, outWidth, outHeight),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun streamedAdmissionIsBelowTheNonStreamingFullRasterCharge() {
+        val width = 4000
+        val height = 3000
+        val streamed = GcdrNetGc.streamedWorkspaceBytes(width, height)
+        assertEquals(8L * width * height + 48L * 1024 * 1024, streamed)
+        assertTrue(streamed < GcdrNetGc.workspaceBytes(width, height))
+        assertThrows(IllegalArgumentException::class.java) { GcdrNetGc.streamedWorkspaceBytes(0, 1) }
+    }
+
+    @Test
     fun strengthZeroIsAnExactByteCopy() {
         val pixels = ByteArray(9) { (it * 17).toByte() }
         RgbImage(3, 1, 9, pixels).use { input ->
