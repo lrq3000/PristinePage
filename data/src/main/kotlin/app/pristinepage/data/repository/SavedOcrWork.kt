@@ -150,6 +150,13 @@ class SavedOcrWork private constructor(store: PrivateImportStore.OcrComposition)
             backfill.reconcilePage(document, page, configuration)?.let { Target(it.page, it.job) }
         }
 
+    /** Record that an exact saved page must not be recognized until its orientation is reviewed. */
+    suspend fun refusePage(document: DocumentId, page: PageId, configuration: OcrConfiguration, error: OcrError): Boolean =
+        retained(page.value, "ocr_refusal_failed") {
+            if (configuration.languagePacks == null) invalid("ocr_refusal_invalid_configuration")
+            queue.refuse(editable.load(document, page), configuration, error)
+        }
+
     suspend fun execute(target: Target, preparer: Preparer): Outcome = retained(target.page.value, "ocr_store_execution_failed") {
         execution.run(target.page, target.job) { page, config, handoff ->
             adapter(Stage.PREPARE) {

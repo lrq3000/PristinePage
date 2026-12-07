@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import app.pristinepage.core.ocr.OcrConfiguration
+import app.pristinepage.core.ocr.OcrError
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderRequest
 import app.pristinepage.core.pipeline.RenderResult
@@ -660,6 +661,17 @@ class ApplicationServices internal constructor(context: Context, internal val bu
         }?.value ?: throw RepositoryFailure(OperationError(OperationErrorCode.SOURCE_UNAVAILABLE, false, "library_activation_changed", null))
         return observed.target
     }
+
+    /**
+     * Record a durable terminal refusal for a saved page whose orientation is unresolved. It is not a recognition
+     * attempt and does not read pixels; it prevents a later startup backfill from treating the page as a normal input.
+     */
+    internal suspend fun refuseDefaultOcrPage(
+        issuedAt: LibraryActivation, document: DocumentId, page: PageId, configuration: OcrConfiguration?, error: OcrError,
+    ): Boolean = withDefaultLibrary(issuedAt) { graph ->
+        if (configuration == null || !canRunDefaultAutomaticWork(issuedAt)) false
+        else graph.store.savedOcr.refusePage(document, page, configuration, error)
+    } ?: false
 
     internal suspend fun recognizeDefaultOcrPage(
         issuedAt: LibraryActivation, target: SavedOcrWork.Target, sessions: SavedOcrPreparer.SessionFactory,

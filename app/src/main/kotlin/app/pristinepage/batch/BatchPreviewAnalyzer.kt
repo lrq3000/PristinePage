@@ -80,23 +80,28 @@ internal class BatchPreviewAnalyzer(
         }
         return result.use { rendered ->
             val image = rendered.image ?: return@use null
-            val grid = SampleGrid.fromRgb(image, SAMPLE_EDGE) ?: return@use null
+            // Geometry stays at the detector's bounded scale. Orientation needs a finer sample because the 180-degree
+            // alignment check compares individual line ends; 384 pixels collapses a text line to a few rows.
+            val geometryGrid = SampleGrid.fromRgb(image, GEOMETRY_SAMPLE_EDGE) ?: return@use null
             // Detect the page first so orientation sees the paper interior, not a large dark table surround.
-            val detectedQuad = detectQuad(grid)
-            val orientationGrid = detectedQuad?.let { grid.cropped(it) } ?: grid
+            val detectedQuad = detectQuad(geometryGrid)
+            val orientationGrid = SampleGrid.fromRgb(image, ORIENTATION_SAMPLE_EDGE) ?: return@use null
+            val orientationView = detectedQuad?.let { orientationGrid.cropped(it) } ?: orientationGrid
             val orientation = when (choices.orientation) {
                 AutomaticOrientationChoice.EXIF_ONLY -> OrientationStep(0, true, null)
                 AutomaticOrientationChoice.EXIF_THEN_TEXT_LINES,
                 AutomaticOrientationChoice.OSD_IF_AVAILABLE -> {
-                    val evidence = TextLineOrientation.detect(orientationGrid)
+                    val evidence = TextLineOrientation.detect(orientationView)
+                    val resolved = evidence.confident && evidence.reason == OrientationReason.TEXT_LINES
+                    // The orientation note is the page-level reason a review is needed. A missing OSD pack is only a
+                    // fallback note after the text-line evidence has actually resolved the page.
                     val note = when {
+                        evidence.reason == OrientationReason.UPSIDE_DOWN -> BatchPageNote.ORIENTATION_UPSIDE_DOWN
+                        !resolved -> BatchPageNote.ORIENTATION_AMBIGUOUS
                         choices.orientation == AutomaticOrientationChoice.OSD_IF_AVAILABLE && !osdAvailable -> BatchPageNote.OSD_UNAVAILABLE
-                        evidence.reason == OrientationReason.AMBIGUOUS ||
-                            evidence.reason == OrientationReason.NO_TEXT ||
-                            evidence.reason == OrientationReason.VERTICAL_TEXT -> BatchPageNote.ORIENTATION_AMBIGUOUS
                         else -> null
                     }
-                    OrientationStep(evidence.turns, evidence.confident, note)
+                    OrientationStep(evidence.turns, resolved, note)
                 }
             }
             val quad = if (choices.geometry == AutomaticGeometryChoice.WHOLE_IMAGE) null else detectedQuad
@@ -107,7 +112,7 @@ internal class BatchPreviewAnalyzer(
             } else null
             SourceAnalysis(
                 turns = orientation.turns,
-                orientationConfident = orientation.confident,
+                orientationResolved = orientation.resolved,
                 orientationNote = orientation.note,
                 classicalQuad = quad,
                 neuralQuad = probe?.quad,
@@ -116,7 +121,7 @@ internal class BatchPreviewAnalyzer(
         }
     }
 
-    private data class OrientationStep(val turns: Int, val confident: Boolean, val note: BatchPageNote?)
+    private data class OrientationStep(val turns: Int, val resolved: Boolean, val note: BatchPageNote?)
 
     private fun noteFor(code: OperationErrorCode): BatchPageNote = when (code) {
         OperationErrorCode.RESOURCE_LIMIT -> BatchPageNote.RESOURCE_LIMIT
@@ -142,6 +147,8 @@ internal class BatchPreviewAnalyzer(
 
     private companion object {
         // The classical detector is bounded to 384; a larger sample would be silently refused by its own contract.
-        const val SAMPLE_EDGE = 384
+        const val GEOMETRY_SAMPLE_EDGE = 384
+        // Enough rows per text line to compare the left and right line-end spreads without a full-resolution decode.
+        const val ORIENTATION_SAMPLE_EDGE = 768
     }
 }

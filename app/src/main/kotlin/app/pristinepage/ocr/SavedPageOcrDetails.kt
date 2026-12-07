@@ -305,7 +305,7 @@ internal fun ocrPhaseLabel(phase: PagePhase?, error: OcrError? = null) = when (p
     PagePhase.RUNNING -> R.string.ocr_details_running
     PagePhase.READY -> R.string.ocr_details_ready
     PagePhase.FAILED -> if (error == OcrError.PREPARATION_RESOURCE_LIMIT) R.string.ocr_details_preparation_blocked else R.string.ocr_details_failed
-    PagePhase.CANCELED -> R.string.ocr_details_canceled
+    PagePhase.CANCELED -> if (error == OcrError.ORIENTATION_UNRESOLVED) R.string.ocr_details_needs_review else R.string.ocr_details_canceled
 }
 
 internal fun ocrErrorLabel(error: OcrError?) = when (error) {
@@ -315,6 +315,7 @@ internal fun ocrErrorLabel(error: OcrError?) = when (error) {
     OcrError.PREPARATION_RESOURCE_LIMIT -> R.string.ocr_details_input_too_large
     OcrError.INVALID_OUTPUT -> R.string.ocr_details_invalid_output
     OcrError.INTERRUPTED -> R.string.ocr_details_interrupted
+    OcrError.ORIENTATION_UNRESOLVED -> R.string.ocr_details_orientation_needs_review
 }
 
 internal fun ocrRerunLabel(outcome: RerunOutcome) = when (outcome) {

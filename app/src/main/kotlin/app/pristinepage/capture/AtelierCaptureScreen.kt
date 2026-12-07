@@ -385,8 +385,8 @@ import kotlinx.coroutines.withTimeoutOrNull
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(stringResource(R.string.batch_processing_title), style = MaterialTheme.typography.headlineSmall)
         Text(stringResource(R.string.atelier_import_count, batch.pages.size))
-        val terminal = setOf(BatchStageStatus.DONE, BatchStageStatus.DEGRADED, BatchStageStatus.FAILED,
-            BatchStageStatus.SKIPPED, BatchStageStatus.QUEUED)
+        val terminal = setOf(BatchStageStatus.DONE, BatchStageStatus.DEGRADED, BatchStageStatus.UNRESOLVED,
+            BatchStageStatus.REFUSED, BatchStageStatus.FAILED, BatchStageStatus.SKIPPED, BatchStageStatus.QUEUED)
         val completed = batch.pages.count { page ->
             page.stages.filterKeys { it != BatchStage.OCR }.values.all { it in terminal }
         }
@@ -410,6 +410,7 @@ import kotlinx.coroutines.withTimeoutOrNull
                 val status = page.stages[stage] ?: BatchStageStatus.PENDING
                 val color = when {
                     status == BatchStageStatus.FAILED -> MaterialTheme.colorScheme.error
+                    status == BatchStageStatus.UNRESOLVED || status == BatchStageStatus.REFUSED -> MaterialTheme.colorScheme.tertiary
                     status == BatchStageStatus.DEGRADED -> MaterialTheme.colorScheme.tertiary
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 }
@@ -438,6 +439,8 @@ import kotlinx.coroutines.withTimeoutOrNull
     status == BatchStageStatus.RUNNING -> R.string.batch_status_running
     status == BatchStageStatus.DONE -> R.string.batch_status_done
     status == BatchStageStatus.DEGRADED -> R.string.batch_status_degraded
+    status == BatchStageStatus.UNRESOLVED -> R.string.batch_status_needs_review
+    status == BatchStageStatus.REFUSED -> R.string.batch_status_refused
     status == BatchStageStatus.FAILED -> R.string.batch_status_failed
     status == BatchStageStatus.SKIPPED -> R.string.batch_status_skipped
     else -> R.string.batch_status_queued
@@ -445,6 +448,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 @Composable private fun batchNoteLabel(note: BatchPageNote): String = stringResource(when (note) {
     BatchPageNote.ORIENTATION_AMBIGUOUS -> R.string.batch_note_orientation_ambiguous
+    BatchPageNote.ORIENTATION_UPSIDE_DOWN -> R.string.batch_note_orientation_upside_down
     BatchPageNote.NEURAL_UNAVAILABLE -> R.string.batch_note_neural_unavailable
     BatchPageNote.NEURAL_NO_PROPOSAL -> R.string.batch_note_neural_no_proposal
     BatchPageNote.NO_PAGE_BOUNDARY -> R.string.batch_note_no_page_boundary
@@ -457,6 +461,7 @@ import kotlinx.coroutines.withTimeoutOrNull
     BatchPageNote.STORAGE_FAILED -> R.string.batch_note_storage_failed
     BatchPageNote.OCR_QUEUED -> R.string.batch_note_ocr_queued
     BatchPageNote.OCR_UNAVAILABLE -> R.string.batch_note_ocr_unavailable
+    BatchPageNote.OCR_NEEDS_REVIEW -> R.string.batch_note_ocr_needs_review
     BatchPageNote.OSD_UNAVAILABLE -> R.string.batch_note_osd_unavailable
 })
 

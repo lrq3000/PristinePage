@@ -32,6 +32,7 @@ import app.pristinepage.image.preview.RenderedPreviewBitmapLoader
 import app.pristinepage.library.ApplicationLibraryActions
 import app.pristinepage.library.LibraryPhotoResult
 import app.pristinepage.ocr.sendCommittedOcrHint
+import app.pristinepage.ocr.sendCommittedOcrHintWithRefusals
 import app.pristinepage.data.library.LibraryActivation
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -77,6 +78,8 @@ internal class AtelierCaptureViewModel(
     private val services: ApplicationServices,
     private val onPagesSaved: (LibraryActivation, DocumentId, List<PageId>) -> Unit,
     private val automaticRecipes: AutomaticRecipePreferences? = null,
+    /** Carries both the pages eligible for recognition and the pages deliberately refused for orientation review. */
+    private val onPagesSavedWithRefusals: ((LibraryActivation, DocumentId, List<PageId>, List<PageId>) -> Unit)? = null,
 ) : ViewModel() {
     private val appContext = context.applicationContext
     private val imports = ApplicationLibraryActions(appContext, null, services)
@@ -318,10 +321,11 @@ internal class AtelierCaptureViewModel(
             unconfirmedSave = input
             try {
                 val saved = services.saveDefaultAtelier(input)
-                // The existing committed-page hint enrolls every published page, including a page whose automatic step
-                // fell back to its original. Say queued only after the publish actually returned.
-                markOcr(result.pages.map { it.pageId }, BatchStageStatus.QUEUED, BatchPageNote.OCR_QUEUED)
-                acceptSave(issuedAt, saved)
+                // A saved page whose orientation is unresolved is not an OCR input. Say refused for that page and
+                // never send it through the ordinary committed-page hint as if its orientation were trusted.
+                markOcr(result.ocrEligiblePageIds, BatchStageStatus.QUEUED, BatchPageNote.OCR_QUEUED)
+                markOcr(result.ocrRefusedPageIds, BatchStageStatus.REFUSED, BatchPageNote.OCR_NEEDS_REVIEW)
+                acceptSave(issuedAt, saved, result.ocrRefusedPageIds)
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (failure: Exception) {
@@ -549,11 +553,22 @@ internal class AtelierCaptureViewModel(
             selectedFolder = true, publishedFrom = input.issuedAt)
     }
 
-    private fun acceptSave(issuedAt: LibraryActivation, saved: AtelierSavedPages) {
+    private fun acceptSave(issuedAt: LibraryActivation, saved: AtelierSavedPages,
+        refusedOcrPageIds: List<PageId> = emptyList()) {
         unconfirmedSave = null
         current.value.editor?.close()
         current.value = AtelierCaptureState(activation = issuedAt, saved = saved.document)
-        sendCommittedOcrHint(saved.document, saved.pageIds) { album, pages -> onPagesSaved(issuedAt, album, pages) }
+        val refused = refusedOcrPageIds.toSet()
+        val eligible = saved.pageIds.filterNot { it in refused }
+        val withRefusals = onPagesSavedWithRefusals
+        if (withRefusals != null) {
+            sendCommittedOcrHintWithRefusals(saved.document, eligible, refusedOcrPageIds) { album, pages, refusedPages ->
+                withRefusals(issuedAt, album, pages, refusedPages)
+            }
+        } else {
+            // A caller without the refusal channel still must not enroll the unresolved pages as trusted inputs.
+            sendCommittedOcrHint(saved.document, eligible) { album, pages -> onPagesSaved(issuedAt, album, pages) }
+        }
     }
 
     private fun afterCheckpoint(action: suspend (LibraryActivation) -> Unit) {

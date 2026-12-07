@@ -91,6 +91,8 @@
     <string name="ocr_tile_pending">Text recognition pending</string>
     <string name="ocr_tile_queued">Text recognition queued</string>
     <string name="ocr_details_canceled">Text recognition was canceled</string>
+    <string name="ocr_details_needs_review">Text recognition needs review</string>
+    <string name="ocr_details_orientation_needs_review">The page orientation needs review before text recognition can run.</string>
     <string name="ocr_details_attempts">Recognition attempts started: %1$d</string>
     <string name="ocr_details_no_errors">No errors reported</string>
     <string name="ocr_details_engine_failed">The recognition engine could not process this page.</string>
@@ -445,7 +447,10 @@
     <string name="batch_status_failed">Failed</string>
     <string name="batch_status_skipped">Skipped</string>
     <string name="batch_status_queued">Queued</string>
-    <string name="batch_note_orientation_ambiguous">Text direction was unclear; the page was left unrotated.</string>
+    <string name="batch_status_needs_review">Needs review</string>
+    <string name="batch_status_refused">Refused</string>
+    <string name="batch_note_orientation_ambiguous">The page orientation could not be verified; it was left unrotated. Review it before using text recognition.</string>
+    <string name="batch_note_orientation_upside_down">The page may be upside down or right-to-left; it was left unrotated. Review it before using text recognition.</string>
     <string name="batch_note_neural_unavailable">The neural detector was not used; PristinePage used classical evidence or kept the whole image.</string>
     <string name="batch_note_neural_no_proposal">The neural detector found no usable frame; classical evidence or the whole image was used.</string>
     <string name="batch_note_no_page_boundary">No reliable page boundary was found; the whole image was kept.</string>
@@ -458,6 +463,7 @@
     <string name="batch_note_storage_failed">Storage could not keep this page result. Its untouched original was saved.</string>
     <string name="batch_note_ocr_queued">Text recognition will continue after the album opens.</string>
     <string name="batch_note_ocr_unavailable">Text recognition is not available for this library in this build. The page was saved without it.</string>
+    <string name="batch_note_ocr_needs_review">Text recognition was not run because the page orientation needs review.</string>
     <string name="batch_note_osd_unavailable">Tesseract orientation data is not installed; text-line evidence was used.</string>
     <string name="batch_page_label">Page %1$d</string>
 </resources>

@@ -188,9 +188,57 @@ class BatchAutoProcessorTest {
         val page = page(1)
         val checkpoint = Checkpoint(page)
         val result = BatchAutoProcessor(listOf(page), AutomaticRecipe.DEFAULT.withOrientation(AutomaticOrientationChoice.EXIF_ONLY),
-            analyzer(SourceAnalysis(0, false, orientationNote = BatchPageNote.ORIENTATION_AMBIGUOUS, classicalQuad = null)), checkpoint).process()
+            analyzer(SourceAnalysis(0, true, classicalQuad = null)), checkpoint).process()
         assertFalse(result.pages.single().outcome == BatchPageOutcome.FAILED)
         assertEquals(0, checkpoint.recipes.single().geometry.outputQuarterTurns)
         assertEquals(BatchPageNote.NO_PAGE_BOUNDARY, result.pages.single().note)
+    }
+
+    @Test fun unresolvedOrientationIsNeedsReviewAndRefusesOcr() = runTest {
+        val page = page(1)
+        val checkpoint = Checkpoint(page)
+        val progress = mutableListOf<BatchPageProgress>()
+        val result = BatchAutoProcessor(listOf(page), AutomaticRecipe.DEFAULT,
+            analyzer(SourceAnalysis(0, false, orientationNote = BatchPageNote.ORIENTATION_UPSIDE_DOWN,
+                classicalQuad = quad)), checkpoint, progress::add).process()
+        val saved = result.pages.single()
+        assertEquals(BatchPageOutcome.NEEDS_REVIEW, saved.outcome)
+        assertTrue(saved.orientationNeedsReview)
+        assertEquals(BatchPageNote.ORIENTATION_UPSIDE_DOWN, saved.note)
+        assertEquals(listOf(page.pageId), result.ocrRefusedPageIds)
+        assertTrue(result.ocrEligiblePageIds.isEmpty())
+        val finalPage = progress.last { it.stages[BatchStage.ILLUMINATION] != BatchStageStatus.RUNNING }
+        assertEquals(BatchStageStatus.UNRESOLVED, finalPage.stages[BatchStage.ORIENTATION])
+        assertEquals(BatchStageStatus.REFUSED, finalPage.stages[BatchStage.OCR])
+        assertEquals(BatchPageNote.ORIENTATION_UPSIDE_DOWN, finalPage.note)
+    }
+
+    @Test fun unresolvedOrientationNoteSurvivesAGeometryFallback() = runTest {
+        val page = page(1)
+        val checkpoint = Checkpoint(page)
+        checkpoint.reply = { index ->
+            if (index == 0) SaveRecipeResult.Rejected(OperationError(OperationErrorCode.INVALID_MAP, false, "fixture", null))
+            else saved(page)
+        }
+        val result = BatchAutoProcessor(listOf(page), AutomaticRecipe.DEFAULT,
+            analyzer(SourceAnalysis(0, false, orientationNote = BatchPageNote.ORIENTATION_UPSIDE_DOWN,
+                classicalQuad = quad)), checkpoint).process()
+        assertEquals(BatchPageOutcome.NEEDS_REVIEW, result.pages.single().outcome)
+        assertEquals(BatchPageNote.ORIENTATION_UPSIDE_DOWN, result.pages.single().note)
+    }
+
+    @Test fun resolvedOrientationKeepsDoneAndEnrollsOcr() = runTest {
+        val page = page(1)
+        val checkpoint = Checkpoint(page)
+        val progress = mutableListOf<BatchPageProgress>()
+        val result = BatchAutoProcessor(listOf(page), AutomaticRecipe.DEFAULT,
+            analyzer(SourceAnalysis(0, true, classicalQuad = quad)), checkpoint, progress::add).process()
+        assertEquals(BatchPageOutcome.SAVED, result.pages.single().outcome)
+        assertFalse(result.pages.single().orientationNeedsReview)
+        assertEquals(listOf(page.pageId), result.ocrEligiblePageIds)
+        assertTrue(result.ocrRefusedPageIds.isEmpty())
+        val finalPage = progress.last { it.stages[BatchStage.ILLUMINATION] != BatchStageStatus.RUNNING }
+        assertEquals(BatchStageStatus.DONE, finalPage.stages[BatchStage.ORIENTATION])
+        assertEquals(BatchStageStatus.PENDING, finalPage.stages[BatchStage.OCR])
     }
 }

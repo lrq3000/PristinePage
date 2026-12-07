@@ -161,6 +161,13 @@ class TextLineOrientationTest {
         assertTrue(evidence.reason in setOf(OrientationReason.SIDEWAYS_UNPROVEN, OrientationReason.AMBIGUOUS))
     }
 
+    @Test fun fullyJustifiedHorizontalPageIsUnresolved() {
+        val evidence = TextLineOrientation.detect(justified())
+        assertEquals(0, evidence.turns)
+        assertFalse(evidence.confident)
+        assertEquals(OrientationReason.AMBIGUOUS, evidence.reason)
+    }
+
     @Test fun landscapeVerticalColumnsAreRejected() {
         val columns = grid(320, 240) { x, y ->
             // Near-full-height columns distinguish vertical script from ordinary sideways text lines.

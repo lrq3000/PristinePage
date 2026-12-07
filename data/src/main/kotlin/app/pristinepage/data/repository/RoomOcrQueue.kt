@@ -1,6 +1,7 @@
 package app.pristinepage.data.repository
 
 import app.pristinepage.core.ocr.OcrConfiguration
+import app.pristinepage.core.ocr.OcrError
 import app.pristinepage.core.ocr.OcrInput
 import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.recipe.RecipeCodec
@@ -133,6 +134,78 @@ internal class RoomOcrQueue(
         catch (failure: RepositoryFailure) { throw failure }
         catch (_: IllegalArgumentException) { invalid(id) }
         catch (_: Exception) { refuse(OperationErrorCode.STORAGE_FAILED, "ocr_queue_write_failed", id, retryable = true) }
+    }
+
+    /**
+     * Store a terminal refusal for a saved page without creating an attempt or reading pixels. The current pointer is
+     * replaced with a canceled generation, so later backfill scans see terminal work and do not enqueue the page as an
+     * ordinary OCR input. A deliberate rerun or a recipe edit can still create a fresh generation.
+     *
+     * No source pin is created: a canceled job owns no producer output. The ordinary terminal-job cleanup path therefore
+     * has nothing to release, and album deletion treats this explicit refusal as settled rather than unknown work.
+     */
+    suspend fun refuse(page: EditablePage, configuration: OcrConfiguration, error: OcrError): Boolean = withContext(dispatcher) {
+        val active = coroutineContext
+        val id = page.pageId
+        try {
+            active.ensureActive()
+            if (configuration.languagePacks == null || RecipeCodec.hash(page.recipe) != page.recipeHash) return@withContext false
+            val bytes = RecipeCodec.encode(page.recipe)
+            val sourceBinding = page.recipe.geometry.source
+            val base = OcrJobInput(page.documentId, OcrInput(id.value, page.recipeRevision, sourceBinding.sourcePixelHash),
+                page.sourceId, page.recipeHash, 1, configuration)
+            metadata.transaction {
+                active.ensureActive()
+                if (!current.isSavedInputInTransaction(base)) return@transaction false
+                val sourceId = page.sourceId.value
+                if (catalog.sourceReadIsBounded(sourceId) != true || catalog.recipeReadIsBounded(id.value, page.recipeRevision) != true) {
+                    return@transaction false
+                }
+                val source = catalog.source(sourceId) ?: return@transaction false
+                val recipe = catalog.recipe(id.value, page.recipeRevision) ?: return@transaction false
+                if (sourceBinding != SourceBinding(source.pixelSha256, PixelSize(source.width, source.height), source.conversionFingerprint) ||
+                    !recipe.canonicalRecipe.contentEquals(bytes) || recipe.recipeSchemaVersion != page.recipe.schemaVersion ||
+                    source.refCount != catalog.countSourceReferences(sourceId)
+                ) return@transaction false
+
+                val old = current.readStoredInTransaction(id)
+                // An active producer may still publish an old generation. Do not overwrite it behind its lease.
+                if (old != null && old.job.state in setOf("PENDING", "ADMITTED", "RUNNING")) return@transaction false
+                if (old != null && old.job.state == "CANCELED" && old.job.errorCode == error.name &&
+                    old.intent.input == base.input && old.intent.sourceId == base.sourceId &&
+                    old.intent.recipeSha256 == base.recipeSha256
+                ) return@transaction true
+
+                val generation = old?.intent?.generation?.let {
+                    if (it == Long.MAX_VALUE) return@transaction false
+                    it + 1
+                } ?: 1L
+                val intent = base.copy(generation = generation)
+                val payload = intent.encode()
+                val job = JobId(UUID.randomUUID().toString())
+                val now = auditClock()
+                val inserted = JobRow(job.value, OcrJobInput.KIND, intent.key, intent.digest, null, null, payload,
+                    "CANCELED", 0, null, null, 0, null, error.name, now, now)
+                work.insertJob(inserted)
+                if (old == null) {
+                    work.insertPointer(OcrPageWorkRow(id.value, job.value, generation, intent.digest, payload.size, null, null))
+                } else if (work.replaceCurrent(id.value, old.job.jobId, old.intent.generation, old.job.canonicalInputSha256,
+                        old.job.input.size, job.value, generation, intent.digest, payload.size) != 1
+                ) return@transaction false
+
+                val written = current.readInTransaction(id) ?: return@transaction false
+                written.job.jobId == job.value && written.intent == intent && written.job.state == "CANCELED" &&
+                    written.job.errorCode == error.name && written.job.attempt == 0L &&
+                    written.job.leaseOwner == null && written.job.leaseUntil == null && written.job.leaseGeneration == 0L &&
+                    written.resultJobId == old?.resultJobId && written.projectionVersion == old?.projectionVersion
+            }
+        } catch (canceled: CancellationException) {
+            throw canceled
+        } catch (failure: RepositoryFailure) {
+            throw failure
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun invalid(page: PageId): Nothing = refuse(OperationErrorCode.INTEGRITY_FAILED, "ocr_queue_binding_invalid", page)

@@ -163,7 +163,8 @@ class MainActivity : ComponentActivity() {
         val acquisition = ViewModelProvider(this, object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST") override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 require(modelClass == AtelierCaptureViewModel::class.java)
-                return AtelierCaptureViewModel(applicationContext, services, app.savedOcrSignals::onPagesSaved, app.automaticRecipes) as T
+                return AtelierCaptureViewModel(applicationContext, services, app.savedOcrSignals::onPagesSaved,
+                    app.automaticRecipes, app.savedOcrSignals::onPagesSavedWithRefusals) as T
             }
         })[AtelierCaptureViewModel::class.java]
         editor = editorOwner

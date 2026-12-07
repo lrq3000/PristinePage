@@ -20,6 +20,8 @@ import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.SourceId
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -61,7 +63,22 @@ class BatchPreviewAnalyzerTest {
         return RgbImage(width, height, width * 3, pixels)
     }
 
-    @Test fun syntheticClockwiseRotatedPageIsDetectedBeforeGeometryAndRecipeWork() = runTest {
+    private fun half(image: RgbImage): RgbImage {
+        val width = image.width
+        val height = image.height
+        val pixels = ByteArray(width * height * 3)
+        for (y in 0 until height) for (x in 0 until width) {
+            val sourceX = image.width - 1 - x
+            val sourceY = image.height - 1 - y
+            val index = (y * width + x) * 3
+            pixels[index] = image.getUnsigned(sourceX, sourceY, 0).toByte()
+            pixels[index + 1] = image.getUnsigned(sourceX, sourceY, 1).toByte()
+            pixels[index + 2] = image.getUnsigned(sourceX, sourceY, 2).toByte()
+        }
+        return RgbImage(width, height, width * 3, pixels)
+    }
+
+    @Test fun syntheticClockwiseRotatedPageIsAnalyzedButNotTurnedWithoutScriptEvidence() = runTest {
         val rotated = upright().use { clockwise(it) }
         val binding = SourceBinding("a".repeat(64), PixelSize(rotated.width, rotated.height), "fixture-srgb-v1")
         val recipe = Recipe(geometry = GeometryRecipe.None(binding))
@@ -75,13 +92,13 @@ class BatchPreviewAnalyzerTest {
         })
         val analysis = analyzer.analyze(page, AutomaticRecipe.DEFAULT)
         assertTrue(analysis != null)
-        assertEquals(3, analysis!!.turns)
-        assertTrue(analysis.orientationConfident)
-        assertEquals(null, analysis.orientationNote)
+        assertEquals(0, analysis!!.turns)
+        assertFalse(analysis.orientationResolved)
+        assertEquals(BatchPageNote.ORIENTATION_AMBIGUOUS, analysis.orientationNote)
         assertThrows(IllegalStateException::class.java) { rotated.getUnsigned(0, 0, 0) }
     }
 
-    @Test fun darkTableSurroundIsCroppedBeforeTextOrientation() = runTest {
+    @Test fun darkTableSurroundIsCroppedBeforeUnresolvedOrientation() = runTest {
         val table = pageOnTable()
         val rotated = table.use { clockwise(it) }
         val binding = SourceBinding("b".repeat(64), PixelSize(rotated.width, rotated.height), "fixture-srgb-v1")
@@ -93,8 +110,41 @@ class BatchPreviewAnalyzerTest {
         })
         val analysis = analyzer.analyze(page, AutomaticRecipe.DEFAULT)
         assertTrue(analysis != null)
-        assertEquals(3, analysis!!.turns)
-        assertTrue(analysis.orientationConfident)
+        assertEquals(0, analysis!!.turns)
+        assertFalse(analysis.orientationResolved)
+        assertEquals(BatchPageNote.ORIENTATION_AMBIGUOUS, analysis.orientationNote)
+    }
+
+    @Test fun uprightSyntheticPageResolvesWithoutATurn() = runTest {
+        val image = upright()
+        val binding = SourceBinding("c".repeat(64), PixelSize(image.width, image.height), "fixture-srgb-v1")
+        val recipe = Recipe(geometry = GeometryRecipe.None(binding))
+        val page = EditablePage(DocumentId("00000000-0000-4000-8000-000000000014"), 5, pageId, source,
+            7, RecipeCodec.hash(recipe), recipe)
+        val analyzer = BatchPreviewAnalyzer(render = { _, request ->
+            RenderResult(request, RenderStatus.OK, image, emptyList(), emptyList())
+        })
+        val analysis = analyzer.analyze(page, AutomaticRecipe.DEFAULT)
+        assertTrue(analysis != null)
+        assertEquals(0, analysis!!.turns)
+        assertTrue(analysis.orientationResolved)
+        assertNull(analysis.orientationNote)
+    }
+
+    @Test fun upsideDownSyntheticPageIsUnresolvedWithoutATurn() = runTest {
+        val image = upright().use { half(it) }
+        val binding = SourceBinding("d".repeat(64), PixelSize(image.width, image.height), "fixture-srgb-v1")
+        val recipe = Recipe(geometry = GeometryRecipe.None(binding))
+        val page = EditablePage(DocumentId("00000000-0000-4000-8000-000000000015"), 5, pageId, source,
+            7, RecipeCodec.hash(recipe), recipe)
+        val analyzer = BatchPreviewAnalyzer(render = { _, request ->
+            RenderResult(request, RenderStatus.OK, image, emptyList(), emptyList())
+        })
+        val analysis = analyzer.analyze(page, AutomaticRecipe.DEFAULT)
+        assertTrue(analysis != null)
+        assertEquals(0, analysis!!.turns)
+        assertFalse(analysis.orientationResolved)
+        assertEquals(BatchPageNote.ORIENTATION_UPSIDE_DOWN, analysis.orientationNote)
     }
 
     private fun pageOnTable(): RgbImage {
