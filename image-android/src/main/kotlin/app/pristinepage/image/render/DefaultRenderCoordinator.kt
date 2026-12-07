@@ -1,7 +1,11 @@
 package app.pristinepage.image.render
 
+import app.pristinepage.core.geometry.BilinearSampler
+import app.pristinepage.core.geometry.Coordinates
+import app.pristinepage.core.image.RgbImage
 import app.pristinepage.core.geometry.GeometrySizing
 import app.pristinepage.core.pipeline.*
+import app.pristinepage.core.recipe.AppearanceRecipe
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.SourceBinding
 import app.pristinepage.core.recipe.PaddleUvDoc
@@ -9,6 +13,7 @@ import app.pristinepage.data.model.*
 import app.pristinepage.data.repository.PrivateImportStore.DefaultSourceRead
 import app.pristinepage.data.repository.ExportSourceBinding
 import app.pristinepage.image.decode.DecodeAdmission
+import app.pristinepage.image.decode.DecodedSource
 import app.pristinepage.image.decode.ImageAllocationBudget
 import app.pristinepage.image.decode.SourceDecoder
 import app.pristinepage.image.decode.sourceParserBytes
@@ -22,6 +27,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.math.floor
 
 /** Classical source-to-raster composition with explicit FAIL/KEEP_STAGE_INPUT semantics. One application-owned instance serializes processing on the existing image dispatcher. Caller retains a durable source owner; this queue is not a GC lease, generation publisher or durable accepted-degraded export record. */
 class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: SourceDecoder, private val geometry: GeometryEngine, private val appearance: AppearanceEngine, private val dispatcher: CoroutineDispatcher = PreviewProcessing.dispatcher, private val queue: Mutex = Mutex()) : RenderCoordinator {
@@ -107,6 +113,21 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
                     val actual = SourceBinding(info.sourcePixelHash, info.normalizedSize, info.conversionFingerprint)
                     if (actual != request.recipe.geometry.source || actual.sourcePixelHash != request.sourcePixelHash) refuse(OperationErrorCode.INVALID_INPUT, "render_source_binding_mismatch")
                     records.add(StageRecord("source_decode_v1", 1, null, "OK", info.encodedSize, info.normalizedSize, listOf("SOURCE_BYTES_VERIFIED", "SOURCE_PIXELS_VERIFIED")))
+                    if (request.output.purpose == RenderPurpose.PREVIEW && request.protectionMaskId == null &&
+                        request.recipe.geometry is GeometryRecipe.None && request.recipe.geometry.outputQuarterTurns == 0 &&
+                        request.recipe.appearance is AppearanceRecipe.ProviderAppearanceV1 && appearance.provider != null
+                    ) {
+                        sourceTransferred = true
+                        return renderProviderPreview(decoded, checkpoint)
+                    }
+                    if (request.output.purpose == RenderPurpose.EXPORT && request.fallback == FallbackPolicy.FAIL &&
+                        request.protectionMaskId == null && request.recipe.geometry is GeometryRecipe.None &&
+                        request.recipe.geometry.outputQuarterTurns == 0 && request.recipe.appearance is AppearanceRecipe.ProviderAppearanceV1 &&
+                        appearance.provider != null && request.output.size == info.normalizedSize
+                    ) {
+                        sourceTransferred = true
+                        return renderProviderFullFrame(decoded, checkpoint)
+                    }
                     active = when (val shape = request.recipe.geometry) {
                         is GeometryRecipe.None -> "geometry_none_v1"
                         is GeometryRecipe.Perspective -> "perspective_v1"
@@ -156,6 +177,80 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
                 val failure = raster.failure
                 return RenderResult(request, if (failure == null) RenderStatus.OK else RenderStatus.DEGRADED, raster.image, records, if (failure == null) emptyList() else listOf("KEEP_STAGE_INPUT", failure.safeMessageKey), raster).also { transferred = true }
             } finally { if (!transferred) final?.close() }
+        }
+
+        /**
+         * Full-frame provider export. The decoded normalized raster is already the
+         * exact export destination when geometry is None and no rotation applies,
+         * so an identity geometry copy would add 6N with no pixel change. Replace
+         * the conservative decode permit with the retained 3N raster, then run the
+         * provider appearance directly on it. The caller owns the complete result.
+         */
+        private fun renderProviderFullFrame(decoded: DecodedSource, checkpoint: () -> Unit): RenderResult {
+            val size = PixelSize(decoded.image.width, decoded.image.height)
+            val retained = 3L * size.pixelCount
+            var final: AppearanceRaster? = null
+            var transferred = false
+            try {
+                if (decoded.chargedOn(geometry.budget) > retained) decoded.reaccount(retained)
+                records.add(StageRecord("geometry_none_v1", 1, null, "EXACT_IDENTITY", size, size, listOf("OUTPUT_QUARTER_TURNS_0")))
+                active = "appearance_graph_v1"
+                inputSize = size
+                outputSize = size
+                final = appearance.render(decoded.image, request.recipe, null, request.fallback, checkpoint)
+                records.addAll(final.stages)
+                checkpoint()
+                val failure = final.failure
+                return RenderResult(request, if (failure == null) RenderStatus.OK else RenderStatus.DEGRADED,
+                    final.image, records, if (failure == null) emptyList() else listOf("KEEP_STAGE_INPUT", failure.safeMessageKey),
+                    final).also { transferred = true }
+            } finally {
+                if (!transferred) final?.close()
+                decoded.close()
+            }
+        }
+
+        private fun renderProviderPreview(decoded: DecodedSource, checkpoint: () -> Unit): RenderResult {            val size = request.output.size
+            var preview: RgbImage? = null
+            var permit: AutoCloseable? = null
+            var final: AppearanceRaster? = null
+            var sourceClosed = false
+            var transferred = false
+            try {
+                val charge = Math.addExact(6L * size.pixelCount, 65536L)
+                permit = geometry.budget.reserve(charge)
+                checkpoint()
+                val bytes = ByteArray((3L * size.pixelCount).toInt())
+                for (y in 0 until size.height) {
+                    checkpoint()
+                    val sy = Coordinates.halfPixelSource(y.toDouble(), decoded.image.height, size.height)
+                    for (x in 0 until size.width) {
+                        val sx = Coordinates.halfPixelSource(x.toDouble(), decoded.image.width, size.width)
+                        for (channel in 0..2) {
+                            bytes[(y * size.width + x) * 3 + channel] =
+                                BilinearSampler.rgb(decoded.image, sx, sy, channel).toByte()
+                        }
+                    }
+                }
+                preview = RgbImage(size.width, size.height, size.width * 3, bytes)
+                decoded.close()
+                sourceClosed = true
+                records.add(StageRecord("source_preview_1024_v1", 1, null, "OK", decoded.inspection.normalizedSize, size,
+                    listOf("PREVIEW_DOWNSCALE", "FULL_SOURCE_DECODE_RELEASED")))
+                active = "appearance_graph_v1"
+                inputSize = size
+                outputSize = size
+                final = appearance.render(checkNotNull(preview), request.recipe, null, request.fallback, checkpoint)
+                records.addAll(final.stages)
+                checkpoint()
+                val failure = final.failure
+                return RenderResult(request, if (failure == null) RenderStatus.OK else RenderStatus.DEGRADED,
+                    final.image, records, if (failure == null) emptyList() else listOf("KEEP_STAGE_INPUT", failure.safeMessageKey),
+                    final).also { transferred = true }
+            } finally {
+                if (!transferred) try { final?.close() } finally { try { preview?.close() } finally { try { permit?.close() } finally { if (!sourceClosed) decoded.close() } } }
+                else { preview?.close(); permit?.close() }
+            }
         }
 
         private fun checkOcrCapacity(source: SourceInspection, encodedBytes: Long) {

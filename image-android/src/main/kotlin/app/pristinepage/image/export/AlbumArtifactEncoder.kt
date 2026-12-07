@@ -87,7 +87,8 @@ class AlbumArtifactEncoder internal constructor(
             // geometry path.
             val source = render.checkedOriginal(page)
             val encoded = source.inspection.encodedSize
-            return providerJpegPeakBytes(size, source.byteCount, encoded, source.inspection.exifOrientation, appearanceCharge)
+            return providerJpegPeakBytes(size, source.byteCount, encoded, source.inspection.exifOrientation,
+                appearanceCharge, source.inspection.normalizedSize)
         }
         val source = render.checkedOriginal(page)
         val encoded = source.inspection.encodedSize
@@ -122,6 +123,11 @@ class AlbumArtifactEncoder internal constructor(
                 val file = File.createTempFile("album-jpeg-", ".part", scratch).also(scratchFiles::add)
                 render.render(page, allowUvDoc = snapshot.settings.format == ExportFormat.JPEG).use { result ->
                     val image = checkNotNull(result.image)
+                    // The render's step workspace is gone. Keep only the retained
+                    // packed raster charged while the JPEG codec allocates its own
+                    // bitmap/readback buffers; otherwise a 12 MP export would
+                    // double-count an already-released appearance peak.
+                    result.settleForEncoding(3L * image.width * image.height)
                     // A standalone learned JPEG has exactly one part. Enforce the identical compressed envelope on the stream before readback.
                     if (result.request.recipe.geometry is GeometryRecipe.RoughCropDewarp) {
                         remaining = minOf(remaining, compressedJpegLimit(page.output.size))
@@ -190,9 +196,21 @@ class AlbumArtifactEncoder internal constructor(
 
         /** Stage-wise admission for a provider appearance on non-UVDoc geometry. */
         internal fun providerJpegPeakBytes(size: PixelSize, sourceBytes: Long, encoded: PixelSize,
-            exifOrientation: Int, appearanceCharge: Long): Long {
+            exifOrientation: Int, appearanceCharge: Long, normalized: PixelSize = encoded): Long {
             val codec = pngNativeBytes(size.width, size.height)
             val decode = DecodeAdmission.estimate(sourceBytes, encoded.width.toLong(), encoded.height.toLong(), exifOrientation)
+            if (size == normalized) {
+                // Full-frame provider export: the coordinator replaces the
+                // conservative decode permit with the retained 3N raster and
+                // skips the identity geometry copy; the encoder settles the
+                // appearance peak to that same 3N before the codec. The verify
+                // stage additionally reserves the actual file length at runtime;
+                // a pathological JPEG is refused there rather than admitted by
+                // the worst-case compressed byte limit, which is disk, not RAM.
+                val retained = 3L * size.pixelCount
+                return maxOf(sourceParserBytes(sourceBytes), decode.bytes,
+                    retained + appearanceCharge, retained + codec)
+            }
             return maxOf(sourceParserBytes(sourceBytes),
                 decode.bytes + appearanceCharge,
                 appearanceCharge + codec + compressedJpegLimitBytes(size))

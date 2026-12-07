@@ -49,11 +49,27 @@ object StageRecords {
 }
 private fun <T> immutableList(values: List<T>): List<T> = Collections.unmodifiableList(ArrayList(values))
 /** The raster is borrowed from this closeable result. Retaining it independently requires an explicit accounting transfer; generated data-class copies would alias an ownership lifetime and are deliberately unavailable. */
+/** Ownership that may replace a conservative multi-stage peak reservation with the actually retained final raster before a long downstream stage. */
+interface RenderAccounting : AutoCloseable {
+    fun settle(retainedBytes: Long)
+}
+
 class RenderResult(val request: RenderRequest, val status: RenderStatus, val image: RgbImage?, stages: List<StageRecord>, warnings: List<String>, private val ownership: AutoCloseable? = null) : AutoCloseable {
     private val closed = AtomicBoolean(false)
     val stages: List<StageRecord> = StageRecords.snapshot(stages)
     val warnings: List<String> = immutableList(warnings)
     init { require((status == RenderStatus.OK || status == RenderStatus.DEGRADED) == (image != null)) { "Only a complete successful or explicitly degraded result may carry pixels" } }
+
+    /**
+     * Replace the render-time peak reservation with the final packed raster
+     * charge. Only ownership that implements [RenderAccounting] settles; other
+     * results keep their existing conservative accounting.
+     */
+    fun settleForEncoding(retainedBytes: Long) {
+        require(retainedBytes > 0) { "Retained accounting must be positive" }
+        (ownership as? RenderAccounting)?.settle(retainedBytes)
+    }
+
     override fun close() {
         if (closed.compareAndSet(false, true)) {
             try { image?.close() } finally { ownership?.close() }

@@ -36,6 +36,7 @@ class DecodedSource internal constructor(
     init { requireSha256(sourceByteHash) }
     private val closed = AtomicBoolean(false)
     internal fun chargedOn(budget: ImageAllocationBudget): Long = permit.chargedOn(budget)
+    internal fun reaccount(retainedBytes: Long) = permit.reaccount(retainedBytes)
     override fun close() { if (closed.compareAndSet(false, true)) { try { image.close() } finally { permit.close() } } }
 }
 

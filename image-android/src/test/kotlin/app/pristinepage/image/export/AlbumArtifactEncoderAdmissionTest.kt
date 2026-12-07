@@ -17,4 +17,19 @@ class AlbumArtifactEncoderAdmissionTest {
         assertTrue("A 12 MP source at COMPACT must exceed the idle 192 MiB ledger", peak > 192L * 1024 * 1024)
         assertTrue("The full-source decode must dominate the output-only charge", peak >= appearance + 3L * output.pixelCount)
     }
+
+    @Test
+    fun fullResolutionProviderExportFitsTheOrdinaryLedgerAfterStageSettlement() {
+        val size = PixelSize(4000, 3000)
+        val retained = 3L * size.pixelCount
+        val appearanceCharge = maxOf(
+            GcdrNetGc.streamedWorkspaceBytes(size.width, size.height),
+            9L * size.pixelCount,
+        ) + 65_536L
+        val peak = AlbumArtifactEncoder.providerJpegPeakBytes(
+            size, 4_000_000L, size, 1, appearanceCharge, size,
+        )
+        assertTrue("The settled full-resolution export must fit the ordinary 192 MiB ledger: $peak", peak <= 192L * 1024 * 1024)
+        assertTrue("The appearance peak must include the retained raster: $peak", peak >= retained + appearanceCharge)
+    }
 }

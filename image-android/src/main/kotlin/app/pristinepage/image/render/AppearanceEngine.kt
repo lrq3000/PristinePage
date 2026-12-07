@@ -7,6 +7,7 @@ import app.pristinepage.core.pipeline.StageRecord
 import app.pristinepage.core.pipeline.StageRecords
 import app.pristinepage.core.pipeline.FallbackPolicy
 import app.pristinepage.core.pipeline.ProviderIdentity
+import app.pristinepage.core.pipeline.RenderAccounting
 import app.pristinepage.core.recipe.*
 import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
@@ -16,10 +17,32 @@ import app.pristinepage.image.provider.ProviderAppearanceRuntime
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 
-/** The final packed image does not borrow the caller's possibly padded source storage. Its conservative peak reservation stays live until the whole output closes, not just until its algorithm returns. */
-class AppearanceRaster internal constructor(val image: RgbImage, stages: List<StageRecord>, private val reservation: AutoCloseable, val failure: OperationError? = null) : AutoCloseable {
+/** The final packed image does not borrow the caller's possibly padded source storage. Its conservative peak reservation can be settled to the retained raster once the render returns. */
+class AppearanceRaster internal constructor(
+    val image: RgbImage, stages: List<StageRecord>, private val budget: ImageAllocationBudget,
+    private var reservation: AutoCloseable, val failure: OperationError? = null,
+) : RenderAccounting {
     val stages: List<StageRecord> = StageRecords.snapshot(stages)
     private val closed = AtomicBoolean(false)
+    private val settled = AtomicBoolean(false)
+
+    /**
+     * After the render's scratch is gone, only the packed image remains. Replace
+     * the conservative multi-stage peak with that retained size so a downstream
+     * JPEG encode does not double-count work that no longer exists. A failure to
+     * reserve the smaller charge closes the image rather than leaving it uncharged.
+     */
+    @Synchronized
+    override fun settle(retainedBytes: Long) {
+        require(retainedBytes > 0) { "Retained appearance accounting must be positive" }
+        if (closed.get() || !settled.compareAndSet(false, true)) return
+        reservation.close()
+        reservation = try { budget.reserve(retainedBytes) } catch (failure: Throwable) {
+            image.close()
+            throw failure
+        }
+    }
+
     override fun close() {
         if (closed.compareAndSet(false, true)) try { image.close() } finally { reservation.close() }
     }
@@ -79,7 +102,7 @@ class AppearanceEngine(private val budget: ImageAllocationBudget, internal val p
             }
             detached = RgbImage(size.width, size.height, size.width * 3, packed)
             checkpoint()
-            return AppearanceRaster(detached, records, reservation, failure).also { delivered = true }
+            return AppearanceRaster(detached, records, budget, reservation, failure).also { delivered = true }
         } finally {
             try { intermediate?.close(); if (!delivered) detached?.close() } finally { if (!delivered) reservation.close() }
         }

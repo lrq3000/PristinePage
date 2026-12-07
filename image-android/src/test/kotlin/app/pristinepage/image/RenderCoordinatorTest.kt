@@ -1,5 +1,6 @@
 package app.pristinepage.image
 
+import app.pristinepage.core.image.GcdrNetGcField
 import app.pristinepage.core.image.RgbImage
 import app.pristinepage.core.ocr.OcrConfiguration
 import app.pristinepage.core.ocr.OcrLanguagePack
@@ -58,7 +59,9 @@ class RenderCoordinatorTest {
         fun ordinarySources(value: () -> CommittedSource = ::committed) = CommittedSources { requested ->
             assertEquals(id, requested); loads++; beforeLoad(); value()
         }
-        fun coordinator(dispatcher: CoroutineDispatcher, sources: CommittedSources = ordinarySources()): DefaultRenderCoordinator {
+        fun coordinator(dispatcher: CoroutineDispatcher, sources: CommittedSources = ordinarySources(),
+            appearance: app.pristinepage.image.provider.ProviderAppearanceRuntime? = null,
+        ): DefaultRenderCoordinator {
             val decoder = SourceDecoder(sources, SourceFileDecoder { requested, hash ->
                 assertEquals(file, requested); assertEquals(byteHash, hash); decodes++; beforeDecode()
                 val permit = DecodeAdmission(decodeAdmissionBudget).admit(4, decodeAdmissionWidth, height.toLong(), 1)
@@ -66,7 +69,7 @@ class RenderCoordinatorTest {
                 val result = DecodedSource(info, image, permit, hash)
                 try { afterDecode(); result } catch (e: Throwable) { result.close(); throw e }
             })
-            return DefaultRenderCoordinator(decoder, GeometryEngine(budget), AppearanceEngine(budget), dispatcher)
+            return DefaultRenderCoordinator(decoder, GeometryEngine(budget), AppearanceEngine(budget, appearance), dispatcher)
         }
     }
     private fun neutrals(vararg v: Int) = ByteArray(v.size * 3) { v[it / 3].toByte() }
@@ -187,6 +190,58 @@ class RenderCoordinatorTest {
         coordinator.render(request).use { assertEquals(RenderStatus.OK, it.status); assertEquals(2400, it.image?.width) }
         assertEquals(1, f.decodes)
         assertEquals(0L, f.budget.usedBytes)
+    }
+
+    @Test fun fullResolutionProviderExportReaccountsTheDecodeAndSkipsAnIdentityGeometryCopy() = runTest {
+        val f = Fixture(16, 12, capacity = 192L * 1024 * 1024)
+        val provider = object : app.pristinepage.image.provider.ProviderAppearanceRuntime {
+            override val reference = GcdrNetGc.reference
+            override val runtime = GcdrNetGc.RUNTIME
+            override val precision = GcdrNetGc.PRECISION
+            override val assetBytes = GcdrNetGc.ASSET_BYTES
+            var observedUsed = -1L
+            var observedInput: ByteArray? = null
+            override fun availability(checkpoint: () -> Unit) = app.pristinepage.image.provider.ProviderAppearanceRuntime.Availability.READY
+            override fun importModel(checkpoint: () -> Unit, source: () -> java.io.InputStream) = Unit
+            override fun workspaceBytes(width: Int, height: Int) = GcdrNetGc.streamedWorkspaceBytes(width, height)
+            override fun render(input: RgbImage, recipe: AppearanceRecipe.ProviderAppearanceV1, protection: app.pristinepage.core.image.ProtectionMask?, checkpoint: () -> Unit): RgbImage {
+                observedUsed = f.budget.usedBytes
+                observedInput = input.toPackedByteArray()
+                return GcdrNetGcField.compose(input, floatArrayOf(.5f, .5f, .5f), 1, 1, recipe.strength, protection, autoProtect = false)
+            }
+        }
+        val recipe = Recipe(
+            geometry = GeometryRecipe.None(f.binding),
+            appearance = AppearanceRecipe.ProviderAppearanceV1(
+                GcdrNetGc.PROVIDER_ID, GcdrNetGc.CONTRACT_VERSION, GcdrNetGc.ASSET_SHA256,
+                GcdrNetGc.VARIANT_ID, GcdrNetGc.PROFILE_SHA256, GcdrNetGc.MEDIUM,
+            ),
+        )
+        val request = f.request(recipe, PixelSize(16, 12)).copy(
+            output = OutputSpec(PixelSize(16, 12), RenderPurpose.EXPORT), generation = 0,
+        )
+        val charge = AppearanceEngine.ordinaryCharge(recipe, PixelSize(16, 12), provider)
+        val expected = RgbImage(16, 12, 16 * 3, f.pixels).use { input ->
+            GcdrNetGcField.compose(input, floatArrayOf(.5f, .5f, .5f), 1, 1, GcdrNetGc.MEDIUM, autoProtect = false)
+                .use { output -> output.toPackedByteArray() }
+        }
+        val result = f.coordinator(UnconfinedTestDispatcher(testScheduler), appearance = provider).render(request)
+        result.use {
+            assertEquals(RenderStatus.OK, it.status)
+            assertEquals(listOf("source_decode_v1", "geometry_none_v1", "gcdr_gc"), it.stages.map { stage -> stage.stageId })
+            assertEquals("EXACT_IDENTITY", it.stages.single { stage -> stage.stageId == "geometry_none_v1" }.outcome)
+            assertArrayEquals(f.pixels, provider.observedInput)
+            assertArrayEquals(expected, it.image!!.toPackedByteArray())
+            // The full-source decode permit is replaced by the retained 3N raster
+            // before appearance, and the identity geometry copy never runs.
+            assertEquals(3L * 16 * 12 + charge, provider.observedUsed)
+            // The source lease closes when the detached appearance result returns.
+            assertEquals(charge, f.budget.usedBytes)
+            it.settleForEncoding(3L * 16 * 12)
+            assertEquals(3L * 16 * 12, f.budget.usedBytes)
+        }
+        assertEquals(0L, f.budget.usedBytes)
+        assertEquals(1, f.decodes)
     }
 
     @Test fun ocrCanRenderA12MegapixelSourceWithoutKeepingTheDecodeChargeThroughAppearance() = runTest {
