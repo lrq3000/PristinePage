@@ -558,11 +558,14 @@ internal class AtelierCaptureViewModel(
         unconfirmedSave = null
         current.value.editor?.close()
         current.value = AtelierCaptureState(activation = issuedAt, saved = saved.document)
-        val refused = refusedOcrPageIds.toSet()
+        // Append publication creates new durable page IDs. The refusal set and the eligible set must both use those
+        // destination IDs; the draft IDs are valid only for the batch progress rows still shown to the user.
+        val refusedSaved = refusedOcrPageIds.mapNotNull(saved::savedIdFor)
+        val refused = refusedSaved.toSet()
         val eligible = saved.pageIds.filterNot { it in refused }
         val withRefusals = onPagesSavedWithRefusals
         if (withRefusals != null) {
-            sendCommittedOcrHintWithRefusals(saved.document, eligible, refusedOcrPageIds) { album, pages, refusedPages ->
+            sendCommittedOcrHintWithRefusals(saved.document, eligible, refusedSaved) { album, pages, refusedPages ->
                 withRefusals(issuedAt, album, pages, refusedPages)
             }
         } else {

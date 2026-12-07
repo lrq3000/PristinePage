@@ -144,7 +144,7 @@ class LocalOcrImportJourneyTest {
                     val status = waitFor { graph.store.savedOcr.readStatus(document, page.pageId)?.takeIf { it.phase == SavedOcrWork.PagePhase.READY } }
                     assertEquals(1, status.attemptsStarted)
                     assertNull(status.lastError)
-                    assertEquals("tesseract-android", status.configuration.engineId)
+                    assertEquals("tesseract-android", checkNotNull(status.configurationOrNull).engineId)
                     val produced = readOcrJob(context, page.pageId)
                     assertEquals(produced.job.value, produced.resultJob)
                     requireFinishedWake(page.pageId, produced.job)
@@ -187,7 +187,7 @@ class LocalOcrImportJourneyTest {
         }
         assertEquals(1, refreshed.attemptsStarted)
         assertNull(refreshed.lastError)
-        assertEquals("tesseract-android", refreshed.configuration.engineId)
+        assertEquals("tesseract-android", checkNotNull(refreshed.configurationOrNull).engineId)
         val producer = readOcrJob(context, edited.pageId)
         assertTrue(producer.job != precedingJob)
         assertEquals(producer.job.value, producer.resultJob)
@@ -810,7 +810,7 @@ class LocalOcrStartupBackfillTest {
             }
             assertEquals(1, ready.attemptsStarted)
             assertNull(ready.lastError)
-            assertEquals("tesseract-android", ready.configuration.engineId)
+            assertEquals("tesseract-android", checkNotNull(ready.configurationOrNull).engineId)
             val hit = context.getString(R.string.home_matching_page, title, 1)
             compose.onNodeWithTag("home-album-search").performTextInput(keyword)
             compose.waitUntil(15_000) { compose.onAllNodesWithText(hit).fetchSemanticsNodes().size == 1 }
@@ -885,9 +885,10 @@ class LocalOcrStartupBackfillTest {
                     }
                 }
                 assertEquals(1, ready.attemptsStarted)
-                assertEquals("tesseract-android", ready.configuration.engineId)
-                assertEquals(OcrLayout.AUTOMATIC, ready.configuration.layout)
-                assertEquals(listOf("eng", "fra"), ready.configuration.languagePacks?.ordered?.map { it.code })
+                val readyConfiguration = checkNotNull(ready.configurationOrNull)
+                assertEquals("tesseract-android", readyConfiguration.engineId)
+                assertEquals(OcrLayout.AUTOMATIC, readyConfiguration.layout)
+                assertEquals(listOf("eng", "fra"), readyConfiguration.languagePacks?.ordered?.map { it.code })
                 assertNull(ready.lastError)
                 val readyMs = SystemClock.elapsedRealtime() - startedAt
                 val text = checkNotNull(work.readText(document, pageId, revision))

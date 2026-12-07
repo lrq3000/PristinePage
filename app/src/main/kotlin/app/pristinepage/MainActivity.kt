@@ -393,6 +393,13 @@ class MainActivity : ComponentActivity() {
                                            commit = { services.rerunDefaultEditorOcr(issuing, observed, it) },
                                        )
                                    },
+                                   confirmOrientation = {
+                                       app.savedOcrSignals.onRerun(
+                                           qualify = { app.savedOcr.resolveDefaultConfiguration() },
+                                           activation = issuing.issuedAt,
+                                           commit = { services.confirmDefaultEditorOcr(issuing, it) },
+                                       )
+                                   },
                                    requestSave = { textSave.save(issuing.issuedAt, it) },
                                )
                            }

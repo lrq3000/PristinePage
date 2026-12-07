@@ -138,12 +138,19 @@ class RoomAtelierDraftIntegrationTest {
 
     @Test fun publicationWritesTheOrientationMarkerAtomicallyAndRollsItBackOnFailure() = runBlocking<Unit> {
         fun record(page: PageId, recipeHash: String, recipe: app.pristinepage.core.pipeline.Recipe) =
-            app.pristinepage.data.repository.OrientationReviewRecord(page, 1, recipeHash, recipe.geometry.toString())
+            app.pristinepage.data.repository.OrientationReviewRecord(
+                page, 1, recipeHash, app.pristinepage.data.repository.orientationSignature(recipe),
+            )
         fun writer(db: PristineDatabase) = app.pristinepage.data.repository.OrientationReviewWriter { records, createdAt ->
-            for (item in records) db.pageOrientationReviews().insert(PageOrientationReviewRow(
-                item.pageId.value, "orientation_unresolved", item.recipeRevision, item.recipeSha256,
-                item.orientationSignature, createdAt,
-            ))
+            var inserted = 0
+            for (item in records) {
+                db.pageOrientationReviews().insert(PageOrientationReviewRow(
+                    item.pageId.value, "orientation_unresolved", item.recipeRevision, item.recipeSha256,
+                    item.orientationSignature, createdAt,
+                ))
+                inserted++
+            }
+            inserted
         }
         fun renderer() = object : RenderCoordinator {
             override suspend fun render(request: RenderRequest) =
@@ -184,6 +191,85 @@ class RoomAtelierDraftIntegrationTest {
                 runBlocking { repository.publishAtelierDraft(dao, draftId, 3, inputs, renderer(), records) }
             }
             assertEquals(OperationErrorCode.STORAGE_FAILED, failure.error.code)
+            assertEquals("EDITING", dao.draft(draftId)?.state)
+            assertEquals(0L, fixture.count("PageOrientationReview"))
+        }
+    }
+
+    @Test fun appendPublicationRemapsOrientationReviewToTheCreatedPageIds() = runBlocking<Unit> {
+        RoomRepositoryIntegrationTest.Fixture().use { fixture ->
+            val db = fixture.database
+            val target = DocumentId(UUID.randomUUID().toString())
+            val draftId = UUID.randomUUID().toString()
+            val dao = db.atelierDrafts()
+            val metadata = RoomMetadataAccess(db)
+            metadata.transaction {
+                db.catalog().insertDocument(app.pristinepage.data.db.DocumentRow(target.value, "Target album", 1, "ACTIVE", 0, 0, null))
+                dao.insert(AtelierDraftRow(draftId, fixture.document.value, target.value, 1L, "EDITING", 3, 2, fixture.pages.first().value, null, 0))
+                fixture.pages.forEachIndexed { index, id ->
+                    val name = "Append${index + 1}.png"
+                    db.libraryScanNames().insert(app.pristinepage.data.db.LibraryScanNameRow(
+                        id.value, fixture.document.value, name, name.lowercase(),
+                    ))
+                }
+            }
+            val recipe = fixture.turned(0)
+            val hash = RecipeCodec.hash(recipe)
+            val inputs = fixture.pages.map { AtelierPageWitness(it, 1, hash) }
+            // Only the second draft page is refused. The other page must remain an ordinary OCR candidate.
+            val records = listOf(app.pristinepage.data.repository.OrientationReviewRecord(
+                fixture.pages[1], 1, hash, app.pristinepage.data.repository.orientationSignature(recipe),
+            ))
+            val writer = app.pristinepage.data.repository.OrientationReviewWriter { reviews, createdAt ->
+                var inserted = 0
+                for (item in reviews) {
+                    db.pageOrientationReviews().insert(PageOrientationReviewRow(
+                        item.pageId.value, "orientation_unresolved", item.recipeRevision, item.recipeSha256,
+                        item.orientationSignature, createdAt,
+                    ))
+                    inserted++
+                }
+                inserted
+            }
+            val repository = RoomDocumentRepository(metadata, RecipeAdmission { _, _ -> null },
+                clock = { 300L }, orientationReview = writer)
+            val renderer = object : RenderCoordinator {
+                override suspend fun render(request: RenderRequest) =
+                    RenderResult(request, RenderStatus.OK, RgbImage(3, 2, 9, ByteArray(18)), emptyList(), emptyList())
+            }
+            val receipt = repository.publishAtelierDraft(dao, draftId, 3, inputs, renderer, records)
+            assertEquals(2, receipt.saved.size)
+            assertNotEquals(fixture.pages, receipt.saved)
+            val marked = db.openHelper.readableDatabase.query("SELECT pageId FROM PageOrientationReview")
+                .use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getString(0)) } }
+            assertEquals(listOf(receipt.saved[1].value), marked)
+            assertFalse(marked.contains(fixture.pages[1].value))
+        }
+    }
+
+    @Test fun publicationRejectsAnOrientationReviewForAPageOutsideTheWitnessSet() = runBlocking<Unit> {
+        RoomRepositoryIntegrationTest.Fixture().use { fixture ->
+            val db = fixture.database
+            val draftId = UUID.randomUUID().toString()
+            val dao = db.atelierDrafts()
+            val recipe = fixture.turned(0)
+            val hash = RecipeCodec.hash(recipe)
+            val inputs = fixture.pages.map { AtelierPageWitness(it, 1, hash) }
+            db.runInTransaction { dao.insert(AtelierDraftRow(draftId, fixture.document.value, null, null, "EDITING", 3, 2, fixture.pages.first().value, null, 0)) }
+            val writer = app.pristinepage.data.repository.OrientationReviewWriter { _, _ -> 0 }
+            val repository = RoomDocumentRepository(RoomMetadataAccess(db), RecipeAdmission { _, _ -> null },
+                clock = { 300L }, orientationReview = writer)
+            val renderer = object : RenderCoordinator {
+                override suspend fun render(request: RenderRequest) =
+                    RenderResult(request, RenderStatus.OK, RgbImage(3, 2, 9, ByteArray(18)), emptyList(), emptyList())
+            }
+            val unknown = PageId(UUID.randomUUID().toString())
+            val records = listOf(app.pristinepage.data.repository.OrientationReviewRecord(
+                unknown, 1, hash, app.pristinepage.data.repository.orientationSignature(recipe),
+            ))
+            rejected(OperationErrorCode.INVALID_INPUT) {
+                repository.publishAtelierDraft(dao, draftId, 3, inputs, renderer, records)
+            }
             assertEquals("EDITING", dao.draft(draftId)?.state)
             assertEquals(0L, fixture.count("PageOrientationReview"))
         }

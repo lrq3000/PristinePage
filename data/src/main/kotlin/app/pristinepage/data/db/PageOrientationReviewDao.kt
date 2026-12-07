@@ -15,7 +15,7 @@ internal abstract class PageOrientationReviewDao {
     abstract fun read(page: String): PageOrientationReviewRow?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    abstract fun insert(row: PageOrientationReviewRow)
+    abstract fun insert(row: PageOrientationReviewRow): Long
 
     @Query("DELETE FROM PageOrientationReview WHERE pageId=:page")
     abstract fun clear(page: String): Int

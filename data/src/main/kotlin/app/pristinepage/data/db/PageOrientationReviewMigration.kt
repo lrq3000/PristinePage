@@ -9,6 +9,6 @@ import androidx.sqlite.db.SupportSQLiteDatabase
  */
 internal object PageOrientationReviewMigration : Migration(9, 10) {
     override fun migrate(db: SupportSQLiteDatabase) {
-        db.execSQL("""CREATE TABLE IF NOT EXISTS `PageOrientationReview` (`pageId` TEXT NOT NULL, `reason` TEXT NOT NULL, `recipeRevision` INTEGER NOT NULL, `recipeSha256` TEXT NOT NULL, `orientationSignature` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`pageId`), FOREIGN KEY(`pageId`) REFERENCES `Page`(`pageId`) ON UPDATE NO ACTION ON DELETE CASCADE)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS `PageOrientationReview` (`pageId` TEXT NOT NULL, `reason` TEXT NOT NULL, `recipeRevision` INTEGER NOT NULL, `recipeSha256` TEXT NOT NULL, `orientationSignature` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`pageId`), FOREIGN KEY(`pageId`) REFERENCES `Page`(`pageId`) ON UPDATE NO ACTION ON DELETE CASCADE )""")
     }
 }

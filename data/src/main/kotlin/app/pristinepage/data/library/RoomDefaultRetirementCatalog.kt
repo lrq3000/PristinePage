@@ -67,12 +67,12 @@ internal class RoomDefaultRetirementCatalog(private val app: Context) {
     }
 }
 
-/** Older explicit migrations omit a space before FK-list punctuation on these five tables. Accept only that known alternate from the trusted fresh SQL. */
-private fun matchesPrivateSchemaEntry(stored: List<String?>, fresh: List<String?>): Boolean =
+/** Older explicit migrations omit a space before FK-list punctuation on these six tables. Accept only that known alternate from the trusted fresh SQL. */
+internal fun matchesPrivateSchemaEntry(stored: List<String?>, fresh: List<String?>): Boolean =
     stored == fresh || (fresh[0] == "table" && fresh[1] in legacyPrivateTableSql &&
         stored.take(3) == fresh.take(3) && stored[3] == fresh[3]?.replace(" ,", ",")?.replace(" )", ")"))
 
-private val legacyPrivateTableSql = setOf("AtelierDraft", "OcrPageWork", "OcrResult", "OcrTextPublication", "SourceCaptureDay")
+private val legacyPrivateTableSql = setOf("AtelierDraft", "OcrPageWork", "OcrResult", "OcrTextPublication", "SourceCaptureDay", "PageOrientationReview")
 
 /** Retirement admits only a singleton ingest in this authenticated root. Any row either occupies that ingest or has unresolved attribution; neither may outlive retirement. */
 internal fun requireClearDefaultRetirementLedger(database: SupportSQLiteDatabase) {

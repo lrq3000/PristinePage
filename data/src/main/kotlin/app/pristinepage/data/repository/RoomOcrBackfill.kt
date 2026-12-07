@@ -1,8 +1,11 @@
 package app.pristinepage.data.repository
 
 import app.pristinepage.core.ocr.OcrConfiguration
+import app.pristinepage.core.pipeline.Recipe
+import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.data.db.PristineDatabase
 import app.pristinepage.data.model.DocumentId
+import app.pristinepage.data.model.EditablePage
 import app.pristinepage.data.model.JobId
 import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
@@ -20,7 +23,8 @@ internal class RoomOcrBackfill(
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val metadata = RoomMetadataAccess(database)
-    private val editable = RoomEditablePages(metadata, database.catalog(), dispatcher)
+    private val catalog = database.catalog()
+    private val editable = RoomEditablePages(metadata, catalog, dispatcher)
     private val work = database.ocrPageWork()
     private val current = RoomOcrCurrentWork(database)
     private val queue = RoomOcrQueue(database, dispatcher)
@@ -53,30 +57,43 @@ internal class RoomOcrBackfill(
     }
 
     private suspend fun targetFor(document: DocumentId, page: PageId, configuration: OcrConfiguration?): Target? = try {
-        // The page-level marker is authoritative over any job state. A color/light edit leaves the orientation
-        // signature unchanged and stays blocked; a rotation/crop/other geometry proof clears it and allows a new
-        // generation. This check is inside the discovery path, so a later startup scan cannot bypass it.
+        // The page-level marker is authoritative over any job state. A color, light, crop or perspective edit leaves
+        // the orientation signature unchanged and stays blocked; only an output quarter turn or an explicit
+        // confirmation may release it. The marker is never cleared here without a job: a missing configuration must
+        // not destroy the stop before the queue can clear it atomically with the replacement generation.
         val marker = reviews.read(page.value)
-        if (marker != null) {
-            val saved = editable.load(document, page)
-            if (orientationSignature(saved.recipe) == marker.orientationSignature) return null
-            reviews.clear(page.value)
-        }
+        val saved = if (marker == null) null else editable.load(document, page)
+        val blocked = marker != null && !orientationProofClears(
+            marker.recipeSha256, marker.orientationSignature, checkNotNull(saved).recipe, saved.recipeHash,
+        )
+        if (blocked) return null
         val existing = liveWork(document, page)
-        when {
-            existing != null -> existing.target()
-            configuration == null -> null
-            else -> {
-                val saved = editable.load(document, page)
-                queue.enqueue(saved, configuration, rerun = false)
-                liveWork(document, page)?.target()
-            }
+        existing?.target()?.let { live ->
+            // A live exact generation may coexist with a marker written after admission. The proof above already
+            // established that the marker may be released; the running job will perform the recognition.
+            if (marker != null) metadata.transaction { reviews.clear(page.value) }
+            return live
         }
+        if (configuration == null) return null
+        val pageInput = saved ?: editable.load(document, page)
+        // Older databases have terminal orientation refusals but no page marker. Do not let ordinary discovery turn
+        // that cancellation into a fresh attempt unless the recipe itself contains an orientation proof.
+        if (existing != null && canceledOrientationRequiresReview(
+                existing.job.state, existing.job.errorCode, oldOrientationRecipe(existing, page), pageInput.recipe,
+            )
+        ) return null
+        queue.enqueue(pageInput, configuration, rerun = false)
+        liveWork(document, page)?.target()
     } catch (failure: RepositoryFailure) {
         // A missing, invalid or unsupported page is not a target. Storage failures remain distinguishable from a successful no-op.
         if (failure.error.code !in SKIP_PAGE) throw failure
         null
     }
+
+    /** Decode the exact recipe that produced a legacy cancellation. A missing or invalid history is conservative. */
+    private fun oldOrientationRecipe(current: RoomOcrCurrentWork.Current, page: PageId): Recipe? =
+        try { catalog.recipe(page.value, current.intent.input.recipeRevision)?.let { RecipeCodec.decode(it.canonicalRecipe) } }
+        catch (_: IllegalArgumentException) { null }
 
     private fun liveWork(document: DocumentId, page: PageId): RoomOcrCurrentWork.Current? = metadata.transaction {
         val saved = current.readStoredInTransaction(page) ?: return@transaction null

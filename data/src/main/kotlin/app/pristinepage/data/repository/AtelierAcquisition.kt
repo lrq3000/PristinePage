@@ -18,8 +18,19 @@ data class AtelierDraftView(
 )
 
 /** A post-commit hint, not a live membership or recipe lease. Append returns destination IDs, not staging IDs. */
-class AtelierSavedPages internal constructor(val document: DocumentId, pageIds: List<PageId>) {
+class AtelierSavedPages internal constructor(
+    val document: DocumentId,
+    pageIds: List<PageId>,
+    savedByDraft: Map<PageId, PageId> = emptyMap(),
+) {
     val pageIds: List<PageId> = Collections.unmodifiableList(pageIds.toList())
+    private val savedByDraft: Map<PageId, PageId> = Collections.unmodifiableMap(savedByDraft.toMap())
+
+    /**
+     * Resolve the durable page created for a reviewed draft page. A fresh publication keeps the same IDs, while an
+     * append creates new IDs; callers must use this mapping for OCR hints instead of assuming identity.
+     */
+    fun savedIdFor(draft: PageId): PageId? = savedByDraft[draft]
 }
 
 /** A draft-scoped port: the application receives opaque identities, never Room, private filenames or a way around the source renderer. */
@@ -58,12 +69,15 @@ class AtelierAcquisition internal constructor(
             OrientationReviewRecord(it.pageId, it.recipeRevision, it.recipeHash, orientationSignature(it.recipe))
         }
         return documents.publishAtelierDraft(rows, view.id, view.generation, witnesses(reviewed), renderer, reviews)
-            .let { AtelierSavedPages(it.document, it.saved) }
+            .savedPages()
     }
 
     suspend fun inspectSaved(view: AtelierDraftView, reviewed: List<EditablePage>): AtelierSavedPages? =
-        documents.inspectAtelierPublication(rows, view.id, view.generation, witnesses(reviewed))
-            ?.let { AtelierSavedPages(it.document, it.saved) }
+        documents.inspectAtelierPublication(rows, view.id, view.generation, witnesses(reviewed))?.savedPages()
+
+    /** Pair every witnessed draft page with the durable destination page created by publication or append. */
+    private fun AtelierPublicationReceipt.savedPages(): AtelierSavedPages =
+        AtelierSavedPages(document, saved, witnessed.map { it.page }.zip(saved).toMap())
 
     private fun witnesses(reviewed: List<EditablePage>) =
         reviewed.map { AtelierPageWitness(it.pageId, it.recipeRevision, it.recipeHash) }

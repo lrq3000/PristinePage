@@ -1268,6 +1268,12 @@ class ApplicationServices internal constructor(context: Context, internal val bu
     internal suspend fun rerunDefaultEditorOcr(identity: EditorIdentity, observed: SavedOcrWork.PageStatus, configuration: OcrConfiguration) =
         defaultEditorOperation(identity) { it.store.savedOcr.requestRerun(observed, configuration) }
 
+    /** Explicit user proof for a review-only page with no current job settings to reuse. */
+    internal suspend fun confirmDefaultEditorOcr(identity: EditorIdentity, configuration: OcrConfiguration) =
+        defaultEditorOperation(identity) {
+            it.store.savedOcr.confirmOrientationAndEnqueue(identity.documentId, identity.pageId, configuration)
+        }
+
     private data class EditorValue<out T>(val value: T)
     private suspend fun <T> defaultEditorOperation(identity: EditorIdentity, operation: suspend (ApplicationImports) -> T): T {
         val delivered = withDefaultLibrary(identity.issuedAt) { graph ->

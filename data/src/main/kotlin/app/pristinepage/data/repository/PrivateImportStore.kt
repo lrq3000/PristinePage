@@ -407,10 +407,16 @@ class PrivateImportStore private constructor(
             val orientationReview = defaultDatabase?.let { db ->
                 OrientationReviewWriter { records, createdAt ->
                     val reviews = db.pageOrientationReviews()
-                    for (record in records) reviews.insert(PageOrientationReviewRow(
-                        record.pageId.value, "orientation_unresolved", record.recipeRevision,
-                        record.recipeSha256, record.orientationSignature, createdAt,
-                    ))
+                    var inserted = 0
+                    for (record in records) {
+                        if (reviews.insert(PageOrientationReviewRow(
+                                record.pageId.value, "orientation_unresolved", record.recipeRevision,
+                                record.recipeSha256, record.orientationSignature, createdAt,
+                            )) == -1L
+                        ) throw IllegalStateException("orientation_review_write_failed")
+                        inserted++
+                    }
+                    inserted
                 }
             }
             val documents = RoomDocumentRepository(metadata, admission, recovery = scopedRecovery ?: coordinator,

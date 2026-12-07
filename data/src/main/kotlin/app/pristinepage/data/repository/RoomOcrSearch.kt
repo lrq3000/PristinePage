@@ -3,6 +3,7 @@ package app.pristinepage.data.repository
 import app.pristinepage.core.ocr.OcrConfiguration
 import app.pristinepage.core.ocr.OcrError
 import app.pristinepage.core.ocr.OcrText
+import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.data.db.CatalogRoomDatabase
 import app.pristinepage.data.db.JobRow
 import app.pristinepage.data.library.LibrarySavedOcr
@@ -29,6 +30,7 @@ internal class RoomOcrSearch(
     private val reviewExists: ((String) -> Boolean)? = null,
 ) {
     private val metadata = RoomMetadataAccess(database)
+    private val catalog = database.catalog()
     private val results = database.ocrResults()
     private val jobs = RoomOcrJobReader(database)
     private val work = RoomOcrCurrentWork(database)
@@ -161,7 +163,10 @@ internal class RoomOcrSearch(
             active.ensureActive()
             if (!pageWork.visibleStatusPage(page.value, document.value) || metadata.isHiddenAtelierDraft(document.value)) return@transaction null
             val current = work.readStoredInTransaction(page)
-            if (reviewExists?.invoke(page.value) == true) {
+            // Pre-v10 databases can contain a canceled orientation terminal without the page marker introduced in v10.
+            // Surface the same review state so ordinary rerun controls stay hidden after an upgrade.
+            val legacyReview = current != null && legacyOrientationRequiresReview(current, page)
+            if (reviewExists?.invoke(page.value) == true || legacyReview) {
                 if (current != null) {
                     if (current.intent.documentId != document ||
                         (expectedRevision != null && current.intent.input.recipeRevision != expectedRevision) ||
@@ -195,6 +200,20 @@ internal class RoomOcrSearch(
         }
         active.ensureActive()
         status
+    }
+
+    /** A canceled pre-v10 orientation job has no marker; derive the same stop from its old and current recipes. */
+    private fun legacyOrientationRequiresReview(current: RoomOcrCurrentWork.Current, page: PageId): Boolean {
+        if (current.job.state != "CANCELED" || current.job.errorCode != OcrError.ORIENTATION_UNRESOLVED.name) return false
+        val old = try {
+            catalog.recipe(page.value, current.intent.input.recipeRevision)?.let { RecipeCodec.decode(it.canonicalRecipe) }
+        } catch (_: IllegalArgumentException) { null }
+        val revision = try { catalog.page(page.value)?.currentRecipeRevision } catch (_: IllegalStateException) { null }
+            ?: return true
+        val saved = try {
+            catalog.recipe(page.value, revision)?.let { RecipeCodec.decode(it.canonicalRecipe) }
+        } catch (_: IllegalArgumentException) { null } ?: return true
+        return canceledOrientationRequiresReview(current.job.state, current.job.errorCode, old, saved)
     }
 
     /** Only an unfinished exact saved generation can name a wake for an album tile. Do not authenticate or read a completed result for this observation. */

@@ -4,6 +4,7 @@ import app.pristinepage.core.ocr.OcrConfiguration
 import app.pristinepage.core.ocr.OcrError
 import app.pristinepage.core.ocr.OcrInput
 import app.pristinepage.core.pipeline.PixelSize
+import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.core.recipe.SourceBinding
 import app.pristinepage.data.db.JobRow
@@ -58,17 +59,27 @@ internal class RoomOcrQueue(
             val result = metadata.transaction {
                 active.ensureActive()
                 if (!current.isSavedInputInTransaction(base)) refuse(OperationErrorCode.REVISION_CONFLICT, "ocr_input_changed", id)
+                val old = current.readStoredInTransaction(id)
                 // A page-level review marker outranks every job pointer. Only an explicit orientation confirmation or
-                // an orientation-relevant recipe change may clear it; a color/light edit must not.
+                // an output-turn proof may clear it; a color, crop, perspective or curve edit must not.
                 val marker = reviews.read(id.value)
                 if (marker != null) {
                     when {
                         confirmOrientation -> reviews.clear(id.value)
-                        orientationSignature(page.recipe) != marker.orientationSignature -> reviews.clear(id.value)
+                        orientationProofClears(marker.recipeSha256, marker.orientationSignature, page.recipe, page.recipeHash) ->
+                            reviews.clear(id.value)
                         else -> throw RepositoryFailure(OperationError(
                             OperationErrorCode.INVALID_INPUT, false, "ocr_orientation_review_required", id.value,
                         ))
                     }
+                } else if (!confirmOrientation && old != null &&
+                    canceledOrientationRequiresReview(old.job.state, old.job.errorCode, oldOrientationRecipe(old), page.recipe)
+                ) {
+                    // Pre-v10 terminals have no marker. Keep the same review stop until the user rotates the page or
+                    // explicitly confirms it; otherwise an ordinary rerun would recognize a page known to be unresolved.
+                    throw RepositoryFailure(OperationError(
+                        OperationErrorCode.INVALID_INPUT, false, "ocr_orientation_review_required", id.value,
+                    ))
                 }
                 val sourceId = page.sourceId.value
                 if (catalog.sourceReadIsBounded(sourceId) != true || catalog.recipeReadIsBounded(id.value, page.recipeRevision) != true) {
@@ -81,7 +92,6 @@ internal class RoomOcrQueue(
                     source.refCount != catalog.countSourceReferences(sourceId)
                 ) invalid(id)
 
-                val old = current.readStoredInTransaction(id)
                 val predecessorPinned = if (observed != null) {
                     if (!rerun || old == null || old.job.jobId != observed.job.value ||
                         old.intent != observed.intent || !current.isSavedInputInTransaction(old.intent)
@@ -221,6 +231,14 @@ internal class RoomOcrQueue(
             false
         }
     }
+
+    /** Decode the exact recipe that produced a legacy cancellation. A missing or invalid history is conservative. */
+    private fun oldOrientationRecipe(current: RoomOcrCurrentWork.Current): Recipe? =
+        try {
+            catalog.recipe(current.intent.input.pageId, current.intent.input.recipeRevision)?.let {
+                RecipeCodec.decode(it.canonicalRecipe)
+            }
+        } catch (_: IllegalArgumentException) { null }
 
     private fun invalid(page: PageId): Nothing = refuse(OperationErrorCode.INTEGRITY_FAILED, "ocr_queue_binding_invalid", page)
 

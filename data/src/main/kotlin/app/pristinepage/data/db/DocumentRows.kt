@@ -26,8 +26,8 @@ data class PageRow(@PrimaryKey val pageId: String, val documentId: String, val s
 /**
  * A durable page-level stop on text recognition. It is written in the same transaction as the publication, so it
  * exists before any UI can claim the page is refused and before a later startup scan can discover the page. The
- * signature records the orientation-relevant recipe state; an orientation-changing edit (rotation, crop or other
- * geometry proof) can clear the marker, while color/light edits cannot.
+ * versioned signature records only the output quarter turn. A turn change or an explicit confirmation can clear the
+ * marker; color, light, crop, perspective and curve edits cannot.
  */
 @Entity(tableName = "PageOrientationReview", foreignKeys = [
     ForeignKey(entity = PageRow::class, parentColumns = ["pageId"], childColumns = ["pageId"], onDelete = ForeignKey.CASCADE),

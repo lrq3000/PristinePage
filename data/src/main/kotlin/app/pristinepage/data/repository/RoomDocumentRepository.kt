@@ -28,9 +28,9 @@ data class OrientationReviewRecord(
     val orientationSignature: String,
 )
 
-/** Writes the durable page-level orientation stop inside the caller's publication transaction. */
+/** Writes the durable page-level orientation stop inside the caller's publication transaction and returns the inserted count. */
 fun interface OrientationReviewWriter {
-    fun mark(records: List<OrientationReviewRecord>, createdAt: Long)
+    fun mark(records: List<OrientationReviewRecord>, createdAt: Long): Int
 }
 
 class RoomDocumentRepository @JvmOverloads constructor(private val metadata: MetadataAccess, private val admission: RecipeAdmission, private val clock: () -> Long = System::currentTimeMillis, private val dispatcher: CoroutineDispatcher = Dispatchers.IO, private val recovery: RecoveryCoordinator? = null, private val snapshots: ExportSnapshots? = null, private val orientationReview: OrientationReviewWriter? = null) : DocumentRepository {
@@ -277,18 +277,26 @@ class RoomDocumentRepository @JvmOverloads constructor(private val metadata: Met
                 if (orientationReviews.isNotEmpty()) {
                     // The review record is keyed by the draft page, but an append creates new page IDs. Remap by the
                     // witnessed ordinal and use the actual saved revision/hash, so the marker follows the page and
-                    // cannot be bypassed by a later append or OCR generation.
-                    val savedByDraft = inputs.mapIndexed { index, witness -> witness.page to saved[index] }.toMap()
-                    val remapped = orientationReviews.mapNotNull { record ->
-                        val savedId = savedByDraft[record.pageId] ?: return@mapNotNull null
+                    // cannot be bypassed by a later append or OCR generation. An unknown, duplicated or unwritten
+                    // request rolls the whole publication back rather than letting the UI claim a refusal that the
+                    // durable state does not contain.
+                    val remapped = orientationReviews.map { record ->
                         val index = inputs.indexOfFirst { it.page == record.pageId }
-                        if (index < 0) null else record.copy(
-                            pageId = savedId,
+                        if (index < 0) reject(OperationErrorCode.INVALID_INPUT, "draft_orientation_review_unknown", record.pageId.value)
+                        record.copy(
+                            pageId = saved[index],
                             recipeRevision = if (live.target == null) inputs[index].revision else 1L,
                             recipeSha256 = prepared[index].prepared.hash,
                         )
                     }
-                    orientationReview?.mark(remapped, now)
+                    if (remapped.map { it.pageId }.toSet().size != remapped.size) {
+                        reject(OperationErrorCode.INVALID_INPUT, "draft_orientation_review_duplicate", draftId)
+                    }
+                    val writer = orientationReview
+                        ?: reject(OperationErrorCode.PROVIDER_UNAVAILABLE, "draft_orientation_review_unavailable", draftId)
+                    if (writer.mark(remapped, now) != remapped.size) {
+                        reject(OperationErrorCode.STORAGE_FAILED, "draft_orientation_review_write_failed", draftId)
+                    }
                 }
                 val receipt = AtelierPublicationReceipt(generation, document, inputs, saved)
                 if (drafts.update(row.copy(state = "COMMITTED", generation = next(generation),

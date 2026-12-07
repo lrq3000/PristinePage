@@ -123,6 +123,7 @@
     <string name="ocr_rerun_busy">Another rerun request is in progress.</string>
     <string name="ocr_rerun_refused">The request could not be confirmed. Check the current status before trying again.</string>
     <string name="ocr_rerun_orientation_review_required">Review the page orientation in the editor before running text recognition.</string>
+    <string name="ocr_confirm_orientation">Confirm orientation and run text recognition</string>
     <string name="ocr_text_not_available">No recognized text is available for this saved revision.</string>
     <string name="ocr_text_blank">No text was detected.</string>
     <string name="ocr_text_previous">Showing text from a previous recognition run on this saved revision.</string>

@@ -57,6 +57,7 @@ class SavedPageOcrReader internal constructor(
     private val readStatus: (suspend (EditablePage) -> SavedOcrWork.PageStatus?)? = null,
     internal val rerunInFlight: StateFlow<Boolean>? = null,
     internal val requestRerun: (suspend (SavedOcrWork.PageStatus, Boolean) -> RerunOutcome)? = null,
+    internal val confirmOrientation: (suspend () -> RerunOutcome)? = null,
     internal val requestSave: ((SavedOcrWork.TextExportObservation) -> Boolean)? = null,
 ) {
     internal class Text(val text: OcrText, val configuration: OcrConfiguration, val previousGeneration: Boolean,
@@ -67,8 +68,10 @@ class SavedPageOcrReader internal constructor(
 
     internal constructor(open: suspend () -> SavedOcrWork, rerunInFlight: StateFlow<Boolean>,
         requestRerun: suspend (SavedOcrWork.PageStatus, Boolean) -> RerunOutcome,
+        confirmOrientation: suspend () -> RerunOutcome,
     ) : this({ page -> open().readText(page.documentId, page.pageId, page.recipeRevision)?.let { Text(it) } },
-        { page -> open().readStatus(page.documentId, page.pageId, page.recipeRevision) }, rerunInFlight, requestRerun)
+        { page -> open().readStatus(page.documentId, page.pageId, page.recipeRevision) }, rerunInFlight, requestRerun,
+        confirmOrientation)
 
     internal val hasProcessingDetails get() = readStatus != null
     internal suspend fun status(page: EditablePage) = readStatus?.invoke(page)
@@ -130,14 +133,14 @@ internal fun SavedPageOcrDetails(
             }
         }
     }
-    fun submit(status: SavedOcrWork.PageStatus, defaults: Boolean) {
-        val rerun = reader.requestRerun ?: return
+    /** One serialized command path for ordinary rerun and the explicit orientation confirmation. */
+    fun perform(block: suspend () -> RerunOutcome) {
         if (submitting || reader.rerunInFlight?.value == true || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
         submitting = true
         notice = R.string.ocr_rerun_submitting
         ui.launch {
             try {
-                val outcome = rerun(status, defaults)
+                val outcome = block()
                 ensureActive()
                 notice = ocrRerunLabel(outcome)
                 if (outcome == RerunOutcome.ENROLLED || outcome == RerunOutcome.WAKE_DEFERRED) {
@@ -163,6 +166,16 @@ internal fun SavedPageOcrDetails(
                 submitting = false
             }
         }
+    }
+
+    fun submit(status: SavedOcrWork.PageStatus, defaults: Boolean) {
+        val rerun = reader.requestRerun ?: return
+        perform { rerun(status, defaults) }
+    }
+
+    fun confirm() {
+        val confirm = reader.confirmOrientation ?: return
+        perform { confirm() }
     }
     // Read the snapshot in the host composition, not only in the dialog's separate window composition.
     val displayed = result
@@ -191,6 +204,15 @@ internal fun SavedPageOcrDetails(
                                 plan.input?.let { Text(stringResource(R.string.ocr_details_planned_input, it.width, it.height)) }
                                 Text(stringResource(R.string.ocr_details_planned_appearance, stringResource(plan.appearance)))
                                 for (stage in plan.finishing) Text(stringResource(R.string.ocr_details_planned_finishing, stringResource(stage)))
+                            }
+                            if (status.phase == SavedOcrWork.PagePhase.NEEDS_REVIEW && reader.confirmOrientation != null) {
+                                // A false-positive upright page has no geometry proof to clear the marker. This is the
+                                // explicit user confirmation path; it resolves current defaults instead of requiring a
+                                // prior job configuration.
+                                TextButton(onClick = { confirm() }, enabled = !submitting && !processBusy,
+                                    modifier = Modifier.heightIn(min = 48.dp)) {
+                                    Text(stringResource(R.string.ocr_confirm_orientation))
+                                }
                             }
                             if (reader.requestRerun != null && status.configurationOrNull != null &&
                                 status.phase != SavedOcrWork.PagePhase.NEEDS_REVIEW) {
