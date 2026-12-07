@@ -79,12 +79,39 @@ The independent reviewer examined the queue, backfill, status, job/pin and album
 
 ## C2 durable marker implementation (4ca69694)
 
-Date: 2026-12-07. Implementer record of the C2 change and device probe; the independent persistence verdict is pending on this exact tip.
+Date: 2026-12-07. Implementer record of the C2 change and device probe; the independent persistence verdict was returned on the code tip, then the findings were corrected at `fc0ce5aa` and `b2bb6d9c`.
 
 - **Schema:** private database v10 adds `PageOrientationReview(pageId PRIMARY KEY, reason, recipeRevision, recipeSha256, orientationSignature, createdAt)` with a cascading foreign key to `Page`. Migration 9→10 creates the table empty. The portable v8 catalog is unchanged. The migration is local and requires coordinator approval before merge.
 - **Atomic publication:** `RoomDocumentRepository.publishAtelierDraft` accepts orientation-review records, remaps draft page IDs to saved page IDs (including append), uses the actual saved revision/hash, and writes the markers inside the publication transaction before the receipt/commit. The store test creates a failing marker trigger and proves the draft remains `EDITING` and no marker/partial publication remains.
-- **Backfill/queue:** `RoomOcrBackfill` skips a marker whose geometry signature matches and clears a marker whose signature changed; `RoomOcrQueue.enqueue` does the same inside its transaction and refuses with `ocr_orientation_review_required` otherwise; `confirmOrientation=true` clears the marker and creates a fresh generation. `RoomOcrSearch.readStatus` returns `NEEDS_REVIEW` with `ORIENTATION_UNRESOLVED` and a nullable binding when no current job exists.
 - **Device probe:** schema migrated to v10, preserving two old albums; album `pristinepage_2026-12-07_14-00-29` revision 17, 9.246 s; upright no marker/one result; seven unresolved pages, including C1 `page_180_right_aligned.jpg`, each with a marker, canceled `ORIENTATION_UNRESOLVED` job and no result. Album deletion reported `Unresolved work at review: 0` and tombstoned the album; markers remain with tombstoned pages and cascade on physical page deletion (store test).
-- **Tests:** 96/96 executed store-level tests across the two classes, plus core 356/356, app 404/404 and data 1476/1476.
-- **Pending independent verdict:** the reviewer is checking transaction atomicity, append remapping, replay/retry, backfill/queue/concurrent-enrollment races, nullable status API, portable/backup/retirement effects and the migration. OSD acquisition is blocked until the verdict and any correction.
-- **Limits:** no device exercise of explicit confirmation or color-only edit; vertical fixture omitted from the nine-page C2 probe; album tombstone leaves marker rows until page retirement.
+- **Limits:** the vertical fixture was omitted from the nine-page C2 probe; album tombstone leaves marker rows until page retirement.
+
+## Independent C2 persistence verdict and corrections
+
+Date: 2026-12-07. The independent persistence reviewer examined `4ca69694` and the device database read-only. It confirmed the atomic publication placement, the C1 fixture, the marker/canceled-job shape and the tombstone behavior, but found two Critical and five Important gaps. The corrections are at `fc0ce5aa` and `b2bb6d9c`. The reviewer did not execute the tests or a device command; the evidence below is the implementer's current-build run.
+
+| Finding | Correction and evidence |
+| --- | --- |
+| **CR-1** The v9→v10 migrated table SQL is the legacy no-space form, but the Default retirement comparator accepted only a fixed list that omitted `PageOrientationReview`. | `fc0ce5aa` adds `PageOrientationReview` to the legacy allowlist and aligns the migration to the fresh spaced form. `migratedV10OrientationTableSpacingMatchesFreshAndLegacyRetirementComparators` migrates v9→v10 and compares both SQL forms. The preserved device DB still contains the legacy no-space SQL. |
+| **CR-2** A crop/perspective editor save changed the geometry signature and released the stop without an orientation proof; explicit confirmation had no caller. | `fc0ce5aa` replaces the geometry `toString` with a versioned output-turn signature, compares the exact recipe hash first, and releases only on a turn change or explicit confirmation. Backfill never clears before a queue transaction exists. The editor Processing details now exposes **Confirm orientation and run text recognition**, resolving current verified defaults. The device screenshot `c2fix-details.png` shows the action and hidden ordinary rerun. |
+| **IM-1** Pre-v10 canceled `ORIENTATION_UNRESOLVED` jobs have no marker and could be rerun. | `RoomOcrSearch.readStatus` and `RoomOcrQueue.enqueue` now treat a canceled orientation job as a review stop unless the old recipe's output turn differs or the user confirms. `canceledLegacyOrientationWithoutMarkerBlocksOrdinaryRerunUntilTurnOrConfirmation` passes on the device; the final APK shows the review state on the older album. |
+| **IM-2** Append refusal used draft IDs against saved IDs, and the marker write was not count-proven. | Publication now maps every review record by witnessed ordinal, rejects unknown or duplicate requests, and requires the writer's inserted count to equal the request. `AtelierSavedPages` carries the draft→saved map; append notifications use saved IDs. `appendPublicationRemapsOrientationReviewToTheCreatedPageIds` and `publicationRejectsAnOrientationReviewForAPageOutsideTheWitnessSet` pass. |
+| **IM-3** Portable backup/import and retirement drop the private marker. | `b2bb6d9c` keeps the portable v8 schema pinned and refuses a portable backup, populated move or Default original retirement while any marker exists (`OrientationReviewPendingException`). Library backup shows an explicit orientation-review notice. `portableExportRefusesWhileAPageOrientationReviewIsPending` passes. A portable v9/sidecar or import-time re-evaluation remains a coordinator decision before release; the refusal is the temporary containment, not a completed portable representation. |
+| **IM-4** The stored signature was a Kotlin `toString`, so a format-only change could release an unchanged recipe. | The exact recipe hash is compared first; a legacy or unknown signature fails closed. `OrientationReviewTest` covers unchanged hash, legacy signature, appearance change, crop change and turn change. The preserved seven legacy markers still fail closed on the upgraded APK. |
+| **IM-5** `PageStatus.configuration` was a throwing getter on a legitimate review-only value. | `configuration` is nullable and returns `configurationOrNull`; production call sites already use the nullable form. |
+
+### Current C2 test and device record
+
+- Host: data **1481/1481**, app **404/404**; core is unchanged at 356/356.
+- Executed on LDPlayer API 28: `RoomOcrIndexIntegrationTest` **90/90** and `RoomAtelierDraftIntegrationTest` **11/11**, total **101/101**.
+- App APK: 257,226,852 bytes, SHA-256 `51F1E4FFF994DEE12481134E46F6F3429C06550EE6BB7ADBDD3BF0536F51B173`.
+- Data test APK: 8,088,403 bytes, SHA-256 `1C12FC93EDFC364441BC9FAEFA8184AC5B3C94C0717B7EE1CAE762DC3B3175AE`.
+- The pulled installed APKs match those hashes. The preserved DB is v10 with the legacy no-space table SQL, seven legacy markers and seven canceled jobs.
+- Durable evidence: `.local-evidence/c2-fix-2026-12-07/` (screenshots, store-test logs, DB extract, result summary; Git-ignored).
+
+### Remaining limits
+
+- The portable-copy refusal contains IM-3 but does not provide a portable representation; the coordinator must choose a v9/sidecar or import-time orientation re-evaluation before release.
+- The confirmation action is proven by the store test and shown on the device, but was not pressed, so the retained evidence albums were not modified.
+- The normal-margin vertical fixture remains for the OSD batch.
+- The private v10 migration remains a coordinator approval gate before merge. No merge, push, version bump or release claim was made.
