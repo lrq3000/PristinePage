@@ -23,6 +23,24 @@ data class SourceRow(@PrimaryKey val sourceId: String, val sourceBlobId: String,
 ], indices = [Index(value = ["documentId", "state", "ordinal"]), Index(value = ["documentId", "ordinal"], unique = true), Index(value = ["sourceId"]), Index(value = ["pageId", "currentRecipeRevision"]), Index(value = ["pageId", "documentId"], unique = true)])
 data class PageRow(@PrimaryKey val pageId: String, val documentId: String, val sourceId: String, val currentRecipeRevision: Long, val state: String, val ordinal: Int?, val removedAt: Long?, val createdAt: Long)
 
+/**
+ * A durable page-level stop on text recognition. It is written in the same transaction as the publication, so it
+ * exists before any UI can claim the page is refused and before a later startup scan can discover the page. The
+ * versioned signature records only the output quarter turn. A turn change or an explicit confirmation can clear the
+ * marker; color, light, crop, perspective and curve edits cannot.
+ */
+@Entity(tableName = "PageOrientationReview", foreignKeys = [
+    ForeignKey(entity = PageRow::class, parentColumns = ["pageId"], childColumns = ["pageId"], onDelete = ForeignKey.CASCADE),
+])
+data class PageOrientationReviewRow(
+    @PrimaryKey val pageId: String,
+    val reason: String,
+    val recipeRevision: Long,
+    val recipeSha256: String,
+    val orientationSignature: String,
+    val createdAt: Long,
+)
+
 /** A logical filename belongs to one ordered scan slot. Its comparison key is supplied by the shared name allocator, never by a provider or SQLite's ASCII-only NOCASE. */
 @Entity(tableName = "LibraryScanName", foreignKeys = [
     ForeignKey(entity = PageRow::class, parentColumns = ["pageId", "documentId"], childColumns = ["pageId", "documentId"], onDelete = ForeignKey.CASCADE),

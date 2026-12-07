@@ -316,7 +316,7 @@ class LocalOcrAirplaneFilesTest {
         }
         assertEquals(1, ready.attemptsStarted)
         assertNull(ready.lastError)
-        assertEquals("tesseract-android", ready.configuration.engineId)
+        assertEquals("tesseract-android", checkNotNull(ready.configurationOrNull).engineId)
         val text = checkNotNull(work.readText(page.documentId, page.pageId, page.recipeRevision))
         assertFalse(text.previousGeneration)
         assertTrue(text.text.value.contains("customer paid", ignoreCase = true))

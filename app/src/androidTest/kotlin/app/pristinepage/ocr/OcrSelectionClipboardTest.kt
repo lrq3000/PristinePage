@@ -145,7 +145,9 @@ class OcrSelectionClipboardTest {
                 })
             })
             val page = store.editablePages.load(document, imported.pageId)
-            val reader = SavedPageOcrReader({ work }, MutableStateFlow(false), { _, _ -> SavedOcrScheduling.RerunOutcome.UNAVAILABLE })
+            val reader = SavedPageOcrReader({ work }, MutableStateFlow(false),
+                { _, _ -> SavedOcrScheduling.RerunOutcome.UNAVAILABLE },
+                { SavedOcrScheduling.RerunOutcome.UNAVAILABLE })
             compose.runOnUiThread {
                 compose.activity.setContent {
                     MaterialTheme { SavedPageOcrDetails(SavedPageOcrPanel.TEXT, page, reader, false, { writes.add(it) }) {} }

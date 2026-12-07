@@ -29,6 +29,7 @@ import app.pristinepage.R
 import app.pristinepage.core.pipeline.PointPx
 import app.pristinepage.core.pipeline.QuadPx
 import app.pristinepage.core.pipeline.Recipe
+import app.pristinepage.core.recipe.AutomaticGeometryChoice
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.PaddleUvDoc
 import app.pristinepage.image.preview.OriginalPreviewBitmap
@@ -248,7 +249,7 @@ internal class NeuralModelPicker(val service: NeuralPageDetection, val kind: Neu
                     val normalized = QuadPx(point(quad.tl), point(quad.tr), point(quad.br), point(quad.bl))
                     val result = FrameReview(normalized, CompletableDeferred())
                     review = result
-                    if (result.answer.await() && !session.useDetectedFrame(ticket, normalized)) message = R.string.atelier_frame_not_replaced
+                    if (result.answer.await() && !session.useDetectedFrame(ticket, normalized, AutomaticGeometryChoice.NEURAL_DOC_QUAD)) message = R.string.atelier_frame_not_replaced
                 } finally {
                     review = null
                     busy = false

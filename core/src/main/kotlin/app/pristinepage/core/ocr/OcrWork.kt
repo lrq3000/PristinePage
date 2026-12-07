@@ -44,7 +44,7 @@ class OcrText(val value: String) {
 
 class OcrResult internal constructor(val configuration: OcrConfiguration, val text: OcrText)
 enum class OcrPhase { QUEUED, RUNNING, READY, FAILED }
-enum class OcrError { ENGINE_FAILED, RESOURCE_LIMIT, INVALID_OUTPUT, INTERRUPTED, PREPARATION_RESOURCE_LIMIT }
+enum class OcrError { ENGINE_FAILED, RESOURCE_LIMIT, INVALID_OUTPUT, INTERRUPTED, PREPARATION_RESOURCE_LIMIT, ORIENTATION_UNRESOLVED }
 
 data class OcrAttempt internal constructor(val input: OcrInput, val generation: Long, val number: Int, val ownerId: UUID)
 

@@ -5,6 +5,7 @@ import androidx.work.WorkManager
 import androidx.work.await
 import app.pristinepage.ApplicationServices
 import app.pristinepage.core.ocr.OcrConfiguration
+import app.pristinepage.core.ocr.OcrError
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.model.DocumentId
 import app.pristinepage.data.model.PageId
@@ -26,6 +27,12 @@ internal class SavedOcrScheduling(
         val activation: LibraryActivation
         suspend fun reconcilePage(document: DocumentId, page: PageId): SavedOcrWork.Target?
         fun pendingPages(): Flow<SavedOcrWork.Target>
+
+        /**
+         * Record that this saved page must not be recognized until the user reviews its orientation. The default keeps
+         * existing test doubles and read-only sessions honest without pretending the refusal was stored.
+         */
+        suspend fun refusePage(document: DocumentId, page: PageId, error: OcrError): Boolean = false
     }
 
     enum class RerunOutcome { UNAVAILABLE, ENROLLED, WAKE_DEFERRED, BUSY }
@@ -57,13 +64,26 @@ internal class SavedOcrScheduling(
     }
 
     /** One defaults snapshot per committed notification. A partial notification leaves the next foreground backfill eligible. */
-    suspend fun onPagesSaved(issuedAt: LibraryActivation, document: DocumentId, pages: List<PageId>): Boolean {
+    suspend fun onPagesSaved(issuedAt: LibraryActivation, document: DocumentId, pages: List<PageId>,
+        refused: List<PageId> = emptyList()): Boolean {
         val active = currentCoroutineContext()
         active.ensureActive()
-        if (pages.isEmpty()) return true
+        if (pages.isEmpty() && refused.isEmpty()) return true
         val qualified = resolve(issuedAt) ?: return false
         if (qualified.activation != issuedAt) return false
         var complete = qualified.canCreateJobs
+        // Record refusals first. If the durable refusal cannot be written, the page is still excluded from this
+        // notification, but the caller must not claim that a later startup scan cannot discover it.
+        for (page in refused) {
+            active.ensureActive()
+            try {
+                if (!qualified.refusePage(document, page, OcrError.ORIENTATION_UNRESOLVED)) complete = false
+            } catch (canceled: CancellationException) {
+                throw canceled
+            } catch (_: Exception) {
+                complete = false
+            }
+        }
         for (page in pages) {
             active.ensureActive()
             try {
@@ -124,6 +144,9 @@ internal class SavedOcrScheduling(
 
                 override suspend fun reconcilePage(document: DocumentId, page: PageId): SavedOcrWork.Target? =
                     services.reconcileDefaultOcrPage(issuedAt, document, page, defaults)
+
+                override suspend fun refusePage(document: DocumentId, page: PageId, error: OcrError): Boolean =
+                    services.refuseDefaultOcrPage(issuedAt, document, page, defaults, error)
 
                 override fun pendingPages(): Flow<SavedOcrWork.Target> =
                     discoverTargets<SavedOcrWork.Continuation>(defaults) { config, after, limit ->

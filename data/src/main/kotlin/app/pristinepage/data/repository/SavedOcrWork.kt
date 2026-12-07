@@ -23,7 +23,7 @@ class SavedOcrWork private constructor(store: PrivateImportStore.OcrComposition)
     private val lifetime = store.lifetime
     private val backfill = RoomOcrBackfill(store.database)
     private val execution = RoomOcrExecution(store.database, store.owners)
-    private val search = RoomOcrSearch(store.database)
+    private val search = RoomOcrSearch(store.database, reviewExists = { page -> store.database.pageOrientationReviews().exists(page) })
     private val textExport by lazy { RoomOcrTextExport(store, search) }
     private val textPublication by lazy { RoomOcrTextPublication(store, textExport) }
     private val editable = RoomEditablePages(RoomMetadataAccess(store.database), store.database.catalog())
@@ -96,17 +96,22 @@ class SavedOcrWork private constructor(store: PrivateImportStore.OcrComposition)
         }
     }
 
-    enum class PagePhase { QUEUED, RUNNING, READY, FAILED, CANCELED }
+    enum class PagePhase { QUEUED, RUNNING, READY, FAILED, CANCELED, NEEDS_REVIEW }
 
     /** Snapshot of the current durable generation. QUEUED/RUNNING do not prove scheduler or owner liveness. READY verifies producer metadata; a separate readText also decodes/validates the payload and may see a newer generation. */
     class PageStatus private constructor(private val issuer: SavedOcrWork, private val snapshot: RoomOcrSearch.Status) {
         val phase: PagePhase get() = snapshot.phase
         val attemptsStarted: Int get() = snapshot.attemptsStarted
         val lastError: OcrError? get() = snapshot.lastError
-        val configuration: OcrConfiguration get() = snapshot.binding.intent.configuration
+        /**
+         * The effective configuration of the current job, or null for a review-only marker without a durable job.
+         * Keeping this nullable prevents a composition from crashing on the legitimate review state.
+         */
+        val configuration: OcrConfiguration? get() = configurationOrNull
+        val configurationOrNull: OcrConfiguration? get() = snapshot.binding?.intent?.configuration
 
         @JvmSynthetic
-        internal fun bindingFor(owner: SavedOcrWork): OcrRerunBinding? = snapshot.binding.takeIf { issuer === owner }
+        internal fun bindingFor(owner: SavedOcrWork): OcrRerunBinding? = snapshot.binding?.takeIf { issuer === owner }
 
         companion object {
             @JvmSynthetic
@@ -148,6 +153,13 @@ class SavedOcrWork private constructor(store: PrivateImportStore.OcrComposition)
         retained(page.value, "ocr_store_read_failed") {
             if (configuration != null && configuration.languagePacks == null) invalid("ocr_invalid_reconciliation")
             backfill.reconcilePage(document, page, configuration)?.let { Target(it.page, it.job) }
+        }
+
+    /** Record that an exact saved page must not be recognized until its orientation is reviewed. */
+    suspend fun refusePage(document: DocumentId, page: PageId, configuration: OcrConfiguration, error: OcrError): Boolean =
+        retained(page.value, "ocr_refusal_failed") {
+            if (configuration.languagePacks == null) invalid("ocr_refusal_invalid_configuration")
+            queue.refuse(editable.load(document, page), configuration, error)
         }
 
     suspend fun execute(target: Target, preparer: Preparer): Outcome = retained(target.page.value, "ocr_store_execution_failed") {
@@ -243,19 +255,32 @@ class SavedOcrWork private constructor(store: PrivateImportStore.OcrComposition)
             }
 
     /** Queue a successor to the observed job, not whatever happens to be current at delivery. The caller resolves a qualified local configuration before invoking this explicit command, then offers the returned ID-only wake. */
-    suspend fun requestRerun(observed: PageStatus, configuration: OcrConfiguration): Target {
+    suspend fun requestRerun(observed: PageStatus, configuration: OcrConfiguration?,
+        confirmOrientation: Boolean = false): Target {
         val binding = observed.bindingFor(this) ?: invalid("ocr_rerun_invalid_observation")
         val input = binding.intent
         val page = PageId(input.input.pageId)
         return retained(page.value, "ocr_store_rerun_failed") {
-            if (configuration.languagePacks == null) invalid("ocr_rerun_invalid_configuration")
+            // A review-only status may have no saved job configuration. Keep the parameter nullable for callers that
+            // pass status.configuration, and refuse explicitly instead of crashing in the UI.
+            val config = configuration ?: invalid("ocr_rerun_invalid_configuration")
+            if (config.languagePacks == null) invalid("ocr_rerun_invalid_configuration")
             val saved = editable.load(input.documentId, page)
             if (saved.recipeRevision != input.input.recipeRevision || saved.sourceId != input.sourceId ||
                 saved.recipeHash != input.recipeSha256 || saved.recipe.geometry.source.sourcePixelHash != input.input.sourcePixelSha256
             ) throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT, false, "ocr_rerun_observation_changed", page.value))
-            Target(page, queue.enqueue(saved, configuration, rerun = true, observed = binding))
+            Target(page, queue.enqueue(saved, config, rerun = true, observed = binding,
+                confirmOrientation = confirmOrientation))
         }
     }
+
+    /** Explicit user confirmation after reviewing a page that has no current OCR job. */
+    suspend fun confirmOrientationAndEnqueue(document: DocumentId, page: PageId, configuration: OcrConfiguration): Target =
+        retained(page.value, "ocr_store_rerun_failed") {
+            if (configuration.languagePacks == null) invalid("ocr_rerun_invalid_configuration")
+            val saved = editable.load(document, page)
+            Target(page, queue.enqueue(saved, configuration, rerun = true, observed = null, confirmOrientation = true))
+        }
 
     private fun Continuation?.position(scan: Scan): PageId? =
         this?.let { cursor -> cursor.positionFor(this@SavedOcrWork, scan) ?: invalid("ocr_invalid_continuation") }

@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.annotation.RestrictTo
 import androidx.room.Room
 import app.pristinepage.data.db.DefaultInventoryQueries
+import app.pristinepage.data.db.PageOrientationReviewRow
 import app.pristinepage.data.db.PristineDatabase
 import app.pristinepage.data.db.RetainingRoomOpenHelper
 import app.pristinepage.data.db.CatalogRoomDatabase
@@ -403,7 +404,23 @@ class PrivateImportStore private constructor(
             }
             val coordinator = defaultDatabase?.let { RoomStoreRecovery(it, RoomRecoveryCoordinator(it, files, owners)) }
             val scopedRecovery = if (coordinator == null || sourceScope == null) null else DefaultSourceRecovery(sourceScope, coordinator)
-            val documents = RoomDocumentRepository(metadata, admission, recovery = scopedRecovery ?: coordinator)
+            val orientationReview = defaultDatabase?.let { db ->
+                OrientationReviewWriter { records, createdAt ->
+                    val reviews = db.pageOrientationReviews()
+                    var inserted = 0
+                    for (record in records) {
+                        if (reviews.insert(PageOrientationReviewRow(
+                                record.pageId.value, "orientation_unresolved", record.recipeRevision,
+                                record.recipeSha256, record.orientationSignature, createdAt,
+                            )) == -1L
+                        ) throw IllegalStateException("orientation_review_write_failed")
+                        inserted++
+                    }
+                    inserted
+                }
+            }
+            val documents = RoomDocumentRepository(metadata, admission, recovery = scopedRecovery ?: coordinator,
+                orientationReview = orientationReview)
             val draftRows = database.atelierDrafts()
             val drafts = RoomAtelierDrafts(metadata, draftRows, sessions)
             val editable = RoomEditablePages(metadata, database.catalog())

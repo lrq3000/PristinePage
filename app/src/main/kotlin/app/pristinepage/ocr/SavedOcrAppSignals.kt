@@ -75,11 +75,21 @@ internal class SavedOcrAppSignals(
     }
 
     fun onPagesSaved(activation: LibraryActivation, document: DocumentId, pages: List<PageId>) {
+        onPagesSavedWithRefusals(activation, document, pages, emptyList())
+    }
+
+    /**
+     * Refusals are applied before the eligible pages are enrolled. A page refused for orientation review must have a
+     * durable terminal OCR row before any startup scan can discover it as an ordinary saved page.
+     */
+    fun onPagesSavedWithRefusals(activation: LibraryActivation, document: DocumentId, pages: List<PageId>,
+        refused: List<PageId>) {
         val committed = pages.toList()
-        if (committed.isEmpty()) return
+        val rejected = refused.toList()
+        if (committed.isEmpty() && rejected.isEmpty()) return
         processScope.launch {
             var completed = false
-            try { completed = deliver { scheduling.onPagesSaved(activation, document, committed) } == true }
+            try { completed = deliver { scheduling.onPagesSaved(activation, document, committed, rejected) } == true }
             finally {
                 if (!completed) requireStartupReconciliation(activation)
             }
@@ -129,5 +139,16 @@ internal fun sendCommittedOcrHint(document: DocumentId, pages: List<PageId>, sen
     catch (canceled: CancellationException) { throw canceled }
     catch (_: Exception) {
         // The matching page remains discoverable from Room on a later startup; do not log the delegate's error.
+    }
+}
+
+/** Same fire-and-forget contract, with the pages whose orientation review must be recorded before enrollment. */
+internal fun sendCommittedOcrHintWithRefusals(document: DocumentId, pages: List<PageId>, refused: List<PageId>,
+    send: (DocumentId, List<PageId>, List<PageId>) -> Unit) {
+    try { send(document, pages, refused) }
+    catch (canceled: CancellationException) { throw canceled }
+    catch (_: Exception) {
+        // The save is already committed. A later startup can reconcile ordinary pages; the refusal remains a save-time
+        // intent and must be reported by the batch UI rather than converted into a false recognition success.
     }
 }

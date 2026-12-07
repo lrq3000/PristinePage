@@ -1,6 +1,7 @@
 package app.pristinepage
 
 import android.app.Application
+import app.pristinepage.batch.AutomaticRecipePreferences
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.design.AtelierPreferences
 import app.pristinepage.export.NamedExportRecovery
@@ -28,6 +29,7 @@ open class PristinePageApplication : Application() {
 
     open val services: ApplicationServices by lazy { ApplicationServices(this, appearanceFactory()) }
     internal val atelierPreferences by lazy { AtelierPreferences(this) }
+    internal val automaticRecipes by lazy { AutomaticRecipePreferences(this) }
     private val runtimeReady = MutableStateFlow(false)
     internal val ocrRuntimeReady = runtimeReady.asStateFlow()
 

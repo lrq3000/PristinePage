@@ -3,6 +3,7 @@ package app.pristinepage.library
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.library.LibraryBackupCapacityRefused
 import app.pristinepage.data.library.LibraryFolderExportReceipt
+import app.pristinepage.data.library.OrientationReviewPendingException
 import app.pristinepage.data.library.LibraryFolderExportState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -26,7 +27,7 @@ internal class LibraryBackupSession(private val port: Port, private val scope: C
 
     data class History(val receipts: List<LibraryFolderExportState.Confirmed>, val unresolvedCount: Int)
     class Picker(val authorization: LibraryBackupConfirmation, val ticket: LibraryBackupConfirmation.Ticket)
-    enum class Notice { PICKER_UNAVAILABLE, DESTINATION_REFUSED, NOT_CREATED, CAPACITY, NEEDS_VERIFICATION, RETENTION_INCOMPLETE }
+    enum class Notice { PICKER_UNAVAILABLE, DESTINATION_REFUSED, NOT_CREATED, CAPACITY, NEEDS_VERIFICATION, RETENTION_INCOMPLETE, ORIENTATION_REVIEW }
     data class State(
         val issuedAt: LibraryActivation? = null,
         val history: History? = null,
@@ -125,6 +126,12 @@ internal class LibraryBackupSession(private val port: Port, private val scope: C
                 catch (canceled: CancellationException) { throw canceled }
                 catch (_: LibraryBackupCapacityRefused) {
                     if (epoch == token) current.value = current.value.copy(notice = Notice.CAPACITY)
+                    loadHistory(issuedAt, token)
+                    return@run
+                }
+                catch (_: OrientationReviewPendingException) {
+                    // The portable v8 catalog cannot carry the private marker. Refuse before any backup is published.
+                    if (epoch == token) current.value = current.value.copy(notice = Notice.ORIENTATION_REVIEW)
                     loadHistory(issuedAt, token)
                     return@run
                 }

@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import app.pristinepage.core.ocr.OcrConfiguration
+import app.pristinepage.core.ocr.OcrError
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderRequest
 import app.pristinepage.core.pipeline.RenderResult
@@ -677,6 +678,17 @@ class ApplicationServices internal constructor(context: Context, internal val bu
         return observed.target
     }
 
+    /**
+     * Record a durable terminal refusal for a saved page whose orientation is unresolved. It is not a recognition
+     * attempt and does not read pixels; it prevents a later startup backfill from treating the page as a normal input.
+     */
+    internal suspend fun refuseDefaultOcrPage(
+        issuedAt: LibraryActivation, document: DocumentId, page: PageId, configuration: OcrConfiguration?, error: OcrError,
+    ): Boolean = withDefaultLibrary(issuedAt) { graph ->
+        if (configuration == null || !canRunDefaultAutomaticWork(issuedAt)) false
+        else graph.store.savedOcr.refusePage(document, page, configuration, error)
+    } ?: false
+
     internal suspend fun recognizeDefaultOcrPage(
         issuedAt: LibraryActivation, target: SavedOcrWork.Target, sessions: SavedOcrPreparer.SessionFactory,
     ): SavedOcrWork.Outcome = withDefaultLibrary(issuedAt) { graph ->
@@ -751,8 +763,10 @@ class ApplicationServices internal constructor(context: Context, internal val bu
 
     internal class AtelierSave(
         val issuedAt: LibraryActivation, val draft: AtelierDraftView, reviewed: List<EditablePage>,
+        ocrReviewPageIds: Set<PageId> = emptySet(),
     ) {
         val reviewed: List<EditablePage> = java.util.Collections.unmodifiableList(reviewed.toList())
+        val ocrReviewPageIds: Set<PageId> = java.util.Collections.unmodifiableSet(ocrReviewPageIds.toSet())
     }
 
     internal suspend fun freezeDefaultAtelierSave(issuedAt: LibraryActivation, draft: AtelierDraftView, selected: EditablePage): AtelierSave =
@@ -762,6 +776,27 @@ class ApplicationServices internal constructor(context: Context, internal val bu
 
     internal suspend fun freezeSelectedAtelierSave(issuedAt: LibraryActivation, draft: AtelierDraftView, selected: EditablePage): AtelierSave =
         useSelectedAtelier { freezeAtelierReview(issuedAt, draft, selected) { load(issuedAt, draft, it) } }
+
+    /**
+     * Batch mode has no selected wizard page in its caller, but the repository still requires the final review step
+     * before publication. The caller advances the draft there; this method reloads every live page and keeps the existing
+     * publish witnesses, renderer proof and single-revision publication. A changed draft, pending import or non-editing
+     * draft refuses before any review list is returned.
+     */
+    internal suspend fun freezeDefaultAtelierBatchSave(issuedAt: LibraryActivation, draft: AtelierDraftView,
+        ocrReviewPageIds: Set<PageId> = emptySet()): AtelierSave =
+        useDefaultAtelier(issuedAt) { atelier, _ ->
+            val live = atelier.refresh(draft)
+            if (live.generation != draft.generation || live.pending != null || !live.editing) atelierReviewChanged()
+            AtelierSave(issuedAt, live, live.pages.map { atelier.load(live, it.pageId) }, ocrReviewPageIds)
+        }
+
+    internal suspend fun freezeSelectedAtelierBatchSave(issuedAt: LibraryActivation, draft: AtelierDraftView): AtelierSave =
+        useSelectedAtelier {
+            val live = refresh(issuedAt, draft)
+            if (live.generation != draft.generation || live.pending != null || !live.editing) atelierReviewChanged()
+            AtelierSave(issuedAt, live, live.pages.map { load(issuedAt, live, it.pageId) })
+        }
 
     private suspend fun freezeAtelierReview(issuedAt: LibraryActivation, draft: AtelierDraftView, selected: EditablePage,
         load: suspend (PageId) -> EditablePage,
@@ -780,7 +815,9 @@ class ApplicationServices internal constructor(context: Context, internal val bu
     }
 
     internal suspend fun saveDefaultAtelier(input: AtelierSave): AtelierSavedPages =
-        useDefaultAtelier(input.issuedAt) { atelier, renderer -> atelier.save(input.draft, input.reviewed, renderer) }
+        useDefaultAtelier(input.issuedAt) { atelier, renderer ->
+            atelier.save(input.draft, input.reviewed, renderer, input.ocrReviewPageIds)
+        }
 
     internal suspend fun recoverDefaultAtelierSave(input: AtelierSave): AtelierSavedPages? =
         useDefaultAtelier(input.issuedAt) { atelier, _ -> EditorValue(atelier.inspectSaved(input.draft, input.reviewed)) }.value
@@ -1247,6 +1284,12 @@ class ApplicationServices internal constructor(context: Context, internal val bu
 
     internal suspend fun rerunDefaultEditorOcr(identity: EditorIdentity, observed: SavedOcrWork.PageStatus, configuration: OcrConfiguration) =
         defaultEditorOperation(identity) { it.store.savedOcr.requestRerun(observed, configuration) }
+
+    /** Explicit user proof for a review-only page with no current job settings to reuse. */
+    internal suspend fun confirmDefaultEditorOcr(identity: EditorIdentity, configuration: OcrConfiguration) =
+        defaultEditorOperation(identity) {
+            it.store.savedOcr.confirmOrientationAndEnqueue(identity.documentId, identity.pageId, configuration)
+        }
 
     private data class EditorValue<out T>(val value: T)
     private suspend fun <T> defaultEditorOperation(identity: EditorIdentity, operation: suspend (ApplicationImports) -> T): T {

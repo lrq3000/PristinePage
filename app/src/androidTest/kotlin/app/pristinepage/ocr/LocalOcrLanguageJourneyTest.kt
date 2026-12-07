@@ -162,7 +162,7 @@ class LocalOcrLanguageJourneyTest {
                 val text = checkNotNull(graph.store.savedOcr.readText(document, page))
                 assertEquals(1, status.attemptsStarted)
                 assertEquals(order, text.configuration.languagePacks?.ordered?.map { it.code })
-                assertEquals(layout, status.configuration.layout)
+                assertEquals(layout, checkNotNull(status.configurationOrNull).layout)
                 assertEquals(layout, text.configuration.layout)
             }
         } finally {
