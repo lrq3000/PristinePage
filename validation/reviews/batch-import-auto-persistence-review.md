@@ -26,3 +26,16 @@ The final recheck found no remaining Critical or Important persistence finding. 
 ## Limits
 
 The review did not execute a publish, a Room transaction, a selected-folder save or process death. The step requirement and receipt replay were verified statically against the data layer.
+
+## Final-tip recheck (8d07ea67)
+
+Date: 2026-12-07. Independent read-only reviewer. Reviewed tip `8d07ea67` (orientation fix `5553fdd2`), the prior review, the design note, the host/device record, the handoff, the source and the final device evidence. No file was modified and no build, adb, sqlite, install or device command was run.
+
+- **Critical: none.**
+- **Important: none.** The strict automatic-recipe record and codec are bounded, canonical and strict; the process-owned preference adapter contains encode/write failures; the batch freeze and step 0→1→2 path feed the single publication; the revision history is appended; the orientation and UI fixes do not touch persistence. The eight-page album (`documentRevision 17`, turns `0/3/0/1/0/0/0/0`) and the two-page last-used album are consistent with that path.
+- **Minor M1:** the provider-refusal → perspective-failure ladder can skip the whole-image plus stored-classical step and fall through to no appearance. The path is latent because provider appearance is currently rejected at the data layer; the page, original and revision history remain intact. It is recorded in the handoff.
+- **Notes:** the batch freeze does not itself check step 2, but the repository's `publicationSnapshot` refuses an incomplete step, so the failure is a late refusal rather than a partial album; the transient editor wrapper carries the full recipe although the preference consumer copies only the automatic stages; the raw preference XML was not in the worktree at review time (the recorded transitions are consistent with the adapter and the page history); OCR enrollment is proven for all eight pages but four recognitions were pending at capture; the selected-folder path and process-death recovery remain unrun; the preference uses asynchronous `apply`, which is acceptable for a convenience memory.
+- **Final host record:** the final-tip record reports core 346/0, app 397/0, lint 0 errors/30 warnings and AndroidTest source compilation; the earlier 396 count was pre-orientation-test.
+- **Limits:** no independent live Room transaction or process-death run; the supplied guest dumps and screenshots are the device evidence; the raw preference file is an evidence limit.
+
+The default-library batch import and publish journey is persistence-sound for the reviewed scope. The Minor latent fallback and the explicit limits are recorded in the handoff; the coordinator owns acceptance.

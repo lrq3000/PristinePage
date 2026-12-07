@@ -39,3 +39,16 @@ Both were corrected in `0fdb7b66` (with a later `30a98ec4` note-only distinction
 ## Limits
 
 No Compose UI test, TalkBack/large-font run, camera/picker journey, process death, Activity recreation or LDPlayer execution. The review is source-only and limited to the commit it names.
+
+## Final-tip recheck (8d07ea67)
+
+Date: 2026-12-07. Independent read-only reviewer. Reviewed tip `8d07ea67` (orientation fix `5553fdd2`). Read the final diff, this prior review, the design note, the host/device record, the handoff and the final device evidence. No file was modified and no build, test, install or device command was run.
+
+- **Critical: none.**
+- **Important UI-I1 remains:** the review pane is a fixed non-scrolling `Column` with the primary action as its last child. The tested 1280x720 cancel path is fixed: the outcome is shown, the long mode description is suppressed, and `Process pages (8)` is visible at `[60,633][230,663]`. A rejected-import issue row, a larger bottom navigation-bar inset or a large font can still push the primary below the edge, and the Atelier contract requires reflow at large font scales and insets. The exact tested state passes; the structural reflow residual remains.
+- **Minor:** UI-M1, the cancellation outcome and progress are plain `Text` with no polite live region; UI-M2, the outcome does not name the retry; UI-M3, the first Back on the batch review pane is a visual no-op because the branch includes `state.batchMode`.
+- **Prior findings:** the earlier Critical/Important corrections (`cancelBatch` recovery, `failBatch` recovery, forced review pane, add-more fix) remain present; the final five-line description suppression does not reopen them.
+- **Evidence notes:** the final screenshots are 1280x720. The two-page album was recaptured loaded as `final2-lastused-loaded.png`; the earlier `final2-lastused.png` was a loading state. `final2-album.png` shows the eight-page count with a partially visible grid; the recipes and database record prove eight pages. The `final2-grayscale.png` and `final2-reversed.png` screenshots both show Page 2; the method claims rest on the recipe and revision records.
+- **Limits:** source plus screenshots; no live Compose test, TalkBack, large-font, narrow, keyboard or inset run. The APK hash matches the commit message; no rebuild was performed under this review.
+
+The tested default cancel/retry path passes. The reflow residual is recorded in the handoff for a later slice.

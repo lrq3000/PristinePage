@@ -74,9 +74,9 @@ The orientation stage has three evaluated inputs:
 
 - **EXIF**: the existing T04 decode contract applies EXIF orientation exactly once and records the normalized source binding. Batch processing therefore treats the decoded raster as the EXIF-corrected baseline and never applies an EXIF rotation a second time. EXIF is evidence that the baseline is already upright, not an extra user turn.
 - **Tesseract OSD**: the bundled `ocr-app-standard-r28c` catalog contains 124 language packs and no `osd.traineddata`. The standard OCR engine therefore cannot run OSD without a separately approved asset and catalog update. The design keeps an `OSD_IF_AVAILABLE` choice and reports `OSD_DATA_UNAVAILABLE`; this slice does not call an unverified native OSD path.
-- **Compact text-line heuristic**: a pure core detector builds a bounded luma grid, finds candidate horizontal text lines for the axis-aligned and sideways cases, and requires repeated line-shaped bands before accepting a sideways result. The direction between 90° and 270° is decided from the larger blank margin (the line-start margin), and only when the margin evidence is clear. Without clear evidence it returns no rotation with `ORIENTATION_AMBIGUOUS`. It deliberately does not flip a page by 180°: a row-projection heuristic cannot distinguish upright from upside-down text reliably, and a wrong 180° flip is worse than leaving the page for the user.
+- **Compact text-line heuristic**: a pure core detector builds a bounded luma grid, finds candidate horizontal text lines for the axis-aligned and sideways cases, and requires repeated line-shaped bands before accepting a sideways result. The direction between 90° and 270° is decided from the larger blank margin (treated as the line-start margin under a left-to-right assumption), and only when the margin evidence is clear. Without clear evidence it returns no rotation with `ORIENTATION_AMBIGUOUS`. The LTR assumption is a recorded limit: a right-to-left page or an LTR page whose trailing margin is larger can receive the opposite sideways turn. A later slice should corroborate the leading side or show an explicit warning. It deliberately does not flip a page by 180°: a row-projection heuristic cannot distinguish upright from upside-down text reliably, and a wrong 180° flip is worse than leaving the page for the user.
 
-This is a best-effort detector, not an OSD replacement. Its limits are recorded in the handoff: 180° and symmetric 90°/270° pages may remain unrotated, and vertical-script pages are rejected rather than rotated.
+This is a best-effort detector, not an OSD replacement. Its limits are recorded in the handoff: 180° and symmetric 90°/270° pages may remain unrotated; portrait vertical-script columns are rejected. Landscape vertical-script columns are not distinguished from a sideways horizontal page by the current guard.
 
 ### Illumination and color
 
@@ -119,11 +119,13 @@ Boundary reviews: one independent UI review of the capture/progress contract and
 ## Known limits of this slice
 
 - No `osd.traineddata` is bundled; OSD remains an explicit, unavailable option.
-- 180° and symmetric sideways cases are not auto-flipped. A page that was already landscape before a sideways rotation remains portrait after the guess and is therefore left unrotated by the conservative landscape check.
+- 180° and symmetric sideways cases are not auto-flipped. A page that was already landscape before a sideways rotation remains portrait after the guess and is therefore left unrotated by the conservative landscape check. The device symmetric fixture is EXIF-normalized to portrait, so the sideways symmetric ambiguity is covered by the host test rather than that device page.
+- The sideways 90°/270° direction assumes a left-to-right leading margin. RTL pages and LTR pages with a larger trailing margin can receive the opposite sideways turn with a confident status. Landscape vertical-script columns are not rejected by the current guard. Both remain review residuals for a later slice.
 - `NEURAL_DOC_QUAD` uses the existing DocQuad detector when it is installed and runnable; no model was installed or exercised in this slice. A saved automatic perspective does not record whether the corners came from the classical or neural proposal.
 - OCR enrollment is asynchronous; batch progress ends at `QUEUED`, and the album/editor shows actual recognition state. The selected-folder path saves the pages but marks OCR unavailable because that durable recognizer is currently bound to the default library.
 - A failed page is still published with its whole-image/original recipe so the user does not lose it; the failure is visible in the batch pass, not as a second destructive action.
-- Real LDPlayer execution of this candidate is not claimed by the host-test evidence alone.
+- A controlled synthetic LDPlayer journey was executed on the final candidate; its results and remaining limits are in [the host and device record](../../../validation/ui/batch-import-auto.md) and the handoff. Real-photo, camera, native neural, selected-folder and accessibility acceptance remain outside this slice.
+- The review pane is not reflow-safe for large fonts, rejected-import issue rows or larger navigation-bar insets; the default 1280x720 cancel path is fixed and device-tested.
 
 ## Exact asset need
 
