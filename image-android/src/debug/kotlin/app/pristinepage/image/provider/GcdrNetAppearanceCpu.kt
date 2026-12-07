@@ -40,6 +40,7 @@ class GcdrNetAppearanceCpu(root: Path) : ProviderAppearanceRuntime, AutoCloseabl
     override val runtime: String get() = GcdrNetGc.RUNTIME
     override val precision: String get() = GcdrNetGc.PRECISION
     override val assetBytes: Long get() = GcdrNetGc.ASSET_BYTES
+    override val returnsDetachedImage: Boolean get() = true
 
     override fun availability(checkpoint: () -> Unit): ProviderAppearanceRuntime.Availability {
         checkpoint()

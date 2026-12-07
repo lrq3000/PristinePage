@@ -9,7 +9,9 @@ import app.pristinepage.core.recipe.BezierContour
 import app.pristinepage.core.recipe.GcdrNetGc
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.SourceBinding
+import app.pristinepage.image.render.AppearanceEngine
 import app.pristinepage.image.render.GeometryEngine
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -95,5 +97,32 @@ class AlbumArtifactEncoderAdmissionTest {
             appearanceCharge(), PixelSize(4032, 3024), fullFrame = false, genericGeometryCharge = geometryCharge,
         )
         assertTrue("The camera-source boundary must refuse before freeze: $peak", peak > 192L * 1024 * 1024)
+    }
+
+    @Test fun genericGeometryChargeIsIncludedAndIsolated() {
+        val output = PixelSize(1024, 768)
+        val source = PixelSize(4000, 3000)
+        val geometry = GeometryRecipe.None(SourceBinding("d".repeat(64), source, "srgb-v1"))
+        val classical = Recipe(geometry = geometry)
+        val geometryCharge = GeometryEngine.ordinaryCharge(geometry, output)
+        val appearanceCharge = AppearanceEngine.ordinaryCharge(classical, output, null)
+        val classicalWithout = AlbumArtifactEncoder.classicalJpegPeakBytes(output, 1_000_000L, source, 1, 0L, appearanceCharge)
+        val classicalWith = AlbumArtifactEncoder.classicalJpegPeakBytes(output, 1_000_000L, source, 1, geometryCharge, appearanceCharge)
+        assertEquals("Classical admission must include exactly the geometry charge", geometryCharge, classicalWith - classicalWithout)
+        val fullOutput = PixelSize(4000, 3000)
+        val fullGeometry = GeometryEngine.ordinaryCharge(geometry, fullOutput)
+        val fullAppearance = AppearanceEngine.ordinaryCharge(classical, fullOutput, null)
+        val fullPeak = AlbumArtifactEncoder.classicalJpegPeakBytes(
+            fullOutput, 1_000_000L, source, 1, fullGeometry, fullAppearance,
+        )
+        assertTrue("The 12 MP classical generic path must refuse the ordinary ledger", fullPeak > 192L * 1024 * 1024)
+
+        val providerWithout = AlbumArtifactEncoder.providerJpegPeakBytes(
+            output, 1_000_000L, source, 1, appearanceCharge, source, fullFrame = false, genericGeometryCharge = 0L,
+        )
+        val providerWith = AlbumArtifactEncoder.providerJpegPeakBytes(
+            output, 1_000_000L, source, 1, appearanceCharge, source, fullFrame = false, genericGeometryCharge = geometryCharge,
+        )
+        assertEquals("Provider generic admission must include exactly the geometry charge", geometryCharge, providerWith - providerWithout)
     }
 }

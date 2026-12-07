@@ -94,6 +94,18 @@ class AppearanceEngine(private val budget: ImageAllocationBudget, internal val p
                 checkpoint()
                 records.add(StageRecord(step.id, 1, step.provider, step.outcome, size, size, step.warnings))
             }
+            // A provider that returns a new packed image and is the only non-identity
+            // step already owns a detached result. Transfer that image directly
+            // instead of allocating a second packed copy and a third constructor
+            // copy; the provider output remains owned by the AppearanceRaster.
+            if (steps.size == 1 && steps[0].kind == Kind.PROVIDER && provider?.returnsDetachedImage == true) {
+                checkpoint()
+                val output = current
+                // The delivered image is the intermediate reference; clear it so
+                // the failure path does not close the transferred lease.
+                intermediate = null
+                return AppearanceRaster(output, records, budget, reservation, failure).also { delivered = true }
+            }
             // Core exact-off/flat paths may legally retain their input. Always detach the final packed image so an AppearanceRaster cannot outlive an untransferred decoder/geometry permit or retain arbitrary row padding behind a3N charge.
             val packed = ByteArray((3L * n).toInt())
             for (y in 0 until size.height) {

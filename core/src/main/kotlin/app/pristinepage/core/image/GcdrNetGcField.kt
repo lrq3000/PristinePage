@@ -198,7 +198,7 @@ object GcdrNetGcField {
             }
         }
         checkpoint()
-        return RgbImage(width, height, width * 3, output)
+        return RgbImage.owned(width, height, width * 3, output)
     }
 
     /** One strip of the frozen gain/blend arithmetic. [userAt] is null only when the caller already built the per-strip guard. */

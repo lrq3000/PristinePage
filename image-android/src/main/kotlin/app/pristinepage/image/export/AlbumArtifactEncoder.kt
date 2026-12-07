@@ -80,7 +80,13 @@ class AlbumArtifactEncoder internal constructor(
         val appearanceCharge = AppearanceEngine.ordinaryCharge(recipe, size, appearance)
         val learned = recipe.geometry as? GeometryRecipe.RoughCropDewarp
         if (learned == null) {
-            if (recipe.appearance !is AppearanceRecipe.ProviderAppearanceV1) return codec + 3L * size.pixelCount
+            if (recipe.appearance !is AppearanceRecipe.ProviderAppearanceV1) {
+                val source = render.checkedOriginal(page)
+                val encoded = source.inspection.encodedSize
+                val geometryCharge = GeometryEngine.ordinaryCharge(recipe.geometry, size)
+                return classicalJpegPeakBytes(size, source.byteCount, encoded, source.inspection.exifOrientation,
+                    geometryCharge, appearanceCharge)
+            }
             // A provider appearance is composed after the full source decode. The
             // output-sized charge alone can admit a COMPACT export that then fails
             // after freeze, so include the same source/decode owners as the learned
@@ -203,6 +209,15 @@ class AlbumArtifactEncoder internal constructor(
     companion object {
         val PROFILE = OrdinaryExportProfile("classical-v1", "rgb8-v1", "android-cpu", "binary64")
         val PDF = AlbumPdf.DEFAULT
+
+        /** Classical JPEG/ZIP peak: the generic coordinator holds the full decode, geometry and appearance charges together. */
+        internal fun classicalJpegPeakBytes(size: PixelSize, sourceBytes: Long, encoded: PixelSize,
+            exifOrientation: Int, geometryCharge: Long, appearanceCharge: Long): Long {
+            val codec = pngNativeBytes(size.width, size.height)
+            val decode = DecodeAdmission.estimate(sourceBytes, encoded.width.toLong(), encoded.height.toLong(), exifOrientation)
+            return maxOf(sourceParserBytes(sourceBytes), decode.bytes + geometryCharge + appearanceCharge,
+                appearanceCharge + codec + compressedJpegLimitBytes(size))
+        }
 
         /** The coordinator's exact full-frame provider branch: None, no turn, output equal to the normalized source. */
         internal fun providerFullFrame(recipe: Recipe, output: PixelSize, normalized: PixelSize): Boolean =

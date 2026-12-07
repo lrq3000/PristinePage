@@ -244,6 +244,45 @@ class RenderCoordinatorTest {
         assertEquals(1, f.decodes)
     }
 
+    @Test fun providerFullFrameOnADifferentDecodeLedgerUsesTheGenericPath() = runTest {
+        val f = Fixture(16, 12, capacity = 192L * 1024 * 1024)
+        f.decodeAdmissionBudget = ImageAllocationBudget(192L * 1024 * 1024)
+        var decodeHeldDuringAppearance = -1L
+        val provider = object : app.pristinepage.image.provider.ProviderAppearanceRuntime {
+            override val reference = GcdrNetGc.reference
+            override val runtime = GcdrNetGc.RUNTIME
+            override val precision = GcdrNetGc.PRECISION
+            override val assetBytes = GcdrNetGc.ASSET_BYTES
+            override fun availability(checkpoint: () -> Unit) = app.pristinepage.image.provider.ProviderAppearanceRuntime.Availability.READY
+            override fun importModel(checkpoint: () -> Unit, source: () -> java.io.InputStream) = Unit
+            override fun workspaceBytes(width: Int, height: Int) = GcdrNetGc.streamedWorkspaceBytes(width, height)
+            override fun render(input: RgbImage, recipe: AppearanceRecipe.ProviderAppearanceV1,
+                protection: app.pristinepage.core.image.ProtectionMask?, checkpoint: () -> Unit): RgbImage {
+                decodeHeldDuringAppearance = f.decodeAdmissionBudget.usedBytes
+                return GcdrNetGcField.compose(input, floatArrayOf(.5f, .5f, .5f), 1, 1, recipe.strength, protection, autoProtect = false)
+            }
+        }
+        val recipe = Recipe(
+            geometry = GeometryRecipe.None(f.binding),
+            appearance = AppearanceRecipe.ProviderAppearanceV1(
+                GcdrNetGc.PROVIDER_ID, GcdrNetGc.CONTRACT_VERSION, GcdrNetGc.ASSET_SHA256,
+                GcdrNetGc.VARIANT_ID, GcdrNetGc.PROFILE_SHA256, GcdrNetGc.MEDIUM,
+            ),
+        )
+        val request = f.request(recipe, PixelSize(16, 12)).copy(
+            output = OutputSpec(PixelSize(16, 12), RenderPurpose.EXPORT), generation = 0,
+        )
+        f.coordinator(UnconfinedTestDispatcher(testScheduler), appearance = provider).render(request).use { result ->
+            assertEquals(RenderStatus.OK, result.status)
+            assertEquals(listOf("source_decode_v1", "geometry_none_v1", "gcdr_gc"), result.stages.map { it.stageId })
+            assertEquals("EXACT_PERMUTATION", result.stages.single { it.stageId == "geometry_none_v1" }.outcome)
+            assertTrue(f.budget.usedBytes > 0)
+            assertTrue("The source decode must remain held on its own ledger through appearance", decodeHeldDuringAppearance > 0)
+        }
+        assertEquals(0L, f.budget.usedBytes)
+        assertEquals(0L, f.decodeAdmissionBudget.usedBytes)
+    }
+
     @Test fun ocrCanRenderA12MegapixelSourceWithoutKeepingTheDecodeChargeThroughAppearance() = runTest {
         val pixels = ByteArray(3024 * 4032 * 3) { if (it % 3 == 1) 120 else 60 }
         val f = Fixture(3024, 4032, pixels, capacity = 192L * 1024 * 1024)

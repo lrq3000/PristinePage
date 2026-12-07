@@ -123,7 +123,8 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
                     if (request.output.purpose == RenderPurpose.EXPORT && request.fallback == FallbackPolicy.FAIL &&
                         request.protectionMaskId == null && request.recipe.geometry is GeometryRecipe.None &&
                         request.recipe.geometry.outputQuarterTurns == 0 && request.recipe.appearance is AppearanceRecipe.ProviderAppearanceV1 &&
-                        appearance.provider != null && request.output.size == info.normalizedSize
+                        appearance.provider != null && request.output.size == info.normalizedSize &&
+                        decoded.chargedOn(geometry.budget) > 0
                     ) {
                         sourceTransferred = true
                         return renderProviderFullFrame(decoded, checkpoint)

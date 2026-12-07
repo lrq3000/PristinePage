@@ -20,6 +20,9 @@ interface ProviderAppearanceRuntime {
     val precision: String
     val assetBytes: Long
 
+    /** True only when render() returns a new packed image owned by the caller, not a retained/borrowed input. */
+    val returnsDetachedImage: Boolean get() = false
+
     fun availability(checkpoint: () -> Unit = {}): Availability
 
     fun importModel(checkpoint: () -> Unit = {}, source: () -> InputStream)
