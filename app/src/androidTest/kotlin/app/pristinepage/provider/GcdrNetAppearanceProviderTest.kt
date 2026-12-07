@@ -52,7 +52,7 @@ class GcdrNetAppearanceProviderTest {
             "shadow-gradient", "low-contrast-text", "large-soft-shadow", "large-page-shadow",
         )
         assertEquals(8, sourceNames.size)
-        val output = File(checkNotNull(app.getExternalFilesDir(null)), "gcdrnet-appearance-$id").apply { check(mkdirs()) }
+        val output = File(checkNotNull(app.getExternalFilesDir(null)), "gcdrnet-appearance-$id").apply { check(isDirectory || mkdirs()) }
         val record = StringBuilder()
         val memoryRecord = StringBuilder()
         val baseline = memorySample()
