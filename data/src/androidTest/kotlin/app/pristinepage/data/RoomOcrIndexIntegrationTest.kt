@@ -158,6 +158,25 @@ class RoomOcrIndexIntegrationTest {
         }
     }
 
+    @Test fun portableExportRefusesWhileAPageOrientationReviewIsPending() = runBlocking {
+        val database = Room.inMemoryDatabaseBuilder(context, PristineDatabase::class.java).build()
+        try {
+            val sql = database.openHelper.writableDatabase
+            val page = seedQueuePage(sql)
+            database.pageOrientationReviews().insert(PageOrientationReviewRow(
+                PAGE, "orientation_unresolved", 1, page.recipeHash, orientationSignature(page.recipe), 0,
+            ))
+            val catalog = app.pristinepage.data.library.RoomLibrarySavedCatalog(database)
+            assertThrows(app.pristinepage.data.library.OrientationReviewPendingException::class.java) {
+                runBlocking { catalog.capture(requireNoOrientationReview = true) }
+            }
+            // A non-portable private read remains available; only the portable copy/move boundary is blocked.
+            assertTrue(catalog.capture().albums.isNotEmpty())
+        } finally {
+            database.close()
+        }
+    }
+
     @Test fun freshIndexOnlyReturnsLivePageRevisionAndRollsBackTogetherWithText() {
         val database = Room.inMemoryDatabaseBuilder(context, PristineDatabase::class.java).build()
         try {

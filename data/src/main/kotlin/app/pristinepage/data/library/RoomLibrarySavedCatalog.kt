@@ -50,15 +50,16 @@ internal class RoomLibrarySavedCatalog(private val database: CatalogRoomDatabase
         val revisionCount: Int get() = admitted.size
     }
 
-    suspend fun capture(): Snapshot = withContext(Dispatchers.IO) {
+    suspend fun capture(requireNoOrientationReview: Boolean = false): Snapshot = withContext(Dispatchers.IO) {
         val checkpoint = { coroutineContext.ensureActive() }
-        metadata.transaction { captureInTransaction(checkpoint) }
+        metadata.transaction { captureInTransaction(checkpoint, requireNoOrientationReview) }
     }
 
-    internal fun captureInTransaction(checkpoint: () -> Unit): Snapshot {
+    internal fun captureInTransaction(checkpoint: () -> Unit, requireNoOrientationReview: Boolean = false): Snapshot {
         check(database.inTransaction())
         return run {
             val sql = database.openHelper.readableDatabase
+            if (requireNoOrientationReview) requireNoPendingOrientationReview(sql)
             LibrarySnapshotAdmission.verifyInTransaction(sql, checkpoint)
             val originals = LinkedHashMap<String, SourceBlobRow>()
             val sources = LinkedHashMap<String, SourceRow>()
@@ -331,6 +332,21 @@ internal class RoomLibrarySavedCatalog(private val database: CatalogRoomDatabase
     private fun requireAlbumTitle(title: String) {
         try { requireStoredAlbumTitle(title) }
         catch (_: IllegalArgumentException) { invalid() }
+    }
+
+    /**
+     * The portable v8 catalog has no page-level orientation stop. A backup or move must not silently restore a marked
+     * page as an ordinary OCR candidate. The temporary pre-OSD policy is to refuse the portable operation until the
+     * user reviews the page; a later portable representation can replace this gate.
+     */
+    private fun requireNoPendingOrientationReview(sql: SupportSQLiteDatabase) {
+        val table = sql.query(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='PageOrientationReview' LIMIT 1",
+        ).use { it.moveToFirst() }
+        if (!table) return
+        sql.query("SELECT 1 FROM PageOrientationReview LIMIT 1").use {
+            if (it.moveToFirst()) throw OrientationReviewPendingException()
+        }
     }
 
     private fun invalid(): Nothing = fail(OperationErrorCode.INTEGRITY_FAILED, "library_saved_catalog_invalid")

@@ -73,6 +73,7 @@
     <string name="library_backup_no_space">There is not enough space to create this backup. Free up space or choose another folder. Your library was not changed.</string>
     <string name="library_backup_needs_verification">PristinePage could not confirm the backup. Check the destination in Files. The operation will not be repeated automatically.</string>
     <string name="library_backup_retention_incomplete">The backup was verified, but PristinePage could not clear its temporary files.</string>
+    <string name="library_backup_orientation_review">Review the orientation of every page before exporting or moving the library. Your library was not changed.</string>
     <plurals name="library_backup_unresolved">
         <item quantity="one">%d earlier backup attempt could not be verified.</item>
         <item quantity="other">%d earlier backup attempts could not be verified.</item>
