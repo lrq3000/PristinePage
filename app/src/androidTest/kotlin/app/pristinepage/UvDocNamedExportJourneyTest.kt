@@ -36,7 +36,9 @@ class UvDocNamedExportJourneyTest {
         val budget = app.services.budget
         val memory = checkNotNull(app.getSystemService(ActivityManager::class.java))
         assertEquals(ApplicationImageBudget.create(memory.largeMemoryClass).capacityBytes, budget.capacityBytes)
-        val neural = NeuralPageDetection.open(app, budget)
+        val runtime = app.services.providerAppearanceRuntime()
+        val neural = if (runtime != null) NeuralPageDetection.open(app, budget, runtime)
+            else NeuralPageDetection.openWithoutAppearance(app, budget)
         assertEquals(NeuralPageDetection.Availability.READY, neural.curvedAvailability())
         val root = Files.createTempDirectory(app.cacheDir.canonicalFile.toPath(), "uvdoc-export-").toFile()
         val files = File(root, "files")

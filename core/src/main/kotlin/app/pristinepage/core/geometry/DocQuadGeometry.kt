@@ -51,7 +51,12 @@ object DocQuadGeometry {
         val frame = Frame(source)
         val peaks = List(4) { channel -> locatePeak(cornerHeatmaps, channel * CELLS, checkpoint) }
         val head = peaks.map { it.center }
-        // Heatmap labels use nominal model coordinates, not the destination-center convention of the input sampler.
+        // The trained labels use nominal input-grid coordinates: a heatmap cell centre (cell + .5) scaled by four,
+        // without the destination-centre -.5 that preprocess applies to its RGB samples. That half-pixel term belongs
+        // to the sampler convention, not to the label convention; subtracting it again would bias every decoded corner
+        // by half a source pixel. The desktop host oracle and
+        // labeledHeadCoordinatesUseTheNominalInverseWithoutAPixelCenterAdjustment pin this contract, and raw-head parity
+        // compares tensors rather than decoded corners.
         val points = head.map { PointPx((it.x * 4 - frame.x) / frame.scale, (it.y * 4 - frame.y) / frame.scale) }
         val quad = QuadPx(points[0], points[1], points[2], points[3])
         try { QuadValidation.validate(quad, source) }

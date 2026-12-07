@@ -215,7 +215,9 @@ internal class SelectedAtelierDraftActions(
         PhotoSelection.Rejected(OperationError(OperationErrorCode.INVALID_INPUT, false, "invalid_photo_selection", null))
 
     private fun renderer(originals: ScopedCommittedOriginals): DefaultRenderCoordinator {
-        val neural = NeuralPageDetection.open(app, budget, (app as? PristinePageApplication)?.services?.providerAppearanceRuntime())
+        val runtime = (app as? PristinePageApplication)?.services?.providerAppearanceRuntime()
+        val neural = if (runtime != null) NeuralPageDetection.open(app, budget, runtime)
+            else NeuralPageDetection.openWithoutAppearance(app, budget)
         return DefaultRenderCoordinator(SourceDecoder(originals, inspector, budget), neural.geometryEngine(),
             AppearanceEngine(budget, neural.appearanceRuntime()), queue = decodeQueue)
     }
