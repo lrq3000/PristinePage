@@ -89,6 +89,16 @@ REVIEWED_EMAIL_FALSE_POSITIVES = {
      b"app/src/test/kotlin/app/pristinepage/ocr/SavedOcrSchedulingTest.kt",
      "e31547e90b861521714e34b5ab19bdac2b5962a85d211df0c5efbea58a7d64e5"):
         b"this@" + b"SavedOcrSchedulingTest.page",
+    # The feature branch's main-synchronization merge re-adds the same two lines
+    # relative to its own first parent.
+    ("40633216490ba2c8d361fd6fef538c0857d34834",
+     b"app/src/test/kotlin/app/pristinepage/ocr/SavedOcrSchedulingTest.kt",
+     "68a3515d4257c9b722b59b8db25989f9b152bdeefeef7ac7c76161e11c30f0fc"):
+        b"this@" + b"SavedOcrSchedulingTest.document",
+    ("40633216490ba2c8d361fd6fef538c0857d34834",
+     b"app/src/test/kotlin/app/pristinepage/ocr/SavedOcrSchedulingTest.kt",
+     "e31547e90b861521714e34b5ab19bdac2b5962a85d211df0c5efbea58a7d64e5"):
+        b"this@" + b"SavedOcrSchedulingTest.page",
 }
 LOCAL_PATH = re.compile(rb"(?:[a-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+|/(?:home|Users)/)[^\\/ \t\r\n`]+", re.I)
 COMMIT_TOKEN = re.compile(rb"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])", re.I)
