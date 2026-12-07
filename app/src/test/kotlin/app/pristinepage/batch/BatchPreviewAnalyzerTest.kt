@@ -106,8 +106,12 @@ class BatchPreviewAnalyzerTest {
             pixels[index] = 0xFF.toByte(); pixels[index + 1] = 0xFF.toByte(); pixels[index + 2] = 0xFF.toByte()
         }
         for (y in 80 until 360) {
+            val line = (y - 80) / 20
             if ((y - 80) % 20 >= 10) continue
-            for (x in 70 until 270) {
+            // Ragged right edges let the detector identify the left-hand line start; a fully justified block
+            // would be ambiguous under the conservative direction gate.
+            val end = 270 - (line % 3) * 12
+            for (x in 70 until end) {
                 val index = (y * width + x) * 3
                 pixels[index] = 0; pixels[index + 1] = 0; pixels[index + 2] = 0
             }

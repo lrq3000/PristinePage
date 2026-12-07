@@ -21,8 +21,9 @@ data class OrientationEvidence(
  *
  * The detector only asks whether the dominant repeated dark bands look like horizontal text lines. It never guesses
  * 180 degrees: row projection is symmetric under that flip, and a wrong 180-degree rotation is worse than leaving the
- * page for the user. A sideways result additionally requires a clearly larger leading blank margin, which is the
- * line-start margin in the corrected frame. Without that evidence the page stays unrotated.
+ * page for the user. A sideways result requires both a clearly larger blank and line-start alignment on that same
+ * side; the larger blank alone is not assumed to be the leading margin. Without both pieces of evidence the page stays
+ * unrotated. Landscape vertical columns are rejected before any sideways proposal is accepted.
  */
 object TextLineOrientation {
     @JvmStatic @JvmOverloads fun detect(grid: SampleGrid, checkpoint: () -> Unit = {}): OrientationEvidence {
@@ -31,6 +32,12 @@ object TextLineOrientation {
         // A page that is still portrait after the candidate rotation is far more likely to be upright vertical text
         // than a sideways-scanned page. Only a landscape sample is eligible for a quarter-turn.
         val sidewaysAllowed = grid.width >= grid.height * 1.05
+        // Vertical script on a landscape page is a column layout, not a sideways horizontal page. Reject it before
+        // the sideways candidate can turn the columns into regular bands; the later both-null check only covered the
+        // portrait column case.
+        if (sidewaysAllowed && sidewaysColumnLike(grid, ink, checkpoint, requiredCoverage = 0.95)) {
+            return OrientationEvidence(0, false, OrientationReason.VERTICAL_TEXT, 0.0, 1.0)
+        }
         val sideways = if (sidewaysAllowed) candidate(grid, ink, sideways = true, checkpoint) else null
         val chosen = when {
             upright == null && sideways == null -> {
@@ -47,18 +54,30 @@ object TextLineOrientation {
             else -> return OrientationEvidence(0, false, OrientationReason.AMBIGUOUS, 0.0, 1.0)
         }
         if (!chosen.sideways) return OrientationEvidence(0, true, OrientationReason.TEXT_LINES, chosen.score, 1.0)
-        val direction = sidewaysDirection(grid, ink, checkpoint)
+        val direction = sidewaysDirection(grid, ink, chosen, checkpoint)
             ?: return OrientationEvidence(0, false, OrientationReason.AMBIGUOUS, chosen.score, 1.0)
         return OrientationEvidence(direction.first, true, OrientationReason.SIDEWAYS_MARGIN, chosen.score, direction.second)
     }
 
-    private data class Candidate(val sideways: Boolean, val score: Double)
+    private data class Candidate(
+        val sideways: Boolean,
+        val score: Double,
+        val lineLow: IntArray? = null,
+        val lineHigh: IntArray? = null,
+    )
 
     /**
      * The corrected column order is the source row order (one turn uses it directly, the other reverses it). The
-     * larger leading blank row is treated as the line-start margin; without a clear difference no turn is applied.
+     * line-start edge is identified by the aligned band ends, not by the larger blank alone. The larger blank must be
+     * on that same side, and the direction is then chosen so that this leading edge moves to the left. Without clear
+     * alignment or with the larger blank on the trailing side, no turn is applied.
      */
-    private fun sidewaysDirection(grid: SampleGrid, ink: BooleanArray, checkpoint: () -> Unit): Pair<Int, Double>? {
+    private fun sidewaysDirection(
+        grid: SampleGrid,
+        ink: BooleanArray,
+        candidate: Candidate,
+        checkpoint: () -> Unit,
+    ): Pair<Int, Double>? {
         val counts = IntArray(grid.height)
         for (y in 0 until grid.height) {
             checkpoint()
@@ -77,9 +96,26 @@ object TextLineOrientation {
         val ratio = if (smaller <= 0.0) larger.coerceAtLeast(1.0) else larger / smaller
         // Require a materially larger margin, not a few noisy rows: a wrong quarter-turn is worse than none.
         if (larger < 4.0 || ratio < 1.35) return null
-        // A larger top blank becomes the left margin after a counterclockwise turn; otherwise the clockwise turn is
-        // the only candidate that keeps the line-start margin on the left.
-        return (if (topBlank > bottomBlank) 3 else 1) to ratio
+        val lowSpread = candidate.lineLow?.let(::spread) ?: return null
+        val highSpread = candidate.lineHigh?.let(::spread) ?: return null
+        // The aligned band ends are the line starts. If both ends are equally aligned (justified text), the leading
+        // side is not known, so the larger margin cannot be trusted.
+        val lineStartsAtTop = when {
+            highSpread < lowSpread -> true
+            lowSpread < highSpread -> false
+            else -> return null
+        }
+        // The larger blank must be the leading (line-start) margin, not a larger trailing margin.
+        if (lineStartsAtTop && topBlank <= bottomBlank) return null
+        if (!lineStartsAtTop && bottomBlank <= topBlank) return null
+        // The top side is the original left in the clockwise candidate, so moving it left needs three quarter-turns.
+        return (if (lineStartsAtTop) 3 else 1) to ratio
+    }
+
+    private fun spread(values: IntArray): Int {
+        val low = values.minOrNull() ?: return Int.MAX_VALUE
+        val high = values.maxOrNull() ?: return Int.MAX_VALUE
+        return high - low
     }
 
     private fun candidate(grid: SampleGrid, ink: BooleanArray, sideways: Boolean, checkpoint: () -> Unit): Candidate? {
@@ -115,7 +151,11 @@ object TextLineOrientation {
         }
         if (start >= 0) bands += intArrayOf(start, last)
         if (bands.isEmpty()) return null
-        val aspects = bands.mapNotNull { band ->
+        // Keep the line extents for the sideways direction: the aligned end is the line start, and the larger blank
+        // must sit on that same side. Upright candidates do not need the direction evidence.
+        val lineLow = if (sideways) IntArray(bands.size) else null
+        val lineHigh = if (sideways) IntArray(bands.size) else null
+        val aspects = bands.mapIndexedNotNull { index, band ->
             val from = band[0]
             val to = band[1]
             var low = Int.MAX_VALUE
@@ -124,7 +164,13 @@ object TextLineOrientation {
                 if (minX[row] < low) low = minX[row]
                 if (maxX[row] > high) high = maxX[row]
             }
-            if (low == Int.MAX_VALUE || high < low) null else (high - low + 1).toDouble() / (to - from + 1)
+            if (low == Int.MAX_VALUE || high < low) null else {
+                if (lineLow != null && lineHigh != null) {
+                    lineLow[index] = low
+                    lineHigh[index] = high
+                }
+                (high - low + 1).toDouble() / (to - from + 1)
+            }
         }.sorted()
         if (aspects.isEmpty()) return null
         val medianAspect = aspects[aspects.size / 2]
@@ -145,11 +191,20 @@ object TextLineOrientation {
         // A broad ink block can satisfy the aspect ratio without repeated lines. Requiring more than one band, or one
         // band that spans less than the full candidate height, keeps single photographs from becoming "sideways text".
         if (bands.size == 1 && (end - first + 1) >= rows * 9 / 10) return null
-        return Candidate(sideways, medianAspect)
+        return Candidate(sideways, medianAspect, lineLow, lineHigh)
     }
 
-    /** Sideways columns that are tall and narrow are vertical script or a column layout, not a page to rotate. */
-    private fun sidewaysColumnLike(grid: SampleGrid, ink: BooleanArray, checkpoint: () -> Unit): Boolean {
+    /**
+     * Columns that are tall and narrow are vertical script or a column layout, not a page to rotate. The landscape
+     * early check uses near-full page coverage so that ordinary sideways text lines, which can span most of the page
+     * width, are not mistaken for vertical columns.
+     */
+    private fun sidewaysColumnLike(
+        grid: SampleGrid,
+        ink: BooleanArray,
+        checkpoint: () -> Unit,
+        requiredCoverage: Double = 0.75,
+    ): Boolean {
         val rows = grid.width
         val counts = IntArray(rows)
         var low = 0
@@ -162,7 +217,7 @@ object TextLineOrientation {
                 high = max(high, counts[x])
             }
         }
-        return low >= 2 && high >= grid.height * 3 / 4
+        return low >= 2 && high >= grid.height * requiredCoverage
     }
 
     private fun inkMask(grid: SampleGrid, checkpoint: () -> Unit): BooleanArray? {

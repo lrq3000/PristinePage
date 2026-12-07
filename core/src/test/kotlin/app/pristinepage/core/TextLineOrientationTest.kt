@@ -31,6 +31,15 @@ class TextLineOrientationTest {
         inLine && x in start until end
     }
 
+    /** Right-aligned lines: the right edge is the aligned line start; the left edge is the ragged end. */
+    private fun rightAligned(leftMargin: Int = 60, rightMargin: Int = 30): SampleGrid = grid(width, height) { x, y ->
+        val line = (y - 40) / 28
+        val inLine = y in 40 until 300 && (y - 40) % 28 < 12
+        val start = leftMargin + (line % 3) * 20
+        val end = width - rightMargin
+        inLine && x in start until end
+    }
+
     private fun rotateClockwise(source: SampleGrid): SampleGrid = grid(source.height, source.width) { x, y ->
         val value = source.packedRgb(y, source.height - 1 - x)
         value == 0
@@ -74,6 +83,51 @@ class TextLineOrientationTest {
         assertEquals(0, evidence.turns)
         assertTrue(evidence.confident)
         assertEquals(OrientationReason.TEXT_LINES, evidence.reason)
+    }
+
+    @Test fun upsideDownPageWithAsymmetricVerticalMarginsIsStillNeverFlipped() {
+        // The top and bottom page margins are deliberately different; row projection alone still cannot prove
+        // uprightness, so the conservative detector must not guess 180 degrees.
+        val asymmetric = grid(width, height) { x, y ->
+            val line = (y - 20) / 28
+            val inLine = y in 20 until 260 && (y - 20) % 28 < 12
+            val end = width - 30 - (line % 3) * 20
+            inLine && x in 60 until end
+        }
+        val evidence = TextLineOrientation.detect(rotateHalf(asymmetric))
+        assertEquals(0, evidence.turns)
+        assertTrue(evidence.confident)
+        assertEquals(OrientationReason.TEXT_LINES, evidence.reason)
+    }
+
+    @Test fun largerTrailingMarginOnAClockwisePageStaysUnrotated() {
+        // Left-aligned LTR text with a larger right (trailing) margin. The line starts are on the left, so the
+        // larger blank is not the leading margin; a quarter-turn would be a 180-degree-wrong guess.
+        val evidence = TextLineOrientation.detect(rotateClockwise(upright(leftMargin = 30, rightMargin = 60)))
+        assertEquals(0, evidence.turns)
+        assertFalse(evidence.confident)
+        assertEquals(OrientationReason.AMBIGUOUS, evidence.reason)
+    }
+
+    @Test fun rightAlignedTextWithALargerTrailingMarginStaysUnrotated() {
+        // Right-aligned/RTL-style lines with a larger left (trailing) margin. The aligned line starts are on the
+        // right, opposite the larger blank, so the direction is ambiguous without script evidence.
+        val evidence = TextLineOrientation.detect(rotateClockwise(rightAligned(leftMargin = 60, rightMargin = 30)))
+        assertEquals(0, evidence.turns)
+        assertFalse(evidence.confident)
+        assertEquals(OrientationReason.AMBIGUOUS, evidence.reason)
+    }
+
+    @Test fun landscapeVerticalColumnsAreRejected() {
+        val columns = grid(320, 240) { x, y ->
+            // Near-full-height columns distinguish vertical script from ordinary sideways text lines, which span
+            // only the text width. The landscape gate requires 95% coverage.
+            y in 5 until 235 && listOf(30, 80, 130, 180, 230).any { start -> x in start until start + 8 }
+        }
+        val evidence = TextLineOrientation.detect(columns)
+        assertEquals(0, evidence.turns)
+        assertFalse(evidence.confident)
+        assertEquals(OrientationReason.VERTICAL_TEXT, evidence.reason)
     }
 
     @Test fun symmetricSidewaysMarginsRemainUnrotated() {
