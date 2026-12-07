@@ -29,6 +29,15 @@ REVIEWED_HISTORICAL_COMMITS = {
     "128ae48857b6c78a72c94123a46a279c23bd8cec",
     "7c77d70e5b49487cc86fcdab588fd4966a5e5db1",
     "9a9256b75b2979a4f2cb0043fbd08f8e928a0738",
+    # Exact pre-hardening curve/DocQuad integration originals retained only in
+    # local refs (integration/neural-curves-sync-local and related branches).
+    # They are not pushed; their final tree is byte-identical to the hardened
+    # public branch, and public documentation may cite them as provenance.
+    "f93313d27245941217cfc55f44bc6d4a5cf0c53f",
+    "c945804a11af131b065efdc68fb1d18e16ec0da4",
+    "effdd5d1b91255d7b73e18a9ff1ce00336f6fe0f",
+    "76c2332c049a80ba00657d9b34a20aa7bc7676f3",
+    "f85946a0f653412280c15449f853e0c0816087b4",
 }
 EMAIL = re.compile(rb"(?<![\w.+-])[\w.+-]+@(?:[\w-]+\.)+[a-z][a-z0-9-]*", re.I)
 # Trusted exact-diff exceptions, not an allowlist supplied by the candidate. This historical line compares a Kotlin labeled receiver's property, not a mailbox.
