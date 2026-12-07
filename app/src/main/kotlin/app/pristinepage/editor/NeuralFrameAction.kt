@@ -67,8 +67,11 @@ internal class NeuralModelPicker(val service: NeuralPageDetection, val kind: Neu
 @Composable internal fun rememberNeuralModelPicker(kind: NeuralPickerKind): NeuralModelPicker? {
     val context = LocalContext.current
     val app = context.applicationContext as? PristinePageApplication ?: return null
-    val model = remember(app, kind) {
-        NeuralModelPicker(NeuralPageDetection.open(app, app.services.budget, app.services.providerAppearanceRuntime()), kind)
+    val runtime = app.services.providerAppearanceRuntime()
+    val model = remember(app, kind, runtime) {
+        val service = if (runtime != null) NeuralPageDetection.open(app, app.services.budget, runtime)
+            else NeuralPageDetection.openWithoutAppearance(app, app.services.budget)
+        NeuralModelPicker(service, kind)
     }
     val scope = rememberCoroutineScope()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -219,12 +222,21 @@ internal class NeuralModelPicker(val service: NeuralPageDetection, val kind: Neu
         Availability.NEEDS_MODEL -> TextButton(enabled = enabled && !model.importing, onClick = { model.launch() }) {
             Text(stringResource(R.string.neural_import_model))
         }
-        Availability.UNAVAILABLE, Availability.INVALID_MODEL, Availability.INSUFFICIENT_MEMORY -> Text(stringResource(R.string.neural_unavailable))
+        Availability.INVALID_MODEL -> TextButton(enabled = enabled && !model.importing, onClick = { model.launch() }) {
+            Text(stringResource(R.string.neural_repair_model))
+        }
+        Availability.INSUFFICIENT_MEMORY -> Text(stringResource(R.string.neural_detection_memory))
+        Availability.UNAVAILABLE -> Text(stringResource(R.string.neural_unavailable))
         Availability.READY -> Button(enabled = enabled && !busy, modifier = Modifier.testTag("editor-detect-neural"), onClick = {
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                val ticket = session.beginFrameAnalysis(geometry, coroutineContext[Job]) ?: return@launch
                 busy = true
                 message = 0
+                val ticket = session.beginFrameAnalysis(geometry, coroutineContext[Job])
+                if (ticket == null) {
+                    message = R.string.neural_busy
+                    busy = false
+                    return@launch
+                }
                 try {
                     val bitmap = image.bitmap
                     val proposal = withContext(Dispatchers.Default) {

@@ -263,7 +263,9 @@ internal class AtelierCaptureViewModel(
         val choices = automaticRecipes?.load() ?: app.pristinepage.core.recipe.AutomaticRecipe.DEFAULT
         val pages = finished.pages.map { loadDraftPage(issuedAt, finished, it.pageId) }
         val neuralProbe = if (choices.geometry == app.pristinepage.core.recipe.AutomaticGeometryChoice.NEURAL_DOC_QUAD) {
-            val detector = NeuralPageDetection.open(appContext, services.budget)
+            val runtime = (appContext.applicationContext as? app.pristinepage.PristinePageApplication)?.services?.providerAppearanceRuntime()
+            val detector = if (runtime != null) NeuralPageDetection.open(appContext, services.budget, runtime)
+                else NeuralPageDetection.openWithoutAppearance(appContext, services.budget)
             NeuralQuadProbe { image ->
                 withContext(Dispatchers.Default) {
                     val job = currentCoroutineContext()

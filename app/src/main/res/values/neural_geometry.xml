@@ -1,6 +1,9 @@
 <resources>
     <string name="neural_detect_page">Detect page (neural)</string>
     <string name="neural_import_model">Import neural page detector</string>
+    <string name="neural_repair_model">Re-import neural page detector</string>
+    <string name="neural_detection_memory">Not enough image memory for neural page detection. Your frame is unchanged; use the manual frame controls.</string>
+    <string name="neural_busy">Another edit or analysis is in progress. Try again when it completes.</string>
     <string name="neural_review_corners">Review proposed corners</string>
     <string name="neural_accept">Use these corners</string>
     <string name="neural_discard">Keep current frame</string>

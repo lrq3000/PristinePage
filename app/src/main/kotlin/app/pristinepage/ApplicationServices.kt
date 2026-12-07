@@ -119,7 +119,10 @@ class ApplicationServices internal constructor(context: Context, internal val bu
     private val appearanceFactory: (Context, ImageAllocationBudget) -> ProviderAppearanceRuntime?) {
     constructor(context: Context, budget: ImageAllocationBudget, provider: SourceInput,
         appearanceFactory: (Context, ImageAllocationBudget) -> ProviderAppearanceRuntime? = { _, _ -> null }) :
-        this(context, budget, provider, { c, b, runtime -> NeuralPageDetection.open(c, b, runtime) }, appearanceFactory)
+        this(context, budget, provider, { c, b, runtime ->
+            if (runtime != null) NeuralPageDetection.open(c, b, runtime)
+            else NeuralPageDetection.openWithoutAppearance(c, b)
+        }, appearanceFactory)
 
     /** Test and host composition seam with an explicit neural detector factory. */
     constructor(context: Context, budget: ImageAllocationBudget, provider: SourceInput,

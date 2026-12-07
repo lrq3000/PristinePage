@@ -23,13 +23,14 @@ import app.pristinepage.core.recipe.GeometryRecipe
 /** Private optional asset; one store and one detector serialize leases and inference across all editors in the process. All I/O and bitmap work is called off Main. */
 class NeuralPageDetection internal constructor(modelsDirectory: () -> Path, private val budget: ImageAllocationBudget,
     private val supportedBuild: () -> Boolean, cpuAvailable: () -> Boolean,
-    private val appearanceRuntime: ProviderAppearanceRuntime? = null) {
+    private val appearanceRuntime: ProviderAppearanceRuntime? = null,
+    detectionManifest: ProviderManifest = ProviderRegistry.docQuad) {
     enum class Availability { UNSUPPORTED, NEEDS_MODEL, INVALID_MODEL, INSUFFICIENT_MEMORY, READY, UNAVAILABLE }
 
     private val store by lazy {
         ModelAssetStore(modelsDirectory()).also { it.removeInterruptedInstalls() }
     }
-    private val manifest = ProviderRegistry.docQuad.let { it.copy(asset = it.asset.copy(peakInferenceBytes = DocQuadCpuRuntime.reservation)) }
+    private val manifest = detectionManifest.let { it.copy(asset = it.asset.copy(peakInferenceBytes = DocQuadCpuRuntime.reservation)) }
     private val registry by lazy { ProviderRegistry(store, listOf(manifest), cpuAvailable) }
     private val detector by lazy { DocQuadDetector(store, manifest.asset, budget, DocQuadCpuRuntime.inference) }
     private val curved = ProviderRegistry.uvDoc.let { it.copy(asset = it.asset.copy(peakInferenceBytes = UvDocRenderer.NATIVE_BYTES)) }
@@ -79,14 +80,15 @@ class NeuralPageDetection internal constructor(modelsDirectory: () -> Path, priv
             catch (_: SecurityException) { return Availability.UNAVAILABLE }
         return when {
             state.selectable && budget.capacityBytes >= (manifest.asset.peakInferenceBytes ?: Long.MAX_VALUE) -> Availability.READY
-            state.selectable && manifest == curved -> Availability.INSUFFICIENT_MEMORY
+            state.selectable -> Availability.INSUFFICIENT_MEMORY
             state.assetStatus == ModelAssetStatus.ABSENT -> Availability.NEEDS_MODEL
-            state.assetStatus == ModelAssetStatus.INVALID && manifest == curved -> Availability.INVALID_MODEL
+            state.assetStatus == ModelAssetStatus.INVALID -> Availability.INVALID_MODEL
             else -> Availability.UNAVAILABLE
         }
     }
 
-    fun importModel(checkpoint: () -> Unit, source: () -> InputStream) = store.install(manifest.asset, checkpoint, source = source)
+    fun importModel(checkpoint: () -> Unit, source: () -> InputStream) =
+        store.install(manifest.asset, checkpoint, repairInvalid = true, source = source)
     fun importCurvedModel(checkpoint: () -> Unit, source: () -> InputStream) = store.install(curved.asset, checkpoint, repairInvalid = true, source = source)
 
     /** Same detector on a borrowed oriented preview already owned by a pipeline caller; corners are pixels of this image. */
@@ -126,11 +128,35 @@ class NeuralPageDetection internal constructor(modelsDirectory: () -> Path, priv
 
     companion object {
         private var instance: NeuralPageDetection? = null
+
+        /**
+         * Application acquisition with the exact appearance runtime that the UI and renderer already use.
+         * The first successful acquisition establishes the process singleton; a later caller with a different
+         * runtime is a composition error, not permission to swap providers behind live sessions.
+         *
+         * Known limit: that mismatch path throws IllegalStateException from the Compose `remember` in
+         * NeuralFrameAction. No shipped caller supplies a different runtime; every production caller passes
+         * services.providerAppearanceRuntime(). Change this contract before adding a caller with another runtime.
+         */
         @Synchronized fun open(context: Context, budget: ImageAllocationBudget,
-            appearanceRuntime: ProviderAppearanceRuntime? = null): NeuralPageDetection {
-            val app = context.applicationContext
+            appearanceRuntime: ProviderAppearanceRuntime): NeuralPageDetection {
             val existing = instance
-            if (existing != null && (appearanceRuntime == null || existing.appearanceRuntime() != null)) return existing
+            if (existing != null) {
+                check(existing.appearanceRuntime() === appearanceRuntime) {
+                    "The process neural detector was opened with a different appearance runtime; acquire it once with services.providerAppearanceRuntime()"
+                }
+                return existing
+            }
+            return create(context, budget, appearanceRuntime)
+        }
+
+        /** Release composition and isolated host tests: no appearance provider is installed. */
+        @Synchronized fun openWithoutAppearance(context: Context, budget: ImageAllocationBudget): NeuralPageDetection =
+            instance ?: create(context, budget, null)
+
+        private fun create(context: Context, budget: ImageAllocationBudget,
+            appearanceRuntime: ProviderAppearanceRuntime?): NeuralPageDetection {
+            val app = context.applicationContext
             return NeuralPageDetection({ app.noBackupFilesDir.toPath().resolve("geometry-models") }, budget,
                 { DocQuadCpuRuntime.supportedBuild }, DocQuadCpuRuntime::available, appearanceRuntime).also { instance = it }
         }

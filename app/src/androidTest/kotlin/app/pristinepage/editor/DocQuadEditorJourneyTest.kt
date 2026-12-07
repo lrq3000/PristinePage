@@ -24,7 +24,10 @@ import app.pristinepage.capture.PhotoImportKind
 import app.pristinepage.capture.PhotoPickerContract
 import app.pristinepage.core.geometry.GeometrySizing
 import app.pristinepage.core.pipeline.RenderPurpose
+import app.pristinepage.core.recipe.AppearanceRecipe
+import app.pristinepage.core.recipe.GcdrNetGc
 import app.pristinepage.core.recipe.GeometryRecipe
+import app.pristinepage.image.provider.ProviderAppearanceRuntime
 import app.pristinepage.data.model.IngestResult
 import app.pristinepage.image.provider.NeuralPageDetection
 import app.pristinepage.library.ImportLibraryViewModel
@@ -53,7 +56,8 @@ class DocQuadEditorJourneyTest {
         val bytes = model.readBytes()
         assertEquals(13_404_960, bytes.size)
         assertEquals("f0f2f52d7d79ff02d346c8f9d0c9e903407366aeea1747cdcff160c401e3e72a", MessageDigest.getInstance("SHA-256").digest(bytes).toHexString())
-        val detector = NeuralPageDetection.open(app, app.services.budget)
+        val detector = NeuralPageDetection.open(app, app.services.budget,
+            checkNotNull(app.services.providerAppearanceRuntime()))
         assertEquals("First-install witness requires an absent model", NeuralPageDetection.Availability.NEEDS_MODEL, detector.availability())
         fun memory() = File("/proc/self/status").useLines { lines -> lines.filter { it.startsWith("VmHWM:") || it.startsWith("VmRSS:") }.joinToString() }
 
@@ -165,7 +169,8 @@ class DocQuadEditorJourneyTest {
         assumeTrue("Requires the installed qualification model and synthetic input", InstrumentationRegistry.getArguments().containsKey("neuralFixture"))
         val app = instrumentation.targetContext.applicationContext as PristinePageApplication
         assertEquals("Use Files only; do not activate a guest camera", PackageManager.PERMISSION_DENIED, app.checkSelfPermission(Manifest.permission.CAMERA))
-        assertEquals(NeuralPageDetection.Availability.READY, NeuralPageDetection.open(app, app.services.budget).availability())
+        assertEquals(NeuralPageDetection.Availability.READY, NeuralPageDetection.open(app, app.services.budget,
+            checkNotNull(app.services.providerAppearanceRuntime())).availability())
         val graph = app.services.imports()
         assertNull("Do not touch an existing capture draft", graph.store.atelier.pending())
         val owner = compose.runOnUiThread { ViewModelProvider(compose.activity)[AtelierCaptureViewModel::class.java] }
@@ -197,6 +202,141 @@ class DocQuadEditorJourneyTest {
         compose.waitUntil(25_000) { !owner.state.value.open }
         assertArrayEquals(source, graph.store.committedSources.load(page.sourceId).file.readBytes())
         Log.i("DocQuadWitness", "guided capture refused the blank page; original preserved")
+    }
+
+    @Test fun docQuadFrameWithNeuralMediumSavesReopensAndExports(): Unit = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Requires the DocQuad and appearance qualification inputs", args.containsKey("neuralFixture"))
+        val id = UUID.fromString(args.getString("neuralFixture")).toString()
+        val app = instrumentation.targetContext.applicationContext as PristinePageApplication
+        val runtime = checkNotNull(app.services.providerAppearanceRuntime())
+        val detector = NeuralPageDetection.open(app, app.services.budget, runtime)
+        if (detector.availability() != NeuralPageDetection.Availability.READY) {
+            val staged = File(app.cacheDir, "docquad-$id/detector.ort")
+            check(staged.isFile) { "The staged DocQuad detection fixture is absent" }
+            detector.importModel({}) { staged.inputStream() }
+        }
+        assertEquals(NeuralPageDetection.Availability.READY, detector.availability())
+        runtime.importModel({}) {
+            ParcelFileDescriptor.AutoCloseInputStream(
+                instrumentation.uiAutomation.executeShellCommand("cat /data/local/tmp/gcdrnet-$id/gcdrnet_gcnet_sim.onnx"),
+            )
+        }
+        assertEquals(ProviderAppearanceRuntime.Availability.READY, runtime.availability())
+
+        val graph = app.services.imports()
+        val nonce = UUID.randomUUID().toString()
+        val doc = graph.store.documents.createDocument("DocQuad appearance $nonce")
+        val batch = graph.store.imports.beginImport(doc, 1, null)
+        val source = File(app.cacheDir, "docquad-$id/flat.png").readBytes()
+        val root = File(app.cacheDir, "editor-journey-fixtures")
+        check(root.isDirectory || root.mkdirs())
+        val copy = File(root, "$nonce.png")
+        check(copy.createNewFile())
+        try {
+            copy.writeBytes(source)
+            val page = graph.photoImports.importProviderReferences(
+                listOf("content://${app.packageName}.editor-fixtures/$nonce"), batch.parentId,
+            ).single() as IngestResult.Committed
+            val library = compose.runOnUiThread { ViewModelProvider(compose.activity)[ImportLibraryViewModel::class.java].session }
+            compose.waitUntil(20_000) { !library.state.value.loading }
+            compose.runOnUiThread { library.accept(LibraryEvent.Open(doc)) }
+            val pageTag = "original-page-${page.pageId.value}"
+            click(pageTag, scroll = false)
+            val host = compose.runOnUiThread { ViewModelProvider(compose.activity)[EditorViewModel::class.java] }
+            compose.waitUntil(20_000) { host.session.value?.preview?.value?.display != null }
+            val session = checkNotNull(host.session.value)
+            click("editor-tool-shape", false)
+            click("editor-shape-perspective")
+            waitFor("editor-detect-neural")
+            click("editor-detect-neural")
+            waitFor("neural-corner-proposal")
+            compose.onNodeWithText(app.getString(R.string.neural_accept)).performClick()
+            compose.waitUntil(20_000) { session.state.value.draft?.geometry is GeometryRecipe.Perspective }
+            compose.waitUntil(20_000) {
+                val preview = session.preview.value
+                !preview.processing && preview.failure == null && preview.display?.request?.recipe == session.state.value.draft
+            }
+            val docQuadRecipe = checkNotNull(session.state.value.draft)
+            val docQuadDigest = digest(checkNotNull(session.preview.value.display).bitmap)
+
+            click("editor-tool-looks", false)
+            click("editor-look-neural-medium", true)
+            try {
+                compose.waitUntil(45_000) {
+                    val preview = session.preview.value
+                    val appearance = preview.request?.recipe?.appearance as? AppearanceRecipe.ProviderAppearanceV1
+                    val ready = !preview.processing && preview.failure == null &&
+                        appearance?.strength == GcdrNetGc.MEDIUM &&
+                        preview.display?.request == preview.request &&
+                        preview.preview?.stages?.any { it.stageId == "gcdr_gc" && it.outcome == "OK" } == true
+                    ready
+                }
+            } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+                val preview = session.preview.value
+                Log.e("DocQuadAppearanceWitness", "preview timeout processing=${preview.processing} failure=${preview.failure} " +
+                    "appearance=${preview.request?.recipe?.appearance} status=${preview.preview?.status} " +
+                    "stages=${preview.preview?.stages?.map { it.stageId + ":" + it.outcome }} display=${preview.display != null}")
+                throw timeout
+            }
+            val rendered = session.preview.value
+            val applied = checkNotNull(rendered.request).recipe
+            assertEquals(GcdrNetGc.MEDIUM,
+                (applied.appearance as AppearanceRecipe.ProviderAppearanceV1).strength, 0.0)
+            assertEquals(docQuadRecipe.geometry, applied.geometry)
+            val appearanceDigest = digest(checkNotNull(rendered.display).bitmap)
+            assertNotEquals("Neural appearance must change the DocQuad-derived preview", docQuadDigest, appearanceDigest)
+            click("editor-tool-shape", false)
+            compose.onNodeWithTag("atelier-detect-frame").assertExists()
+            compose.onNodeWithTag("atelier-detect-curve").assertExists()
+            Log.i("DocQuadAppearanceWitness", "docquad+gc preview changed: ${docQuadDigest.take(16)} -> ${appearanceDigest.take(16)}")
+
+            click("editor-apply", false)
+            compose.waitUntil(20_000) { session.state.value.page?.recipeRevision == 2L && !session.state.value.dirty }
+            click("editor-back", false)
+            compose.waitUntil(10_000) { host.session.value == null }
+            click(pageTag, false)
+            compose.waitUntil(15_000) { host.session.value?.preview?.value?.display != null }
+            assertEquals(applied, host.session.value!!.state.value.draft)
+            assertArrayEquals(source, graph.store.committedSources.load(page.sourceId).file.readBytes())
+            Log.i("DocQuadAppearanceWitness", "docquad+gc save/reopen exact recipe")
+
+            click("editor-back", false)
+            click("album-export-all", false)
+            click("album-export-format-jpeg", false)
+            click("album-export-generate", false)
+            compose.waitUntil(45_000) {
+                compose.onAllNodesWithText(app.getString(R.string.album_export_verified)).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithTag("album-export-save-as").assertIsEnabled()
+            val artifact = SQLiteDatabase.openDatabase(app.getDatabasePath("pristinepage.db").path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                db.rawQuery("""SELECT s.snapshotId,a.artifactId FROM ExportSnapshot s JOIN ExportArtifact a ON a.snapshotId=s.snapshotId
+                    WHERE s.documentId=? AND s.state='PRIVATE_READY' AND a.state='READY' AND a.mime='image/jpeg'""", arrayOf(doc.value)).use { rows ->
+                    check(rows.moveToFirst())
+                    val file = File(app.filesDir, "store/exports/${UUID.fromString(rows.getString(0))}/${UUID.fromString(rows.getString(1))}.bin")
+                    check(!rows.moveToNext())
+                    file
+                }
+            }
+            val output = checkNotNull(BitmapFactory.decodeFile(artifact.path))
+            try {
+                val expected = GeometrySizing.output(applied.geometry, RenderPurpose.EXPORT, 1024).size
+                assertEquals(expected.width, output.width)
+                assertEquals(expected.height, output.height)
+                Log.i("DocQuadAppearanceWitness", "decoded docquad+gc export ${output.width}x${output.height}, ${artifact.length()} bytes")
+            } finally { output.recycle() }
+        } finally {
+            check(copy.delete())
+        }
+    }
+
+    private fun digest(bitmap: android.graphics.Bitmap): String {
+        val pixels = IntArray(bitmap.width * bitmap.height)
+        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        val buffer = java.nio.ByteBuffer.allocate(pixels.size * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        for (pixel in pixels) buffer.putInt(pixel)
+        return MessageDigest.getInstance("SHA-256").digest(buffer.array()).joinToString("") { "%02x".format(it.toInt() and 255) }
     }
 
     private fun chooseFixture(pickerPackage: String, filename: String) {
@@ -236,18 +376,29 @@ class DocQuadEditorJourneyTest {
         clickNode(checkNotNull(qaRoot()))
         compose.waitUntil(15_000) { named(filename) != null }
         // API 28 DocumentsUI can put INPUT handling on the file list instead of the visible row. Target only the verified synthetic row in the resolved picker.
-        val name = checkNotNull(named(filename))
-        val row = generateSequence(name) { it.parent }.firstOrNull { it.parent?.viewIdResourceName?.endsWith("/dir_list") == true } ?: name
-        check(row.refresh() && row.isVisibleToUser && row.isEnabled && row.packageName?.toString() == pickerPackage)
-        val bounds = Rect().also(row::getBoundsInScreen)
-        check(!bounds.isEmpty)
-        ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand("input tap ${bounds.centerX()} ${bounds.centerY()}")).use {
-            check(it.readBytes().isEmpty())
+        fun tapRow() {
+            val name = checkNotNull(named(filename))
+            val row = generateSequence(name) { it.parent }.firstOrNull { it.parent?.viewIdResourceName?.endsWith("/dir_list") == true } ?: name
+            check(row.refresh() && row.isVisibleToUser && row.isEnabled && row.packageName?.toString() == pickerPackage)
+            val bounds = Rect().also(row::getBoundsInScreen)
+            check(!bounds.isEmpty)
+            ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand("input tap ${bounds.centerX()} ${bounds.centerY()}")).use {
+                check(it.readBytes().isEmpty())
+            }
         }
         fun confirm() = find { it.isEnabled && it.text?.toString() in setOf("Open", "Select", "Ouvrir", "Sélectionner") &&
             it.className == "android.widget.Button" }
-        compose.waitUntil(10_000) {
+        fun selectedOrConfirmationReady() = compose.waitUntil(10_000) {
             automation.rootInActiveWindow?.packageName?.toString()?.let { it != pickerPackage || confirm() != null } == true
+        }
+        tapRow()
+        try {
+            selectedOrConfirmationReady()
+        } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+            // A tap can land while the API 28 file list is still settling. Retry only the verified row once.
+            if (automation.rootInActiveWindow?.packageName?.toString() != pickerPackage) throw timeout
+            tapRow()
+            selectedOrConfirmationReady()
         }
         if (automation.rootInActiveWindow?.packageName?.toString() == pickerPackage) {
             val selected = generateSequence(checkNotNull(named(filename))) { it.parent }.any { it.isChecked || it.isSelected }
