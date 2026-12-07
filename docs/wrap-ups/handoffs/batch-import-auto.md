@@ -136,7 +136,11 @@ Executed store-level tests: **101/101** across `RoomOcrIndexIntegrationTest` (90
 9. Decide whether the eight-page allowance should be raised or documented as a product limit.
 10. Add a scroll affordance or pin the primary, add a polite live region and fix the first-Back no-op; recheck at 2.0 font and a nonzero bottom inset.
 11. Address the latent provider-fallback ladder and prior pipeline Minor items in a hardening pass.
-12. Lead: classic two-parent merge onto `main`, version bump and push after C2 and OSD are complete, independently reviewed and device-proven (operator authorization recorded in `OPERATIONAL_PLAN.md`). The agent does not push or merge.
+12. Lead: the batch import and the OSD addition are separate classic merges. The committed batch tip `e864cfc9` may be merged before OSD; the exact batch tip at merge time will be recorded, and the OSD delta gets its own later classic merge. The agent does not push or merge. Each merge candidate must be independently reviewed and device-proven for its own scope (operator authorization recorded in `OPERATIONAL_PLAN.md`).
+
+## Merge plan
+
+On 7 December 2026 the operator directed that the batch import and the OSD addition be separate classic merges. The lead may merge the reviewed batch tip before OSD; the exact batch tip at merge time will be recorded. The committed batch tip at the time of this direction is `e864cfc9` (C2 corrections and their evidence). The OSD work is a later local delta and receives its own later merge after its own review and device proof. The agent does not push or merge.
 
 ## Exact OSD approval and scope
 
