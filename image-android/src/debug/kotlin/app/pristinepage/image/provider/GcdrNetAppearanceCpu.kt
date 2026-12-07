@@ -83,7 +83,9 @@ class GcdrNetAppearanceCpu(root: Path) : ProviderAppearanceRuntime, AutoCloseabl
         cachedAvailability = null
     }
 
-    override fun workspaceBytes(width: Int, height: Int): Long = GcdrNetGc.workspaceBytes(width, height)
+    override fun workspaceBytes(width: Int, height: Int): Long =
+        if (width.toLong() * height > GcdrNetGc.STREAM_PIXELS) GcdrNetGc.streamedWorkspaceBytes(width, height)
+        else GcdrNetGc.workspaceBytes(width, height)
 
     @Synchronized
     override fun render(
@@ -97,7 +99,9 @@ class GcdrNetAppearanceCpu(root: Path) : ProviderAppearanceRuntime, AutoCloseabl
         checkpoint()
         val active = openSession()
         val working = GcdrNetGc.workingSize(input.width, input.height)
-        val workingRgb = GcdrNetGcField.resizeRgb8(input.toPackedByteArray(), input.width, input.height, working.width, working.height)
+        // Sample the working raster directly from the source lease. Copying the
+        // full packed source first would add another 3N allocation on a 12 MP page.
+        val workingRgb = GcdrNetGcField.resizeRgb8(input, working.width, working.height)
         val padding = GcdrNetAdapter.padding(working.width, working.height)
         val tensor = GcdrNetAdapter.toBgrNchw(workingRgb, working.width, working.height)
         val shadow = run(active, tensor, padding.paddedHeight, padding.paddedWidth)
@@ -114,9 +118,17 @@ class GcdrNetAppearanceCpu(root: Path) : ProviderAppearanceRuntime, AutoCloseabl
         }
         var output: RgbImage? = null
         try {
-            output = GcdrNetGcField.compose(
-                input, field, working.width, working.height, recipe.strength, protection, autoProtect = true, checkpoint = checkpoint,
-            )
+            output = if (input.width.toLong() * input.height > GcdrNetGc.STREAM_PIXELS) {
+                GcdrNetGcField.composeStriped(
+                    input, field, working.width, working.height, recipe.strength, protection, autoProtect = true,
+                    rowsPerStrip = GcdrNetGc.STREAM_STRIP_ROWS, checkpoint = checkpoint,
+                )
+            } else {
+                GcdrNetGcField.compose(
+                    input, field, working.width, working.height, recipe.strength, protection, autoProtect = true,
+                    checkpoint = checkpoint,
+                )
+            }
             checkpoint()
             return output.also { output = null }
         } finally {
