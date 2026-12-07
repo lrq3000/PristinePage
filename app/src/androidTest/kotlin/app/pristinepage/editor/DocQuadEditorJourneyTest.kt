@@ -372,18 +372,29 @@ class DocQuadEditorJourneyTest {
         clickNode(checkNotNull(qaRoot()))
         compose.waitUntil(15_000) { named(filename) != null }
         // API 28 DocumentsUI can put INPUT handling on the file list instead of the visible row. Target only the verified synthetic row in the resolved picker.
-        val name = checkNotNull(named(filename))
-        val row = generateSequence(name) { it.parent }.firstOrNull { it.parent?.viewIdResourceName?.endsWith("/dir_list") == true } ?: name
-        check(row.refresh() && row.isVisibleToUser && row.isEnabled && row.packageName?.toString() == pickerPackage)
-        val bounds = Rect().also(row::getBoundsInScreen)
-        check(!bounds.isEmpty)
-        ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand("input tap ${bounds.centerX()} ${bounds.centerY()}")).use {
-            check(it.readBytes().isEmpty())
+        fun tapRow() {
+            val name = checkNotNull(named(filename))
+            val row = generateSequence(name) { it.parent }.firstOrNull { it.parent?.viewIdResourceName?.endsWith("/dir_list") == true } ?: name
+            check(row.refresh() && row.isVisibleToUser && row.isEnabled && row.packageName?.toString() == pickerPackage)
+            val bounds = Rect().also(row::getBoundsInScreen)
+            check(!bounds.isEmpty)
+            ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand("input tap ${bounds.centerX()} ${bounds.centerY()}")).use {
+                check(it.readBytes().isEmpty())
+            }
         }
         fun confirm() = find { it.isEnabled && it.text?.toString() in setOf("Open", "Select", "Ouvrir", "Sélectionner") &&
             it.className == "android.widget.Button" }
-        compose.waitUntil(10_000) {
+        fun selectedOrConfirmationReady() = compose.waitUntil(10_000) {
             automation.rootInActiveWindow?.packageName?.toString()?.let { it != pickerPackage || confirm() != null } == true
+        }
+        tapRow()
+        try {
+            selectedOrConfirmationReady()
+        } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+            // A tap can land while the API 28 file list is still settling. Retry only the verified row once.
+            if (automation.rootInActiveWindow?.packageName?.toString() != pickerPackage) throw timeout
+            tapRow()
+            selectedOrConfirmationReady()
         }
         if (automation.rootInActiveWindow?.packageName?.toString() == pickerPackage) {
             val selected = generateSequence(checkNotNull(named(filename))) { it.parent }.any { it.isChecked || it.isSelected }
