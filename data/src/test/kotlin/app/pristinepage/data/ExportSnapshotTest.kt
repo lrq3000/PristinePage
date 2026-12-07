@@ -1,6 +1,8 @@
 package app.pristinepage.data
 
 import app.pristinepage.core.pipeline.*
+import app.pristinepage.core.recipe.GcdrNetGc
+import app.pristinepage.core.recipe.PaddleUvDoc
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.data.db.*
 import app.pristinepage.data.files.SourceFiles
@@ -86,6 +88,31 @@ class ExportSnapshotTest {
         assertArrayEquals(page.providers, pin.manifest)
         h.assets.clear()
         try { h.load(); fail("Missing appearance asset pin was accepted") }
+        catch (failure: RepositoryFailure) { assertEquals(OperationErrorCode.INTEGRITY_FAILED, failure.error.code) }
+    }
+
+    @Test fun namedJpegFreezesBothCombinedProviderPinsAndRejectsAMissingGcPin() = runTest {
+        val h = Harness(1)
+        val recipe = h.f.initial.copy(
+            geometry = PaddleUvDoc.fullPage(h.f.binding),
+            appearance = app.pristinepage.core.recipe.AppearanceRecipe.ProviderAppearanceV1(
+                GcdrNetGc.PROVIDER_ID, GcdrNetGc.CONTRACT_VERSION, GcdrNetGc.ASSET_SHA256,
+                GcdrNetGc.VARIANT_ID, GcdrNetGc.PROFILE_SHA256, GcdrNetGc.MEDIUM,
+            ),
+        )
+        assertTrue(h.f.repository.saveRecipe(h.f.pageIds.single(), 1, recipe) is SaveRecipeResult.Saved)
+        val document = h.f.metadata.documents.getValue(h.f.document.value)
+        h.settings = ExportSettings(ExportFormat.JPEG, h.settings.pages, null, namedJpeg.copy(encoderVersion = 2), emptyList(), AlbumExportScope(document.title, listOf(1)))
+        val activation = app.pristinepage.data.library.LibraryActivation(java.util.UUID.randomUUID().toString(), 1)
+        h.freezeNamed(document.documentRevision, activation)
+        val frozen = h.load()
+        val page = frozen.pages.single()
+        assertEquals(OrdinaryExportProfile.uvDocGcAssetSetHash, page.assetSetHash)
+        assertEquals(2, h.assets.size)
+        assertTrue(h.assets.any { it.assetSha256 == PaddleUvDoc.SHA256 && it.providerId == PaddleUvDoc.ID })
+        assertTrue(h.assets.any { it.assetSha256 == GcdrNetGc.ASSET_SHA256 && it.providerId == GcdrNetGc.PROVIDER_ID })
+        h.assets.removeAll { it.providerId == GcdrNetGc.PROVIDER_ID }
+        try { h.load(); fail("Missing combined GC asset pin was accepted") }
         catch (failure: RepositoryFailure) { assertEquals(OperationErrorCode.INTEGRITY_FAILED, failure.error.code) }
     }
 
