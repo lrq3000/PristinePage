@@ -1,6 +1,6 @@
 # Batch import with automatic processing - handoff
 
-Date: 2026-12-07. Branch: `feat/batch-import-auto`. Code verification candidate: `0fdb7b66`; the validation, review records and this handoff are a follow-up documentation commit with no production code change.
+Date: 2026-12-07. Branch: `feat/batch-import-auto`. Code verification candidate: `30a98ec4`; the validation, review records and this handoff are a follow-up documentation commit with no production code change.
 
 ## Scope and verdict
 
@@ -35,6 +35,7 @@ Design: [batch design note](../../superpowers/specs/2026-12-07-batch-import-auto
 - `e000ee6f` fix(batch): close review gaps in publish, fallback and recovery
 - `04c041cc` fix(batch): queue OCR only after a confirmed publish
 - `0fdb7b66` fix(batch): recover from pre-publish failures and expose add-more
+- `30a98ec4` fix(batch): distinguish unavailable neural detection from no proposal
 - Follow-up documentation commit: this handoff, validation record and three review records.
 
 ## Independent reviews

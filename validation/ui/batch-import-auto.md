@@ -1,6 +1,6 @@
 # Batch import with automatic processing - host verification
 
-Date: 2026-12-07. Branch: `feat/batch-import-auto`. Verified source commit: `0fdb7b66`. This record covers host compilation and JVM tests only. It is not device, camera, picker, native OCR, native neural-inference or accessibility acceptance.
+Date: 2026-12-07. Branch: `feat/batch-import-auto`. Verified source commit: `30a98ec4`. This record covers host compilation and JVM tests only. It is not device, camera, picker, native OCR, native neural-inference or accessibility acceptance.
 
 ## Scope actually exercised
 
@@ -22,7 +22,7 @@ Run from the worktree root on the exact source commit:
 | Command | Result |
 | --- | --- |
 | `.\gradlew.bat :core:test` | 346 tests, 0 failures, 0 skipped |
-| `.\gradlew.bat :app:testDebugUnitTest` | 395 tests, 0 failures, 0 skipped |
+| `.\gradlew.bat :app:testDebugUnitTest` | 396 tests, 0 failures, 0 skipped |
 | `.\gradlew.bat :app:lintDebug` | success, 0 errors, 30 warnings |
 | `.\gradlew.bat :app:compileDebugAndroidTestKotlin` | success |
 
@@ -32,7 +32,7 @@ The first incremental image compilation after adding the provider overload faile
 
 - `TextLineOrientationTest`: 8 cases. An upright text grid stays at zero turns; a portrait grid rotated 90° clockwise is detected as a 3-quarter counterclockwise correction; the opposite rotation is detected as one clockwise turn; a 180° grid is left unrotated; symmetric margins and margins just above the old ratio are ambiguous; blank and vertical-column pages are not rotated; the sampler bounds upscaling and refuses tiny sources.
 - `BatchPreviewAnalyzerTest`: 2 cases. A synthetic rotated page is analyzed through the real `SampleGrid` and `TextLineOrientation` on a borrowed preview, and the fake renderer asserts the analysis request is a PREVIEW with no geometry and no photometric stage and that the borrowed raster is closed after analysis. A normalized neural probe is carried detached.
-- `BatchAutoProcessorTest`: 10 cases. Happy path returns the saved page IDs for OCR enrollment; geometry failure falls back to whole image while keeping output turns; provider refusal keeps the detected perspective and uses the classical fallback; source failure and a thrown checkpoint failure do not stop later pages; conflict and resource limit are not silently retried; unavailable neural geometry is reported; whole-image choice and OCR note preservation are covered.
+- `BatchAutoProcessorTest`: 11 cases. Happy path returns the saved page IDs for OCR enrollment; geometry failure falls back to whole image while keeping output turns; provider refusal keeps the detected perspective and uses the classical fallback; source failure and a thrown checkpoint failure do not stop later pages; conflict and resource limit are not silently retried; unavailable and available-but-no-proposal neural geometry are reported distinctly; whole-image choice and OCR note preservation are covered.
 - `AutomaticRecipeCodecTest`: 5 cases. Strict canonical round trip, classical stages, provider appearance with a stored classical fallback, method-only updates, unknown version/field/duplicate rejection, malformed UTF-8 and the 16 KiB bound.
 - `EditorAutomaticChoiceTest`: 2 cases. A confirmed look emits only photometric stages; whole-image reset emits the geometry method; a plain draft edit emits nothing.
 

@@ -28,7 +28,7 @@ Reviewed the batch processor, preview analyzer, text-line orientation detector, 
 - Provider fallback preserving geometry: resolved.
 - OCR enrollment and note preservation: resolved.
 
-The final recheck found no remaining Critical or Important pipeline finding on the batch path.
+The final recheck found no remaining Critical or Important pipeline finding on the batch path. A later `30a98ec4` note-only change distinguishes an available neural detector that returned no proposal from an unavailable detector; the classical fallback is then marked degraded with the substitution note.
 
 ## Limits
 
