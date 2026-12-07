@@ -259,14 +259,22 @@ class DocQuadEditorJourneyTest {
 
             click("editor-tool-looks", false)
             click("editor-look-neural-medium", true)
-            compose.waitUntil(45_000) {
+            try {
+                compose.waitUntil(45_000) {
+                    val preview = session.preview.value
+                    val appearance = preview.request?.recipe?.appearance as? AppearanceRecipe.ProviderAppearanceV1
+                    val ready = !preview.processing && preview.failure == null &&
+                        appearance?.strength == GcdrNetGc.MEDIUM &&
+                        preview.display?.request?.recipe == preview.request &&
+                        preview.preview?.stages?.any { it.stageId == "gcdr_gc" && it.outcome == "OK" } == true
+                    ready
+                }
+            } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
                 val preview = session.preview.value
-                val appearance = preview.request?.recipe?.appearance as? AppearanceRecipe.ProviderAppearanceV1
-                val ready = !preview.processing && preview.failure == null &&
-                    appearance?.strength == GcdrNetGc.MEDIUM &&
-                    preview.display?.request?.recipe == preview.request &&
-                    preview.preview?.stages?.any { it.stageId == "gcdr_gc" && it.outcome == "OK" } == true
-                ready
+                Log.e("DocQuadAppearanceWitness", "preview timeout processing=${preview.processing} failure=${preview.failure} " +
+                    "appearance=${preview.request?.recipe?.appearance} status=${preview.preview?.status} " +
+                    "stages=${preview.preview?.stages?.map { it.stageId + ":" + it.outcome }} display=${preview.display != null}")
+                throw timeout
             }
             val rendered = session.preview.value
             val applied = checkNotNull(rendered.request).recipe
