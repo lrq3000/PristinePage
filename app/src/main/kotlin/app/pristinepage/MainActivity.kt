@@ -123,10 +123,10 @@ class MainActivity : ComponentActivity() {
         val editorFactory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST") override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 require(modelClass == EditorViewModel::class.java)
-                 return EditorViewModel(services, app.savedOcrSignals::onPagesSaved, retained::invalidateSelectedRecipeWritability) { before, after ->
+                 return EditorViewModel(services, app.savedOcrSignals::onPagesSaved, retained::invalidateSelectedRecipeWritability, { before, after ->
                      retained.reloadAfterLibraryChange(before.issuedAt,
                          LibraryIdentity(selected = after.documentId, selectedPage = after.pageId, selectedAt = after.issuedAt))
-                 } as T
+                 }, app.automaticRecipes) as T
             }
         }
         val editorOwner = ViewModelProvider(this, editorFactory)[EditorViewModel::class.java]
@@ -163,7 +163,7 @@ class MainActivity : ComponentActivity() {
         val acquisition = ViewModelProvider(this, object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST") override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 require(modelClass == AtelierCaptureViewModel::class.java)
-                return AtelierCaptureViewModel(applicationContext, services, app.savedOcrSignals::onPagesSaved) as T
+                return AtelierCaptureViewModel(applicationContext, services, app.savedOcrSignals::onPagesSaved, app.automaticRecipes) as T
             }
         })[AtelierCaptureViewModel::class.java]
         editor = editorOwner

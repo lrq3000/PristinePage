@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.pristinepage.ApplicationServices
+import app.pristinepage.batch.AutomaticRecipePreferences
+import app.pristinepage.editor.EditorAutomaticChoice
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderCoordinator
 import app.pristinepage.core.pipeline.RenderRequest
@@ -58,6 +60,7 @@ internal class AtelierCaptureViewModel(
     context: Context,
     private val services: ApplicationServices,
     private val onPagesSaved: (LibraryActivation, DocumentId, List<PageId>) -> Unit,
+    private val automaticRecipes: AutomaticRecipePreferences? = null,
 ) : ViewModel() {
     private val imports = ApplicationLibraryActions(context.applicationContext, null, services)
     private val current = MutableStateFlow(AtelierCaptureState())
@@ -331,7 +334,8 @@ internal class AtelierCaptureViewModel(
                     loadDraftPage(issuedAt, view, pageId, selectedFolder)
                 override suspend fun save(pageId: PageId, expectedRevision: Long, recipe: Recipe) =
                     checkpointDraft(issuedAt, view, pageId, expectedRevision, recipe, selectedFolder)
-            }, renderer, viewModelScope, RenderedPreviewBitmapLoader(services.budget), services.budget).also { it.setActive(false) }
+            }, renderer, viewModelScope, RenderedPreviewBitmapLoader(services.budget), services.budget,
+                onAutomaticChoice = ::rememberAutomaticChoice).also { it.setActive(false) }
         } else null
         val old = current.value.editor
         current.value = current.value.copy(draft = view, editor = editor)
@@ -382,6 +386,13 @@ internal class AtelierCaptureViewModel(
         selectedFolder: Boolean = current.value.selectedFolder,
     ): SaveRecipeResult = useDraft({ checkpoint(issuedAt, draft, page, revision, recipe) }, selectedFolder) {
         services.checkpointDefaultAtelier(issuedAt, draft, page, revision, recipe)
+    }
+
+    private fun rememberAutomaticChoice(choice: EditorAutomaticChoice) {
+        when (choice) {
+            is EditorAutomaticChoice.Appearance -> automaticRecipes?.rememberAppearance(choice.recipe)
+            is EditorAutomaticChoice.Geometry -> automaticRecipes?.rememberGeometry(choice.choice)
+        }
     }
 
     override fun onCleared() { current.value.editor?.close() }
