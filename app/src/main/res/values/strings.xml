@@ -433,7 +433,7 @@
     <string name="batch_cancel">Cancel batch</string>
     <string name="batch_canceled">Batch processing was canceled. Completed page edits and originals are kept in the draft.</string>
     <string name="batch_saving">Saving the album</string>
-    <string name="batch_progress_count">%1$d of %2$d pages complete</string>
+    <string name="batch_progress_count">Pages complete: %1$d / %2$d</string>
     <string name="batch_step_orientation">Orientation</string>
     <string name="batch_step_geometry">Frame</string>
     <string name="batch_step_illumination">Color and light</string>

@@ -170,7 +170,10 @@ import kotlinx.coroutines.withTimeoutOrNull
             if (state.saveNeedsCheck) Button(owner::checkSave, enabled = !state.busy) { Text(stringResource(R.string.atelier_wizard_check_save)) }
             AtelierImportFeedback(state.importIssues)
             if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            OutlinedButton({ review = false }, enabled = !state.busy) { Text(stringResource(R.string.atelier_review_add_more)) }
+            OutlinedButton({ review = false; owner.setBatchMode(false) },
+                enabled = !state.busy && !state.saveNeedsCheck && !draft.editing) {
+                Text(stringResource(R.string.atelier_review_add_more))
+            }
             if (state.batchMode) TextButton({ review = true; owner.setBatchMode(false) }, enabled = !state.busy,
                 modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.batch_use_manual)) }
             Button(

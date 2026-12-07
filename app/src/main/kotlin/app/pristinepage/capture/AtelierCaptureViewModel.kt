@@ -193,11 +193,9 @@ internal class AtelierCaptureViewModel(
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (failure: RepositoryFailure) {
-                if (current.value.busy) current.value = current.value.copy(busy = false, batch = null,
-                    error = failure.error.copy(affectedId = null))
+                failBatch(issuedAt, failure.error.copy(affectedId = null))
             } catch (_: Exception) {
-                if (current.value.busy) current.value = current.value.copy(busy = false, batch = null,
-                    error = OperationError(OperationErrorCode.STORAGE_FAILED, true, "batch_processing_failed", null))
+                failBatch(issuedAt, OperationError(OperationErrorCode.STORAGE_FAILED, true, "batch_processing_failed", null))
             }
         }
     }
@@ -236,6 +234,21 @@ internal class AtelierCaptureViewModel(
             } catch (_: Exception) {
                 current.value = current.value.copy(busy = false, resumeChoice = true,
                     error = OperationError(OperationErrorCode.STORAGE_FAILED, true, "batch_cancel_recovery_failed", null))
+            }
+        }
+    }
+
+    /** A failure after `finish` must not leave a step-2 editing draft with no editor and no way back to acquisition. */
+    private fun failBatch(issuedAt: LibraryActivation, error: OperationError) {
+        val value = current.value
+        if (!value.busy) return
+        val editingDraft = value.draft?.takeIf { it.editing }
+        current.value = value.copy(busy = false, batch = null, error = error)
+        if (editingDraft != null) {
+            viewModelScope.launch {
+                if (!reopenAcquisition(issuedAt, editingDraft)) {
+                    current.value = current.value.copy(resumeChoice = true)
+                }
             }
         }
     }
