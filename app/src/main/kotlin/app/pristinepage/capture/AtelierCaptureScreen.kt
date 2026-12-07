@@ -153,7 +153,12 @@ import kotlinx.coroutines.withTimeoutOrNull
             }
         }
     } else if ((review || state.batchMode || state.batchCanceled || state.saveNeedsCheck) && draft != null) {
-        Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // The review pane must remain usable when large fonts, import-issue rows or a larger bottom inset make the
+        // content taller than the viewport. Scroll the whole pane so the primary action is always reachable.
+        Column(
+            Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             Text(stringResource(R.string.atelier_review_import), style = MaterialTheme.typography.headlineSmall)
             Text(stringResource(R.string.atelier_import_count, draft.pages.size))
             AtelierImportStrip(draft.pages, loadQueueTile)
