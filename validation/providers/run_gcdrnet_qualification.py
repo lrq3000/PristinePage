@@ -300,6 +300,9 @@ def main() -> None:
                 need(len(staged) == 2 and staged[0] == sha(page), f"Staged page changed: {page.name}")
             staged_names = {path.name.removesuffix("-source.png") for path in options.pages.glob("*-source.png")}
             need(staged_names == PAGE_NAMES, f"Authored appearance page set changed: {sorted(staged_names)}")
+            # The persistence witness appends each marker. A same-fixture rerun
+            # must not compare against stale duplicate lines.
+            self.adb("shell", "rm", "-f", f"/sdcard/Android/data/{APP}/files/gcdrnet-persistence-{fixture}.txt", allowed=(0, 1))
             self.adb("logcat", "-c", timeout=30)
             output = self.adb(
                 "shell", "am", "instrument", "-w", "-r",
