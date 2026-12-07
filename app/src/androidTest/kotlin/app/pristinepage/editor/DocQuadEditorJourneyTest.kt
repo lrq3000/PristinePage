@@ -265,7 +265,7 @@ class DocQuadEditorJourneyTest {
                     val appearance = preview.request?.recipe?.appearance as? AppearanceRecipe.ProviderAppearanceV1
                     val ready = !preview.processing && preview.failure == null &&
                         appearance?.strength == GcdrNetGc.MEDIUM &&
-                        preview.display?.request?.recipe == preview.request &&
+                        preview.display?.request == preview.request &&
                         preview.preview?.stages?.any { it.stageId == "gcdr_gc" && it.outcome == "OK" } == true
                     ready
                 }
