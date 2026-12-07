@@ -81,11 +81,14 @@ internal class BatchPreviewAnalyzer(
         return result.use { rendered ->
             val image = rendered.image ?: return@use null
             val grid = SampleGrid.fromRgb(image, SAMPLE_EDGE) ?: return@use null
+            // Detect the page first so orientation sees the paper interior, not a large dark table surround.
+            val detectedQuad = detectQuad(grid)
+            val orientationGrid = detectedQuad?.let { grid.cropped(it) } ?: grid
             val orientation = when (choices.orientation) {
                 AutomaticOrientationChoice.EXIF_ONLY -> OrientationStep(0, true, null)
                 AutomaticOrientationChoice.EXIF_THEN_TEXT_LINES,
                 AutomaticOrientationChoice.OSD_IF_AVAILABLE -> {
-                    val evidence = TextLineOrientation.detect(grid)
+                    val evidence = TextLineOrientation.detect(orientationGrid)
                     val note = when {
                         choices.orientation == AutomaticOrientationChoice.OSD_IF_AVAILABLE && !osdAvailable -> BatchPageNote.OSD_UNAVAILABLE
                         evidence.reason == OrientationReason.AMBIGUOUS ||
@@ -96,7 +99,7 @@ internal class BatchPreviewAnalyzer(
                     OrientationStep(evidence.turns, evidence.confident, note)
                 }
             }
-            val quad = if (choices.geometry == AutomaticGeometryChoice.WHOLE_IMAGE) null else detectQuad(grid)
+            val quad = if (choices.geometry == AutomaticGeometryChoice.WHOLE_IMAGE) null else detectedQuad
             val probe = if (choices.geometry == AutomaticGeometryChoice.NEURAL_DOC_QUAD) {
                 try { neural?.detect(image) }
                 catch (canceled: kotlinx.coroutines.CancellationException) { throw canceled }

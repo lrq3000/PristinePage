@@ -128,7 +128,17 @@ object TextLineOrientation {
         }.sorted()
         if (aspects.isEmpty()) return null
         val medianAspect = aspects[aspects.size / 2]
-        val lineLike = (bands.size >= 2 && medianAspect >= 1.8) || (bands.size == 1 && medianAspect >= 3.0)
+        // Real text lines repeat at a consistent spacing. A sideways page can also produce many thin row bands
+        // through tall vertical glyphs, but their spacing is irregular; rejecting that case prevents a false upright
+        // result without relying on a model or OCR.
+        if (bands.size < 3) return null
+        val centers = bands.map { (it[0] + it[1]) / 2.0 }
+        val gaps = centers.zipWithNext { a, b -> b - a }
+        val meanGap = gaps.average()
+        if (!meanGap.isFinite() || meanGap <= 0.0) return null
+        val spacingCv = kotlin.math.sqrt(gaps.sumOf { (it - meanGap) * (it - meanGap) } / gaps.size) / meanGap
+        if (spacingCv > 0.20) return null
+        val lineLike = medianAspect >= 1.8
         if (!lineLike) return null
         val first = bands.first()[0]
         val end = bands.last()[1]

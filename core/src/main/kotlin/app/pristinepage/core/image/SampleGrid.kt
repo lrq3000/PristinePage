@@ -21,6 +21,36 @@ class SampleGrid internal constructor(val width: Int, val height: Int, private v
         return (77 * r + 150 * g + 29 * b + 128) ushr 8
     }
 
+    /**
+     * Copy the axis-aligned interior of a normalized page quad. Orientation must see the paper, not a large dark
+     * table surround whose projection can dominate a whole-frame analysis. A tiny or invalid crop is refused; the
+     * caller can fall back to this full grid.
+     */
+    fun cropped(page: app.pristinepage.core.pipeline.QuadPx, inset: Double = .08): SampleGrid? {
+        require(inset.isFinite() && inset in 0.0..0.40)
+        val points = page.points()
+        val xs = points.map { it.x * (width - 1) }
+        val ys = points.map { it.y * (height - 1) }
+        val minX = xs.minOrNull() ?: return null
+        val maxX = xs.maxOrNull() ?: return null
+        val minY = ys.minOrNull() ?: return null
+        val maxY = ys.maxOrNull() ?: return null
+        val dx = (maxX - minX) * inset
+        val dy = (maxY - minY) * inset
+        val x0 = kotlin.math.floor(minX + dx).toInt().coerceIn(0, width - 1)
+        val x1 = kotlin.math.ceil(maxX - dx).toInt().coerceIn(x0, width - 1)
+        val y0 = kotlin.math.floor(minY + dy).toInt().coerceIn(0, height - 1)
+        val y1 = kotlin.math.ceil(maxY - dy).toInt().coerceIn(y0, height - 1)
+        val cropWidth = x1 - x0 + 1
+        val cropHeight = y1 - y0 + 1
+        if (cropWidth < 24 || cropHeight < 24) return null
+        val crop = IntArray(cropWidth * cropHeight)
+        for (y in 0 until cropHeight) {
+            pixels.copyInto(crop, y * cropWidth, (y0 + y) * width + x0, (y0 + y) * width + x1 + 1)
+        }
+        return SampleGrid(cropWidth, cropHeight, crop)
+    }
+
     companion object {
         private const val MIN_AXIS = 24
 
