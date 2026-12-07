@@ -69,6 +69,26 @@ REVIEWED_EMAIL_FALSE_POSITIVES = {
      b"app/src/test/kotlin/app/pristinepage/editor/BatchEditViewModelTest.kt",
      "c006ee41deab1ef9cb2ed65aff6c5171e21caa6d31efee7b9088e5be1c389614"):
         b"this@" + b"Fixture.activation",
+    # The batch truthfulness tests read the enclosing fixture's document and page
+    # through a labeled receiver; the parameter names shadow the fields, so the
+    # regex consumes the dotted property name. The merge adds the same two lines
+    # relative to its first parent.
+    ("75cefb96c75b8a3d3bfade398f7c8a45ec26d1a4",
+     b"app/src/test/kotlin/app/pristinepage/ocr/SavedOcrSchedulingTest.kt",
+     "68a3515d4257c9b722b59b8db25989f9b152bdeefeef7ac7c76161e11c30f0fc"):
+        b"this@" + b"SavedOcrSchedulingTest.document",
+    ("75cefb96c75b8a3d3bfade398f7c8a45ec26d1a4",
+     b"app/src/test/kotlin/app/pristinepage/ocr/SavedOcrSchedulingTest.kt",
+     "e31547e90b861521714e34b5ab19bdac2b5962a85d211df0c5efbea58a7d64e5"):
+        b"this@" + b"SavedOcrSchedulingTest.page",
+    ("6e9d7f0b1e19a94a1d3a6771fcd20770f529589f",
+     b"app/src/test/kotlin/app/pristinepage/ocr/SavedOcrSchedulingTest.kt",
+     "68a3515d4257c9b722b59b8db25989f9b152bdeefeef7ac7c76161e11c30f0fc"):
+        b"this@" + b"SavedOcrSchedulingTest.document",
+    ("6e9d7f0b1e19a94a1d3a6771fcd20770f529589f",
+     b"app/src/test/kotlin/app/pristinepage/ocr/SavedOcrSchedulingTest.kt",
+     "e31547e90b861521714e34b5ab19bdac2b5962a85d211df0c5efbea58a7d64e5"):
+        b"this@" + b"SavedOcrSchedulingTest.page",
 }
 LOCAL_PATH = re.compile(rb"(?:[a-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+|/(?:home|Users)/)[^\\/ \t\r\n`]+", re.I)
 COMMIT_TOKEN = re.compile(rb"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])", re.I)
