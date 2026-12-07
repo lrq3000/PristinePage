@@ -52,7 +52,7 @@ class AlbumArtifactEncoder internal constructor(
                     )
                 ) refuse(OperationErrorCode.RESOURCE_LIMIT, "named_export_disk_capacity")
                 snapshot.pages.forEach { page ->
-                    val request = requests.build(page, allowUvDoc = snapshot.settings.format == ExportFormat.JPEG)
+                    val request = requests.build(page, allowUvDoc = true)
                     if (verifyAsset && request.recipe.geometry is GeometryRecipe.RoughCropDewarp && !uvDocAvailable { context.ensureActive() }) {
                         throw RepositoryFailure(OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, "uvdoc_geometry_unavailable", page.pageId.value))
                     }
@@ -87,8 +87,15 @@ class AlbumArtifactEncoder internal constructor(
             // geometry path.
             val source = render.checkedOriginal(page)
             val encoded = source.inspection.encodedSize
+            val normalized = source.inspection.normalizedSize
+            // Only the exact None/no-turn/source-sized page takes the
+            // coordinator's reaccounted full-frame branch. Every other provider
+            // export still pays the full decode, generic geometry and appearance
+            // reservations, so its admission must include the geometry charge.
+            val fullFrame = providerFullFrame(recipe, size, normalized)
+            val geometryCharge = if (fullFrame) 0L else GeometryEngine.ordinaryCharge(recipe.geometry, size)
             return providerJpegPeakBytes(size, source.byteCount, encoded, source.inspection.exifOrientation,
-                appearanceCharge, source.inspection.normalizedSize)
+                appearanceCharge, normalized, fullFrame, geometryCharge)
         }
         val source = render.checkedOriginal(page)
         val encoded = source.inspection.encodedSize
@@ -109,7 +116,10 @@ class AlbumArtifactEncoder internal constructor(
         require(scratch.canonicalFile == scratch.absoluteFile && !Files.isSymbolicLink(scratch.toPath()))
         if (snapshot.settings.format == ExportFormat.PDF) {
             return pdf.prepare(snapshot.pages.map { it.output.size }, checkNotNull(snapshot.settings.pdf), checkpoint) { index ->
-                render.render(snapshot.pages[index]).use { albumBitmap(checkNotNull(it.image), checkpoint) }
+                // A frozen PDF page must be allowed to consume its verified
+                // provider/UV assets. The separate AlbumPdf.check profile gate
+                // remains the current PDF refusal; this flag is not that gate.
+                render.render(snapshot.pages[index], allowUvDoc = true).use { albumBitmap(checkNotNull(it.image), checkpoint) }
             }
         }
         val jpegSettings = checkNotNull(snapshot.settings.jpeg)
@@ -121,7 +131,7 @@ class AlbumArtifactEncoder internal constructor(
             for (page in snapshot.pages) {
                 checkpoint()
                 val file = File.createTempFile("album-jpeg-", ".part", scratch).also(scratchFiles::add)
-                render.render(page, allowUvDoc = snapshot.settings.format == ExportFormat.JPEG).use { result ->
+                render.render(page, allowUvDoc = true).use { result ->
                     val image = checkNotNull(result.image)
                     // The render's step workspace is gone. Keep only the retained
                     // packed raster charged while the JPEG codec allocates its own
@@ -194,12 +204,20 @@ class AlbumArtifactEncoder internal constructor(
         val PROFILE = OrdinaryExportProfile("classical-v1", "rgb8-v1", "android-cpu", "binary64")
         val PDF = AlbumPdf.DEFAULT
 
+        /** The coordinator's exact full-frame provider branch: None, no turn, output equal to the normalized source. */
+        internal fun providerFullFrame(recipe: Recipe, output: PixelSize, normalized: PixelSize): Boolean =
+            recipe.appearance is AppearanceRecipe.ProviderAppearanceV1 &&
+                recipe.geometry is GeometryRecipe.None &&
+                recipe.geometry.outputQuarterTurns == 0 &&
+                output == normalized
+
         /** Stage-wise admission for a provider appearance on non-UVDoc geometry. */
         internal fun providerJpegPeakBytes(size: PixelSize, sourceBytes: Long, encoded: PixelSize,
-            exifOrientation: Int, appearanceCharge: Long, normalized: PixelSize = encoded): Long {
+            exifOrientation: Int, appearanceCharge: Long, normalized: PixelSize = encoded,
+            fullFrame: Boolean = size == normalized, genericGeometryCharge: Long = 0L): Long {
             val codec = pngNativeBytes(size.width, size.height)
             val decode = DecodeAdmission.estimate(sourceBytes, encoded.width.toLong(), encoded.height.toLong(), exifOrientation)
-            if (size == normalized) {
+            if (fullFrame) {
                 // Full-frame provider export: the coordinator replaces the
                 // conservative decode permit with the retained 3N raster and
                 // skips the identity geometry copy; the encoder settles the
@@ -212,7 +230,7 @@ class AlbumArtifactEncoder internal constructor(
                     retained + appearanceCharge, retained + codec)
             }
             return maxOf(sourceParserBytes(sourceBytes),
-                decode.bytes + appearanceCharge,
+                decode.bytes + genericGeometryCharge + appearanceCharge,
                 appearanceCharge + codec + compressedJpegLimitBytes(size))
         }
 

@@ -269,7 +269,10 @@ class RoomExportSnapshots private constructor(
 
         val masks = "[]".toByteArray()
         val providers = profile.providerDescriptor()
-        val namedJpeg = album != null && settings.format == ExportFormat.JPEG
+        // The album JPEG and Image ZIP producers both authenticate the exact
+        // provider stage per page; PDF remains outside this provider gate.
+        val namedJpeg = album != null &&
+            (settings.format == ExportFormat.JPEG || settings.format == ExportFormat.IMAGE_ZIP)
         val gcSample = AppearanceRecipe.ProviderAppearanceV1(
             GcdrNetGc.PROVIDER_ID, GcdrNetGc.CONTRACT_VERSION, GcdrNetGc.ASSET_SHA256,
             GcdrNetGc.VARIANT_ID, GcdrNetGc.PROFILE_SHA256, GcdrNetGc.MEDIUM,
@@ -319,7 +322,7 @@ class RoomExportSnapshots private constructor(
             if (stored.recipeSchemaVersion != 1) reject(OperationErrorCode.UNSUPPORTED_VERSION, "stored_recipe_unreadable", page.pageId)
             val recipe = try { RecipeCodec.decode(stored.canonicalRecipe) } catch (_: IllegalArgumentException) { reject(OperationErrorCode.UNSUPPORTED_VERSION, "stored_recipe_unreadable", page.pageId) }
             if (stored.pageId != page.pageId || stored.sourceId != source.sourceId || stored.recipeRevision != page.currentRecipeRevision) reject(OperationErrorCode.INTEGRITY_FAILED, "recipe_binding_invalid", page.pageId)
-            // Only the single-page album JPEG producer can authenticate a UVDoc stage. Other consumers must not silently omit the provider.
+            // Only the album JPEG/Image ZIP producers can authenticate a provider stage. Other consumers must not silently omit the provider.
             if (bounds.recipeHasMasks(page.pageId, page.currentRecipeRevision)) reject(OperationErrorCode.PROVIDER_UNAVAILABLE, "export_mask_freeze_unavailable", page.pageId)
             val learned = recipe.geometry as? GeometryRecipe.RoughCropDewarp
             val appearance = recipe.appearance as? AppearanceRecipe.ProviderAppearanceV1

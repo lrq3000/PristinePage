@@ -116,6 +116,24 @@ class ExportSnapshotTest {
         catch (failure: RepositoryFailure) { assertEquals(OperationErrorCode.INTEGRITY_FAILED, failure.error.code) }
     }
 
+    @Test fun imageZipFreezesProviderAssetsForEverySelectedPage() = runTest {
+        val h = Harness(2)
+        val gc = app.pristinepage.core.recipe.AppearanceRecipe.ProviderAppearanceV1(
+            GcdrNetGc.PROVIDER_ID, GcdrNetGc.CONTRACT_VERSION, GcdrNetGc.ASSET_SHA256,
+            GcdrNetGc.VARIANT_ID, GcdrNetGc.PROFILE_SHA256, GcdrNetGc.MEDIUM,
+        )
+        val recipe = h.f.initial.copy(appearance = gc)
+        for (page in h.f.pageIds) assertTrue(h.f.repository.saveRecipe(page, 1, recipe) is SaveRecipeResult.Saved)
+        val document = h.f.metadata.documents.getValue(h.f.document.value)
+        h.settings = ExportSettings(ExportFormat.IMAGE_ZIP, h.settings.pages, null, namedJpeg, emptyList(),
+            AlbumExportScope(document.title, listOf(1, 2)))
+        val frozen = h.freeze(document.documentRevision) as ExportSnapshot
+        assertEquals(2, frozen.pages.size)
+        assertTrue(frozen.pages.all { it.assetSetHash == OrdinaryExportProfile.gcAssetSetHash })
+        assertEquals(2, h.assets.size)
+        assertEquals(2, h.assets.count { it.providerId == GcdrNetGc.PROVIDER_ID })
+    }
+
     @Test fun namedSubsetFreezesOnlyReviewedPagesAndRetainsTheirOriginalPositions() = runTest {
         val h = Harness(5)
         val title = h.f.metadata.documents.getValue(h.f.document.value).title

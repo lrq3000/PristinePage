@@ -223,11 +223,11 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
                                 page.assetSetHash == OrdinaryExportProfile.uvDocGcAssetSetHash
                             if (hasUv) {
                                 // Capture validated the exact pin. Remove it only in this atomic retirement of its owner.
-                                if (frozen.settings.format != ExportFormat.JPEG || dao.releaseExportAssetPin(pageOwner,
+                                if (frozen.settings.format !in setOf(ExportFormat.JPEG, ExportFormat.IMAGE_ZIP) || dao.releaseExportAssetPin(pageOwner,
                                         app.pristinepage.core.recipe.PaddleUvDoc.SHA256, app.pristinepage.core.recipe.PaddleUvDoc.ID, page.providers) != 1) integrity(id.value)
                             }
                             if (hasGc) {
-                                if (frozen.settings.format != ExportFormat.JPEG || dao.releaseExportAssetPin(pageOwner,
+                                if (frozen.settings.format !in setOf(ExportFormat.JPEG, ExportFormat.IMAGE_ZIP) || dao.releaseExportAssetPin(pageOwner,
                                         app.pristinepage.core.recipe.GcdrNetGc.ASSET_SHA256, app.pristinepage.core.recipe.GcdrNetGc.PROVIDER_ID, page.providers) != 1) integrity(id.value)
                             }
                             if (!hasUv && !hasGc && page.assetSetHash != OrdinaryExportProfile.emptyAssetSetHash) integrity(id.value)
