@@ -26,7 +26,7 @@ The reviewer's final pass on `04c041cc` found two remaining Important items:
 1. A failure in the pre-save freeze, outside the save catch, could still leave a step-2 editing draft with no editor.
 2. The forced-open review pane made **Take another photo or import** set `review=false` without leaving the pane, so only toggling batch mode off reached the camera.
 
-Both were corrected in `0fdb7b66` (with a later `30a98ec4` note-only distinction for an available neural detector that returned no proposal): `failBatch` reopens acquisition or offers Resume for a post-finish failure, and the add-more action disables batch mode before returning to the camera. The screen also disables add-more while a save check is pending or the draft is editing. These corrections compile; they were not exercised on a device.
+Both were corrected in `0fdb7b66` (with a later `30a98ec4` note-only distinction for an available neural detector that returned no proposal): `failBatch` reopens acquisition or offers Resume for a post-finish failure, and the add-more action disables batch mode before returning to the camera. The screen also disables add-more while a save check is pending or the draft is editing. A follow-up read-only recheck of `0fdb7b66` confirmed both residuals resolved with no new Critical or Important UI finding. These corrections compile; they were not exercised on a device.
 
 ## Checked and handled
 
