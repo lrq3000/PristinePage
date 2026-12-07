@@ -133,6 +133,10 @@ class NeuralPageDetection internal constructor(modelsDirectory: () -> Path, priv
          * Application acquisition with the exact appearance runtime that the UI and renderer already use.
          * The first successful acquisition establishes the process singleton; a later caller with a different
          * runtime is a composition error, not permission to swap providers behind live sessions.
+         *
+         * Known limit: that mismatch path throws IllegalStateException from the Compose `remember` in
+         * NeuralFrameAction. No shipped caller supplies a different runtime; every production caller passes
+         * services.providerAppearanceRuntime(). Change this contract before adding a caller with another runtime.
          */
         @Synchronized fun open(context: Context, budget: ImageAllocationBudget,
             appearanceRuntime: ProviderAppearanceRuntime): NeuralPageDetection {

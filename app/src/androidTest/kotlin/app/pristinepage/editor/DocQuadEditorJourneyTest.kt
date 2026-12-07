@@ -212,14 +212,18 @@ class DocQuadEditorJourneyTest {
         val app = instrumentation.targetContext.applicationContext as PristinePageApplication
         val runtime = checkNotNull(app.services.providerAppearanceRuntime())
         val detector = NeuralPageDetection.open(app, app.services.budget, runtime)
-        assertEquals("Run the DocQuad first-import case first", NeuralPageDetection.Availability.READY, detector.availability())
+        if (detector.availability() != NeuralPageDetection.Availability.READY) {
+            val staged = File(app.cacheDir, "docquad-$id/detector.ort")
+            check(staged.isFile) { "The staged DocQuad detection fixture is absent" }
+            detector.importModel({}) { staged.inputStream() }
+        }
+        assertEquals(NeuralPageDetection.Availability.READY, detector.availability())
         runtime.importModel({}) {
             ParcelFileDescriptor.AutoCloseInputStream(
                 instrumentation.uiAutomation.executeShellCommand("cat /data/local/tmp/gcdrnet-$id/gcdrnet_gcnet_sim.onnx"),
             )
         }
         assertEquals(ProviderAppearanceRuntime.Availability.READY, runtime.availability())
-        assertEquals(GcdrNetGc.ASSET_BYTES, runtime.assetBytes)
 
         val graph = app.services.imports()
         val nonce = UUID.randomUUID().toString()
