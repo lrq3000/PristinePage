@@ -1,58 +1,67 @@
-# GCDRNet Neural illumination — wrap-up handoff
+# GCDRNet Neural illumination - wrap-up handoff
 
 ## Scope and verdict
 
-**Status: L6 stopped at a material scope decision; functional scope not passed.**
+**Status: L6 ordinary synthetic journey passed for the opt-in Neural illumination debug candidate.** Provider acceptance, release approval, real-page fidelity, exact desktop ONNX Runtime 1.32, rights/notices and physical-device performance remain separate gates and are not claimed. No push or merge was performed.
 
-This is the opt-in Neural illumination debug candidate on the ordinary synthetic document journey. Provider acceptance and release gates remain separate and are not claimed. The candidate code base is `07d8cc4e`; the attempted ordinary-journey witness adds local test-only changes that are not yet accepted. No push or merge was performed.
+The candidate is the opt-in `gcdr_gc` protected appearance provider on the ordinary synthetic document journey. The new work covers the 12 MP full-page path: a preview-specific downscale before appearance, a byte-exact strip compositor for large rasters, a full-frame full-resolution export branch that avoids an identity geometry copy and reaccounts the decode permit, and stage settlement before JPEG allocation. The exact app/test pair produced `OK (8 tests)` on LDPlayer API 28 and a PASS at the presented 1024-edge synthetic quality thresholds.
 
-The decisive observation is that a full-page 4000×3000 synthetic page cannot reach the ordinary 1024×768 Neural preview at the real application budget: source decode and resize complete, then `appearance_graph_v1` returns `RESOURCE_LIMIT` against a 201,326,592-byte budget. No OOM occurs, and the page remains saved. The ordinary functional target therefore needs a scope decision (lower preview/source resolution, a larger admitted budget, or an explicit 12 MP unsupported boundary) before it can be closed.
-
-## Exact attempted artifact
+## Exact candidate
 
 | Item | Value |
 |---|---|
-| Candidate code tip | `07d8cc4e`; test-only ordinary-journey changes are local and not committed at the time of this record |
-| App APK | 255,434,853 bytes, SHA-256 `d6816998aa90af38928a6476897aea01f7dd550c878535222d9274f591ca4cbd` |
-| Test APK | 5,283,192 bytes, SHA-256 `b2dc55737e492bdbf4f735058400b18a7c6c43dec73f8c05426f5722673de01b` |
-| Device | LDPlayer index 8, `agent-pristinepage-uvdoc-5864224bedf6`, `emulator-5570`, API 28 |
-| Failed instrumentation | `.local-evidence/gcdrnet-device/gcdrnet-a43735c26c8a4943bf69e26e497e8bc7-instrumentation.txt` |
-| Build-growth preflight | `.local-evidence/gcdrnet-device/build-growth-12mp-preflight.json`, SHA-256 `f6a4004b7638d11bac5e565e88817a5f25f740bdf6596c265533f94c0f4061be`; no violations |
+| Source tip | `9313998`; application/image code `598e35f2`, device witness test `9313998` |
+| App APK | 254,917,919 bytes, SHA-256 `a7735307fb460c4f6a0e414c2400ce369da097bb45345bbbb8f05569814c1d10` (`0.12.0-debug`, code 30) |
+| Test APK | 5,285,317 bytes, SHA-256 `3a659e22b29dec3a4ad8df200a3e9e4e95a2bf5243c138f93593d1004b876538` |
+| Signer | `7ef552d3eab5d93fac15b3d2dd7233f1b50a170d2baf68460b12f6085f8dadee` |
+| Environment | LDPlayer index 8, API 28, `emulator-5570`; synthetic pages only |
+| Instrumentation | `OK (8 tests)`; app and test installed bytes verified against the artifacts |
+| Cleanup | Owned guest shutdown and usage release verified; both player/VM processes exited |
+| Private evidence | Full matrix, raw device output and review records are retained in the project's authorized local evidence store; not linked here |
 
-## Level 6 journey/failure matrix
+## What works
 
-| ID / required scope | Start → action | Expected / invariants | Observed | Evidence | Status |
-|---|---|---|---|---|---|
-| J1a 12 MP import/open/save | Fresh real app graph → import 4000×3000 synthetic PNG → open page → Neural Light → save → reopen | Original unchanged; Light recipe persisted; 512×384 working size | Import, Light save, reopen and recipe equality passed; `workingSize(4000,3000) == 512×384` | Test failure stack reached the preview after these assertions; failed instrumentation | **Pass** |
-| J1b 12 MP Light preview | Saved page → real renderer at 1024×768 PREVIEW | Neural preview succeeds; no OOM; source decode and 512 working raster exercised | `RESOURCE_LIMIT`; stages `source_decode_v1:OK`, `source_resize_half_pixel_v1:OK`, `appearance_graph_v1:FAILED_RESOURCE_LIMIT`; budget 201,326,592 bytes; no OOM | Same instrumentation | **Fail — safe refusal** |
-| J1c 12 MP Medium preview/save/reopen | Continue journey | Medium recipe persisted and previewed | Not reached because Light preview stopped the test | None | **Not run** |
-| J1d 12 MP named JPEG export | COMPACT export | Valid named JPEG with GC pin, source decode/COMPACT admission | Not reached; provider COMPACT admission for a 12 MP source is expected to be another budget-sensitive row | Prior small-page GC pin witness only | **Not run** |
-| J2 12 MP two-page batch | Duplicate/share source → batch two pages Light/Medium | Atomic batch, both recipes persisted | Not reached after J1b; prior two-page small-page repository batch passed | Prior six-test result `gcdrnet-4fa204267d334da4b94ac43285e0f98f-result.json` | **Not run at 12 MP** |
-| J3a canceled named export | Real Room export → cancel after freeze → retire | No artifact/source loss; pins retired; page usable | Attempt stopped at `export_pages_changed` because the test album title did not match the document title; cancellation was not reached | Failed instrumentation | **Blocked — test harness** |
-| J3b batch rollback/Undo | Stale revision → valid batch → Undo | No partial writes; Undo restores recipes | Not reached after J3a | None | **Not run** |
-| J3c remove/replace model → reopen | Delete private GC asset → reopen recipe → replace wrong → restore exact | Clean `PROVIDER_UNAVAILABLE`, recipe intact, usable after restore | Not reached after J3a | None | **Not run** |
-| J4 12 MP presented-scale quality | Pull Light/Medium previews → measure faint/text retention, clipping, banding | Accepted synthetic thresholds; record losses | No previews produced because of J1b | None | **Not run** |
-| Host combined renderer | Combined UV+GC host test | Exact stage selection | Not added in this bounded round; device combined render/export passed previously | Prior export review | **Untested host path** |
-| Classical-geometry admission | Provider appearance with ordinary Perspective/Manual/Bezier geometry | Admission includes geometry charge | Not added; prior review called it an export-acceptance gap | Prior export review | **Untested** |
+- **J1a Import/open/save:** a 4000x3000 synthetic page imports, opens, saves Neural Light, reopens with the recipe intact and a 512x384 working raster.
+- **J1b/J1c 12 MP previews:** Light and Medium reach the ordinary 1024x768 preview through the new downscale-before-appearance path. Light took 2,221 ms and Medium 2,045 ms in the witness; the full-source decode was released before the appearance graph and no OOM occurred.
+- **J1d Full-resolution export:** a named 4000x3000 JPEG was produced and decoded at the exact size (101,252 bytes, 13,273 ms), with one exact GC asset pin and the frozen Medium recipe revision.
+- **J2 Two-page batch:** a duplicated 12 MP source accepted a Light/Medium batch atomically and both recipes persisted.
+- **J3 Safe-failure matrix (64x48 ordinary fixture):** cancellation after freeze was observed, the unstarted export retired with zero pins, the page recipe survived; a stale batch was refused, a valid batch applied and Undo restored the prior recipes; deleting the private GC asset produced a typed `UNAVAILABLE` result with no image and an intact recipe; an invalid model import was refused; restoring the exact model returned `OK`.
+- **Named JPEG and combined UV+GC export:** the real Room paths produced valid named JPEGs, exact GC (and combined UV+GC) asset pins and the expected source references.
+- **J4 Presented-scale quality:** at 1024x768 the synthetic thresholds passed. Light faint retention 0.843 and text retention 0.996; Medium faint retention 0.660 and text retention 0.988; new clipping 0 and no measured shadow banding. This is synthetic preview evidence, not real-page acceptance.
+- **Design parity:** 16 GC comparison runs, 4 exact, worst maximum absolute difference 1 and worst mean 0.009195 against the desktop reference.
 
-## Known defects
+## Known defects and limits
 
-- **12 MP ordinary Neural preview refuses at the real 192 MiB budget.** User effect: a 4000×3000 page can be imported and a Neural recipe saved, but the ordinary 1024-edge preview cannot run; the UI receives a resource-limit refusal, not an OOM. Safe refusal is the correct behavior, but the promised 12 MP preview journey fails. Revisit when the lead chooses the supported envelope: lower preview/source resolution, a larger admitted budget, or an explicit unsupported 12 MP boundary. This is a material scope decision, not a release/provider acceptance claim.
-- **The safe-failure test fixture uses the wrong album title.** `AlbumExportScope` used `GCDRNet safe failure` while the document title is `GCDRNet appearance persistence`, so the export refused `export_pages_changed` before cancellation. This is a test defect, not evidence of a product data-loss defect; fix the title and rerun before treating J3 as passed.
-- **PSS delta in the older memory witness is clamped.** The result's `appearanceWorstPssDeltaBytes` is zero because samples were at or below the pre-run baseline; native-heap delta is a point sample, not a high-water mark. Full-page high-water memory remains untested.
+1. **The 192 MiB ledger is admission, not a PSS cap.** The measured test-process preview PSS was about 293-296 MB with VmHWM 385-387 MB; the export PSS was about 248 MB with VmHWM 407.5 MB. No OOM occurred, but the export high-water exceeds the nominal 384 MiB large-heap class by about 23 MB, and the witness process also creates the 12 MP fixture and PNG/quality buffers. A focused app-only measurement is required before claiming any 384 MiB memory envelope; production and real-device memory remain release gates.
+2. **Full-resolution export latency is high (13.3 s for one synthetic page).** The 13,273 ms figure covers export, reopen, the full 12 MP JPEG decode and database queries, not the encoder alone. The UI progress and cancellation behavior for a 12 MP export was not exercised. The exported JPEG is decoded in-test and not retained for post-hoc inspection. User effect: a 12 MP export needs a responsive progress/cancel surface; this is not a performance acceptance result.
+3. **The full-resolution admission is imprecise for other geometries.** The admission helper selects the settled full-frame formula from the output size alone, while the coordinator skips the identity geometry copy only for `None` with zero turns. A source-sized Perspective/Manual/Bezier or 180° `None` page can pass the pre-freeze check and then refuse `RESOURCE_LIMIT` after the decode. This is a false admission and wasted work, not an OOM or data loss; every allocation still follows a successful reservation. The full-resolution classical-geometry path is not implemented or verified. The fix is to match the admission predicate to the coordinator's `None`/no-rotation branch or include the generic geometry charge.
+4. **Neural-appearance PDF is functionally refused at `prepare`.** The PDF path calls the renderer without `allowUvDoc`, so a frozen Neural page fails with `export_frozen_capability_unavailable`; the frozen page and pins exist, but no PDF is produced. This is a functional export gap, not a memory-only limitation. `IMAGE_ZIP` and other non-JPEG paths are untested.
+5. **J3 passes on the 64x48 ordinary fixture, not on the 12 MP page.** The cancellation, pin-retirement, batch rollback/Undo and model-unavailable matrix has not been repeated at 12 MP.
+6. **Host-only coverage gaps remain.** A dedicated host `FrozenPageRenderer` UV+GC test and classical-geometry provider admission precision are still not implemented; the device combined export passed.
+7. **Concurrent settlement/close is a hardening item.** `AppearanceRaster.settle` is synchronized while `close` is not; a concurrent close during settlement could leak a ledger token. The current JPEG encoder uses one sequential consumer, so this is not observed on the tested path.
+8. **The shared pipeline contract is stale.** `PIPELINE_CONTRACTS.md` still records only OCR as releasing the source before appearance, not the new provider preview/full-frame reaccount and release exceptions. The code's accounting is safe, but the coordinator-owned contract needs an amendment before acceptance; this worker did not edit the shared contract.
+9. **A 4032x3024 phone source at a 4000x3000 export target does not take the full-frame branch.** The branch requires output size equal to the normalized source, so that common photo size falls back to the generic decode-plus-geometry path and is refused at freeze. The 12 MP witness uses an exact 4000x3000 source. The ordinary source-resolution path at 4032x3024 is untested; extend the branch or record the supported-size boundary.
+10. **Minor provider-path notes.** The preview downscale uses the geometry half-pixel sampler rather than the clamped resize sampler; all non-READY provider states collapse to `gcdr_model_unavailable` in the render warning even though the availability API distinguishes them. Neither was observed as a user-visible failure in the witness; revisit with UI and visual tests.
 
 ## Untested paths
 
-- 12 MP Medium preview, named JPEG export, and two-page batch after admission; 12 MP source decode/COMPACT export success.
-- Safe-failure cancellation, pin retirement, batch rollback/Undo, and model removal/replacement at the ordinary scope.
-- 12 MP presented-scale quality, faint-mark retention, banding and clipping.
-- Dedicated host `FrozenPageRenderer` combined UV+GC test and classical-geometry provider admission precision.
-- Representative real pages, exact desktop ONNX Runtime 1.32, publisher golden, rights/notices, physical-device performance, provider activation, production signing and release.
+- 12 MP full-resolution export with Perspective, Manual or Bezier geometry, and classical-geometry provider admission precision.
+- 12 MP PDF and `IMAGE_ZIP` export; a pathological JPEG that exceeds the verify-stage ledger.
+- 12 MP cancellation/pin-retirement/batch rollback/model removal.
+- Full-resolution pixel fidelity against the desktop/publisher golden; representative real pages.
+- Exact desktop ONNX Runtime 1.32 execution, publisher golden, rights/notices, production signing, physical-device performance, provider activation and release.
+- Host combined `FrozenPageRenderer` UV+GC test.
 
 ## Reviews
 
-Prior provider, export and final-artifact reviews passed **candidate integration only** on `07d8cc4e`. The new ordinary-journey test changes are not reviewable as a passing candidate because J1b is a material blocker and the test harness J3a needs a fix. No new independent verdict is claimed for the uncommitted failed test code.
+Prior provider, export and final-artifact reviews passed **candidate integration only** on `07d8cc4e`; they do not cover the streamed/full-resolution changes. On the exact tip `9313998`:
+
+- **Export/persistence:** PASS WITH LIMITATIONS. The 12 MP `GeometryRecipe.None` JPEG export, exact GC pin, frozen Medium revision, typed missing-model refusal and recipe survival are verified. The limits are the false full-frame admission for non-`None`/180° geometry, the functional Neural-PDF refusal at prepare, and the sequential-only settle/close assumption. Export/release acceptance is not granted.
+- **Provider/pipeline:** PASS WITH LIMITATIONS; zero Critical, two Important, four Minor. It authenticates the 37x23 strip oracle, the 8/8 witness, the APK hashes and the canonical profile hash. Important: the same full-frame admission predicate mismatch, and the stale coordinator-owned `PIPELINE_CONTRACTS.md` source-release exception. Minor: preview sampler choice, collapsed non-READY warning, settle/close lock, and the 8 B/px/reserve composition. Provider acceptance is not granted.
+- **Additional limit:** a common 4032x3024 phone source at a 4000x3000 export target does not take the full-frame branch and is refused at freeze; the source-resolution path at that size is untested.
+
+Both reviews are read-only; no source, test, build file or existing evidence was changed by them. Their full records are retained in the project's authorized local review store.
 
 ## Next observation
 
-The lead should choose the 12 MP support boundary. The smallest check after that choice is one focused device run of the selected preview size on the same 4000×3000 synthetic page, recording status, PSS/VmHWM and budget. If the lead confirms 12 MP is unsupported, close that row as a safe refusal and run the J3a–J3c matrix with the corrected album title; if the lead chooses a lower presented preview, rerun J1c–J1d and J4 at that size. No new device work is authorized by this handoff alone.
+The smallest next fix is the full-frame admission predicate: only select the settled formula for `GeometryRecipe.None` with zero output turns, or include the generic geometry charge, and add a host geometry-admission test. That must be followed by the coordinator-owned `PIPELINE_CONTRACTS.md` amendment and a focused export-boundary re-review. After that, the remaining checks are a focused app-only memory measurement of the 12 MP preview and export, a 12 MP cancellation/rollback/model-removal run, and the 4032x3024 source-to-4000x3000 boundary. None is authorized by this handoff alone. Provider activation, real-page fidelity, desktop parity, rights, physical performance and release remain separate decisions.
