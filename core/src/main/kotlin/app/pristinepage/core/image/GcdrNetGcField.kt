@@ -133,11 +133,6 @@ object GcdrNetGcField {
         val guard = FloatArray(count)
         for (y in 0 until height) {
             checkpoint()
-            val y0 = if (y == 0) 0 else (y - 1).coerceAtLeast(0)
-            val y1 = if (y == height - 1) height - 1 else y + 1
-            val gy = if (y == 0) (luma[y1 * width] - luma[y * width]).toDouble()
-                else if (y == height - 1) (luma[y * width] - luma[y0 * width]).toDouble()
-                else (luma[y1 * width] - luma[y0 * width]) / 2.0
             for (x in 0 until width) {
                 val index = y * width + x
                 val x0 = if (x == 0) 0 else x - 1
@@ -145,6 +140,11 @@ object GcdrNetGcField {
                 val gx = if (x == 0) (luma[y * width + x1] - luma[index]).toDouble()
                     else if (x == width - 1) (luma[index] - luma[y * width + x0]).toDouble()
                     else (luma[y * width + x1] - luma[y * width + x0]) / 2.0
+                val above = if (y == 0) luma[index] else luma[index - width]
+                val below = if (y == height - 1) luma[index] else luma[index + width]
+                val gy = if (y == 0) (below - luma[index]).toDouble()
+                    else if (y == height - 1) (luma[index] - above).toDouble()
+                    else (below - above) / 2.0
                 val edge = sqrt(gx * gx + gy * gy)
                 val high = ((luma[index] - 195.0) / 45.0).coerceIn(0.0, 1.0)
                 val edgeProtection = ((edge - 4.0) / 20.0).coerceIn(0.0, 1.0)

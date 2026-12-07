@@ -19,6 +19,7 @@ import app.pristinepage.data.model.RepositoryFailure
 import java.io.InputStream
 import java.nio.FloatBuffer
 import java.nio.file.Path
+import kotlinx.coroutines.CancellationException
 
 /**
  * Debug-only CPU runtime for the private protected GC candidate.
@@ -52,6 +53,8 @@ class GcdrNetAppearanceCpu(root: Path) : ProviderAppearanceRuntime, AutoCloseabl
     private fun computeAvailability(checkpoint: () -> Unit): ProviderAppearanceRuntime.Availability {
         val status = try {
             store.status(GC_SPEC, checkpoint)
+        } catch (canceled: CancellationException) {
+            throw canceled
         } catch (_: Exception) {
             return ProviderAppearanceRuntime.Availability.UNAVAILABLE
         }
@@ -68,6 +71,8 @@ class GcdrNetAppearanceCpu(root: Path) : ProviderAppearanceRuntime, AutoCloseabl
             } else {
                 ProviderAppearanceRuntime.Availability.READY
             }
+        } catch (canceled: CancellationException) {
+            throw canceled
         } catch (_: Throwable) {
             ProviderAppearanceRuntime.Availability.UNAVAILABLE
         }

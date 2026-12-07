@@ -42,6 +42,7 @@ class GcdrNetAppearanceEngineTest {
     private class FakeRuntime(
         var available: ProviderAppearanceRuntime.Availability = ProviderAppearanceRuntime.Availability.READY,
         var fail: Boolean = false,
+        var error: Exception? = null,
     ) : ProviderAppearanceRuntime {
         override val reference: ProviderReference = GcdrNetGc.reference
         override val runtime: String = GcdrNetGc.RUNTIME
@@ -53,6 +54,7 @@ class GcdrNetAppearanceEngineTest {
         override fun workspaceBytes(width: Int, height: Int): Long = GcdrNetGc.workspaceBytes(width, height)
         override fun render(input: RgbImage, recipe: AppearanceRecipe.ProviderAppearanceV1, protection: ProtectionMask?, checkpoint: () -> Unit): RgbImage {
             rendered++
+            error?.let { throw it }
             if (fail) throw CancellationException("stop")
             return GcdrNetGcField.compose(input, floatArrayOf(.5f, .5f, .5f), 1, 1, recipe.strength, protection, autoProtect = false)
         }
@@ -98,6 +100,28 @@ class GcdrNetAppearanceEngineTest {
             val stacked = recipe().copy(detail = app.pristinepage.core.recipe.DetailRecipe.LumaDetail7V1())
             assertEquals(OperationErrorCode.INVALID_INPUT, assertThrows(RepositoryFailure::class.java) {
                 engine.render(input, stacked, null) {} }.error.code)
+        }
+    }
+
+    @Test
+    fun providerStorageFailureIsReportedAsUnavailableAndKeepRetainsTheStageInput() {
+        val inputBytes = ByteArray(48) { index -> when {
+            index < 3 -> 100.toByte()
+            else -> 150.toByte()
+        } }
+        val storage = RepositoryFailure(app.pristinepage.data.model.OperationError(
+            OperationErrorCode.STORAGE_FAILED, true, "model_store_failed", null,
+        ))
+        RgbImage(4, 4, 12, inputBytes).use { input ->
+            val engine = AppearanceEngine(ImageAllocationBudget(128L * 1024 * 1024), FakeRuntime(error = storage))
+            engine.render(input, recipe(), null, app.pristinepage.core.pipeline.FallbackPolicy.KEEP_STAGE_INPUT) { }.use { result ->
+                assertEquals(OperationErrorCode.PROVIDER_UNAVAILABLE, result.failure?.code)
+                assertEquals("FAILED_PROVIDER_UNAVAILABLE", result.stages.single().outcome)
+                org.junit.Assert.assertArrayEquals(inputBytes, result.image!!.toPackedByteArray())
+            }
+            assertEquals(OperationErrorCode.PROVIDER_UNAVAILABLE, assertThrows(RepositoryFailure::class.java) {
+                engine.render(input, recipe(), null) {}
+            }.error.code)
         }
     }
 

@@ -69,6 +69,25 @@ class GcdrNetGcFieldTest {
     }
 
     @Test
+    fun protectionUsesTheVerticalGradientAtEachColumnNotOnlyColumnZero() {
+        // Only the bottom-centre pixel is dark. At the centre, the central
+        // vertical difference is 50 luma levels, so the edge term must protect
+        // it; column zero has no vertical difference and must not be reused.
+        val pixels = ByteArray(3 * 3 * 3) { 100.toByte() }
+        for (channel in 0..2) pixels[(2 * 3 + 1) * 3 + channel] = 0
+        RgbImage(3, 3, 9, pixels).use { image ->
+            val guard = GcdrNetGcField.autoProtection(image)
+            assertEquals(1f, guard[1 * 3 + 1])
+        }
+    }
+
+    @Test
+    fun halfPixelResizeMatchesLiteralThreeToTwoBytes() {
+        val input = byteArrayOf(10, 20, 30, 40, 50, 60, 70, 80, 90)
+        assertArrayEquals(byteArrayOf(18, 28, 38, 63, 73, 83), GcdrNetGcField.resizeRgb8(input, 3, 1, 2, 1))
+    }
+
+    @Test
     fun workingRasterMatchesGc01AndNeverUpscales() {
         assertEquals(PixelSize(512, 256), GcdrNetGc.workingSize(1000, 500))
         assertEquals(PixelSize(300, 220), GcdrNetGc.workingSize(300, 220))

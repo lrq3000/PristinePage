@@ -14,6 +14,7 @@ import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.image.decode.ImageAllocationBudget
 import app.pristinepage.image.provider.ProviderAppearanceRuntime
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 
 /** The final packed image does not borrow the caller's possibly padded source storage. Its conservative peak reservation stays live until the whole output closes, not just until its algorithm returns. */
 class AppearanceRaster internal constructor(val image: RgbImage, stages: List<StageRecord>, private val reservation: AutoCloseable, val failure: OperationError? = null) : AutoCloseable {
@@ -99,7 +100,22 @@ class AppearanceEngine(private val budget: ImageAllocationBudget, internal val p
             Kind.NONE -> error("Identity is recorded without an intermediate allocation")
             Kind.PROVIDER -> {
                 val active = runtime ?: refuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "gcdr_runtime_unavailable")
-                active.render(input, recipe.appearance as AppearanceRecipe.ProviderAppearanceV1, protection, checkpoint)
+                try {
+                    active.render(input, recipe.appearance as AppearanceRecipe.ProviderAppearanceV1, protection, checkpoint)
+                } catch (canceled: CancellationException) {
+                    throw canceled
+                } catch (failure: RepositoryFailure) {
+                    when (failure.error.code) {
+                        OperationErrorCode.PROVIDER_UNAVAILABLE, OperationErrorCode.PROCESSING_FAILED,
+                        OperationErrorCode.INVALID_MAP, OperationErrorCode.CANCELED,
+                        OperationErrorCode.RESOURCE_LIMIT, OperationErrorCode.INVALID_INPUT -> throw failure
+                        else -> refuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "gcdr_runtime_unavailable")
+                    }
+                } catch (_: Exception) {
+                    // Model-store, ORT session and native inference failures are
+                    // provider availability failures, not generic processing errors.
+                    refuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "gcdr_runtime_unavailable")
+                }
             }
             Kind.UNAVAILABLE -> refuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "appearance_method_not_implemented")
         }
