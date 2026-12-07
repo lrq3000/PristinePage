@@ -78,9 +78,19 @@ class AlbumArtifactEncoder internal constructor(
         val size = page.output.size
         val codec = pngNativeBytes(size.width, size.height)
         val appearanceCharge = AppearanceEngine.ordinaryCharge(recipe, size, appearance)
-        val learned = recipe.geometry as? GeometryRecipe.RoughCropDewarp ?: return if (recipe.appearance is AppearanceRecipe.ProviderAppearanceV1) {
-            maxOf(codec + 3L * size.pixelCount, appearanceCharge + codec + compressedJpegLimit(size))
-        } else codec + 3L * size.pixelCount
+        val learned = recipe.geometry as? GeometryRecipe.RoughCropDewarp
+        if (learned == null) {
+            if (recipe.appearance !is AppearanceRecipe.ProviderAppearanceV1) return codec + 3L * size.pixelCount
+            // A provider appearance is composed after the full source decode. The
+            // output-sized charge alone can admit a COMPACT export that then fails
+            // after freeze, so include the same source/decode owners as the learned
+            // geometry path.
+            val source = render.checkedOriginal(page)
+            val encoded = source.inspection.encodedSize
+            val decode = DecodeAdmission.estimate(source.byteCount, encoded.width.toLong(), encoded.height.toLong(), source.inspection.exifOrientation)
+            return maxOf(sourceParserBytes(source.byteCount),
+                decode.bytes + appearanceCharge + codec + compressedJpegLimit(size))
+        }
         val source = render.checkedOriginal(page)
         val encoded = source.inspection.encodedSize
         val decode = DecodeAdmission.estimate(source.byteCount, encoded.width.toLong(), encoded.height.toLong(), source.inspection.exifOrientation)
