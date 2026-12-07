@@ -58,6 +58,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -302,7 +303,7 @@ class GcdrNetAppearancePersistenceTest {
             graph = checkNotNull(fixture.graph)
             page = graph.store.editablePages.load(imported.documentId, imported.pageId)
             assertEquals(light, page.recipe)
-            resetVmHwm()
+            assertTrue("VmHWM reset before the light preview failed", resetVmHwm() > 0)
             val lightBaseline = memory()
             val lightPreview = preview(graph, page, "light", output, lightBaseline)
             assertEquals(RenderStatus.OK, lightPreview.status)
@@ -333,7 +334,7 @@ class GcdrNetAppearancePersistenceTest {
             val exports = graph.store.albumExports
             // Attribute the kernel high-water to this export, not to the earlier
             // 12 MP source/preview work in the same instrumentation process.
-            resetVmHwm()
+            assertTrue("VmHWM reset before the export failed", resetVmHwm() > 0)
             val exportBaseline = memory()
             val exportSampler = MemorySampler(fixture.budget).also { it.start() }
             val exportStarted = System.nanoTime()
@@ -353,7 +354,10 @@ class GcdrNetAppearancePersistenceTest {
                     // Stop exactly after the complete export returns; the
                     // readback/decode below is test-owned and must not enter the
                     // measured application peak.
-                    val exportPeak = exportSampler.stop()
+                    val sampledExportPeak = exportSampler.stop()
+                    // Read once more after the sampler has joined so a spike in
+                    // the final 20 ms cannot be hidden between samples.
+                    val exportPeak = sampledExportPeak.copy(vmHwm = maxOf(sampledExportPeak.vmHwm, vmHwm()))
                     val ready = exports.reopen(ticket)
                     val readbackStarted = System.nanoTime()
                     exports.copy(ready) { input, _ ->
@@ -387,6 +391,11 @@ class GcdrNetAppearancePersistenceTest {
             val export = exportOutcome.getOrThrow()
             val appLedger = 192L * 1024 * 1024
             val processEnvelope = 384L * 1024 * 1024
+            assertSame("The measurement must sample the application's production ledger", app.services.budget, fixture.budget)
+            assertEquals("The production ledger capacity changed", appLedger, fixture.budget.capacityBytes)
+            assertEquals("The export must release every ledger reservation", 0L, fixture.budget.usedBytes)
+            assertTrue("The ledger high-water must be positive and at least the retained raster: ${export.budgetPeak}",
+                export.budgetPeak >= 3L * 4000 * 3000)
             for ((name, run) in listOf("light" to lightPreview, "medium" to mediumPreview)) {
                 assertTrue("$name app-only PSS delta exceeds the 192 MiB ledger: ${run.pssDelta}", run.pssDelta <= appLedger)
                 assertTrue("$name process PSS exceeds the 384 MiB class: ${run.pss}", run.pss <= processEnvelope)
@@ -625,6 +634,38 @@ class GcdrNetAppearancePersistenceTest {
             )
             evidence("12mp-zip-ok")
             evidence("12mp-classical-refusal-ok")
+        }
+
+        // A 3072x2304 ordinary classical page must pass the production caller,
+        // not only the isolated admission helper. This is the 7.08 MP case that
+        // the strict-reader compressed limit used to refuse falsely.
+        Fixture(app.services.budget, runtime, 3072, 2304).use { seven ->
+            val imported = seven.ingest()
+            val graph = checkNotNull(seven.graph)
+            val page = graph.store.editablePages.load(imported.documentId, imported.pageId)
+            val settings = ExportSettings(
+                ExportFormat.JPEG,
+                listOf(PageOutputSettings(imported.pageId, OutputSpec(PixelSize(3072, 2304), RenderPurpose.EXPORT))),
+                null, AlbumJpegQuality.BALANCED.settings, emptyList(),
+                AlbumExportScope("GCDRNet 7MP classical", listOf(1)),
+            )
+            val exports = graph.store.albumExports
+            val request = NamedExportRequest()
+            val ticket = graph.store.withDefaultSourceRead { loan ->
+                val encoder = AlbumArtifactEncoder.withAppearance(
+                    File(seven.root, "7mp-classical-parts"), loan, graph.sourceRenderer.usingDefaultSource(loan),
+                    seven.budget, null, runtime, { false },
+                )
+                exports.exportDurably(graph.activation, imported.documentId, page.documentRevision, settings,
+                    AlbumArtifactEncoder.PROFILE, encoder, loan, request) {}
+                checkNotNull(request.ticket)
+            }
+            val ready = exports.reopen(ticket)
+            exports.copy(ready) { input, _ ->
+                val jpeg = checkNotNull(BitmapFactory.decodeStream(input))
+                try { assertEquals(PixelSize(3072, 2304), PixelSize(jpeg.width, jpeg.height)) } finally { jpeg.recycle() }
+            }
+            evidence("7mp-classical-ok")
         }
     }
 
@@ -867,12 +908,52 @@ class GcdrNetAppearancePersistenceTest {
             assertEquals("EXPIRED", snapshotState(fixture, checkNotNull(orphanRequest.ticket)))
             assertEquals(0, exports.retireTerminalOrphans(graph.activation))
 
+            // E: a retryable failure keeps its attempt/lease and a RETRYABLE
+            // journal. A later cancellation must close that journal and make the
+            // started terminal job retirable.
+            val retryRequest = NamedExportRequest()
+            val retryBaseRefs = sourceReferenceCount(fixture, source)
+            val retryFailure = runCatching {
+                graph.store.withDefaultSourceRead { loan ->
+                    val real = AlbumArtifactEncoder.withAppearance(
+                        File(fixture.root, "retryable"), loan, graph.sourceRenderer.usingDefaultSource(loan),
+                        fixture.budget, null, runtime, { false },
+                    )
+                    exports.exportDurably(graph.activation, imported.first().documentId, documentRevision, settings,
+                        AlbumArtifactEncoder.PROFILE, RetryableAfterAcquireEncoder(real), loan, retryRequest) {}
+                }
+            }.exceptionOrNull()
+            assertTrue("Retryable failure was not typed: $retryFailure", retryFailure is RepositoryFailure)
+            val retryTicket = checkNotNull(retryRequest.ticket)
+            assertEquals("RETRYABLE", jobState(fixture, retryTicket))
+            val retryLease = jobAttemptAndLease(fixture, retryTicket)
+            assertTrue("Retryable failure must retain a started attempt: $retryLease", retryLease.first >= 1)
+            assertTrue("Retryable failure must retain its owner proof: $retryLease", retryLease.second != null)
+            assertEquals("RETRYABLE", journalState(fixture, retryTicket))
+            assertEquals(NamedExportDisposition.CANCELED, exports.settleCancellation(retryTicket))
+            assertEquals("CANCELED", jobState(fixture, retryTicket))
+            val retryCanceledLease = jobAttemptAndLease(fixture, retryTicket)
+            assertNull("Cancellation must clear the retryable lease owner: $retryCanceledLease", retryCanceledLease.second)
+            assertNull("Cancellation must clear the retryable lease deadline: $retryCanceledLease", retryCanceledLease.third)
+            assertEquals("CANCELED", journalState(fixture, retryTicket))
+            assertEquals(retryBaseRefs + 1, sourceReferenceCount(fixture, source))
+            assertTrue("Retryable-cancel terminal retirement was refused", exports.retireTerminal(retryTicket))
+            assertEquals(0, pinCount(fixture, retryTicket))
+            assertEquals(0, sourcePinCount(fixture, retryTicket))
+            assertEquals(0, exportPageCount(fixture, retryTicket))
+            assertEquals(retryBaseRefs, sourceReferenceCount(fixture, source))
+            assertEquals(retryBaseRefs, sourceRowRefCount(fixture, source))
+            assertEquals("EXPIRED", snapshotState(fixture, retryTicket))
+            assertEquals("CANCELED", jobState(fixture, retryTicket))
+            assertFalse("Second retryable-cancel retirement must be refused", exports.retireTerminal(retryTicket))
+
             runtime.importModel({}) { shellStream(instrumentation, "/data/local/tmp/gcdrnet-$id/gcdrnet_gcnet_sim.onnx") }
             assertEquals(ProviderAppearanceRuntime.Availability.READY, runtime.availability())
             evidence("zip-post-freeze-retire-ok")
             evidence("zip-after-acquire-retire-ok")
             evidence("zip-staged-cancel-retire-ok")
             evidence("zip-orphan-sweep-ok")
+            evidence("zip-retryable-cancel-retire-ok")
         }
     }
 
@@ -974,6 +1055,15 @@ class GcdrNetAppearancePersistenceTest {
                 "synthetic_after_acquire", snapshot.documentId.value))
     }
 
+    private class RetryableAfterAcquireEncoder(
+        private val delegate: NamedAlbumExports.Encoder,
+    ) : NamedAlbumExports.Encoder {
+        override suspend fun check(snapshot: ExportSnapshot): OperationError? = delegate.check(snapshot)
+        override suspend fun prepare(snapshot: ExportSnapshot): NamedAlbumExports.PreparedArtifact =
+            throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true,
+                "synthetic_retryable_after_acquire", snapshot.documentId.value))
+    }
+
     /** Cancel only after the data owner has acquired the named lease and staged bytes. */
     private class CancelDuringWriteEncoder(
         private val delegate: NamedAlbumExports.Encoder,
@@ -1055,14 +1145,21 @@ class GcdrNetAppearancePersistenceTest {
         private val peakPss = AtomicLong(0)
         private val peakVmHwm = AtomicLong(0)
         private val peakBudget = AtomicLong(0)
+        private val samples = AtomicLong(0)
+        private val failure = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
         private val thread = Thread {
-            while (running.get()) {
-                val sample = memory()
-                if (sample.pss > peakPss.get()) peakPss.set(sample.pss)
-                if (sample.vmHwm > peakVmHwm.get()) peakVmHwm.set(sample.vmHwm)
-                val used = budget.usedBytes
-                if (used > peakBudget.get()) peakBudget.set(used)
-                try { Thread.sleep(intervalMillis) } catch (_: InterruptedException) { break }
+            try {
+                while (running.get()) {
+                    val sample = memory()
+                    if (sample.pss > peakPss.get()) peakPss.set(sample.pss)
+                    if (sample.vmHwm > peakVmHwm.get()) peakVmHwm.set(sample.vmHwm)
+                    val used = budget.usedBytes
+                    if (used > peakBudget.get()) peakBudget.set(used)
+                    samples.incrementAndGet()
+                    try { Thread.sleep(intervalMillis) } catch (_: InterruptedException) { break }
+                }
+            } catch (failure: Throwable) {
+                this.failure.set(failure)
             }
         }
         fun start() { thread.isDaemon = true; thread.start() }
@@ -1070,6 +1167,9 @@ class GcdrNetAppearancePersistenceTest {
             running.set(false)
             thread.interrupt()
             thread.join(1000)
+            failure.get()?.let { throw AssertionError("Memory sampler failed", it) }
+            check(samples.get() > 0) { "Memory sampler took no sample" }
+            check(!thread.isAlive) { "Memory sampler did not stop" }
             return Memory(peakPss.get(), peakVmHwm.get(), peakBudget.get())
         }
     }
@@ -1124,8 +1224,13 @@ class GcdrNetAppearancePersistenceTest {
     }
 
     /** Reset the kernel's peak-RSS high-water so a prior large test does not inflate this test's process check. */
-    private fun resetVmHwm() {
-        runCatching { File("/proc/self/clear_refs").writeText("5\n") }
+    private fun resetVmHwm(): Long {
+        val before = vmHwm()
+        val written = runCatching { File("/proc/self/clear_refs").writeText("5\n") }
+        assertTrue("clear_refs failed: $written", written.isSuccess)
+        val after = vmHwm()
+        assertTrue("VmHWM did not reset: before=$before after=$after", after in 1..before)
+        return after
     }
 
     private fun pinCount(fixture: Fixture, ticket: app.pristinepage.data.repository.NamedExportTicket): Int =

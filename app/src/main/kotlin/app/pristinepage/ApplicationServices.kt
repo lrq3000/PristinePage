@@ -506,7 +506,7 @@ class ApplicationServices internal constructor(context: Context, internal val bu
         try {
             withSelectedLibraryLane {
                 libraryStartup.useIssuedSelectedPageSources(selectedLibraryScratch(), issuedAt) { catalog, pages, originals ->
-                    val decoder = SourceDecoder(originals, AndroidSourceInspector(budget))
+                    val decoder = SourceDecoder(originals, AndroidSourceInspector(budget), budget)
                     provisional = produce(catalog, pages, decoder)
                 }
             }
@@ -831,7 +831,7 @@ class ApplicationServices internal constructor(context: Context, internal val bu
             val scratch = selectedLibraryScratch()
             val outcome = try {
                 libraryStartup.advanceSelectedAtelierSave(scratch, input.issuedAt, selectedDrafts, input.draft, input.reviewed,
-                    { originals -> selectedRenderer(SourceDecoder(originals, AndroidSourceInspector(budget))) }, onSpent, {})
+                    { originals -> selectedRenderer(SourceDecoder(originals, AndroidSourceInspector(budget), budget)) }, onSpent, {})
             } catch (_: CatalogRevisionSpendUnconfirmed) {
                 onSpent()
                 throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, false, "selected_atelier_save_unconfirmed", null))
@@ -1403,7 +1403,7 @@ class ApplicationServices internal constructor(context: Context, internal val bu
                 RecoveryReport(0, 0, 0, 0, 0, emptyList())
             } else store.documents.reconcile()
             currentCoroutineContext().ensureActive()
-            return ApplicationImports(store, PhotoImportController(store.selections, store.sources, store), SourceDecoder(store.scopedDefaultOriginals(), normalizer),
+            return ApplicationImports(store, PhotoImportController(store.selections, store.sources, store), SourceDecoder(store.scopedDefaultOriginals(), normalizer, budget),
                 budget, report, activation, decodeQueue, startupDeferred = !canReconcile, geometryEngine = neuralGeometry.geometryEngine(),
                 appearance = neuralGeometry.appearanceRuntime())
                 .also {

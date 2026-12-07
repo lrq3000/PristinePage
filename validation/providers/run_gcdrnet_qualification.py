@@ -149,7 +149,9 @@ def main() -> None:
     prefix = f"gcdrnet-{fixture}"
     artifacts_path = raw / f"{prefix}-artifacts.json"
     need(not artifacts_path.exists(), "A witness with this fixture token already exists")
-    artifacts_path.write_text(json.dumps({"sources": {}, "artifacts": {}}, indent=2) + "\n", encoding="utf-8")
+    source_commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, check=True,
+        stdout=subprocess.PIPE, text=True).stdout.strip()
+    need(re.fullmatch(r"[0-9a-f]{40}", source_commit) is not None, "Source commit is not exact")
 
     gc = options.models / "gcdrnet_gcnet_sim.onnx"
     dr = options.models / "gcdrnet_drnet_sim.onnx"
@@ -161,6 +163,15 @@ def main() -> None:
     test = inspect_apk(options.test_apk)
     need(app["package"] == APP and test["package"] == TEST, "APK package identity changed")
     need(app["versionCode"] is not None, "App APK has no versionCode")
+    artifacts_path.write_text(json.dumps({
+        "sourceCommit": source_commit,
+        "sources": {
+            "gc": {"path": str(gc), "bytes": GC_BYTES, "sha256": GC_SHA256},
+            "dr": {"path": str(dr), "bytes": DR_BYTES, "sha256": DR_SHA256},
+            "uvdoc": {"path": str(uvdoc), "bytes": UVDOC_BYTES, "sha256": UVDOC_SHA256},
+        },
+        "artifacts": {"app": app, "test": test},
+    }, indent=2) + "\n", encoding="utf-8")
 
     record_path = COORD / f"{options.guest}.json"
     need(record_path.is_file(), "No allocator record for the requested guest")
@@ -354,6 +365,7 @@ def main() -> None:
                 "safe-failure-ok", "zip-pdf-boundary-ok", "camera-source-boundary-ok",
                 "12mp-zip-ok", "12mp-classical-refusal-ok", "zip-post-freeze-retire-ok",
                 "zip-after-acquire-retire-ok", "zip-staged-cancel-retire-ok", "zip-orphan-sweep-ok",
+                "zip-retryable-cancel-retire-ok", "7mp-classical-ok",
             ]), f"Persistence evidence is incomplete: {persistence_evidence}")
             twelve_remote = f"/sdcard/Android/data/{APP}/files/gcdrnet-12mp-{fixture}"
             twelve_parent = raw / f"{prefix}-12mp"
@@ -414,6 +426,7 @@ def main() -> None:
                 cleanup[role] = self.adb("uninstall", package, timeout=60, allowed=(0, 1)).strip()
             result = {
                 "fixture": fixture,
+                "sourceCommit": source_commit,
                 "guest": options.guest,
                 "index": self.index,
                 "serial": self.serial,

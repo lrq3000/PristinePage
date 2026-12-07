@@ -17,6 +17,7 @@ import app.pristinepage.image.ocr.SavedOcrPreparer
 import app.pristinepage.image.render.AppearanceEngine
 import app.pristinepage.image.render.DefaultRenderCoordinator
 import app.pristinepage.image.render.GeometryEngine
+import app.pristinepage.image.export.AlbumArtifactEncoder
 import java.io.File
 import java.nio.file.Files
 import java.util.UUID
@@ -61,15 +62,19 @@ class RenderCoordinatorTest {
         }
         fun coordinator(dispatcher: CoroutineDispatcher, sources: CommittedSources = ordinarySources(),
             appearance: app.pristinepage.image.provider.ProviderAppearanceRuntime? = null,
+            appearanceBudget: ImageAllocationBudget = budget,
+            geometryBudget: ImageAllocationBudget = budget,
+            decoderBudget: ImageAllocationBudget = decodeAdmissionBudget,
+            decoderLedger: ImageAllocationBudget? = decoderBudget,
         ): DefaultRenderCoordinator {
             val decoder = SourceDecoder(sources, SourceFileDecoder { requested, hash ->
                 assertEquals(file, requested); assertEquals(byteHash, hash); decodes++; beforeDecode()
-                val permit = DecodeAdmission(decodeAdmissionBudget).admit(4, decodeAdmissionWidth, height.toLong(), 1)
+                val permit = DecodeAdmission(decoderBudget).admit(4, decodeAdmissionWidth, height.toLong(), 1)
                 val image = RgbImage(width, height, width * 3, pixels).also { lastDecoded = it }
                 val result = DecodedSource(info, image, permit, hash)
                 try { afterDecode(); result } catch (e: Throwable) { result.close(); throw e }
-            })
-            return DefaultRenderCoordinator(decoder, GeometryEngine(budget), AppearanceEngine(budget, appearance), dispatcher)
+            }, decoderLedger)
+            return DefaultRenderCoordinator(decoder, GeometryEngine(geometryBudget), AppearanceEngine(appearanceBudget, appearance), dispatcher)
         }
     }
     private fun neutrals(vararg v: Int) = ByteArray(v.size * 3) { v[it / 3].toByte() }
@@ -281,6 +286,49 @@ class RenderCoordinatorTest {
         }
         assertEquals(0L, f.budget.usedBytes)
         assertEquals(0L, f.decodeAdmissionBudget.usedBytes)
+    }
+
+    @Test fun fullFrameAdmissionRequiresDecodeGeometryAndAppearanceOnOneLedger() = runTest {
+        val f = Fixture(16, 12, capacity = 192L * 1024 * 1024)
+        val provider = object : app.pristinepage.image.provider.ProviderAppearanceRuntime {
+            override val reference = GcdrNetGc.reference
+            override val runtime = GcdrNetGc.RUNTIME
+            override val precision = GcdrNetGc.PRECISION
+            override val assetBytes = GcdrNetGc.ASSET_BYTES
+            override fun availability(checkpoint: () -> Unit) = app.pristinepage.image.provider.ProviderAppearanceRuntime.Availability.READY
+            override fun importModel(checkpoint: () -> Unit, source: () -> java.io.InputStream) = Unit
+            override fun workspaceBytes(width: Int, height: Int) = GcdrNetGc.streamedWorkspaceBytes(width, height)
+            override fun render(input: RgbImage, recipe: AppearanceRecipe.ProviderAppearanceV1,
+                protection: app.pristinepage.core.image.ProtectionMask?, checkpoint: () -> Unit): RgbImage =
+                error("admission must not render")
+        }
+        val recipe = Recipe(
+            geometry = GeometryRecipe.None(f.binding),
+            appearance = AppearanceRecipe.ProviderAppearanceV1(
+                GcdrNetGc.PROVIDER_ID, GcdrNetGc.CONTRACT_VERSION, GcdrNetGc.ASSET_SHA256,
+                GcdrNetGc.VARIANT_ID, GcdrNetGc.PROFILE_SHA256, GcdrNetGc.MEDIUM,
+            ),
+        )
+        val output = PixelSize(16, 12)
+        val shared = f.coordinator(UnconfinedTestDispatcher(testScheduler), appearance = provider)
+        assertTrue("The three-ledger coordinator must authorize the settled formula",
+            AlbumArtifactEncoder.fullFrameAdmission(recipe, output, output, shared, f.budget))
+
+        val other = ImageAllocationBudget(192L * 1024 * 1024)
+        val appearanceDivergent = f.coordinator(UnconfinedTestDispatcher(testScheduler), appearance = provider,
+            appearanceBudget = other)
+        assertFalse("A different appearance ledger must not use the settled formula",
+            AlbumArtifactEncoder.fullFrameAdmission(recipe, output, output, appearanceDivergent, f.budget))
+
+        val decodeDivergent = f.coordinator(UnconfinedTestDispatcher(testScheduler), appearance = provider,
+            decoderBudget = other, decoderLedger = other)
+        assertFalse("A different decode ledger must not use the settled formula",
+            AlbumArtifactEncoder.fullFrameAdmission(recipe, output, output, decodeDivergent, f.budget))
+
+        val geometryDivergent = f.coordinator(UnconfinedTestDispatcher(testScheduler), appearance = provider,
+            geometryBudget = other)
+        assertFalse("A different geometry ledger must not use the settled formula",
+            AlbumArtifactEncoder.fullFrameAdmission(recipe, output, output, geometryDivergent, f.budget))
     }
 
     @Test fun ocrCanRenderA12MegapixelSourceWithoutKeepingTheDecodeChargeThroughAppearance() = runTest {

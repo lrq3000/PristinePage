@@ -34,10 +34,12 @@ class DefaultRenderCoordinator @JvmOverloads constructor(private val decoder: So
 
     /**
      * The provider full-frame settlement replaces the decode permit on the
-     * geometry ledger. Encoder admission may use that settled bound only when the
-     * same ledger is actually the one execution will use.
+     * geometry ledger. Encoder admission may use that settled bound only when
+     * decode, geometry and appearance all execute on the same ledger; a
+     * two-ledger composition must take the generic decode-plus-geometry path.
      */
-    internal fun sharesLedger(budget: ImageAllocationBudget): Boolean = geometry.budget === budget
+    internal fun sharesLedger(budget: ImageAllocationBudget): Boolean =
+        geometry.budget === budget && appearance.budget === budget && decoder.ledger === budget
 
     override suspend fun render(request: RenderRequest): RenderResult = render(request, null)
 

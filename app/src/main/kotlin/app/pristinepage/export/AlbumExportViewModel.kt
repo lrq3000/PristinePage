@@ -50,12 +50,28 @@ internal class AlbumExportViewModel(application: Application, private val servic
 
     fun show(issuedAt: LibraryActivation?) {
         if (activation == issuedAt) return
+        val previousActivation = activation
+        val previousTicket = current.value.retainedTicket
         activation = issuedAt
         completed = null
         generating = null
         picker?.result?.complete(null) // Let the issuing lease finish its own journal, without binding a target.
         share = null
         current.value = AlbumExportState(busy = current.value.busy)
+        // A library/activation switch must not silently drop a terminal ticket
+        // and make its pins unreachable. Retry the same durable, gated cleanup
+        // for the old activation without binding the new dialog to it.
+        if (previousActivation != null && previousTicket != null) {
+            viewModelScope.launch {
+                try {
+                    services.useDefaultAlbumExport(previousActivation) { store, confirm ->
+                        confirm()
+                        store.retireTerminalOrphans(previousActivation)
+                    }
+                } catch (canceled: CancellationException) { throw canceled }
+                catch (_: Exception) { /* Best-effort; the durable candidate remains for a later open. */ }
+            }
+        }
     }
 
     fun review(issuedAt: LibraryActivation, overview: DocumentOverview, selected: Set<PageId>?) {

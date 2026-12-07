@@ -31,6 +31,11 @@ class AlbumExportDialogStateTest {
         assertCloseAndReturn(NamedExportDisposition.UNSETTLED, OperationErrorCode.STORAGE_FAILED, canCancel = true)
     }
 
+    @Test fun terminalRetainedTicketOffersCheckButNotADeadCancelAction() {
+        assertCloseAndReturn(NamedExportDisposition.CANCELED, OperationErrorCode.CANCELED, canCancel = false)
+        assertCloseAndReturn(NamedExportDisposition.FAILED, OperationErrorCode.PROCESSING_FAILED, canCancel = false)
+    }
+
     @Test fun diskCapacityRefusalRoutesToFreeDeviceStorageWithoutReadyOrDelivery() {
         val disk = RepositoryFailure(OperationError(OperationErrorCode.RESOURCE_LIMIT,
             false, "named_export_disk_capacity", null))

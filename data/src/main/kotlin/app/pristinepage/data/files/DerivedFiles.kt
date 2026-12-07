@@ -119,6 +119,10 @@ class DerivedFiles internal constructor(
         val parent = checkNotNull(file.parentFile)
         paths.createDirectories(parent, ::syncDirectory)
         checkpoint()
+        // A failed writer deliberately leaves the bounded partial for the
+        // existing recovery/seal fences; BoundedWriter caps it at maxBytes and
+        // the terminal journal names the exact owner. Retirement does not delete
+        // it, but it can never exceed the admitted derived extent.
         val staged = FileChannel.open(file.toPath(), CREATE_NEW, WRITE).use { channel ->
             val output = BoundedWriter(channel, maxBytes, checkpoint)
             try {

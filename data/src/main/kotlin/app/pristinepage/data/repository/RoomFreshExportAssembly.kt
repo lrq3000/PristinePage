@@ -36,6 +36,12 @@ internal class RoomFreshExportAssembly private constructor(
     private val leases = RoomJobLeases(store, store, liveness, auditClock, leaseClock, dispatcher)
     private val namedDao get() = (store as RoomStore).database.exportSnapshots()
 
+    /** Close a started attempt's journal when its job becomes terminal; the row remains as evidence. */
+    private fun closeTerminalJournal(jobId: String, state: String, error: String, now: Long) {
+        val room = store as? RoomStore ?: return
+        room.database.exportSnapshots().closeNamedExportJournal(jobId, state, error, now)
+    }
+
     /** All reads and writes, including the lease CAS, run in this participant's transaction. */
     sealed class Store : MetadataAccess, ExportSnapshotQueries, JobLeaseQueries {
         abstract fun assemblyBounds(id: String): Boolean?
@@ -115,12 +121,14 @@ internal class RoomFreshExportAssembly private constructor(
                     val row = read()
                     if (!sameRow(observed, row) || (oldOwner != null && liveness.state(oldOwner) != LeaseOwnerState.ENDED)) conflict(id)
                     val audit = auditClock()
-                    val retainedOwner = oldOwner.takeIf { refusal != null }
-                    val retainedDeadline = row.leaseUntil.takeIf { refusal != null }
+                    val hold = refusal != null && next != "FAILED"
+                    val retainedOwner = oldOwner.takeIf { hold }
+                    val retainedDeadline = row.leaseUntil.takeIf { hold }
                     active()
                     if (namedDao.transitionNamedJob(id, scope, row.state, row.attempt, oldOwner, row.leaseUntil, row.updatedAt,
                             row.errorCode, next, retainedOwner, retainedDeadline, refusal?.code?.name, audit) != 1
                     ) conflict(id)
+                    if (next == "FAILED") closeTerminalJournal(id, next, refusal?.code?.name ?: "FAILED", audit)
                     val expected = row.copy(state = next, leaseOwner = retainedOwner, leaseUntil = retainedDeadline,
                         errorCode = refusal?.code?.name, updatedAt = audit)
                     if (!sameRow(expected, store.job(id) ?: invalid(id))) invalid(id)
@@ -302,14 +310,14 @@ internal class RoomFreshExportAssembly private constructor(
                 if (!sameRow(row, running)) conflict(lease.jobId.value)
                 checkTerminalClocks(live, context)
                 val now = service.auditClock()
-                write(now)
-                checkTerminalClocks(live, context)
-                // A terminal job has no live writer that may still publish. Retaining
-                // the lease on FAILED/CANCELED made the exact terminal retirement
-                // impossible because its gate requires a released lease. The
-                // durable journal/attempt still prove which writer staged any
-                // evidence; retryable outcomes keep the owner proof for readmission.
+                // A terminal job has no live writer that may still publish. The
+                // journal row is retained as evidence but must not stay in a
+                // retryable/active state, or the terminal gate can never retire
+                // a started attempt that failed after a retryable attempt.
                 val terminal = state == "FAILED" || state == "CANCELED"
+                write(now)
+                if (terminal) service.closeTerminalJournal(prepared.jobId.value, state, error.name, now)
+                checkTerminalClocks(live, context)
                 val held = service.namedScope != null && !terminal
                 if (service.store.updateLease(row.copy(state = state, leaseOwner = row.leaseOwner.takeIf { held },
                         leaseUntil = row.leaseUntil.takeIf { held }, errorCode = error.name, updatedAt = now),

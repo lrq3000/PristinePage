@@ -19,6 +19,16 @@ import java.io.OutputStream
 import java.util.UUID
 import kotlinx.coroutines.*
 
+/** A cancellation may release a lease only when there is no owner or that owner is positively ENDED. */
+internal fun cancellationMayClearLease(owner: String?, state: LeaseOwnerState?): Boolean =
+    owner == null || state == LeaseOwnerState.ENDED
+
+/** The ENDED decision is valid only for the exact lease row observed before the decision. */
+internal fun cancellationLeaseStillCurrent(
+    observedOwner: String?, observedUntil: Long?, observedAttempt: Long,
+    currentOwner: String?, currentUntil: Long?, currentAttempt: Long,
+): Boolean = observedOwner == currentOwner && observedUntil == currentUntil && observedAttempt == currentAttempt
+
 /** Foreground and resumed production of one named artifact through the same private readiness transaction. */
 class NamedAlbumExports internal constructor(private val store: PrivateImportStore.ExportComposition) {
     interface Encoder {
@@ -162,21 +172,36 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
                 // when the named writer is positively ENDED. A live writer keeps
                 // the lease until its own unwind clears it after the terminal
                 // journal; UNKNOWN remains conservative and is not released.
-                val endedOwner = observed.leaseOwner?.let { store.owners.refresh(it) == LeaseOwnerState.ENDED } == true
+                val ownerState = observed.leaseOwner?.let { store.owners.refresh(it) }
+                if (!cancellationMayClearLease(observed.leaseOwner, ownerState)) {
+                    return@retain NamedExportDisposition.UNSETTLED
+                }
+                val endedOwner = observed.leaseOwner != null && ownerState == LeaseOwnerState.ENDED
                 val frozen = captured.authenticate()
                 val id = frozen.snapshotId
                 metadata.transaction {
                     val job = readScopedJob(ticket)
                     terminalDisposition(job)?.let { return@transaction it }
+                    // Tie the ENDED decision to the exact observed lease. A retry
+                    // may have reclaimed the slot between the two reads; a new
+                    // live owner must never be cleared with the old decision.
+                    if (!cancellationLeaseStillCurrent(observed.leaseOwner, observed.leaseUntil, observed.attempt,
+                            job.leaseOwner, job.leaseUntil, job.attempt)
+                    ) refuse(id.value, OperationErrorCode.REVISION_CONFLICT, "named_export_cancellation_race")
                     verifyJob(ticket, frozen, job)
                     captured.requireSameContent(RoomExportSnapshots.SnapshotRead.capture(dao, id, System::currentTimeMillis, freshOnly = true))
                     context.ensureActive()
+                    val now = System.currentTimeMillis()
                     if (dao.transitionNamedJob(job.jobId, namedExportScope(ticket.activation), job.state, job.attempt,
                             job.leaseOwner, job.leaseUntil, job.updatedAt, job.errorCode, "CANCELED",
                             job.leaseOwner.takeUnless { endedOwner }, job.leaseUntil.takeUnless { endedOwner },
-                            OperationErrorCode.CANCELED.name, System.currentTimeMillis()) != 1 ||
+                            OperationErrorCode.CANCELED.name, now) != 1 ||
                         dao.failNamedAlbumSnapshot(id.value, captured.record.snapshotSha256, "CANCELED") != 1
                     ) refuse(id.value, OperationErrorCode.REVISION_CONFLICT, "named_export_snapshot_changed")
+                    // A previous retryable attempt leaves a RETRYABLE journal.
+                    // The job is now terminal, so close that evidence row in the
+                    // same transaction; the row is retained, never deleted.
+                    dao.closeNamedExportJournal(job.jobId, "CANCELED", OperationErrorCode.CANCELED.name, now)
                     context.ensureActive()
                     NamedExportDisposition.CANCELED
                 }
@@ -218,7 +243,14 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
         val candidates = metadata.transaction { dao.terminalNamedRetirementCandidates(scope) }
         var retired = 0
         for (id in candidates) {
-            if (retireTerminal(NamedExportTicket(activation, JobId(id)))) retired++
+            try {
+                if (retireTerminal(NamedExportTicket(activation, JobId(id)))) retired++
+            } catch (canceled: CancellationException) { throw canceled }
+            catch (_: Exception) {
+                // One damaged candidate must not prevent later exact gates from
+                // retiring. The failure remains observable through the unchanged
+                // candidate row and the returned count.
+            }
         }
         retired
     }

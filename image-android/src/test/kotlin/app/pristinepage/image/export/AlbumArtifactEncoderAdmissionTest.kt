@@ -12,6 +12,7 @@ import app.pristinepage.core.recipe.BezierContour
 import app.pristinepage.core.recipe.GcdrNetGc
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.SourceBinding
+import app.pristinepage.image.decode.DecodeAdmission
 import app.pristinepage.image.decode.ImageAllocationBudget
 import app.pristinepage.image.render.AppearanceEngine
 import app.pristinepage.image.render.GeometryEngine
@@ -119,6 +120,10 @@ class AlbumArtifactEncoderAdmissionTest {
         val fullPeak = AlbumArtifactEncoder.classicalJpegPeakBytes(
             fullOutput, 1_000_000L, source, 1, fullGeometry, fullAppearance,
         )
+        val expectedFullPeak = DecodeAdmission.estimate(1_000_000L, fullOutput.width.toLong(), fullOutput.height.toLong(), 1).bytes +
+            fullGeometry + fullAppearance
+        assertEquals("The 12 MP production peak must include the exact decode, geometry and appearance charges",
+            expectedFullPeak, fullPeak)
         assertTrue("The 12 MP classical generic path must refuse the ordinary ledger", fullPeak > 192L * 1024 * 1024)
 
         val providerWithout = AlbumArtifactEncoder.providerJpegPeakBytes(

@@ -40,7 +40,9 @@ internal data class AlbumExportState(
         filename == null && retainedTicket == null && !reenteredFromAnotherAlbum
 
     val canCancel: Boolean get() = visible && !waitingForTarget && filename == null &&
-        (busy || retainedTicket != null) && disposition != NamedExportDisposition.READY
+        (busy || retainedTicket != null) && disposition !in setOf(
+            NamedExportDisposition.READY, NamedExportDisposition.CANCELED, NamedExportDisposition.FAILED,
+        )
 
     val earlierAlbumTitle: String? get() = review?.albumTitle.takeIf { retainedTicket != null || reenteredFromAnotherAlbum }
 

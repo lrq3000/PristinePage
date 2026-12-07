@@ -21,11 +21,19 @@ fun interface SourceFileDecoder {
 }
 
 /** The output is a downstream render destination: geometry samples this full oriented source directly. Neither preview dimensions nor geometry aspect can redefine source identity, trigger premature source resizing or bypass full-source memory admission. The caller retains a page/history/job/snapshot source owner until the result closes. */
-class SourceDecoder(private val sources: ScopedCommittedOriginals, private val decoder: SourceFileDecoder) {
+class SourceDecoder(
+    private val sources: ScopedCommittedOriginals,
+    private val decoder: SourceFileDecoder,
+    /** The ledger used by the underlying decoder; null when the adapter cannot prove it. */
+    internal val ledger: ImageAllocationBudget? = null,
+) {
     /** Reuse the same codec and budget with a caller's already-held original loan. */
-    fun withCommittedSources(sources: ScopedCommittedOriginals): SourceDecoder = SourceDecoder(sources, decoder)
+    fun withCommittedSources(sources: ScopedCommittedOriginals): SourceDecoder = SourceDecoder(sources, decoder, ledger)
 
-    constructor(sources: CommittedSources, decoder: SourceFileDecoder) : this(
+    /** Preserve the two-argument SAM constructor used by scope-bound decode fixtures. */
+    constructor(sources: ScopedCommittedOriginals, decoder: SourceFileDecoder) : this(sources, decoder, null)
+
+    constructor(sources: CommittedSources, decoder: SourceFileDecoder, ledger: ImageAllocationBudget? = null) : this(
         ScopedCommittedOriginals { id, expected, read ->
             val recorded = if (expected == null) sources.load(id) else {
                 // Use the bound view of the same capability, never an ordinary lookup or a proof from a second store.
@@ -34,7 +42,7 @@ class SourceDecoder(private val sources: ScopedCommittedOriginals, private val d
                 producer.loadForProducer(id, expected)
             }
             read(recorded.binding(), recorded.file)
-        }, decoder,
+        }, decoder, ledger,
     )
 
     suspend fun decode(sourceId: String, output: OutputSpec): DecodedSource = decode(sourceId, output, null)

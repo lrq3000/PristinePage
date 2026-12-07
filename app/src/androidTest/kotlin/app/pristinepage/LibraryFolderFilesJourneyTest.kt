@@ -108,6 +108,7 @@ import app.pristinepage.library.LibraryStorageViewModel
 import app.pristinepage.design.AtelierPreferences
 import app.pristinepage.image.decode.AndroidSourceInspector
 import app.pristinepage.image.decode.SourceDecoder
+import app.pristinepage.image.decode.SourceFileDecoder
 import app.pristinepage.image.export.AlbumJpegQuality
 import app.pristinepage.library.AlbumExportReview
 import app.pristinepage.library.LibraryBackupConfirmation
@@ -5958,7 +5959,7 @@ class LibraryFolderFilesJourneyTest {
                 runBlocking {
                     startup.useSelectedLibrary(loanDirectory) { _, catalog, sources ->
                         val page = catalog.load(backup.album).pages.single()
-                        val switching = SourceDecoder(sources) { original, digest ->
+                        val switching = SourceDecoder(sources, SourceFileDecoder { original, digest ->
                             val decoded = decoder.decodeFile(original, digest)
                             try {
                                 pointer.writeBytes(successor)
@@ -5968,7 +5969,7 @@ class LibraryFolderFilesJourneyTest {
                                 decoded.close()
                                 throw failure
                             }
-                        }
+                        })
                         switching.decode(page.sourceId.value, output).use { error("Stale activation delivered native pixels") }
                     }
                 }
@@ -6004,7 +6005,7 @@ class LibraryFolderFilesJourneyTest {
             assertThrows(IOException::class.java) {
                 runBlocking {
                     reader.openWorkingOriginals(verified) { sources ->
-                        val revoking = SourceDecoder(sources) { original, digest ->
+                        val revoking = SourceDecoder(sources, SourceFileDecoder { original, digest ->
                             file = original
                             val decoded = decoder.decodeFile(original, digest)
                             try {
@@ -6016,7 +6017,7 @@ class LibraryFolderFilesJourneyTest {
                                 decoded.close()
                                 throw failure
                             }
-                        }
+                        })
                         revoking.decode(backup.source.value, output).use { error("Revoked check delivered native pixels") }
                     }
                 }

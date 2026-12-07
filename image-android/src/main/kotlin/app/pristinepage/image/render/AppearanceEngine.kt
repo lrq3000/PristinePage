@@ -49,7 +49,7 @@ class AppearanceRaster internal constructor(
 }
 
 /** Synchronous off-UI-thread consumer of an ALREADY geometrically completed raster. Existing adapters own candidate clipping and the single blend; this layer preflights, orders, accounts, snapshots and detaches, never rotates or blends their output again. */
-class AppearanceEngine(private val budget: ImageAllocationBudget, internal val provider: ProviderAppearanceRuntime? = null) {
+class AppearanceEngine(internal val budget: ImageAllocationBudget, internal val provider: ProviderAppearanceRuntime? = null) {
     /** Preserve the existing one-argument JVM constructor used by host fixtures. */
     constructor(budget: ImageAllocationBudget) : this(budget, null)
     fun render(input: RgbImage, recipe: Recipe, protection: ProtectionMask?, checkpoint: () -> Unit): AppearanceRaster {
@@ -107,10 +107,14 @@ class AppearanceEngine(private val budget: ImageAllocationBudget, internal val p
             ) {
                 checkpoint()
                 val output = current
+                // Construct first; if construction throws, `intermediate` still
+                // owns the provider output and the finally block closes it.
+                val raster = AppearanceRaster(output, records, budget, reservation, failure)
                 // The delivered image is the intermediate reference; clear it so
                 // the failure path does not close the transferred lease.
                 intermediate = null
-                return AppearanceRaster(output, records, budget, reservation, failure).also { delivered = true }
+                delivered = true
+                return raster
             }
             // Core exact-off/flat paths may legally retain their input. Always detach the final packed image so an AppearanceRaster cannot outlive an untransferred decoder/geometry permit or retain arbitrary row padding behind a3N charge.
             val packed = ByteArray((3L * n).toInt())

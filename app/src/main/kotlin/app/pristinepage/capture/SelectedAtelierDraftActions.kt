@@ -135,7 +135,7 @@ internal class SelectedAtelierDraftActions(
     suspend fun original(
         issuedAt: LibraryActivation, draft: AtelierDraftView, sourceId: String, longEdge: Int,
     ): OriginalPreviewBitmap = useDraft(issuedAt) { scope ->
-        val decoder = SourceDecoder(scope.originals(draft), inspector)
+        val decoder = SourceDecoder(scope.originals(draft), inspector, budget)
         decodeQueue.withLock { OriginalPreviewBitmapLoader(OriginalPreviewLoader(decoder, budget), budget).load(sourceId, longEdge) }
     }
 
@@ -216,7 +216,7 @@ internal class SelectedAtelierDraftActions(
 
     private fun renderer(originals: ScopedCommittedOriginals): DefaultRenderCoordinator {
         val neural = NeuralPageDetection.open(app, budget, (app as? PristinePageApplication)?.services?.providerAppearanceRuntime())
-        return DefaultRenderCoordinator(SourceDecoder(originals, inspector), neural.geometryEngine(),
+        return DefaultRenderCoordinator(SourceDecoder(originals, inspector, budget), neural.geometryEngine(),
             AppearanceEngine(budget, neural.appearanceRuntime()), queue = decodeQueue)
     }
 
