@@ -55,6 +55,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -320,7 +321,7 @@ class GcdrNetAppearancePersistenceTest {
             val mediumBaseline = memory()
             val mediumPreview = preview(graph, page, "medium", output, mediumBaseline)
             assertEquals(RenderStatus.OK, mediumPreview.status)
-            assertTrue("12 MP source decode path did not produce a preview", mediumPreview.bytes.isNotEmpty())
+            assertTrue("12 MP source decode path did not produce a preview", mediumPreview.byteCount > 0)
             assertEquals(1, mediumPreview.stages.count { it == "gcdr_gc" })
 
             val settings = ExportSettings(
@@ -330,8 +331,11 @@ class GcdrNetAppearancePersistenceTest {
                 AlbumExportScope("GCDRNet appearance persistence", listOf(1)),
             )
             val exports = graph.store.albumExports
+            // Attribute the kernel high-water to this export, not to the earlier
+            // 12 MP source/preview work in the same instrumentation process.
+            resetVmHwm()
             val exportBaseline = memory()
-            val exportSampler = MemorySampler().also { it.start() }
+            val exportSampler = MemorySampler(fixture.budget).also { it.start() }
             val exportStarted = System.nanoTime()
             val exportOutcome = runCatching {
                 try {
@@ -373,7 +377,7 @@ class GcdrNetAppearancePersistenceTest {
                     }
                     ExportRun(ready.byteCount, prepareMillis, readbackMillis, exportPeak.pss, exportPeak.vmHwm,
                         (exportPeak.pss - exportBaseline.pss).coerceAtLeast(0),
-                        (exportPeak.vmHwm - exportBaseline.vmHwm).coerceAtLeast(0))
+                        (exportPeak.vmHwm - exportBaseline.vmHwm).coerceAtLeast(0), exportPeak.budgetPeak)
                 } finally {
                     exportSampler.stop()
                 }
@@ -389,6 +393,7 @@ class GcdrNetAppearancePersistenceTest {
                 assertTrue("$name process VmHWM exceeds the 384 MiB class: ${run.vmHwm}", run.vmHwm <= processEnvelope)
             }
             assertTrue("Export app-only PSS delta exceeds the 192 MiB ledger: ${export.pssDelta}", export.pssDelta <= appLedger)
+            assertTrue("Export production ledger peak exceeds the 192 MiB ledger: ${export.budgetPeak}", export.budgetPeak <= appLedger)
             assertTrue("Export process PSS exceeds the 384 MiB class: ${export.pss}", export.pss <= processEnvelope)
             assertTrue("Export process VmHWM exceeds the 384 MiB class: ${export.vmHwm}", export.vmHwm <= processEnvelope)
             File(output, "journey.tsv").writeText(
@@ -403,6 +408,7 @@ class GcdrNetAppearancePersistenceTest {
                     "export=ok\texportBytes=${export.bytes}\texportPrepareMillis=${export.prepareMillis}\t" +
                     "exportReadbackMillis=${export.readbackMillis}\texportPss=${export.pss}\texportVmHwm=${export.vmHwm}\t" +
                     "exportPssDelta=${export.pssDelta}\texportVmHwmDelta=${export.vmHwmDelta}\t" +
+                    "exportBudgetPeak=${export.budgetPeak}\t" +
                     "exportBaselinePss=${exportBaseline.pss}\texportBaselineVmHwm=${exportBaseline.vmHwm}\n",
             )
 
@@ -740,6 +746,8 @@ class GcdrNetAppearancePersistenceTest {
             val model = File(app.noBackupFilesDir, "appearance-models").walkTopDown()
                 .singleOrNull { it.isFile && it.name.startsWith("gcdrnet-gcnet-v1-") }
                 ?: error("GC model file is absent")
+
+            // A: admission-stage failure (the original witness).
             val request = NamedExportRequest()
             val failure = runCatching {
                 graph.store.withDefaultSourceRead { loan ->
@@ -769,7 +777,102 @@ class GcdrNetAppearancePersistenceTest {
             assertEquals(changes[0].recipe, graph.store.editablePages.load(imported.first().documentId, imported.first().pageId).recipe)
             runtime.importModel({}) { shellStream(instrumentation, "/data/local/tmp/gcdrnet-$id/gcdrnet_gcnet_sim.onnx") }
             assertEquals(ProviderAppearanceRuntime.Availability.READY, runtime.availability())
+
+            // B: failure after assembly.acquire, with a real attempt and lease.
+            val source = pages.first().sourceId.value
+            val baseSourceRefs = sourceReferenceCount(fixture, source)
+            val afterRequest = NamedExportRequest()
+            val afterFailure = runCatching {
+                graph.store.withDefaultSourceRead { loan ->
+                    val real = AlbumArtifactEncoder.withAppearance(
+                        File(fixture.root, "after-acquire"), loan, graph.sourceRenderer.usingDefaultSource(loan),
+                        fixture.budget, null, runtime, { false },
+                    )
+                    exports.exportDurably(graph.activation, imported.first().documentId, documentRevision, settings,
+                        AlbumArtifactEncoder.PROFILE, FailAfterAcquireEncoder(real), loan, afterRequest) {}
+                }
+            }.exceptionOrNull()
+            assertTrue("After-acquire provider ZIP failed unusually: $afterFailure", afterFailure is RepositoryFailure)
+            val afterTicket = checkNotNull(afterRequest.ticket)
+            val afterLease = jobAttemptAndLease(fixture, afterTicket)
+            assertTrue("After-acquire failure must retain a started attempt: $afterLease", afterLease.first >= 1)
+            assertNull("After-acquire FAILED job must release its lease owner: $afterLease", afterLease.second)
+            assertNull("After-acquire FAILED job must release its lease deadline: $afterLease", afterLease.third)
+            assertEquals(NamedExportDisposition.FAILED, exports.status(afterTicket))
+            assertEquals("FAILED", jobState(fixture, afterTicket))
+            assertEquals(2, pinCount(fixture, afterTicket))
+            assertEquals(2, sourcePinCount(fixture, afterTicket))
+            assertEquals(baseSourceRefs + 1, sourceReferenceCount(fixture, source))
+            assertTrue("After-acquire terminal retirement was refused", exports.retireTerminal(afterTicket))
+            assertEquals(0, pinCount(fixture, afterTicket))
+            assertEquals(0, sourcePinCount(fixture, afterTicket))
+            assertEquals(0, exportPageCount(fixture, afterTicket))
+            assertEquals(baseSourceRefs, sourceReferenceCount(fixture, source))
+            assertEquals(baseSourceRefs, sourceRowRefCount(fixture, source))
+            assertEquals("EXPIRED", snapshotState(fixture, afterTicket))
+            assertEquals("FAILED", jobState(fixture, afterTicket))
+            assertEquals("FAILED", journalState(fixture, afterTicket))
+            assertFalse("Second terminal retirement must be refused", exports.retireTerminal(afterTicket))
+
+            // C: cancel after the staged write has started, then terminal retire.
+            val cancelBaseRefs = sourceReferenceCount(fixture, source)
+            val cancelRequest = NamedExportRequest()
+            val cancelFailure = runCatching {
+                graph.store.withDefaultSourceRead { loan ->
+                    val real = AlbumArtifactEncoder.withAppearance(
+                        File(fixture.root, "staged-cancel"), loan, graph.sourceRenderer.usingDefaultSource(loan),
+                        fixture.budget, null, runtime, { false },
+                    )
+                    exports.exportDurably(graph.activation, imported.first().documentId, documentRevision, settings,
+                        AlbumArtifactEncoder.PROFILE, CancelDuringWriteEncoder(real, cancelRequest), loan, cancelRequest) {}
+                }
+            }.exceptionOrNull()
+            assertTrue("Staged-write cancel did not surface cancellation: $cancelFailure", cancelFailure is CancellationException)
+            val cancelTicket = checkNotNull(cancelRequest.ticket)
+            val cancelLease = jobAttemptAndLease(fixture, cancelTicket)
+            assertTrue("Staged-write cancel must retain a started attempt: $cancelLease", cancelLease.first >= 1)
+            assertNull("CANCELED job must release its lease owner: $cancelLease", cancelLease.second)
+            assertNull("CANCELED job must release its lease deadline: $cancelLease", cancelLease.third)
+            assertEquals(NamedExportDisposition.CANCELED, exports.status(cancelTicket))
+            assertEquals("CANCELED", jobState(fixture, cancelTicket))
+            assertEquals(2, pinCount(fixture, cancelTicket))
+            assertEquals(2, sourcePinCount(fixture, cancelTicket))
+            assertEquals(cancelBaseRefs + 1, sourceReferenceCount(fixture, source))
+            assertTrue("Staged-write terminal retirement was refused", exports.retireTerminal(cancelTicket))
+            assertEquals(0, pinCount(fixture, cancelTicket))
+            assertEquals(0, sourcePinCount(fixture, cancelTicket))
+            assertEquals(0, exportPageCount(fixture, cancelTicket))
+            assertEquals(cancelBaseRefs, sourceReferenceCount(fixture, source))
+            assertEquals(cancelBaseRefs, sourceRowRefCount(fixture, source))
+            assertEquals("EXPIRED", snapshotState(fixture, cancelTicket))
+            assertEquals("CANCELED", jobState(fixture, cancelTicket))
+            assertEquals("CANCELED", journalState(fixture, cancelTicket))
+            assertFalse("Second staged-cancel retirement must be refused", exports.retireTerminal(cancelTicket))
+
+            // D: durable discovery replaces an in-memory ticket lost at process death.
+            val orphanRequest = NamedExportRequest()
+            val orphanFailure = runCatching {
+                graph.store.withDefaultSourceRead { loan ->
+                    val real = AlbumArtifactEncoder.withAppearance(
+                        File(fixture.root, "orphan"), loan, graph.sourceRenderer.usingDefaultSource(loan),
+                        fixture.budget, null, runtime, { false },
+                    )
+                    exports.exportDurably(graph.activation, imported.first().documentId, documentRevision, settings,
+                        AlbumArtifactEncoder.PROFILE, FailAfterAcquireEncoder(real), loan, orphanRequest) {}
+                }
+            }.exceptionOrNull()
+            assertTrue("Orphan discovery failure was not typed: $orphanFailure", orphanFailure is RepositoryFailure)
+            assertTrue("Durable orphan sweep did not retire the terminal job", exports.retireTerminalOrphans(graph.activation) >= 1)
+            assertEquals(0, pinCount(fixture, checkNotNull(orphanRequest.ticket)))
+            assertEquals("EXPIRED", snapshotState(fixture, checkNotNull(orphanRequest.ticket)))
+            assertEquals(0, exports.retireTerminalOrphans(graph.activation))
+
+            runtime.importModel({}) { shellStream(instrumentation, "/data/local/tmp/gcdrnet-$id/gcdrnet_gcnet_sim.onnx") }
+            assertEquals(ProviderAppearanceRuntime.Availability.READY, runtime.availability())
             evidence("zip-post-freeze-retire-ok")
+            evidence("zip-after-acquire-retire-ok")
+            evidence("zip-staged-cancel-retire-ok")
+            evidence("zip-orphan-sweep-ok")
         }
     }
 
@@ -862,6 +965,36 @@ class GcdrNetAppearancePersistenceTest {
         }
     }
 
+    private class FailAfterAcquireEncoder(
+        private val delegate: NamedAlbumExports.Encoder,
+    ) : NamedAlbumExports.Encoder {
+        override suspend fun check(snapshot: ExportSnapshot): OperationError? = delegate.check(snapshot)
+        override suspend fun prepare(snapshot: ExportSnapshot): NamedAlbumExports.PreparedArtifact =
+            throw RepositoryFailure(OperationError(OperationErrorCode.PROCESSING_FAILED, true,
+                "synthetic_after_acquire", snapshot.documentId.value))
+    }
+
+    /** Cancel only after the data owner has acquired the named lease and staged bytes. */
+    private class CancelDuringWriteEncoder(
+        private val delegate: NamedAlbumExports.Encoder,
+        private val request: NamedExportRequest,
+    ) : NamedAlbumExports.Encoder {
+        override suspend fun check(snapshot: ExportSnapshot): OperationError? = delegate.check(snapshot)
+        override suspend fun prepare(snapshot: ExportSnapshot): NamedAlbumExports.PreparedArtifact {
+            val prepared = delegate.prepare(snapshot)
+            return object : NamedAlbumExports.PreparedArtifact {
+                override fun write(sink: java.io.OutputStream, checkpoint: () -> Unit) {
+                    sink.write(byteArrayOf(1, 2, 3, 4))
+                    sink.flush()
+                    request.requestCancel()
+                    throw CancellationException("cancel during staged write")
+                }
+                override fun verify(closed: File, checkpoint: () -> Unit) = prepared.verify(closed, checkpoint)
+                override fun close() = prepared.close()
+            }
+        }
+    }
+
     private class FailAfterFreezeEncoder(
         private val delegate: NamedAlbumExports.Encoder,
         private val fail: () -> Unit,
@@ -877,7 +1010,7 @@ class GcdrNetAppearancePersistenceTest {
     }
 
     private data class PreviewRun(
-        val bytes: ByteArray,
+        val byteCount: Int,
         val millis: Long,
         val pss: Long,
         val vmHwm: Long,
@@ -896,10 +1029,11 @@ class GcdrNetAppearancePersistenceTest {
         val vmHwm: Long,
         val pssDelta: Long,
         val vmHwmDelta: Long,
+        val budgetPeak: Long,
     )
 
     /** Whole-process snapshot. Deltas from an idle app baseline isolate the render from test-only buffers. */
-    private data class Memory(val pss: Long, val vmHwm: Long)
+    private data class Memory(val pss: Long, val vmHwm: Long, val budgetPeak: Long = 0)
 
     private fun memory(): Memory {
         val info = android.os.Debug.MemoryInfo()
@@ -907,16 +1041,27 @@ class GcdrNetAppearancePersistenceTest {
         return Memory(info.totalPss * 1024L, vmHwm())
     }
 
-    /** Sample the whole process during the export so the peak is captured before render/encoder ownership is released. */
-    private inner class MemorySampler(private val intervalMillis: Long = 20) {
+    /**
+     * Sample the whole process during the export so the peak is captured before
+     * render/encoder ownership is released. The production ledger high-water is
+     * sampled separately from the process PSS so an app-only pass cannot be
+     * inferred from the kernel/process measurement alone.
+     */
+    private inner class MemorySampler(
+        private val budget: ImageAllocationBudget,
+        private val intervalMillis: Long = 20,
+    ) {
         private val running = AtomicBoolean(true)
         private val peakPss = AtomicLong(0)
         private val peakVmHwm = AtomicLong(0)
+        private val peakBudget = AtomicLong(0)
         private val thread = Thread {
             while (running.get()) {
                 val sample = memory()
                 if (sample.pss > peakPss.get()) peakPss.set(sample.pss)
                 if (sample.vmHwm > peakVmHwm.get()) peakVmHwm.set(sample.vmHwm)
+                val used = budget.usedBytes
+                if (used > peakBudget.get()) peakBudget.set(used)
                 try { Thread.sleep(intervalMillis) } catch (_: InterruptedException) { break }
             }
         }
@@ -925,7 +1070,7 @@ class GcdrNetAppearancePersistenceTest {
             running.set(false)
             thread.interrupt()
             thread.join(1000)
-            return Memory(peakPss.get(), peakVmHwm.get())
+            return Memory(peakPss.get(), peakVmHwm.get(), peakBudget.get())
         }
     }
 
@@ -953,7 +1098,7 @@ class GcdrNetAppearancePersistenceTest {
             val peak = memory()
             val bytes = image.toPackedByteArray()
             File(output, "$name.png").writeBytes(png(bytes, 1024, 768))
-            PreviewRun(bytes, millis, peak.pss, peak.vmHwm,
+            PreviewRun(bytes.size, millis, peak.pss, peak.vmHwm,
                 (peak.pss - baseline.pss).coerceAtLeast(0), (peak.vmHwm - baseline.vmHwm).coerceAtLeast(0),
                 result.status, result.stages.singleOrNull { it.stageId == "gcdr_gc" }?.stageId,
                 result.stages.map { it.stageId })
@@ -990,6 +1135,45 @@ class GcdrNetAppearancePersistenceTest {
             }
             db.rawQuery("SELECT COUNT(*) FROM AssetPin WHERE ownerType='EXPORT_PAGE' AND ownerId LIKE ?",
                 arrayOf("export-page-v1/$snapshot/%")).use { check(it.moveToFirst()); it.getInt(0) }
+        }
+
+    private fun jobAttemptAndLease(fixture: Fixture,
+        ticket: app.pristinepage.data.repository.NamedExportTicket): Triple<Long, String?, Long?> =
+        SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            db.rawQuery("SELECT attempt,leaseOwner,leaseUntil FROM Job WHERE jobId=?", arrayOf(ticket.jobId.value)).use {
+                check(it.moveToFirst())
+                Triple(it.getLong(0), if (it.isNull(1)) null else it.getString(1), if (it.isNull(2)) null else it.getLong(2))
+            }
+        }
+
+    private fun exportPageCount(fixture: Fixture,
+        ticket: app.pristinepage.data.repository.NamedExportTicket): Int =
+        SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            db.rawQuery("SELECT COUNT(*) FROM ExportPage WHERE snapshotId=(SELECT snapshotId FROM Job WHERE jobId=?)",
+                arrayOf(ticket.jobId.value)).use { check(it.moveToFirst()); it.getInt(0) }
+        }
+
+    private fun sourceReferenceCount(fixture: Fixture, sourceId: String): Int =
+        SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            db.rawQuery("SELECT COUNT(*) FROM SourceReference WHERE sourceId=?", arrayOf(sourceId)).use {
+                check(it.moveToFirst()); it.getInt(0)
+            }
+        }
+
+    private fun sourceRowRefCount(fixture: Fixture, sourceId: String): Int =
+        SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            db.rawQuery("SELECT refCount FROM Source WHERE sourceId=?", arrayOf(sourceId)).use {
+                check(it.moveToFirst()); it.getInt(0)
+            }
+        }
+
+    private fun journalState(fixture: Fixture,
+        ticket: app.pristinepage.data.repository.NamedExportTicket): String? =
+        SQLiteDatabase.openDatabase(fixture.databasePath(), null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            db.rawQuery("SELECT state FROM FileTransaction WHERE kind='EXPORT' AND ownerId=?",
+                arrayOf("named-album-v1:${ticket.jobId.value}")).use {
+                if (!it.moveToFirst()) null else it.getString(0)
+            }
         }
 
     private fun sourcePinCount(fixture: Fixture, ticket: app.pristinepage.data.repository.NamedExportTicket): Int =

@@ -353,6 +353,7 @@ def main() -> None:
                 "batch-provider-ok", "12mp-ordinary-ok", "12mp-batch-ok", "12mp-safe-failure-ok",
                 "safe-failure-ok", "zip-pdf-boundary-ok", "camera-source-boundary-ok",
                 "12mp-zip-ok", "12mp-classical-refusal-ok", "zip-post-freeze-retire-ok",
+                "zip-after-acquire-retire-ok", "zip-staged-cancel-retire-ok", "zip-orphan-sweep-ok",
             ]), f"Persistence evidence is incomplete: {persistence_evidence}")
             twelve_remote = f"/sdcard/Android/data/{APP}/files/gcdrnet-12mp-{fixture}"
             twelve_parent = raw / f"{prefix}-12mp"
