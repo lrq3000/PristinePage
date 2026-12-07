@@ -302,12 +302,13 @@ internal class AtelierCaptureViewModel(
                 throw failure
             }
         } else {
-            // The existing committed-page hint enrolls every published page, including a page whose automatic step fell
-            // back to its original. Say queued for all of them rather than claiming a failed page was skipped.
-            markOcr(result.pages.map { it.pageId }, BatchStageStatus.QUEUED, BatchPageNote.OCR_QUEUED)
             unconfirmedSave = input
             try {
-                acceptSave(issuedAt, services.saveDefaultAtelier(input))
+                val saved = services.saveDefaultAtelier(input)
+                // The existing committed-page hint enrolls every published page, including a page whose automatic step
+                // fell back to its original. Say queued only after the publish actually returned.
+                markOcr(result.pages.map { it.pageId }, BatchStageStatus.QUEUED, BatchPageNote.OCR_QUEUED)
+                acceptSave(issuedAt, saved)
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (failure: Exception) {
