@@ -87,9 +87,7 @@ class AlbumArtifactEncoder internal constructor(
             // geometry path.
             val source = render.checkedOriginal(page)
             val encoded = source.inspection.encodedSize
-            val decode = DecodeAdmission.estimate(source.byteCount, encoded.width.toLong(), encoded.height.toLong(), source.inspection.exifOrientation)
-            return maxOf(sourceParserBytes(source.byteCount),
-                decode.bytes + appearanceCharge + codec + compressedJpegLimit(size))
+            return providerJpegPeakBytes(size, source.byteCount, encoded, source.inspection.exifOrientation, appearanceCharge)
         }
         val source = render.checkedOriginal(page)
         val encoded = source.inspection.encodedSize
@@ -99,12 +97,7 @@ class AlbumArtifactEncoder internal constructor(
             appearanceCharge + codec + compressedJpegLimit(size))
     }
 
-    private fun compressedJpegLimit(size: PixelSize): Long {
-        // Pixels-only 8-bit 4:2:0 JPEG: six 8×8 blocks per 16×16 MCU. Even 64 codes of 16+11 bits per block, doubled for byte stuffing, fit in 4 KiB per MCU including padding/restart. Allow another MiB for headers; never plan past the strict reader's limit.
-        val columns = (size.width + 15L) / 16
-        val rows = (size.height + 15L) / 16
-        return minOf(SourceContainer.MAX_EXPORT_JPEG_BYTES, 1048576L + 4096L * columns * rows)
-    }
+    private fun compressedJpegLimit(size: PixelSize): Long = compressedJpegLimitBytes(size)
 
     override suspend fun prepare(snapshot: ExportSnapshot): NamedAlbumExports.PreparedArtifact {
         // Freeze/admission checks hash the installed asset. Execution acquires its own verified lease before decode.
@@ -195,9 +188,26 @@ class AlbumArtifactEncoder internal constructor(
         val PROFILE = OrdinaryExportProfile("classical-v1", "rgb8-v1", "android-cpu", "binary64")
         val PDF = AlbumPdf.DEFAULT
 
+        /** Stage-wise admission for a provider appearance on non-UVDoc geometry. */
+        internal fun providerJpegPeakBytes(size: PixelSize, sourceBytes: Long, encoded: PixelSize,
+            exifOrientation: Int, appearanceCharge: Long): Long {
+            val codec = pngNativeBytes(size.width, size.height)
+            val decode = DecodeAdmission.estimate(sourceBytes, encoded.width.toLong(), encoded.height.toLong(), exifOrientation)
+            return maxOf(sourceParserBytes(sourceBytes),
+                decode.bytes + appearanceCharge,
+                appearanceCharge + codec + compressedJpegLimitBytes(size))
+        }
+
         fun withAppearance(
             scratch: File, sources: ScopedCommittedOriginals, renderer: RenderCoordinator, budget: ImageAllocationBudget,
             artifactVolume: File?, appearance: ProviderAppearanceRuntime?, uvDocAvailable: (() -> Unit) -> Boolean,
         ) = AlbumArtifactEncoder(scratch, sources, renderer, budget, artifactVolume, AlbumJpeg(budget), appearance, uvDocAvailable)
     }
+}
+
+private fun compressedJpegLimitBytes(size: PixelSize): Long {
+    // Pixels-only 8-bit 4:2:0 JPEG: six 8x8 blocks per 16x16 MCU. Even 64 codes of 16+11 bits per block, doubled for byte stuffing, fit in 4 KiB per MCU including padding/restart. Allow another MiB for headers; never plan past the strict reader's limit.
+    val columns = (size.width + 15L) / 16
+    val rows = (size.height + 15L) / 16
+    return minOf(SourceContainer.MAX_EXPORT_JPEG_BYTES, 1048576L + 4096L * columns * rows)
 }
