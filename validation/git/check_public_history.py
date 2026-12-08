@@ -51,6 +51,11 @@ REVIEWED_EMAIL_FALSE_POSITIVES = {
      b"data/src/test/kotlin/app/pristinepage/data/LocalLibraryMergeCommitTest.kt",
      "4ee919e6c8f55884bad60a37dba11835238887452fdc9fb7a8a0b4f1d2b6b5aa"):
         b"this@" + b"LocalLibraryMergeCommitTest.baseline.copy",
+    # The branch merge test reads the enclosing fixture's candidate through a labeled receiver, not a mailbox.
+    ("fd0ed7eea36814b02a046c793efbe41cc5a755c6",
+     b"data/src/test/kotlin/app/pristinepage/data/LocalLibraryMergeCommitTest.kt",
+     "4d24c556c77c8abb1af5716011ebb2bf9e3ed65ca5ab064dd61ace04e38395b2"):
+        b"this" + b"@" + b"LocalLibraryMergeCommitTest.candidate",
     # These three fixtures refer to their enclosing test's activation property.
     ("35e5519c1ca84ad95f8e46771bf108442311bbd0",
      b"app/src/test/kotlin/app/pristinepage/ocr/SavedOcrAppSignalsTest.kt",
