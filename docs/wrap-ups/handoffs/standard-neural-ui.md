@@ -6,7 +6,7 @@
 
 The independent provider, persistence and UI reviews returned **no Critical**. The corrected Important findings are in `3e380950` and `572cd251`: unchecked availability/detection/import failures now map to the honest unavailable state, a transient GC store-cleanup failure is retried rather than cached permanently, GC interrupted-stage cleanup is off the Compose main thread, a runtime/CPU-version mismatch is unavailable rather than device-unsupported, and the GC session/asset lease is released independently of a failing close. Both focused re-checks closed the corrected findings (UI R-1/R-3 and provider I-1R/M-2) with no new Critical or Important. The local development exposure may close on this basis; release acceptance remains outside it.
 
-The remaining Important items are recorded limits, not claims: the pre-existing release library/runtime gate, GC availability ledger accuracy, no process-wide neural admission, GC session retention until `releaseMemory`/process end, the latent GC export-stage profile/variant/strength check, and the unused release allowlist/rights gate. See the canonical record at [validation/providers/standard-neural-ui.md](../../validation/providers/standard-neural-ui.md).
+The remaining Important items are recorded limits, not claims: the pre-existing release library/runtime gate, GC availability ledger accuracy, no process-wide neural admission, GC session retention until `releaseMemory`/process end, the latent GC export-stage profile/variant/strength check, and the unused release allowlist/rights gate. See the canonical record at [validation/providers/standard-neural-ui.md](../../../validation/providers/standard-neural-ui.md).
 
 ## Exact candidate
 
