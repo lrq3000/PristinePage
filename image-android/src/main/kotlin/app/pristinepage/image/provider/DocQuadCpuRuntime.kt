@@ -36,6 +36,10 @@ internal object DocQuadCpuRuntime {
         catch (_: LinkageError) { false }
         catch (_: OrtException) { false }
         catch (_: DocQuadInferenceFailure) { false }
+        // A failed runtime environment may surface as an unchecked JVM state
+        // error rather than OrtException. Availability must degrade to the
+        // honest UNAVAILABLE path instead of escaping into the editor.
+        catch (_: RuntimeException) { false }
     }
 
     /** Serialize both models' native work. Each invocation opens and closes its own session before the next request can enter. */

@@ -108,8 +108,12 @@ internal class NeuralModelPicker(val service: NeuralPageDetection, val kind: Neu
                     }
                 }
                 model.failed = false
-            } catch (_: IOException) { model.failed = true }
+            } catch (canceled: CancellationException) { throw canceled }
+            catch (_: IOException) { model.failed = true }
             catch (_: SecurityException) { model.failed = true }
+            // An unchecked store/runtime failure must leave the editor usable
+            // and report a refused import, not escape the coroutine.
+            catch (_: Exception) { model.failed = true }
             finally { model.importing = false; model.imports++ }
         }
     }
@@ -128,10 +132,13 @@ internal class NeuralModelPicker(val service: NeuralPageDetection, val kind: Neu
     var status by remember(model) { mutableStateOf<Availability?>(null) }
     LaunchedEffect(model, model.imports, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            status = withContext(Dispatchers.IO) {
-                val context = currentCoroutineContext()
-                model.service.appearanceAvailability { context.ensureActive() }
-            }
+            status = try {
+                withContext(Dispatchers.IO) {
+                    val context = currentCoroutineContext()
+                    model.service.appearanceAvailability { context.ensureActive() }
+                }
+            } catch (canceled: CancellationException) { throw canceled }
+            catch (_: Exception) { Availability.UNAVAILABLE }
         }
     }
     Text(stringResource(R.string.neural_illumination_title), style = androidx.compose.material3.MaterialTheme.typography.titleSmall)
@@ -184,10 +191,13 @@ internal class NeuralModelPicker(val service: NeuralPageDetection, val kind: Neu
     var status by remember(model) { mutableStateOf<Availability?>(null) }
     LaunchedEffect(model, model.imports, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            status = withContext(Dispatchers.IO) {
-                val context = currentCoroutineContext()
-                model.service.curvedAvailability { context.ensureActive() }
-            }
+            status = try {
+                withContext(Dispatchers.IO) {
+                    val context = currentCoroutineContext()
+                    model.service.curvedAvailability { context.ensureActive() }
+                }
+            } catch (canceled: CancellationException) { throw canceled }
+            catch (_: Exception) { Availability.UNAVAILABLE }
         }
     }
     val provider = (geometry as? GeometryRecipe.RoughCropDewarp)?.provider
@@ -238,10 +248,13 @@ internal class NeuralModelPicker(val service: NeuralPageDetection, val kind: Neu
     var review by remember { mutableStateOf<FrameReview?>(null) }
     LaunchedEffect(model, lifecycle, model.imports, refresh) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            status = withContext(Dispatchers.IO) {
-                val context = currentCoroutineContext()
-                model.service.availability { context.ensureActive() }
-            }
+            status = try {
+                withContext(Dispatchers.IO) {
+                    val context = currentCoroutineContext()
+                    model.service.availability { context.ensureActive() }
+                }
+            } catch (canceled: CancellationException) { throw canceled }
+            catch (_: Exception) { Availability.UNAVAILABLE }
         }
     }
     when (neuralUiAction(status)) {
@@ -289,7 +302,9 @@ internal class NeuralModelPicker(val service: NeuralPageDetection, val kind: Neu
                     val result = FrameReview(normalized, CompletableDeferred())
                     review = result
                     if (result.answer.await() && !session.useDetectedFrame(ticket, normalized, AutomaticGeometryChoice.NEURAL_DOC_QUAD)) message = R.string.atelier_frame_not_replaced
-                } finally {
+                } catch (canceled: CancellationException) { throw canceled }
+                catch (_: Exception) { message = R.string.neural_unavailable }
+                finally {
                     review = null
                     busy = false
                     session.endFrameAnalysis(ticket)

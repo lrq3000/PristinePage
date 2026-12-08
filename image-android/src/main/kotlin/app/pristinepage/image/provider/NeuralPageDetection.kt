@@ -19,6 +19,7 @@ import app.pristinepage.core.geometry.GeometrySizing
 import app.pristinepage.core.pipeline.RenderPurpose
 import app.pristinepage.core.recipe.PaddleUvDoc
 import app.pristinepage.core.recipe.GeometryRecipe
+import kotlinx.coroutines.CancellationException
 
 /** Private optional asset; one store and one detector serialize leases and inference across all editors in the process. All I/O and bitmap work is called off Main. */
 class NeuralPageDetection internal constructor(modelsDirectory: () -> Path, private val budget: ImageAllocationBudget,
@@ -77,7 +78,11 @@ class NeuralPageDetection internal constructor(modelsDirectory: () -> Path, priv
     private fun availability(manifest: ProviderManifest, inspect: () -> ProviderCandidateState): Availability {
         if (!supportedBuild()) return Availability.UNSUPPORTED
         val state = try { inspect() } catch (_: java.io.IOException) { return Availability.UNAVAILABLE }
+            catch (canceled: CancellationException) { throw canceled }
             catch (_: SecurityException) { return Availability.UNAVAILABLE }
+            // An unchecked provider/probe failure is not a missing or damaged
+            // asset. Keep the editor alive and report the runtime unavailable.
+            catch (_: RuntimeException) { return Availability.UNAVAILABLE }
         return when {
             state.selectable && budget.capacityBytes >= (manifest.asset.peakInferenceBytes ?: Long.MAX_VALUE) -> Availability.READY
             state.selectable -> Availability.INSUFFICIENT_MEMORY
