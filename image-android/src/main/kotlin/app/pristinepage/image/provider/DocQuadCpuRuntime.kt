@@ -7,17 +7,17 @@ import ai.onnxruntime.OrtException
 import ai.onnxruntime.OrtProvider
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
-import android.os.Build
-import android.os.Process
 import java.nio.FloatBuffer
 import java.nio.file.Path
 import app.pristinepage.data.model.OperationErrorCode
 
-/** The CPU bridge is packaged only in the local qualification variant. Loading the class does not start ORT. */
+/** The CPU bridge is part of the standard app; loading the class does not start ORT. */
 internal object DocQuadCpuRuntime {
-    val supportedBuild get() = Build.VERSION.SDK_INT >= 26 && Process.is64Bit() && "arm64-v8a" in Build.SUPPORTED_64_BIT_ABIS
+    val supportedBuild get() = NeuralDeviceCapability.supported
 
-    // Provisional debug reservation: 35 MiB host cold peak above baseline, doubled plus 10 MiB. The Android witness must measure this separately.
+    // Provisional admission reservation: 35 MiB host cold peak above baseline, doubled plus
+    // 10 MiB. The Android witness measures functional use only; this is not a measured
+    // native-peak bound or a performance claim.
     const val reservation = 80L * 1024 * 1024
 
     private fun environment(): OrtEnvironment = try { OrtEnvironment.getEnvironment() } catch (failure: IllegalStateException) {

@@ -9,6 +9,7 @@
     <string name="neural_discard">Keep current frame</string>
     <string name="neural_no_page">No reliable page corners found. Your frame is unchanged.</string>
     <string name="neural_unavailable">The neural detector is unavailable. You can still adjust the frame manually.</string>
+    <string name="neural_detection_unsupported">Neural page detection is not supported on this device. You can still adjust the frame manually.</string>
     <string name="neural_inference_failed">The neural detector could not finish. Your frame is unchanged.</string>
     <string name="neural_model_refused">Could not import the verified DocQuad model. Your frame is unchanged.</string>
     <string name="neural_curve_action">Neural curved correction</string>
@@ -22,5 +23,6 @@
     <string name="neural_curve_native_selected">Selected: original-resolution UVDoc. To switch to the 712-pixel correction, choose it below and review the result.</string>
     <string name="neural_curve_rotation">Neural curved correction requires zero rotation. Use another shape to rotate this page.</string>
     <string name="neural_curve_unavailable">The UVDoc model or its runtime is unavailable.</string>
+    <string name="neural_curve_unsupported">Neural curved correction is not supported on this device.</string>
     <string name="neural_curve_refused">Could not import the pinned UVDoc model. Your page is unchanged.</string>
 </resources>

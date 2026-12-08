@@ -22,14 +22,20 @@ import java.nio.file.Path
 import kotlinx.coroutines.CancellationException
 
 /**
- * Debug-only CPU runtime for the private protected GC candidate.
+ * CPU runtime for the private protected GC candidate.
  *
- * The class is compiled only into the debug variant and is never placed in the
- * release APK. It loads only the private, hash-verified GC graph; it does not
- * bundle bytes, download a model, open a network path or expose a UI. The shared
- * pure field adapter owns all source-resolution arithmetic and blending.
+ * The class is compiled into the standard app. It opens the runtime only after
+ * the exact asset, the private store, the arm64/API device predicate and the
+ * image ledger admit the request. It loads only the private, hash-verified GC
+ * graph; it does not bundle bytes, download a model or open a network path.
+ * The shared pure field adapter owns all source-resolution arithmetic and
+ * blending. Provider acceptance and representative-page quality remain open,
+ * so the UI labels this candidate honestly.
  */
-class GcdrNetAppearanceCpu(root: Path) : ProviderAppearanceRuntime, AutoCloseable {
+class GcdrNetAppearanceCpu(
+    root: Path,
+    private val supportedDevice: () -> Boolean = { NeuralDeviceCapability.supported },
+) : ProviderAppearanceRuntime, AutoCloseable {
     private val store = ModelAssetStore(root).also { it.removeInterruptedInstalls() }
     private var lease: ModelAssetStore.Lease? = null
     private var environment: OrtEnvironment? = null
@@ -52,6 +58,7 @@ class GcdrNetAppearanceCpu(root: Path) : ProviderAppearanceRuntime, AutoCloseabl
 
     @Synchronized
     private fun computeAvailability(checkpoint: () -> Unit): ProviderAppearanceRuntime.Availability {
+        if (!supportedDevice()) return ProviderAppearanceRuntime.Availability.UNSUPPORTED
         val status = try {
             store.status(GC_SPEC, checkpoint)
         } catch (canceled: CancellationException) {
@@ -95,6 +102,7 @@ class GcdrNetAppearanceCpu(root: Path) : ProviderAppearanceRuntime, AutoCloseabl
         protection: ProtectionMask?,
         checkpoint: () -> Unit,
     ): RgbImage {
+        if (!supportedDevice()) fail("gcdr_device_unsupported")
         if (!GcdrNetGc.supports(recipe)) fail("gcdr_asset_identity_mismatch")
         if (!GcdrNetGc.supportedStrength(recipe.strength)) fail("gcdr_strength_unsupported")
         checkpoint()

@@ -150,7 +150,7 @@ class NeuralPageDetection internal constructor(modelsDirectory: () -> Path, priv
             return create(context, budget, appearanceRuntime)
         }
 
-        /** Release composition and isolated host tests: no appearance provider is installed. */
+        /** Test and isolated-host composition with no appearance provider installed. */
         @Synchronized fun openWithoutAppearance(context: Context, budget: ImageAllocationBudget): NeuralPageDetection =
             instance ?: create(context, budget, null)
 
