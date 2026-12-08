@@ -77,7 +77,9 @@ The closure message above is preserved verbatim from the verified wrap-up. The a
 
 ## Current state
 
-The feature is closed at the agreed common-journey bar on the exact `0.10.3-debug` candidate. J1–J11 passed at their recorded scopes; J12 is not applicable because permanent album deletion expressly ends Undo. The acceptance record holds the full matrix, candidate build evidence, scopes and limitations. No open common-journey product defect was established. The remaining items are verification gaps, excluded surfaces, and separate workstreams.
+The feature is closed at the agreed common-journey bar on the exact `0.10.3-debug` candidate. J1-J11 passed at their recorded scopes; J12 is not applicable because permanent album deletion expressly ends Undo. The acceptance record holds the full matrix, candidate build evidence, scopes and limitations. No open common-journey product defect was established. The remaining items are verification gaps, excluded surfaces, and separate workstreams.
+
+**8 December 2026 continuation merge:** This accepted level-6 scope is the merged portability baseline. The `feat/library-portability` branch is merged at `77fad900` (classic merge; parents `73351482` and `318c43ec`), with `main` `bb41618f` adding the Kotlin-receiver guard exception. The branch's feature and test content was already on main through the 0.10.3 integration `fd872521`; the merge tree delta is the three incident notes (INC-017–INC-019) plus the guard exception. No application, data, schema, dependency or build change is present. The unresolved Selected acquisition batch remains uncommitted in the original worktree and outside the merge; do not clean, reset or integrate that paused worktree without a new exact authorization. The merge adds no device or runtime evidence.
 
 ## Handoff use
 

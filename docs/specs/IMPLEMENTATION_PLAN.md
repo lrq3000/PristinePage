@@ -28,6 +28,10 @@
 4. Loaded model returning NaN/wrong axes must fail before publishing: T-08 `invalidProviderOutputNeverPublishes`.
 5. Process death between filesystem move and database commit must recover idempotently: T-03 `recoverAllIngestJournalBoundaries`.
 
+## Acceptance application — 8 December 2026
+
+Acceptance is per task and maintained in the [revised roadmap](TODO.md#revised-task-roadmap--8-december-2026-operator-amendment). A dependency between tasks is sequencing, not an acceptance gate. A task closes on its own common journeys with documented limits instead of remaining open because another task or amendment is open. Use existing LDPlayer/emulator evidence; no physical device or all-device matrix is required for feature validation. Safety, privacy, data integrity, rights, production signing and publication remain separate gates. Reuse existing evidence; do not add redundant suites or validation rounds. The task steps below remain the implementation plan; they are not a second acceptance authority.
+
 ## Task T-01 — Reproducible bootstrap and capability-free launch
 
 **Files:** create root `settings.gradle.kts`, `build.gradle.kts`, Gradle wrapper, `gradle/libs.versions.toml`, dependency verification metadata; five module build files; `app/src/main/AndroidManifest.xml`; `app/src/main/kotlin/app/paperlight/MainActivity.kt`; test `app/src/test/kotlin/app/paperlight/BootstrapPolicyTest.kt`. No model asset or network SDK.
@@ -139,6 +143,8 @@
 - [ ] Run data/UI/process-death integration cases with populated documents and mixed page aspects. Verify library counts/thumbnails agree with durable state after reconciliation.
 - [ ] Review durability/delete scope and commit if permitted; update T-10.
 
+**8 December 2026 acceptance application:** the implemented Home/album catalog, page grid, saved thumbnails, OCR/search and cumulative batch-editing journeys are accepted for feature validation on the existing LDPlayer evidence. The visible page-level duplicate/move/remove/reorder command surface and its confirmation/Undo states, with the exact post-relaunch cold readback of a batch Done, remain the only open T-10-specific row. T-03 library portability is separate and is not a T-10 gate. See the [revised roadmap](TODO.md#revised-task-roadmap--8-december-2026-operator-amendment).
+
 ## Task T-11 — Verified snapshot export and sharing
 
 **Files:** create `app/.../export/{ExportViewModel,ExportReviewScreen}.kt`, `image-android/.../export/{ExportService,PdfWriter,ImageWriter}.kt`, data snapshot/journal support, FileProvider XML and tests `ExportSnapshotTest.kt`, `ExportPublicationTest.kt`, independent PDF/image verification instrumentation.
@@ -150,16 +156,19 @@
 - [ ] Run actual codec/URI/PDF readback and interruption tests. Stress output-specific page/memory limits;100 admitted library pages are not a promise of unbounded PDF assembly. Keep complete private outputs recoverable after failed publication.
 - [ ] Obtain independent persistence/export/privacy review and commit if permitted; update T-11.
 
-## Task T-12 — Device, fidelity and release acceptance
+## Task T-12 — Google Play and Android publication
 
-**Files:** create `validation/{fixtures,device,quality,offline,release}/` records/generators where needed; instrumented suite under app/image/data modules; `licenses/` notices and final build/asset allowlist; release documentation. Do not commit private user photos or regenerable large output caches.
+**Operator amendment, 8 December 2026:** T-12 is the Google Play / Android publication task, not the catch-all device, fidelity, accessibility, performance or release-acceptance gate. Those validations belong to the owning feature tasks T-01–T-11 and use the existing emulator/LDPlayer evidence; T-12 consumes their recorded results. The prior T-12 title and scope are superseded.
 
-**Interfaces:** consumes all requirement rows, package version, actual build/toolchain/assets, fixture manifests and test outputs. Produces an honest release receipt with passed/failed/skipped/not-run states and supported-device/document scope.
+**Files:** `validation/release/` publication records and checklists; `licenses/` notices and final allowlist; store-listing text and screenshot sources under `validation/release/store/` or the project's release documentation; a privacy-policy/data-safety draft. Do not commit private photos, secrets, signing keys or production credentials.
 
-- [ ] Pin reproducible failure tests before fixes for remaining defects. Run VALIDATION_PLAN gates V-01–V-07; retain exact commands/current-build evidence. Verify all traceability rows and mandatory task states.
-- [ ] Measure proposed resource/latency limits on physical target devices; run sustained cycles, process death, low storage/memory, unsupported content, offline fresh install, permissions, TalkBack/large-font and actual sharing. Produce genuine same-document gallery outputs and explicit failing cases.
-- [ ] Audit code/model/sample/dependency rights, merged manifests/network/backup policy, native ABI/page-size/toolchain compatibility and signing settings. Obtain operator decisions for final license, branding, accepted device/quality limits and distribution; publication is not automatically authorized.
-- [ ] Resolve consequential review findings and rerun affected checks. Commit the tested release milestone if permitted. Report exact implementation/validation state; do not equate optional algorithm research with a fully accepted app.
+**Interfaces:** consumes each feature task's exact evidence links and the final package/version identity. Produces a publication package: release build/AAB identity and signing-readiness record without production signing; Play Console listing with the approved title `PristinePage: Doc & Photo Scan`; store text and screenshots; data safety and privacy policy; content rating; target API; merged permission, network and backup declarations; rights and notices; testing-track plan; and an explicit publication decision. It does not own feature validation.
+
+- [ ] Prepare the release build/AAB and signing-readiness record without creating or using production keys. Record the exact build identity, version, AAB hash, Play signing/upload-key plan and the development-key separation. Production signing remains unauthorized.
+- [ ] Assemble the Play Console listing with the approved title, store text and screenshots, data safety and privacy policy, content rating, target API, permissions/network/backup declarations, rights/notices and testing tracks.
+- [ ] Verify that every claim in the publication package links to the owning feature task's current-build evidence. Use the existing emulator/LDPlayer evidence for feature validation; do not require physical devices, an all-device matrix or a T-12 re-run for each feature. State any unperformed performance, fidelity or release-quality limits explicitly.
+- [ ] Obtain explicit operator authorization for production signing, store upload and publication. Until then keep the package local, unsigned for production and unpublished.
+- [ ] Review the exact publication package and disclosures, resolve consequential findings and commit the docs/receipts if permitted. Do not equate a listing draft or testing-track upload with publication.
 
 ## Execution handoff
 

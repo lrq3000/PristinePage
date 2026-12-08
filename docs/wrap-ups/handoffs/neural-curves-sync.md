@@ -1,6 +1,15 @@
 # Neural curves and DocQuad synchronization handoff
 
-**Functional witness on the corrected synchronized tip; not acceptance.** The merge is content-identical to main, the hardening correction addresses the last provider-review findings, and all five requested LDPlayer journeys passed on the exact final pair. The lead's provider/persistence re-review remains outstanding.
+**Historical checkpoint (7 December 2026): functional witness on the corrected synchronized tip; not acceptance at that time.** The merge is content-identical to main, the hardening correction addresses the last provider-review findings, and all five requested LDPlayer journeys passed on the exact final pair. The lead's provider/persistence re-review was outstanding at this checkpoint; the revised verdict and later review status are recorded below.
+
+## Revised verdict — 8 December 2026 operator amendment
+
+**Feature validation accepted on LDPlayer evidence; not release acceptance.** On 8 December 2026 the operator ruled that LDPlayer/emulator evidence is sufficient for feature validation and that physical-device validation is not a feature gate ([U-07](../../specs/OPERATIONAL_PLAN.md#u-07--emulator-evidence-is-sufficient-for-feature-validation-8-december-2026)). The two bounded features in this handoff are accepted for feature validation on the 0.15.0 candidate `73351482682cb86bc2171b6472b5a619fb7146b2` (classic merge `30ec1796d49aff3c8d79655d803a3f68ca2bf303`), whose application/test source is identical to the reviewed `f85946a0f653412280c15449f853e0c0816087b4`; the 0.15.0 tree differs only by the version bump and public-history guard exception. The tested artifacts are the `0.14.0-debug` code-32 pair; no `0.15.0` APK was installed or tested.
+
+- **Numerical curve admission — accepted for feature validation.** The independent review on the reviewed source returned PASS with 0 Critical/0 Important; valid fold-free Manual and Bézier curves are admitted and genuine folds refuse ([curve admission record](../../../validation/geometry/atelier-curve-admission.md), [independent numerical review](../../../validation/geometry/atelier-curve-admission-review.md)). The Manual-side-bow and Bézier tangent-bow save/reopen/export journeys passed on the exact `0.14.0-debug` pair (app `155bdc29f8a5bdb2763811b8901350e7022bfc4bebd2e0f7e1688ed545e4120e`, test `dc93bc30d4e676063f0bc3c206687dd511e705f32b20231be9d647d24eadf543`) on LDPlayer API 28. The fifth case, the ordinary classical library/editor path, also passed on the same pair. Host evidence: 2,618 executed, 0 failures/0 errors, 1 skipped (`UvDocCpuParityTest`), lint 0 errors/30 warnings/1 hint. The six numerical Minors and the non-visual screenshot limit remain review limitations.
+- **DocQuad hardening — accepted for feature validation.** The independent provider/persistence review returned PASS WITH LIMITATIONS, 0 Critical/0 Important after the hardening; the targeted confirmation of the comment/test correction delta found no new Critical or Important. The DocQuad first-import/review/discard/accept/adjust/save/reopen/export and DocQuad + Neural medium appearance save/reopen/export journeys passed on the same pair. Raw-head maximum absolute error 6.8665e-5; the appearance preview digest changed from `4035c15c08c9feb1` to `b4764cbb6ce8ae57`; the exported JPEG decoded at 125×196/5,379 B; whole-process `VmHWM` was 335,300 KiB. The repaired-asset path, singleton split, budget state and busy feedback are closed within this slice.
+
+**Remaining non-physical limits.** DocQuad accuracy/quality, the 80 MiB debug reservation and native-only peak memory, first appearance import (the appearance store pre-existed), the M-4 batch provenance gap, the +0.5-pixel training-label question, the +990,446 B packaging delta (about 986,770 B unexplained), representative-page fidelity, UVDoc/GCDRNet re-qualification, process-death/cancellation under load, accessibility, performance/thermal/OEM, rights/redistribution, production signing, publication and release-quality evidence remain open. The operator waiver removes only physical-device validation as a feature gate; it does not imply any of those results and does not authorize physical-device operations.
 
 ## Exact tips and merge
 
@@ -12,6 +21,8 @@
 | Merge tree | Byte-identical to `580470ee`; no file exists only on the integration branch |
 | Docs/evidence tip | This commit; it changes no application source |
 | Version | `0.14.0-debug`, Android version code 32 |
+
+**Post-handoff integration, 8 December 2026:** the lead performed the authorized 0.15.0 classic merge at `30ec1796d49aff3c8d79655d803a3f68ca2bf303` and the release commit `73351482682cb86bc2171b6472b5a619fb7146b2`; the application/test source is unchanged from `f85946a0`, and the tree differs only by the version bump and the public-history guard exception. The table above remains the 7 December 2026 checkpoint.
 
 The ten merge conflicts were resolved with main's evolved DocQuad/appearance superset for `NeuralFrameAction.kt`, `PageEditorScreen.kt`, `neural_geometry.xml`, `NeuralPageDetection.kt`, `ProviderRegistry.kt`, the debug/release `DocQuadCpuRuntime.kt`, `OPERATIONAL_PLAN.md`, and the two evidence records. The certified curve-admission source and tests are byte-identical in main. No history was rewritten. The app delta in this correction is documentation/comment-only plus the user-facing `neural_busy` wording; no functional code path changed. The test APK changes are test-only: order-independent detection-asset installation, diagnostics and a single verified-row picker retry.
 
@@ -95,6 +106,8 @@ The final evidence directory is `.local-evidence/sync/picker-adapter-sync-86b9ed
 
 ## Residual limits and blockers
 
+**Reader note, 8 December 2026:** this list is the 7 December 2026 checkpoint. Under U-07, the absence of a physical phone in item 1 is not a feature-validation gap; the remaining handset-performance, thermal, OEM and fidelity absences are separate non-feature limits. Item 2's provider/quality/release limits remain open and are not waived by the feature-validation verdict. Item 13 is resolved by the independent re-review recorded in the 0.15.0 merge intention. Items 3–12 remain as recorded except where they are explicitly performance, fidelity or release claims.
+
 1. Synthetic pages only on an API 28 LDPlayer emulator. No physical phone, handset performance, thermal, OEM, real-picker, or representative-page fidelity claim.
 2. Functional witness only. Provider acceptance, DocQuad accuracy/quality acceptance, UVDoc or GCDRNet re-qualification, process-death recovery, cancellation under load, accessibility review, and release evidence remain open.
 3. The DocQuad 80 MiB debug reservation is not qualified by the whole-process `VmHWM` figures; native-only peak memory was not isolated. The appearance case exports one 125×196 synthetic page; it is not a provider-quality or 12 MP gate.
@@ -107,12 +120,14 @@ The final evidence directory is `.local-evidence/sync/picker-adapter-sync-86b9ed
 10. The clean data run left three test-owned JUnit roots (two empty, one 5-byte `demo-look-v2` asset) under `.local-evidence/sync/junit-temp`; they are preserved for ownership audit and were not deleted. The earlier `TemporaryFolder.after` flake victim and focused pass are retained in the logs.
 11. The `NeuralPageDetection.open` mismatch path is a documented known limit that throws `IllegalStateException` at `NeuralPageDetection.kt:145` (block `:137-148`); no shipped caller supplies a different runtime.
 12. No push, merge into main, version bump, production signing, or release claim was made. The standard debug variant used the existing S-01/I-01 development signer. The application delta is comment-only plus the user-facing busy-string wording; no functional code path changed.
-13. Independent provider/persistence re-review has not yet been run on `f85946a0`.
+13. **Resolved 8 December 2026:** the independent provider/persistence re-review was completed before the 0.15.0 merge; see the revised verdict above and the `30ec179` merge intention. The historical text below remains the 7 December 2026 checkpoint: independent provider/persistence re-review had not yet been run on `f85946a0`.
 
 ## Independent review requests for the lead
 
 - **Numerical curve admission:** confirm the curve files remain unchanged from the reviewed `f93313d2` content. The PASS verdict and six Minors stand; no new curve code is present.
 - **DocQuad provider and persistence boundary:** review `NeuralPageDetection.kt`, `ProviderRegistry.kt`, `ModelAssetStore.kt`, `DocQuadDetector.kt`, the debug/release `DocQuadCpuRuntime.kt`, `NeuralFrameAction.kt`, `PageEditorScreen.kt`, the manifest policy, and the merged appearance/export integration at `f85946a0`. Confirm the corrected M-2 comment, I-1 repair path and UI, the order-independent I-2 case and store coexistence, M-1/M-3/M-5/M-6 dispositions, the exact packaging delta, the recorded appearance-store entry state, the preserved JUnit roots and the M-4 follow-up. Record every Critical, Important and residual finding.
+
+**Status, 8 December 2026:** both review requests were completed before the 0.15.0 merge. The curve-admission review is PASS 0C/0I with six Minors; the DocQuad provider/persistence review is PASS WITH LIMITATIONS 0C/0I after the hardening, with the targeted correction-delta confirmation. The lead then performed the classic merge and the 0.15.0 release commit. The sentence below is the 7 December 2026 instruction and is retained as history; this handoff claims no worker push or merge.
 
 The lead should then perform the 0.15.0 classic merge, guard and non-force push; no worker push, merge, bump or release claim is included here.
 
