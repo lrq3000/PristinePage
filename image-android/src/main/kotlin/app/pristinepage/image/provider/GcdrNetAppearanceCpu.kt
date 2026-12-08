@@ -43,18 +43,29 @@ class GcdrNetAppearanceCpu(
     @Volatile private var cachedAvailability: ProviderAppearanceRuntime.Availability? = null
     @Volatile private var storePrepared = false
     @Volatile private var storePreparationFailed = false
+    private var storeCleanup: (ModelAssetStore) -> Unit = { it.removeInterruptedInstalls() }
+
+    internal constructor(
+        root: Path,
+        supportedDevice: () -> Boolean,
+        cleanup: (ModelAssetStore) -> Unit,
+    ) : this(root, supportedDevice) {
+        storeCleanup = cleanup
+    }
 
     /**
      * Interrupted-stage cleanup performs private-directory I/O and may delete
      * files, so it must not run from the constructor on the Compose main
      * thread. A cleanup failure is a runtime/storage failure, not evidence
-     * that the model is missing; the caller sees UNAVAILABLE.
+     * that the model is missing; the caller sees UNAVAILABLE and a later
+     * availability check retries the cleanup.
      */
     private fun prepareStore() {
         if (storePrepared) return
         try {
-            store.removeInterruptedInstalls()
+            storeCleanup(store)
             storePrepared = true
+            storePreparationFailed = false
         } catch (canceled: CancellationException) {
             throw canceled
         } catch (_: Exception) {
@@ -72,7 +83,10 @@ class GcdrNetAppearanceCpu(
         checkpoint()
         cachedAvailability?.let { return it }
         val computed = computeAvailability(checkpoint)
-        cachedAvailability = computed
+        // A store/runtime failure can be transient. Do not cache UNAVAILABLE:
+        // the next lifecycle or import check must be able to retry rather
+        // than leaving the panel stuck until process restart.
+        if (computed != ProviderAppearanceRuntime.Availability.UNAVAILABLE) cachedAvailability = computed
         return computed
     }
 
@@ -203,10 +217,10 @@ class GcdrNetAppearanceCpu(
             // session fails; otherwise a later repair/replacement is refused
             // with IN_USE for the process lifetime.
             try { openedSession?.close() } catch (_: Exception) { } catch (_: LinkageError) { }
-            acquired.close()
+            finally { acquired.close() }
             throw failure
         } finally {
-            options?.close()
+            try { options?.close() } catch (_: Exception) { } catch (_: LinkageError) { }
         }
     }
 
@@ -255,8 +269,11 @@ class GcdrNetAppearanceCpu(
         session = null
         lease = null
         environment = null
-        try { currentSession?.close() } catch (_: Exception) { } catch (_: LinkageError) { }
-        try { currentLease?.close() } catch (_: Exception) { } catch (_: LinkageError) { }
+        try {
+            try { currentSession?.close() } catch (_: Exception) { } catch (_: LinkageError) { }
+        } finally {
+            try { currentLease?.close() } catch (_: Exception) { } catch (_: LinkageError) { }
+        }
     }
 
     @Synchronized
