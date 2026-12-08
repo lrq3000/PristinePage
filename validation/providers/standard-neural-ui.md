@@ -34,8 +34,9 @@ DocQuad page detection, Paddle UVDoc curved correction and the GCDRNet GC illumi
 ## Build evidence
 
 - Input main `73351482`; release build `:app:assembleRelease` succeeded with the pinned offline toolchain (JBR 21.0.8, Gradle 9.3.1, AGP 9.1.1, Kotlin 2.3.21).
-- Unsigned `app/build/outputs/apk/release/app-release-unsigned.apk`: 241,076,581 bytes, SHA-256 `6392ecfc82e6d734000185a1b3c7662beb36e72df6fc71f71a8dfc432a6f461f`.
-- Release DEX contains `NeuralFrameAction`, `NeuralUiAction`, `GcdrNetAppearanceCpu`, `DocQuadCpuRuntime`, `UvDocRenderer`, `NeuralPageDetection` and the neural entry strings.
+- Unsigned `app/build/outputs/apk/release/app-release-unsigned.apk`: 241,076,581 bytes, SHA-256 `acea19b9e26430933fefce4a8286e10e005fe904558e86326b7510fdaba3f981`. The retained `standard-release-aligned.apk` has the same bytes; the earlier `6392ecfc82e6d734000185a1b3c7662beb36e72df6fc71f71a8dfc432a6f461f` digest belonged to a superseded build and is not the final artifact.
+- Signed local-test `standard-release-signed.apk`: 241,152,052 bytes, SHA-256 `36f7b6e0fdd9d99f9f5be7c9f624616c5504e50d15569c354b52f2d2a6503235`, certificate SHA-256 `7ef552d3eab5d93fac15b3d2dd7233f1b50a170d2baf68460b12f6085f8dadee`.
+- Release DEX contains `NeuralFrameAction`, `NeuralUiAction`, `GcdrNetAppearanceCpu`, `DocQuadCpuRuntime`, `UvDocRenderer`, `NeuralPageDetection` and the neural entry strings; the signed artifact reports package `app.pristinepage`, version `0.15.0`, minSdk 26, targetSdk 36 and no `INTERNET` or network-state permission.
 - Release APK contains `lib/arm64-v8a/libonnxruntime.so` and `lib/onnxruntime4j_jni.so`; no `.onnx` or `.ort` entry.
 - Merged release manifest and `ManifestPolicyTest` reject `INTERNET`, `ACCESS_NETWORK_STATE`, `CHANGE_NETWORK_STATE`, broad storage permissions, `ai.onnxruntime.TelemetryInitializer`, the synthetic fixture provider and the interruption activity.
 - Full host suites: image 336 tests / 0 failures / 1 skipped (`UvDocCpuParityTest`); app 415 tests / 0 failures. Lint: debug 0 errors / 30 warnings; release 0 errors / 31 warnings.
