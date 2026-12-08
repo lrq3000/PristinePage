@@ -7,10 +7,11 @@ import app.pristinepage.core.recipe.ProviderReference
 import java.io.InputStream
 
 /**
- * Debug-appearance boundary. The runtime owns only the private GC asset and its
- * ORT session; all candidate clipping, protection and the single blend remain in
- * [app.pristinepage.core.image.GcdrNetGcField]. Release builds have no
- * implementation and therefore no selectable provider.
+ * Provider appearance boundary. The runtime owns only the private GC asset and
+ * its ORT session; all candidate clipping, protection and the single blend remain
+ * in [app.pristinepage.core.image.GcdrNetGcField]. The standard Application
+ * supplies the implementation, while runtime availability still requires the
+ * exact verified asset and a supported device.
  */
 interface ProviderAppearanceRuntime {
     enum class Availability { UNSUPPORTED, NEEDS_MODEL, INVALID_MODEL, INSUFFICIENT_MEMORY, READY, UNAVAILABLE }

@@ -43,11 +43,19 @@ class NeuralPageDetectionTest {
         assertEquals(NeuralPageDetection.Availability.INSUFFICIENT_MEMORY, detection(root, capacity = 1L).availability())
     }
 
-    private fun detection(root: Path, capacity: Long = 96L * 1024 * 1024) = NeuralPageDetection(
+    @Test
+    fun aThrowingCpuProbeIsReportedAsUnavailableRatherThanEscapingTheEditor() {
+        val root = fixture.newFolder("models").toPath()
+        Files.write(asset(root), bytes)
+        val service = detection(root, cpuAvailable = { throw IllegalStateException("runtime probe failed") })
+        assertEquals(NeuralPageDetection.Availability.UNAVAILABLE, service.availability())
+    }
+
+    private fun detection(root: Path, capacity: Long = 96L * 1024 * 1024, cpuAvailable: () -> Boolean = { true }) = NeuralPageDetection(
         modelsDirectory = { root },
         budget = ImageAllocationBudget(capacity),
         supportedBuild = { true },
-        cpuAvailable = { true },
+        cpuAvailable = cpuAvailable,
         detectionManifest = manifest,
     )
 

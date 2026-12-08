@@ -12,8 +12,10 @@ import kotlin.math.min
  * 0, 1), DR input [original, corrected] in six channels, absolute DR output,
  * crop back to the requested dimensions and round with `(int)(v * 255 + 0.5)`.
  *
- * This object is compiled only into the debug variant and is called only by the
- * private qualification path. It is not a provider, a recipe or a UI feature.
+ * This object is shared by the standard GC-only runtime and the debug
+ * qualification harness. `corrected` and `drInput` are the source-reference
+ * arithmetic; the product GC-only path composes the field through
+ * `GcdrNetGcField`.
  */
 internal object GcdrNetAdapter {
     const val DIVISOR_FLOOR = 1e-6f

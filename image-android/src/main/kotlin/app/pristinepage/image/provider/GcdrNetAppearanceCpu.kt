@@ -22,19 +22,56 @@ import java.nio.file.Path
 import kotlinx.coroutines.CancellationException
 
 /**
- * Debug-only CPU runtime for the private protected GC candidate.
+ * CPU runtime for the private protected GC candidate.
  *
- * The class is compiled only into the debug variant and is never placed in the
- * release APK. It loads only the private, hash-verified GC graph; it does not
- * bundle bytes, download a model, open a network path or expose a UI. The shared
- * pure field adapter owns all source-resolution arithmetic and blending.
+ * The class is compiled into the standard app. It opens the runtime only after
+ * the exact asset, the private store, the arm64/API device predicate and the
+ * image ledger admit the request. It loads only the private, hash-verified GC
+ * graph; it does not bundle bytes, download a model or open a network path.
+ * The shared pure field adapter owns all source-resolution arithmetic and
+ * blending. Provider acceptance and representative-page quality remain open,
+ * so the UI labels this candidate honestly.
  */
-class GcdrNetAppearanceCpu(root: Path) : ProviderAppearanceRuntime, AutoCloseable {
-    private val store = ModelAssetStore(root).also { it.removeInterruptedInstalls() }
+class GcdrNetAppearanceCpu(
+    root: Path,
+    private val supportedDevice: () -> Boolean = { NeuralDeviceCapability.supported },
+) : ProviderAppearanceRuntime, AutoCloseable {
+    private val store = ModelAssetStore(root)
     private var lease: ModelAssetStore.Lease? = null
     private var environment: OrtEnvironment? = null
     private var session: OrtSession? = null
     @Volatile private var cachedAvailability: ProviderAppearanceRuntime.Availability? = null
+    @Volatile private var storePrepared = false
+    @Volatile private var storePreparationFailed = false
+    private var storeCleanup: (ModelAssetStore) -> Unit = { it.removeInterruptedInstalls() }
+
+    internal constructor(
+        root: Path,
+        supportedDevice: () -> Boolean,
+        cleanup: (ModelAssetStore) -> Unit,
+    ) : this(root, supportedDevice) {
+        storeCleanup = cleanup
+    }
+
+    /**
+     * Interrupted-stage cleanup performs private-directory I/O and may delete
+     * files, so it must not run from the constructor on the Compose main
+     * thread. A cleanup failure is a runtime/storage failure, not evidence
+     * that the model is missing; the caller sees UNAVAILABLE and a later
+     * availability check retries the cleanup.
+     */
+    private fun prepareStore() {
+        if (storePrepared) return
+        try {
+            storeCleanup(store)
+            storePrepared = true
+            storePreparationFailed = false
+        } catch (canceled: CancellationException) {
+            throw canceled
+        } catch (_: Exception) {
+            storePreparationFailed = true
+        }
+    }
 
     override val reference: ProviderReference get() = GcdrNetGc.reference
     override val runtime: String get() = GcdrNetGc.RUNTIME
@@ -46,12 +83,18 @@ class GcdrNetAppearanceCpu(root: Path) : ProviderAppearanceRuntime, AutoCloseabl
         checkpoint()
         cachedAvailability?.let { return it }
         val computed = computeAvailability(checkpoint)
-        cachedAvailability = computed
+        // A store/runtime failure can be transient. Do not cache UNAVAILABLE:
+        // the next lifecycle or import check must be able to retry rather
+        // than leaving the panel stuck until process restart.
+        if (computed != ProviderAppearanceRuntime.Availability.UNAVAILABLE) cachedAvailability = computed
         return computed
     }
 
     @Synchronized
     private fun computeAvailability(checkpoint: () -> Unit): ProviderAppearanceRuntime.Availability {
+        if (!supportedDevice()) return ProviderAppearanceRuntime.Availability.UNSUPPORTED
+        prepareStore()
+        if (storePreparationFailed) return ProviderAppearanceRuntime.Availability.UNAVAILABLE
         val status = try {
             store.status(GC_SPEC, checkpoint)
         } catch (canceled: CancellationException) {
@@ -68,7 +111,10 @@ class GcdrNetAppearanceCpu(root: Path) : ProviderAppearanceRuntime, AutoCloseabl
             val ort = OrtEnvironment.getEnvironment()
             ort.setTelemetry(false)
             if (ort.version != "1.32.0" || OrtProvider.CPU !in OrtEnvironment.getAvailableProviders()) {
-                ProviderAppearanceRuntime.Availability.UNSUPPORTED
+                // A mismatched runtime or missing CPU provider is a runtime
+                // failure, not evidence that the device cannot run the
+                // provider. Reserve UNSUPPORTED for the device predicate.
+                ProviderAppearanceRuntime.Availability.UNAVAILABLE
             } else {
                 ProviderAppearanceRuntime.Availability.READY
             }
@@ -81,6 +127,10 @@ class GcdrNetAppearanceCpu(root: Path) : ProviderAppearanceRuntime, AutoCloseabl
 
     override fun importModel(checkpoint: () -> Unit, source: () -> InputStream) {
         store.install(GC_SPEC, checkpoint, repairInvalid = true, source = source)
+        // A successful install proves the store is writable again; retry the
+        // interrupted-stage cleanup on the next availability check.
+        storePrepared = false
+        storePreparationFailed = false
         cachedAvailability = null
     }
 
@@ -95,6 +145,7 @@ class GcdrNetAppearanceCpu(root: Path) : ProviderAppearanceRuntime, AutoCloseabl
         protection: ProtectionMask?,
         checkpoint: () -> Unit,
     ): RgbImage {
+        if (!supportedDevice()) fail("gcdr_device_unsupported")
         if (!GcdrNetGc.supports(recipe)) fail("gcdr_asset_identity_mismatch")
         if (!GcdrNetGc.supportedStrength(recipe.strength)) fail("gcdr_strength_unsupported")
         checkpoint()
@@ -142,8 +193,9 @@ class GcdrNetAppearanceCpu(root: Path) : ProviderAppearanceRuntime, AutoCloseabl
         val acquired = store.acquire(GC_SPEC)
         var openedSession: OrtSession? = null
         var openedEnvironment: OrtEnvironment? = null
-        val options = OrtSession.SessionOptions()
+        var options: OrtSession.SessionOptions? = null
         try {
+            options = OrtSession.SessionOptions()
             val ort = OrtEnvironment.getEnvironment()
             ort.setTelemetry(false)
             check(ort.version == "1.32.0") { "Unexpected ONNX Runtime ${ort.version}" }
@@ -161,11 +213,14 @@ class GcdrNetAppearanceCpu(root: Path) : ProviderAppearanceRuntime, AutoCloseabl
             session = openedSession
             return openedSession
         } catch (failure: Throwable) {
-            openedSession?.close()
-            acquired.close()
+            // The lease must be released even when closing a partially opened
+            // session fails; otherwise a later repair/replacement is refused
+            // with IN_USE for the process lifetime.
+            try { openedSession?.close() } catch (_: Exception) { } catch (_: LinkageError) { }
+            finally { acquired.close() }
             throw failure
         } finally {
-            options.close()
+            try { options?.close() } catch (_: Exception) { } catch (_: LinkageError) { }
         }
     }
 
@@ -207,25 +262,31 @@ class GcdrNetAppearanceCpu(root: Path) : ProviderAppearanceRuntime, AutoCloseabl
         }
     }
 
+    /** Drop the native session and its asset lease independently; a close failure must not retain the lease. */
+    private fun releaseNative() {
+        val currentSession = session
+        val currentLease = lease
+        session = null
+        lease = null
+        environment = null
+        try {
+            try { currentSession?.close() } catch (_: Exception) { } catch (_: LinkageError) { }
+        } finally {
+            try { currentLease?.close() } catch (_: Exception) { } catch (_: LinkageError) { }
+        }
+    }
+
     @Synchronized
     override fun releaseMemory() {
         // The private model remains installed and selectable. Only the native
         // session/lease are dropped before a large encoder allocation; a later
         // render calls openSession() again.
-        session?.close()
-        lease?.close()
-        session = null
-        lease = null
-        environment = null
+        releaseNative()
     }
 
     @Synchronized
     override fun close() {
-        session?.close()
-        lease?.close()
-        session = null
-        lease = null
-        environment = null
+        releaseNative()
         cachedAvailability = null
     }
 

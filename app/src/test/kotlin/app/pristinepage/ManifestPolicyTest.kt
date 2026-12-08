@@ -78,7 +78,13 @@ class ManifestPolicyTest {
         assertEquals("@xml/backup_rules", app.android("fullBackupContent"))
         assertEquals("@xml/data_extraction_rules", app.android("dataExtractionRules"))
         assertEquals("", app.android("backupAgent"))
-        if (variant == "release") assertFalse("Release must not be debuggable", app.android("debuggable") == "true")
+        if (variant == "release") {
+            assertFalse("Release must not be debuggable", app.android("debuggable") == "true")
+            assertFalse("Release must not package the synthetic fixture provider",
+                app.containsNamedElement("provider", "app.pristinepage.testing.PrivateEditorFixtureProvider"))
+            assertFalse("Release must not package the interruption fixture activity",
+                app.containsNamedElement("activity", "app.pristinepage.testing.LibraryInterruptionPickerActivity"))
+        }
         val activities = manifest.getElementsByTagName("activity")
         assertTrue("No launcher activity was merged", (0 until activities.length).any { index ->
             val activity = activities.item(index) as Element

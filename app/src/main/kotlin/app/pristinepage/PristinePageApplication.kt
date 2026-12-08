@@ -8,6 +8,7 @@ import app.pristinepage.export.NamedExportRecovery
 import app.pristinepage.export.NamedExportWake
 import app.pristinepage.image.BundledOcrRuntime
 import app.pristinepage.image.decode.ImageAllocationBudget
+import app.pristinepage.image.provider.GcdrNetAppearanceCpu
 import app.pristinepage.image.provider.ProviderAppearanceRuntime
 import app.pristinepage.ocr.SavedOcrAppSignals
 import app.pristinepage.ocr.SavedOcrApplication
@@ -24,8 +25,14 @@ import kotlinx.coroutines.sync.withLock
 
 /** Process lifetime owns the service root. No eager camera permission, provider read, database open or background-completion promise is attached to Application.onCreate. */
 open class PristinePageApplication : Application() {
-    /** Release composition returns null; the debug subclass supplies the private candidate runtime. */
-    protected open fun appearanceFactory(): (android.content.Context, ImageAllocationBudget) -> ProviderAppearanceRuntime? = { _, _ -> null }
+    /**
+     * The private GC illumination candidate is part of the standard composition.
+     * Whether a page can actually use it is decided later by the exact model asset
+     * in no-backup storage, the arm64/API device predicate and the image ledger.
+     * The classical pipeline remains the default.
+     */
+    protected open fun appearanceFactory(): (android.content.Context, ImageAllocationBudget) -> ProviderAppearanceRuntime? =
+        { context, _ -> GcdrNetAppearanceCpu(context.noBackupFilesDir.toPath().resolve("appearance-models")) }
 
     open val services: ApplicationServices by lazy { ApplicationServices(this, appearanceFactory()) }
     internal val atelierPreferences by lazy { AtelierPreferences(this) }
