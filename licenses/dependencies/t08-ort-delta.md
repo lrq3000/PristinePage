@@ -11,6 +11,6 @@ This file supplements, and does not rewrite, the historical dependency inventory
 
 ## Notice state
 
-The native legal-notice correspondence remains **unresolved** and is preserved as recorded in [the runtime qualification](../providers/ort-docquad-qualification.md). This delta does not substitute a nearby version's notices, does not claim the native binary's complete notice set, and is not distribution clearance. A local standard/release APK may be built and tested under the current implementation authority; public redistribution, store upload or release-quality claims remain separately gated.
+The native legal-notice correspondence remains **unresolved** and is preserved as recorded in [the runtime qualification](../../validation/providers/ort-docquad-qualification.md). This delta does not substitute a nearby version's notices, does not claim the native binary's complete notice set, and is not distribution clearance. A local standard/release APK may be built and tested under the current implementation authority; public redistribution, store upload or release-quality claims remain separately gated.
 
 The dependency inventory is a historical snapshot whose counts and hashes must not be rewritten to appear as though this delta was part of the original acquisition. Final APK-specific notice and redistribution review remains open.
