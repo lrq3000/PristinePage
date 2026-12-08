@@ -44,8 +44,11 @@ kotlin {
 dependencies {
     // AGP cannot package a local AAR from this library. The app packages the exact AAR behind these classes.
     compileOnly(files(bundledOcr.file("classes.jar")))
-    // Local functional qualification only. Do not redistribute the native runtime before the exact notice review.
-    debugImplementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
+    // T-08 approved runtime for the exact DocQuad and Paddle UVDoc assets. It is present in
+    // every app variant; whether a provider can run is decided at runtime by the verified
+    // private asset, device ABI/API and the image ledger. Release redistribution still
+    // depends on the recorded native notice and asset-rights review.
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
     implementation(project(":core"))
     implementation(project(":data"))
     implementation(libs.kotlinx.coroutines.android)

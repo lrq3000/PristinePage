@@ -40,6 +40,24 @@ import kotlinx.coroutines.*
 
 private data class FrameReview(val corners: QuadPx, val answer: CompletableDeferred<Boolean>)
 
+/**
+ * One honest UI decision for every neural entry. The same mapping is used by the
+ * detector, the UVDoc action and the illumination panel so a missing asset is
+ * always actionable while a device/runtime refusal never masquerades as a
+ * missing model or a dead control.
+ */
+internal enum class NeuralUiAction { LOADING, IMPORT, REPAIR, READY, MEMORY, UNSUPPORTED, UNAVAILABLE }
+
+internal fun neuralUiAction(status: Availability?): NeuralUiAction = when (status) {
+    null -> NeuralUiAction.LOADING
+    Availability.NEEDS_MODEL -> NeuralUiAction.IMPORT
+    Availability.INVALID_MODEL -> NeuralUiAction.REPAIR
+    Availability.READY -> NeuralUiAction.READY
+    Availability.INSUFFICIENT_MEMORY -> NeuralUiAction.MEMORY
+    Availability.UNSUPPORTED -> NeuralUiAction.UNSUPPORTED
+    Availability.UNAVAILABLE -> NeuralUiAction.UNAVAILABLE
+}
+
 internal data class CurveBudgetMiB(val required: Long, val available: Long, val total: Long)
 internal data class CurveActionDisplay(val showAction: Boolean, val fits: Boolean, val budget: CurveBudgetMiB?)
 
@@ -90,8 +108,12 @@ internal class NeuralModelPicker(val service: NeuralPageDetection, val kind: Neu
                     }
                 }
                 model.failed = false
-            } catch (_: IOException) { model.failed = true }
+            } catch (canceled: CancellationException) { throw canceled }
+            catch (_: IOException) { model.failed = true }
             catch (_: SecurityException) { model.failed = true }
+            // An unchecked store/runtime failure must leave the editor usable
+            // and report a refused import, not escape the coroutine.
+            catch (_: Exception) { model.failed = true }
             finally { model.importing = false; model.imports++ }
         }
     }
@@ -110,17 +132,20 @@ internal class NeuralModelPicker(val service: NeuralPageDetection, val kind: Neu
     var status by remember(model) { mutableStateOf<Availability?>(null) }
     LaunchedEffect(model, model.imports, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            status = withContext(Dispatchers.IO) {
-                val context = currentCoroutineContext()
-                model.service.appearanceAvailability { context.ensureActive() }
-            }
+            status = try {
+                withContext(Dispatchers.IO) {
+                    val context = currentCoroutineContext()
+                    model.service.appearanceAvailability { context.ensureActive() }
+                }
+            } catch (canceled: CancellationException) { throw canceled }
+            catch (_: Exception) { Availability.UNAVAILABLE }
         }
     }
     Text(stringResource(R.string.neural_illumination_title), style = androidx.compose.material3.MaterialTheme.typography.titleSmall)
     Text(stringResource(R.string.neural_illumination_description), style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
     val appearance = draft?.appearance as? app.pristinepage.core.recipe.AppearanceRecipe.ProviderAppearanceV1
-    when (status) {
-        Availability.READY -> {
+    when (neuralUiAction(status)) {
+        NeuralUiAction.READY -> {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 for ((id, label, strength) in listOf(
                     Triple("neural-light", R.string.neural_illumination_light, app.pristinepage.core.recipe.GcdrNetGc.LIGHT),
@@ -141,15 +166,21 @@ internal class NeuralModelPicker(val service: NeuralPageDetection, val kind: Neu
                     else stringResource(R.string.neural_illumination_medium)))
             } else Text(stringResource(R.string.neural_illumination_off), style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
         }
-        Availability.NEEDS_MODEL, Availability.INVALID_MODEL -> {
-            Text(stringResource(R.string.neural_illumination_needs_model), style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
+        NeuralUiAction.IMPORT, NeuralUiAction.REPAIR -> {
+            val repair = neuralUiAction(status) == NeuralUiAction.REPAIR
+            Text(stringResource(if (repair) R.string.neural_illumination_invalid_model else R.string.neural_illumination_needs_model),
+                style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
             TextButton(onClick = model.launch, enabled = enabled && !model.importing) {
-                Text(stringResource(if (status == Availability.INVALID_MODEL) R.string.neural_illumination_repair else R.string.neural_illumination_import))
+                Text(stringResource(if (repair) R.string.neural_illumination_repair else R.string.neural_illumination_import))
             }
         }
-        Availability.UNSUPPORTED, Availability.INSUFFICIENT_MEMORY, Availability.UNAVAILABLE ->
+        NeuralUiAction.MEMORY ->
+            Text(stringResource(R.string.neural_illumination_memory), style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
+        NeuralUiAction.UNSUPPORTED ->
+            Text(stringResource(R.string.neural_illumination_unsupported), style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
+        NeuralUiAction.UNAVAILABLE ->
             Text(stringResource(R.string.neural_illumination_unavailable), style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
-        null -> Unit
+        NeuralUiAction.LOADING -> Unit
     }
     if (model.failed) Text(stringResource(R.string.neural_illumination_refused), style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
 }
@@ -160,30 +191,33 @@ internal class NeuralModelPicker(val service: NeuralPageDetection, val kind: Neu
     var status by remember(model) { mutableStateOf<Availability?>(null) }
     LaunchedEffect(model, model.imports, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            status = withContext(Dispatchers.IO) {
-                val context = currentCoroutineContext()
-                model.service.curvedAvailability { context.ensureActive() }
-            }
+            status = try {
+                withContext(Dispatchers.IO) {
+                    val context = currentCoroutineContext()
+                    model.service.curvedAvailability { context.ensureActive() }
+                }
+            } catch (canceled: CancellationException) { throw canceled }
+            catch (_: Exception) { Availability.UNAVAILABLE }
         }
     }
     val provider = (geometry as? GeometryRecipe.RoughCropDewarp)?.provider
     val selected = provider == PaddleUvDoc.reference
     val legacy = provider == PaddleUvDoc.nativeReference
-    val availability = status ?: return
-    if (availability == Availability.UNSUPPORTED && !selected && !legacy) return
+    val action = neuralUiAction(status)
+    if (action == NeuralUiAction.LOADING) return
     val headroom by model.service.availableBytes.collectAsStateWithLifecycle()
     val needed = remember(model, draft, encodedBytes) { model.service.curvedPreviewRequirement(draft, encodedBytes) }
-    val display = curveActionDisplay(selected, availability, needed, headroom, model.service.capacityBytes)
+    val display = curveActionDisplay(selected, status ?: Availability.UNAVAILABLE, needed, headroom, model.service.capacityBytes)
     Text(stringResource(when {
         selected -> R.string.neural_curve_selected
         legacy -> R.string.neural_curve_native_selected
         else -> R.string.neural_curve_source
     }))
-    when (availability) {
-        Availability.NEEDS_MODEL, Availability.INVALID_MODEL -> TextButton(onClick = model.launch, enabled = enabled && !model.importing) {
-            Text(stringResource(if (availability == Availability.INVALID_MODEL) R.string.neural_curve_repair else R.string.neural_curve_import))
+    when (action) {
+        NeuralUiAction.IMPORT, NeuralUiAction.REPAIR -> TextButton(onClick = model.launch, enabled = enabled && !model.importing) {
+            Text(stringResource(if (action == NeuralUiAction.REPAIR) R.string.neural_curve_repair else R.string.neural_curve_import))
         }
-        Availability.READY, Availability.INSUFFICIENT_MEMORY -> {
+        NeuralUiAction.READY, NeuralUiAction.MEMORY -> {
             if (display.showAction) {
                 Button(onClick = choose, enabled = enabled && geometry.outputQuarterTurns == 0 && display.fits, modifier = Modifier.testTag("editor-neural-curved")) {
                     Text(stringResource(R.string.neural_curve_action))
@@ -192,7 +226,9 @@ internal class NeuralModelPicker(val service: NeuralPageDetection, val kind: Neu
                 if (needed == null) Text(stringResource(R.string.neural_curve_size))
             }
         }
-        else -> Text(stringResource(R.string.neural_curve_unavailable))
+        NeuralUiAction.UNSUPPORTED -> Text(stringResource(R.string.neural_curve_unsupported))
+        NeuralUiAction.UNAVAILABLE -> Text(stringResource(R.string.neural_curve_unavailable))
+        NeuralUiAction.LOADING -> Unit
     }
     display.budget?.let {
         Text(stringResource(R.string.neural_curve_budget, it.required, it.available, it.total))
@@ -212,22 +248,26 @@ internal class NeuralModelPicker(val service: NeuralPageDetection, val kind: Neu
     var review by remember { mutableStateOf<FrameReview?>(null) }
     LaunchedEffect(model, lifecycle, model.imports, refresh) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            status = withContext(Dispatchers.IO) {
-                val context = currentCoroutineContext()
-                model.service.availability { context.ensureActive() }
-            }
+            status = try {
+                withContext(Dispatchers.IO) {
+                    val context = currentCoroutineContext()
+                    model.service.availability { context.ensureActive() }
+                }
+            } catch (canceled: CancellationException) { throw canceled }
+            catch (_: Exception) { Availability.UNAVAILABLE }
         }
     }
-    when (status) {
-        Availability.NEEDS_MODEL -> TextButton(enabled = enabled && !model.importing, onClick = { model.launch() }) {
+    when (neuralUiAction(status)) {
+        NeuralUiAction.IMPORT -> TextButton(enabled = enabled && !model.importing, onClick = { model.launch() }) {
             Text(stringResource(R.string.neural_import_model))
         }
-        Availability.INVALID_MODEL -> TextButton(enabled = enabled && !model.importing, onClick = { model.launch() }) {
+        NeuralUiAction.REPAIR -> TextButton(enabled = enabled && !model.importing, onClick = { model.launch() }) {
             Text(stringResource(R.string.neural_repair_model))
         }
-        Availability.INSUFFICIENT_MEMORY -> Text(stringResource(R.string.neural_detection_memory))
-        Availability.UNAVAILABLE -> Text(stringResource(R.string.neural_unavailable))
-        Availability.READY -> Button(enabled = enabled && !busy, modifier = Modifier.testTag("editor-detect-neural"), onClick = {
+        NeuralUiAction.MEMORY -> Text(stringResource(R.string.neural_detection_memory))
+        NeuralUiAction.UNSUPPORTED -> Text(stringResource(R.string.neural_detection_unsupported))
+        NeuralUiAction.UNAVAILABLE -> Text(stringResource(R.string.neural_unavailable))
+        NeuralUiAction.READY -> Button(enabled = enabled && !busy, modifier = Modifier.testTag("editor-detect-neural"), onClick = {
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 busy = true
                 message = 0
@@ -262,14 +302,16 @@ internal class NeuralModelPicker(val service: NeuralPageDetection, val kind: Neu
                     val result = FrameReview(normalized, CompletableDeferred())
                     review = result
                     if (result.answer.await() && !session.useDetectedFrame(ticket, normalized, AutomaticGeometryChoice.NEURAL_DOC_QUAD)) message = R.string.atelier_frame_not_replaced
-                } finally {
+                } catch (canceled: CancellationException) { throw canceled }
+                catch (_: Exception) { message = R.string.neural_unavailable }
+                finally {
                     review = null
                     busy = false
                     session.endFrameAnalysis(ticket)
                 }
             }
         }) { Text(stringResource(R.string.neural_detect_page)) }
-        null, Availability.UNSUPPORTED -> Unit
+        NeuralUiAction.LOADING -> Unit
     }
     if (model.failed) Text(stringResource(R.string.neural_model_refused))
     if (message != 0) Text(stringResource(message))
