@@ -36,7 +36,7 @@ The journey used the debug package because the standard release package could no
 | Export | Artifact `b0be7cea-c4a7-43a9-bdcd-535add13f2e4`, 10,903 bytes, SHA-256 `6faa51cb…`, verification `NAMED_ALBUM_READBACK_V1`, `READY`; `ExportPage` named both UVDoc and GC on `onnxruntime-android-1.32.0-cpu`; the saved 256x256 JPEG was pulled back and hashed identically. |
 | Source integrity | Source blob `aa9fd787…/original.bin`, 968 bytes, SHA-256 `2e950092…`, mtime 2026-12-07 20:45, unchanged. |
 
-Raw screenshots and database copies are in the ignored `.local-evidence/standard-neural-ui/` folder and are not committed.
+Raw screenshots and database copies are in the project's ignored local evidence store and are not committed.
 
 ## Review dispositions
 

@@ -1,6 +1,6 @@
 # Standard neural UI exposure — qualification record
 
-Branch `feat/standard-neural-ui-local`, worktree `C:/git/pristinepage/.worktrees/standard-neural-ui`, input `73351482` (main 0.15.0). This record documents the 8 December 2026 standard-UI exposure. It does not claim provider acceptance, quality acceptance, release signing or publication.
+Branch `feat/standard-neural-ui-local`, dedicated local worktree, input `73351482` (main 0.15.0). This record documents the 8 December 2026 standard-UI exposure. It does not claim provider acceptance, quality acceptance, release signing or publication.
 
 ## Outcome
 
@@ -62,7 +62,7 @@ The absent states were exercised before import: the illumination panel showed `T
 
 The source was not modified: page 1 reads source blob `aa9fd787-2e23-4f43-abcb-d2b39be93453` from `sources/aa9fd787-2e23-4f43-abcb-d2b39be93453/original.bin`, 968 bytes, SHA-256 `2e950092157d9d621a5b1cb3bb330da32e5b28651d3a53b7d8729265b5f3e558`, with a modification time of 7 December 2026 20:45, before every edit in this journey. The guest-side file hash still matches that value.
 
-Raw screenshots and database copies remain in the ignored local evidence folder `.local-evidence/standard-neural-ui/`; they are not part of this commit.
+Raw screenshots and database copies remain in the project's ignored local evidence store; they are not part of this commit.
 
 ## Remaining limits
 
