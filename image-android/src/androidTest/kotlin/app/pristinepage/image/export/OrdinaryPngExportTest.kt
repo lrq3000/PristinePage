@@ -457,6 +457,7 @@ class OrdinaryPngExportTest {
         var at = 8
         var orientation = 1
         var data = false
+        var colorType = 0
         val singleton = mutableSetOf<String>()
         while (at < bytes.size) {
             check(bytes.size - at >= 12) { "Incomplete PNG chunk" }
@@ -474,6 +475,7 @@ class OrdinaryPngExportTest {
                     assertEquals(h.toLong(), bytes.u32(payload + 4))
                     check(bytes.u8(payload + 8) == 8 && bytes.u8(payload + 9) in listOf(2, 6))
                     check((10..12).all { bytes.u8(payload + it) == 0 }) { "Expected compression/filter/interlace 0/0/0" }
+                    colorType = bytes.u8(payload + 9)
                 }
                 "IDAT" -> data = true
                 "IEND" -> {
@@ -483,6 +485,7 @@ class OrdinaryPngExportTest {
                 "sRGB" -> check("PLTE" !in singleton && count == 1 && bytes.u8(payload) in 0..3)
                 "gAMA" -> check("PLTE" !in singleton && count == 4 && bytes.u32(payload) == 45455L)
                 "cHRM" -> check("PLTE" !in singleton && count == 32 && srgbChroma.indices.all { bytes.u32(payload + 4 * it) == srgbChroma[it].toLong() })
+                "sBIT" -> check(count == (if (colorType == 2) 3 else 4) && (0 until count).all { bytes.u8(payload + it) in 1..8 })
                 "PLTE" -> check(count in 3..768 && count % 3 == 0) // At most a suggested palette for direct RGB/RGBA.
                 "pHYs" -> check(count == 9 && bytes.u8(payload + 8) in 0..1)
                 "eXIf" -> orientation = orientationOnly(bytes, payload, count)

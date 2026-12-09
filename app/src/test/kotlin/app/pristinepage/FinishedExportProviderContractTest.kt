@@ -4,6 +4,8 @@ import android.database.Cursor
 import android.net.Uri
 import app.pristinepage.export.FinishedExportProvider
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FinishedExportProviderContractTest {
@@ -14,5 +16,11 @@ class FinishedExportProviderContractTest {
         )
         assertEquals(Cursor::class.java, query.returnType)
         assertEquals(FinishedExportProvider::class.java, query.declaringClass)
+    }
+
+    @Test fun shareableNamesIncludeTheDirectPngImageAndStillRejectArbitraryExtensions() {
+        assertTrue(FinishedExportProvider.safeFilename("Report_2.png"))
+        assertTrue(FinishedExportProvider.safeFilename("Report.zip"))
+        assertFalse(FinishedExportProvider.safeFilename("Report.exe"))
     }
 }

@@ -71,7 +71,11 @@ class ExportSettings @JvmOverloads constructor(val format: ExportFormat, pages: 
         require(when (format) {
             ExportFormat.PDF -> pdf != null && jpeg == null
             ExportFormat.JPEG -> jpeg != null && pdf == null && (albumScope == null || this.pages.size == 1)
-            ExportFormat.PNG -> pdf == null && jpeg == null && albumScope == null
+            // A named PNG export uses one .png for a single page and a ZIP of
+            // .png members for multiple pages. PNG never consumes JPEG quality
+            // or PDF placement settings; the album scope and its reviewed
+            // positions are independent of the image container.
+            ExportFormat.PNG -> pdf == null && jpeg == null
             ExportFormat.IMAGE_ZIP -> jpeg != null && pdf == null && this.pages.size > 1 && albumScope != null
         })
         require(albumScope == null || albumScope.positions.size == this.pages.size && this.acceptedDegraded.isEmpty())

@@ -18,15 +18,19 @@ import java.io.File
 import kotlin.math.floor
 
 /** PdfDocument retains completed page recordings. A configured scratch estimate is not a measured writer envelope. */
-internal class AlbumPdf(private val budget: ImageAllocationBudget) {
+internal class AlbumPdf(
+    private val budget: ImageAllocationBudget,
+    private val sdkLevel: () -> Int = { Build.VERSION.SDK_INT },
+) {
     /**
      * Pixel readback is accepted only where the compact area sample matches the
      * platform renderer. The API 28 LDPlayer profile measured a zero-to-one-level
-     * difference at natural, half, quarter and eighth scale; API 26/27 were not
-     * measured, so they refuse the format instead of claiming an unverified
-     * readback.
+     * difference at natural, half, quarter and eighth scale; API 26/27 have not
+     * been measured here, so they refuse the format instead of claiming an
+     * unverified readback. The injectable level keeps this evidence gate
+     * independently testable on the host.
      */
-    val readbackSupported: Boolean get() = Build.VERSION.SDK_INT >= 28
+    val readbackSupported: Boolean get() = sdkLevel() >= 28
 
     suspend fun prepare(sizes: List<PixelSize>, settings: PdfSettings, checkpoint: () -> Unit,
         bitmap: suspend (Int) -> Bitmap): NamedAlbumExports.PreparedArtifact {

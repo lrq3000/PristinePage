@@ -16,14 +16,16 @@ internal object AlbumArchive {
 
     fun write(sink: OutputStream, names: List<String>, checkpoint: () -> Unit, writePage: (Int, OutputStream) -> Unit): List<Entry> {
         require(names.size in 2..100 && names.toSet().size == names.size)
+        require(names.map { it.substringAfterLast('.') }.toSet().size == 1)
         names.forEach { name ->
-            require(name.endsWith(".jpg") && name.encodeToByteArray().size <= 255 && name.none { it.isISOControl() || it in "/\\:" })
+            require((name.endsWith(".jpg") || name.endsWith(".png")) && name.encodeToByteArray().size <= 255 &&
+                name.none { it.isISOControl() || it in "/\\:" })
         }
         return ZipOutputStream(object : FilterOutputStream(sink) {
             override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
             override fun close() = Unit // The journal owns sink validation and close.
         }).use { zip ->
-            // JPEG is already compressed. Keep data descriptors without spending CPU recompressing each scan.
+            // JPEG and PNG members are already compressed. Keep data descriptors without spending CPU recompressing each scan.
             zip.setLevel(Deflater.NO_COMPRESSION)
             names.mapIndexed { i, name ->
                 checkpoint()

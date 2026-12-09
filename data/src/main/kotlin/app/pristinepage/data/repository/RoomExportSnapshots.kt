@@ -170,7 +170,7 @@ class RoomExportSnapshots private constructor(
         activation: app.pristinepage.data.library.LibraryActivation,
         committed: (NamedExportTicket) -> Unit,
     ): NamedExportTicket {
-        require(settings.albumScope != null && settings.format != ExportFormat.PNG)
+        require(settings.albumScope != null)
         val (_, jobId) = freeze(documentId, revision, settings, namedExportScope(activation)) { (_, id) ->
             committed(NamedExportTicket(activation, id))
         }
@@ -273,15 +273,16 @@ class RoomExportSnapshots private constructor(
 
         val masks = "[]".toByteArray()
         val providers = profile.providerDescriptor()
-        // The album JPEG and Image ZIP producers both authenticate the exact
+        // The named JPEG, PNG and Image ZIP producers authenticate the exact
         // provider stage per page; PDF remains outside this provider gate.
-        val namedJpeg = album != null &&
-            (settings.format == ExportFormat.JPEG || settings.format == ExportFormat.IMAGE_ZIP)
+        val namedImage = album != null &&
+            (settings.format == ExportFormat.JPEG || settings.format == ExportFormat.PNG ||
+                settings.format == ExportFormat.IMAGE_ZIP)
         val gcSample = AppearanceRecipe.ProviderAppearanceV1(
             GcdrNetGc.PROVIDER_ID, GcdrNetGc.CONTRACT_VERSION, GcdrNetGc.ASSET_SHA256,
             GcdrNetGc.VARIANT_ID, GcdrNetGc.PROFILE_SHA256, GcdrNetGc.MEDIUM,
         )
-        val providerBound = if (namedJpeg) maxOf(
+        val providerBound = if (namedImage) maxOf(
             providers.size,
             profile.providerDescriptor(PaddleUvDoc.reference).size,
             profile.providerDescriptor(PaddleUvDoc.nativeReference).size,
@@ -326,12 +327,12 @@ class RoomExportSnapshots private constructor(
             if (stored.recipeSchemaVersion != 1) reject(OperationErrorCode.UNSUPPORTED_VERSION, "stored_recipe_unreadable", page.pageId)
             val recipe = try { RecipeCodec.decode(stored.canonicalRecipe) } catch (_: IllegalArgumentException) { reject(OperationErrorCode.UNSUPPORTED_VERSION, "stored_recipe_unreadable", page.pageId) }
             if (stored.pageId != page.pageId || stored.sourceId != source.sourceId || stored.recipeRevision != page.currentRecipeRevision) reject(OperationErrorCode.INTEGRITY_FAILED, "recipe_binding_invalid", page.pageId)
-            // Only the album JPEG/Image ZIP producers can authenticate a provider stage. Other consumers must not silently omit the provider.
+            // Only the album JPEG, PNG and Image ZIP producers can authenticate a provider stage. Other consumers must not silently omit the provider.
             if (bounds.recipeHasMasks(page.pageId, page.currentRecipeRevision)) reject(OperationErrorCode.PROVIDER_UNAVAILABLE, "export_mask_freeze_unavailable", page.pageId)
             val learned = recipe.geometry as? GeometryRecipe.RoughCropDewarp
             val appearance = recipe.appearance as? AppearanceRecipe.ProviderAppearanceV1
-            if (learned != null && (!namedJpeg || !PaddleUvDoc.supports(learned))) reject(OperationErrorCode.PROVIDER_UNAVAILABLE, "export_provider_freeze_unavailable", page.pageId)
-            if (appearance != null && (!namedJpeg || !GcdrNetGc.supports(appearance))) reject(OperationErrorCode.PROVIDER_UNAVAILABLE, "export_provider_freeze_unavailable", page.pageId)
+            if (learned != null && (!namedImage || !PaddleUvDoc.supports(learned))) reject(OperationErrorCode.PROVIDER_UNAVAILABLE, "export_provider_freeze_unavailable", page.pageId)
+            if (appearance != null && (!namedImage || !GcdrNetGc.supports(appearance))) reject(OperationErrorCode.PROVIDER_UNAVAILABLE, "export_provider_freeze_unavailable", page.pageId)
             val output = settings.pages[ordinal]
             if (output.fallbackPolicy != FallbackPolicy.FAIL) reject(OperationErrorCode.PROVIDER_UNAVAILABLE, "accepted_render_freeze_unavailable", page.pageId)
             bindings += ExportSourceBinding(source, blob)

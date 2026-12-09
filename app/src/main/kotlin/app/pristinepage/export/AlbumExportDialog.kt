@@ -56,17 +56,12 @@ import java.util.Locale
     val enabled = !state.busy && !state.waitingForTarget
     val unresolved = state.retainedTicket != null
     val editable = state.canEdit
-    val formats = buildList {
-        add(if (review.pages.size == 1) ExportFormat.JPEG else ExportFormat.IMAGE_ZIP)
-        // Pixel readback is only profiled on API 28+; do not offer a format whose
-        // verification cannot be established on this device.
-        if (android.os.Build.VERSION.SDK_INT >= 28) add(ExportFormat.PDF)
-    }
+    val formats = availableExportFormats(review.pages.size, android.os.Build.VERSION.SDK_INT)
     val name = when (format) {
         ExportFormat.JPEG -> checkNotNull(review.singleJpegName)
         ExportFormat.PDF -> review.pdfName
         ExportFormat.IMAGE_ZIP -> review.zipName
-        ExportFormat.PNG -> error("Unexpected export format")
+        ExportFormat.PNG -> review.pngName
     }
     AlertDialog(onDismissRequest = owner::dismiss, modifier = Modifier.testTag("album-export-review"),
         title = { Text(stringResource(R.string.album_export_title)) },
@@ -96,6 +91,11 @@ import java.util.Locale
                     }
                     if (format == ExportFormat.PDF) {
                         Text(stringResource(R.string.album_pdf_capacity), style = MaterialTheme.typography.bodySmall)
+                    } else if (format == ExportFormat.PNG) {
+                        Text(stringResource(R.string.album_export_png_lossless), style = MaterialTheme.typography.bodySmall)
+                        if (review.pages.size > 1) {
+                            Text(stringResource(R.string.album_export_png_zip_note), style = MaterialTheme.typography.bodySmall)
+                        }
                     } else {
                         Text(stringResource(R.string.album_export_quality))
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -178,7 +178,7 @@ private fun ExportFormat.label() = when (this) {
     ExportFormat.JPEG -> R.string.album_export_jpeg
     ExportFormat.IMAGE_ZIP -> R.string.album_export_zip
     ExportFormat.PDF -> R.string.album_export_pdf
-    ExportFormat.PNG -> error("Unexpected export format")
+    ExportFormat.PNG -> R.string.album_export_png
 }
 
 private fun AlbumJpegQuality.label() = when (this) {
