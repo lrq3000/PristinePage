@@ -50,10 +50,9 @@ def run_guest(args):
     need(not any(os.environ.get(key) for key in LOCAL_ADB_OVERRIDES), "Do not replace the local shared ADB server")
     head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
     need(re.fullmatch(r"[0-9a-f]{40}", head) is not None, "The source commit is unavailable")
-    dirty = subprocess.run(["git", "status", "--porcelain", "--", "app", "data", "core", "image-android", "gradle",
-                            "validation/ui/run_t10_page_commands_ldplayer.py"],
-                           capture_output=True, text=True, check=True).stdout.strip()
-    need(dirty == "", f"Product, test or runner sources are dirty:\n{dirty}")
+    dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], capture_output=True, text=True,
+                           check=True).stdout.strip()
+    need(dirty == "", f"The candidate worktree is dirty:\\n{dirty}")
     app = (root / "app/build/outputs/apk/debug/app-debug.apk").resolve(strict=True)
     test = (root / "app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk").resolve(strict=True)
     need(app.is_relative_to(root) and test.is_relative_to(root), "The two APKs must be built in this worktree")
@@ -129,6 +128,7 @@ if __name__ == "__main__":
     parser.add_argument("guest", help="Guest name: agent-pristinepage-t10-<12 hex>")
     parser.add_argument("--reuse", action="store_true", help="Reuse the already provisioned, released guest")
     run_guest(parser.parse_args())
+
 
 
 
