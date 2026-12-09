@@ -51,7 +51,7 @@ Strict-offline, locked, dependency-verified host runs on this candidate:
 - `:image-android:testDebugUnitTest`: 345 tests, 0 failures, 0 errors, 1 known `UvDocCpuParityTest` skip.
 - `:app:testDebugUnitTest`: 436 tests, 0 failures, 0 errors, 0 skipped.
 
-The focused new tests include `AlbumExportNamesTest`, `ExportFormatChoicesTest`, the PNG named-settings codec case, `AlbumArchiveTest` PNG order, `AlbumPdfAdmissionTest` gate cases, and `OrdinaryPngContainerTest` `sBIT` acceptance/refusal. Core and fixture modules were unchanged by this slice; their earlier evidence is not re-claimed here. Lint was not rerun for this slice. The full affected-module counts above are from the tested initial code `62211e3e`; `ddaf010c` changed only the PNG container order and its focused `OrdinaryPngContainerTest`, which passed on the final code.
+The focused new tests include `AlbumExportNamesTest`, `ExportFormatChoicesTest`, the PNG named-settings codec case, `AlbumArchiveTest` PNG order, `AlbumPdfAdmissionTest` gate cases, and `OrdinaryPngContainerTest` `sBIT` acceptance/refusal. Core and fixture modules were unchanged by this slice; their earlier evidence is not re-claimed here. Lint was not rerun for this slice. The data and app full counts are from the tested initial code `62211e3e`; the full image-android suite was rerun on final code `ddaf010c` and passed 345/0 with the same known skip, and the focused `OrdinaryPngContainerTest` passed separately.
 
 ## Operational incident
 
