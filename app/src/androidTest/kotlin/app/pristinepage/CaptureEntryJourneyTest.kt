@@ -294,6 +294,9 @@ class CaptureEntryJourneyTest {
                 try { Thread.sleep(5) } catch (_: InterruptedException) { return@Thread }
             }
         }.apply { start() }
+        val viewfinder = instrumentation.uiAutomation.takeScreenshot()
+        File(evidence, "viewfinder.png").outputStream().use { check(viewfinder.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)) }
+        viewfinder.recycle()
         tap("camera-shutter")
         try {
             compose.waitUntil(25_000) { acquisition.state.value.let { it.draft?.pages?.size == 1 && !it.busy } }
@@ -384,7 +387,12 @@ class CaptureEntryJourneyTest {
         compose.onNodeWithTag(tile).performClick()
         val editor = compose.runOnUiThread { ViewModelProvider(compose.activity)[EditorViewModel::class.java] }
         compose.waitUntil(25_000) { editor.session.value?.state?.value?.let { !it.loading && it.page?.pageId == page.pageId } == true }
-        assertEquals(page.sourceId, editor.session.value?.state?.value?.page?.sourceId)
+        val reopened = editor.session.value?.state?.value?.page
+        assertEquals(page.sourceId, reopened?.sourceId)
+        instrumentation.addResults(Bundle().apply {
+            putString("captureReopenSource", reopened?.sourceId?.value)
+            putString("captureReopenPage", reopened?.pageId?.value)
+        })
         compose.waitUntil(20_000) { compose.onAllNodesWithTag("editor-preview").fetchSemanticsNodes().isNotEmpty() }
         instrumentation.addResults(Bundle().apply { putString("captureReopen", "page ${page.pageId.value}") })
         compose.onNodeWithTag("editor-back").performClick()
@@ -408,6 +416,7 @@ class CaptureEntryJourneyTest {
         owner.state.value.let { it.draft?.step == step && it.editor?.state?.value?.loading == false }
     }
 }
+
 
 
 

@@ -36,11 +36,16 @@ def instrument(run, adb, timeout=360):
 
 def require_files(manifest, root):
     data = json.loads((root / manifest).read_text(encoding="utf-8"))
-    app = (root / data["app"]["retained"]).resolve(strict=True)
-    test = (root / data["test"]["retained"]).resolve(strict=True)
-    need(sha(app) == data["app"]["sha256"], "Retained application APK changed")
-    need(sha(test) == data["test"]["sha256"], "Retained test APK changed")
-    return data, app, test
+    need(Path(data["worktree"]).resolve() == root, "The APK manifest belongs to another worktree")
+    retained_root = (root / "validation/raw/ui/apk-by-sha256").resolve()
+    for role in ("app", "test"):
+        path = (root / data[role]["retained"]).resolve(strict=True)
+        need(retained_root in path.parents, f"The {role} APK is outside the digest store")
+        need(sha(path) == data[role]["sha256"], f"Retained {role} APK changed")
+    ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", data["sourceCommit"], "HEAD"],
+                              capture_output=True).returncode
+    need(ancestry == 0, "The APK source commit is not an ancestor of the candidate")
+    return data, (root / data["app"]["retained"]).resolve(strict=True), (root / data["test"]["retained"]).resolve(strict=True)
 
 
 def pull_binary(run, adb, remote, destination):
@@ -73,10 +78,13 @@ def run_guest(args):
     }, indent=2), encoding="utf-8")
     owner = f"t05-{os.environ.get('OPENCODE_SESSION_ID', 'local')}"
     ns = load_allocator(root, args.guest, output, owner)
-    run = run_type(ns, purpose=PURPOSE, operation="T-05 synthetic camera witness")(prefix, None, 0)
+    adb = None
+    run = run_type(ns, purpose=PURPOSE, operation="T-05 synthetic camera witness",
+                   fresh_disk_floor_gib=16)(prefix, None, 0)
     try:
         run.prepare(not args.reuse, None, not args.reuse)
         adb = [ns["ADB"], "-s", run.serial]
+        need(run.owned().get("api") == 28, "The synthetic-camera witness requires API 28")
         verify_target(run, ns)
         vbox = ns["CONSOLE"].parent / "vms" / f"leidian{run.index}" / "leidian.vbox"
         need(vbox.is_file(), "The claimed guest definition is absent")
@@ -84,13 +92,18 @@ def run_guest(args):
         passthrough = [line.strip() for line in definition.splitlines()
                        if re.search(r"Webcam|VideoCapture|hostwebcam|USBDevice", line, re.I)]
         need(not passthrough, f"The guest exposes a webcam or USB passthrough: {passthrough}")
+        shutil.copyfile(vbox, output / "guest.vbox")
         camera = run.command([*adb, "shell", "dumpsys", "media.camera"], timeout=30)
         (output / "media-camera.txt").write_text(camera, encoding="utf-8")
-        need("Camera 0" in camera or "Device 0" in camera or "Number of camera devices" in camera,
-             "The guest did not enumerate a camera")
+        devices = re.search(r"Number of camera devices: (\d+)", camera)
+        need(devices is not None and 1 <= int(devices[1]) <= 2,
+             "The guest camera enumeration is missing or outside the expected built-in count")
+        need("EXTERNAL" not in camera, "The guest camera enumeration includes an external device")
         run.save(run.path("synthetic-input.json"), {
-            "vmDefinition": str(vbox), "webcamOrUsbPassthrough": passthrough,
-            "mediaCameraCaptured": True, "captureCase": CASE, "apkSourceCommit": manifest["sourceCommit"], "runnerHead": head,
+            "vmDefinition": str(vbox), "vboxSha256": sha(output / "guest.vbox"),
+            "webcamOrUsbPassthrough": passthrough, "cameraDeviceCount": int(devices[1]),
+            "mediaCameraCaptured": True, "captureCase": CASE,
+            "apkSourceCommit": manifest["sourceCommit"], "runnerHead": head,
         }, durable=True)
 
         for package, path, digest in ((APP, app, manifest["app"]["sha256"]), (TEST, test, manifest["test"]["sha256"])):
@@ -116,7 +129,7 @@ def run_guest(args):
         listing = run.command([*adb, "shell", "run-as", APP, "ls", "-1", "cache/t05-capture-witness"],
                               timeout=30, allowed=(0, 1))
         for name in (line.strip() for line in listing.splitlines()):
-            if re.fullmatch(r"[A-Za-z0-9._-]{1,80}\.(jpg|json)", name):
+            if re.fullmatch(r"[A-Za-z0-9._-]{1,80}\.(jpg|json|png)", name):
                 pull_binary(run, adb, f"cache/t05-capture-witness/{name}", evidence_dir / name)
         logcat = run.command([*adb, "logcat", "-d", "-v", "threadtime", "-s", "CameraX:*", "PristinePage:*", "*:S"],
                              timeout=30, allowed=(0, 1))
@@ -127,24 +140,43 @@ def run_guest(args):
         need(not re.search(r"(?m)^(?:INSTRUMENTATION_FAILED|INSTRUMENTATION_ABORTED):", result),
              "The camera witness failed or aborted")
         fields = dict(re.findall(r"(?m)^INSTRUMENTATION_(?:STATUS|RESULT): ([A-Za-z0-9]+)=(.+)$", result))
-        need(re.fullmatch(r"[a-f0-9]{64}", fields["captureSha256"]) is not None, "Malformed capture digest")
-        need(fields.get("captureReopen", "").startswith("page "), "The page reopen result is missing")
+        need(fields.get("captureFirstPreview") == "rendered", "The first wizard preview was not rendered")
+        need(re.fullmatch(r"[a-f0-9]{64}", fields.get("captureSha256", "")) is not None, "Malformed capture digest")
+        need(fields.get("captureReopen") == f"page {fields.get('capturePageId')}",
+             "The reopen marker does not name the captured page")
+        need(fields.get("captureReopenPage") == fields.get("capturePageId"), "The reopened page identity differs")
+        need(fields.get("captureReopenSource") == fields.get("captureSourceId"), "The reopened source identity differs")
 
         original = run.evidence(evidence_dir / "original.jpg")
         need(original["sha256"] == fields["captureSha256"], "The pulled JPEG is not the captured source")
         parsed = json.loads((evidence_dir / "receipt.json").read_text(encoding="utf-8"))
         need(parsed.get("sha256") == fields["captureSha256"], "The app receipt does not match the captured source")
+        need(parsed.get("pageId") == fields.get("capturePageId") and parsed.get("sourceId") == fields.get("captureSourceId"),
+             "The app receipt names a different page or source")
+        need(parsed.get("byteCount") == original["bytes"], "The app receipt byte count differs from the pulled JPEG")
+        need(str(parsed.get("width")) == fields.get("captureWidth") and str(parsed.get("height")) == fields.get("captureHeight"),
+             "The app receipt dimensions differ from the instrumentation result")
+        need(parsed.get("observedDigest") == fields["captureSha256"], "The observed stage digest differs from the captured source")
+        need((evidence_dir / "viewfinder.png").is_file(), "The viewfinder screenshot is missing")
         need(Path(original["path"]).read_bytes()[:2] == b"\xff\xd8", "The captured source is not a JPEG")
         run.save(run.path("run-complete.json"), {
             "app": manifest["app"]["sha256"], "test": manifest["test"]["sha256"], "apkSourceCommit": manifest["sourceCommit"], "runnerHead": head,
             "case": CASE, "capture": fields, "original": original, "receipt": parsed,
-            "webcamPassthrough": False,
+            "webcamPassthrough": passthrough, "vboxSha256": sha(output / "guest.vbox"), "viewfinder": run.evidence(evidence_dir / "viewfinder.png"),
         }, durable=True)
         print(json.dumps({"app": manifest["app"]["sha256"], "test": manifest["test"]["sha256"],
                           "sha256": fields["captureSha256"], "width": fields.get("captureWidth"),
                           "height": fields.get("captureHeight")}), flush=True)
     finally:
-        run.close_owned()
+        try:
+            if adb is not None:
+                # The capture-entry validation requires the app camera permission to be restored.
+                run.command([*adb, "shell", "pm", "revoke", APP, "android.permission.CAMERA"], timeout=30, allowed=(0, 1))
+                run.command([*adb, "shell", "pm", "clear", APP], timeout=60, allowed=(0, 1))
+                restored = run.command([*adb, "shell", "dumpsys", "package", APP], timeout=30, allowed=(0, 1))
+                (output / "camera-permission-restored.txt").write_text(restored, encoding="utf-8")
+        finally:
+            run.close_owned()
 
 
 if __name__ == "__main__":
@@ -152,5 +184,6 @@ if __name__ == "__main__":
     parser.add_argument("guest", help="Guest name: agent-pristinepage-t05-<12 hex>")
     parser.add_argument("--reuse", action="store_true", help="Reuse the already provisioned, released guest")
     run_guest(parser.parse_args())
+
 
 
