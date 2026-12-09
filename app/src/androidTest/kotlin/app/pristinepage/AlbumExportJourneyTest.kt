@@ -532,6 +532,284 @@ class AlbumExportJourneyTest {
         Unit
     }
 
+    @Test fun selectedPagesExportWithFrozenOrderRecipesAndSharedBytes(): Unit = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val title = "Selected export ${UUID.randomUUID()}"
+        val services = (context.applicationContext as PristinePageApplication).services
+        val graph = services.imports()
+        val root = File(context.cacheDir, "editor-journey-fixtures")
+        check(root.isDirectory || root.mkdirs())
+        val ids = List(4) { UUID.randomUUID().toString() }
+        val files = ids.map { File(root, "$it.png") }
+        val dimensions = listOf(1280 to 800, 900 to 600, 720 to 1280, 640 to 480)
+        val colors = listOf(Color.RED, Color.BLUE, Color.GREEN, Color.YELLOW)
+        val shareRoot = File(context.filesDir, "shared-exports")
+        val shareBefore = shareRoot.listFiles()?.map { it.name }?.toSet() ?: emptySet()
+        val witness = File(context.cacheDir, "t11-selected-witness").apply { deleteRecursively(); check(mkdirs()) }
+        var createdShare: File? = null
+        try {
+            for ((index, file) in files.withIndex()) {
+                val (width, height) = dimensions[index]
+                val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                try {
+                    bitmap.eraseColor(colors[index])
+                    val canvas = android.graphics.Canvas(bitmap)
+                    val paint = android.graphics.Paint().apply { color = Color.WHITE }
+                    canvas.drawRect(width * .1f, height * .1f, width * .25f, height * .24f, paint)
+                    file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+                } finally { bitmap.recycle() }
+            }
+            val document = graph.store.documents.createDocument(title)
+            val batch = graph.store.imports.beginImport(document, 1, null)
+            val imported = graph.photoImports.importProviderReferences(
+                ids.map { "content://${context.packageName}.editor-fixtures/$it" }, batch.parentId,
+            ).map { it as IngestResult.Committed }
+            val overview = graph.store.catalog.load(document)
+            val library = compose.runOnUiThread { ViewModelProvider(compose.activity)[ImportLibraryViewModel::class.java].session }
+            compose.waitUntil(10_000) { !library.state.value.loading }
+            compose.runOnUiThread { library.accept(LibraryEvent.Open(document)) }
+            compose.waitUntil(10_000) {
+                val state = library.state.value
+                state.activation == graph.activation && state.document == overview && !state.loading && state.request == null
+            }
+            val first = imported[0].pageId
+            val third = imported[2].pageId
+            val revision = overview.document.documentRevision
+
+            // Explicit UI selection of pages 1 and 3, then a saved recipe change.
+            compose.onNodeWithTag("document-overview").performScrollToNode(hasTestTag("original-page-${first.value}"))
+            compose.onNodeWithTag("original-page-${first.value}").performTouchInput { longClick() }
+            awaitEnabled("album-export-selected")
+            compose.onNodeWithText(context.getString(R.string.atelier_batch_selected, 1)).assertIsDisplayed()
+            batchPage(third).performClick()
+            compose.onNodeWithText(context.getString(R.string.atelier_batch_selected, 2)).assertIsDisplayed()
+            batchControl("rotate").performClick()
+            batchControl("done").performClick()
+            compose.waitUntil(15_000) { library.state.value.document?.document?.documentRevision == revision + 1 }
+            val saved = graph.store.catalog.load(document)
+            assertEquals(revision + 1, saved.document.documentRevision)
+            assertEquals(listOf(1, 0, 1, 0), imported.map { graph.store.editablePages.load(document, it.pageId).recipe.geometry.outputQuarterTurns })
+
+            // Reopen the clean selection. The saved recipes, not the pre-batch overview, must freeze.
+            compose.onNodeWithTag("document-overview").performScrollToNode(hasTestTag("original-page-${first.value}"))
+            compose.onNodeWithTag("original-page-${first.value}").performTouchInput { longClick() }
+            awaitEnabled("album-export-selected")
+            batchPage(third).performClick()
+            compose.onNodeWithText(context.getString(R.string.atelier_batch_selected, 2)).assertIsDisplayed()
+
+            // Selected PDF: two pages in album order, with the saved quarter turns.
+            compose.onNodeWithTag("album-export-selected").performClick()
+            compose.onNodeWithText(context.getString(R.string.album_export_count, 2)).assertExists()
+            awaitEnabled("album-export-format-pdf")
+            compose.onNodeWithTag("album-export-format-pdf").performClick().assertIsSelected()
+            awaitEnabled("album-export-generate")
+            compose.onNodeWithTag("album-export-generate").performClick()
+            awaitReady(context)
+            val export = ViewModelProvider(compose.activity)[AlbumExportViewModel::class.java]
+            assertEquals("$title.pdf", export.state.value.filename)
+            val pdf = uiAlbumArtifact(context, document, "application/pdf", null, listOf(1, 3), 32L * 1024 * 1024)
+            val pdfSha = sha256(pdf)
+            pdf.copyTo(File(witness, "selected.pdf"), overwrite = true)
+            PdfRenderer(ParcelFileDescriptor.open(pdf, ParcelFileDescriptor.MODE_READ_ONLY)).use { reader ->
+                assertEquals(2, reader.pageCount)
+                val pages = listOf(320 to 512, 512 to 288)
+                for (index in pages.indices) reader.openPage(index).use { page ->
+                    assertEquals(pages[index].first, page.width)
+                    assertEquals(pages[index].second, page.height)
+                    val bitmap = Bitmap.createBitmap(page.width * 2, page.height * 2, Bitmap.Config.ARGB_8888)
+                    try {
+                        page.render(bitmap, null, android.graphics.Matrix().apply { setScale(2f, 2f) },
+                            PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        val center = bitmap.getPixel(bitmap.width / 2, bitmap.height / 2)
+                        if (index == 0) assertTrue(Color.red(center) > 240 && Color.green(center) < 15)
+                        else assertTrue(Color.green(center) > 240 && Color.red(center) < 15)
+                    } finally { bitmap.recycle() }
+                }
+            }
+            selectedSnapshot(context, document, "application/pdf", listOf(1, 3), listOf(first, third),
+                listOf(640 to 1024, 1024 to 576))
+
+            // Share exactly the selected PDF through the durable provider lease.
+            compose.onNodeWithTag("album-export-share").assertIsEnabled().performClick()
+            compose.waitUntil(15_000) { export.state.value.shared }
+            awaitFocus(context, external = true)
+            InstrumentationRegistry.getInstrumentation().uiAutomation
+                .executeShellCommand("input keyevent KEYCODE_BACK").close()
+            awaitFocus(context, external = false)
+            val shareDir = checkNotNull(shareRoot.listFiles()?.singleOrNull { it.isDirectory && it.name !in shareBefore })
+            createdShare = shareDir
+            val shared = checkNotNull(shareDir.listFiles()?.singleOrNull())
+            assertEquals("$title.pdf", shared.name)
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.finished-exports", shared)
+            context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME,
+                android.provider.OpenableColumns.SIZE), null, null, null)!!.use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals(shared.name, cursor.getString(0))
+                assertEquals(shared.length(), cursor.getLong(1))
+            }
+            val sharedCopy = File(witness, "shared.pdf")
+            context.contentResolver.openInputStream(uri)!!.use { input -> sharedCopy.outputStream().use { input.copyTo(it) } }
+            assertEquals(pdfSha, sha256(sharedCopy))
+            PdfRenderer(checkNotNull(context.contentResolver.openFileDescriptor(uri, "r"))).use { reader ->
+                assertEquals(2, reader.pageCount)
+            }
+            compose.onNodeWithText(context.getString(R.string.album_export_stop_sharing)).performClick()
+            compose.waitUntil(10_000) { !export.state.value.shared }
+            assertFalse(shared.exists())
+            assertThrows(FileNotFoundException::class.java) { context.contentResolver.openFileDescriptor(uri, "r")?.close() }
+            compose.onNodeWithTag("album-export-close").performClick()
+
+            // Selected ZIP: the same two pages and saved recipes under their album-position names.
+            awaitEnabled("album-export-selected")
+            compose.onNodeWithTag("album-export-selected").performClick()
+            compose.onNodeWithText(context.getString(R.string.album_export_count, 2)).assertExists()
+            awaitEnabled("album-export-generate")
+            compose.onNodeWithTag("album-export-generate").performClick()
+            awaitReady(context)
+            assertEquals("$title.zip", export.state.value.filename)
+            val zip = uiAlbumArtifact(context, document, "application/zip", 92, listOf(1, 3), 32L * 1024 * 1024)
+            zip.copyTo(File(witness, "selected.zip"), overwrite = true)
+            val entries = ZipInputStream(zip.inputStream()).use { archive ->
+                val result = mutableListOf<Pair<String, ByteArray>>()
+                while (true) {
+                    val entry = archive.nextEntry ?: break
+                    result += entry.name to archive.readBytes()
+                    archive.closeEntry()
+                }
+                result
+            }
+            assertEquals(listOf("${title}_1.jpg", "${title}_3.jpg"), entries.map { it.first })
+            entries.forEachIndexed { index, (_, bytes) ->
+                val bitmap = checkNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
+                try {
+                    assertEquals(if (index == 0) 640 else 1024, bitmap.width)
+                    assertEquals(if (index == 0) 1024 else 576, bitmap.height)
+                    val center = bitmap.getPixel(bitmap.width / 2, bitmap.height / 2)
+                    if (index == 0) assertTrue(Color.red(center) > 240 && Color.green(center) < 15)
+                    else assertTrue(Color.green(center) > 240 && Color.red(center) < 15)
+                } finally { bitmap.recycle() }
+            }
+            selectedSnapshot(context, document, "application/zip", listOf(1, 3), listOf(first, third),
+                listOf(640 to 1024, 1024 to 576))
+            compose.onNodeWithTag("album-export-close").performClick()
+
+            // Selected single-page JPEG: only page 3, with its saved turn and position name.
+            awaitEnabled("album-export-selected")
+            batchPage(first).performClick()
+            compose.onNodeWithText(context.getString(R.string.atelier_batch_selected, 1)).assertIsDisplayed()
+            compose.onNodeWithTag("album-export-selected").performClick()
+            compose.onNodeWithText(context.getString(R.string.album_export_count, 1)).assertExists()
+            awaitEnabled("album-export-generate")
+            compose.onNodeWithTag("album-export-generate").performClick()
+            awaitReady(context)
+            assertEquals("${title}_3.jpg", export.state.value.filename)
+            val jpeg = uiAlbumArtifact(context, document, "image/jpeg", 92, listOf(3), 16L * 1024 * 1024)
+            jpeg.copyTo(File(witness, "selected.jpg"), overwrite = true)
+            val decoded = checkNotNull(BitmapFactory.decodeFile(jpeg.path))
+            try {
+                assertEquals(1024, decoded.width)
+                assertEquals(576, decoded.height)
+                val center = decoded.getPixel(decoded.width / 2, decoded.height / 2)
+                assertTrue(Color.green(center) > 240 && Color.red(center) < 15)
+            } finally { decoded.recycle() }
+            selectedSnapshot(context, document, "image/jpeg", listOf(3), listOf(third), listOf(1024 to 576))
+            compose.onNodeWithTag("album-export-close").performClick()
+
+            File(witness, "receipt.json").writeText(JSONObject().apply {
+                put("title", title)
+                put("selectedPositions", JSONArray(listOf(1, 3)))
+                put("selectedPageIds", JSONArray(listOf(first.value, third.value)))
+                put("batchSavedRevision", revision + 1)
+                put("pdfSha256", pdfSha)
+                put("pdfBytes", pdf.length())
+                put("pdfPages", 2)
+                put("pdfPageSizes", JSONArray(listOf(JSONArray(listOf(320, 512)), JSONArray(listOf(512, 288)))))
+                put("zipSha256", sha256(zip))
+                put("zipBytes", zip.length())
+                put("zipEntries", JSONArray(entries.map { it.first }))
+                put("jpegSha256", sha256(jpeg))
+                put("jpegBytes", jpeg.length())
+                put("jpegName", "$title${"_3"}.jpg")
+                put("jpegSize", JSONArray(listOf(1024, 576)))
+                put("sharedPdfSha256", sha256(sharedCopy))
+                put("providerReadback", true)
+                put("chooserDismissed", true)
+                put("shareRevoked", true)
+            }.toString(2))
+            compose.onNodeWithTag("atelier-batch-cancel").performClick()
+        } finally {
+            files.forEach { it.delete() }
+            createdShare?.let { directory ->
+                directory.listFiles()?.forEach { it.delete() }
+                directory.delete()
+            }
+        }
+        Unit
+    }
+
+    private data class SelectedRecord(val ordinal: Int, val pageId: String, val recipeRevision: Long,
+        val recipeSha256: String, val outputWidth: Int, val outputHeight: Int)
+
+    private fun selectedSnapshot(context: Context, document: DocumentId, mime: String, positions: List<Int>,
+        pageIds: List<PageId>, outputs: List<Pair<Int, Int>>) {
+        SQLiteDatabase.openDatabase(context.getDatabasePath("pristinepage.db").path, null,
+            SQLiteDatabase.OPEN_READONLY).use { db ->
+            val snapshotId = db.rawQuery(
+                """SELECT s.snapshotId, s.settings, a.pageCount FROM ExportSnapshot s JOIN ExportArtifact a
+                    ON a.snapshotId = s.snapshotId WHERE s.documentId = ? AND s.state = 'PRIVATE_READY'
+                    AND a.state = 'READY' AND a.mime = ? LIMIT 2""",
+                arrayOf(document.value, mime),
+            ).use { rows ->
+                assertTrue(rows.moveToFirst())
+                val settings = ExportSettingsCodec.decode(rows.getBlob(1))
+                assertEquals(positions, settings.albumScope?.positions)
+                assertEquals(pageIds.size, rows.getInt(2))
+                assertFalse(rows.moveToNext())
+                rows.getString(0)
+            }
+            val records = db.rawQuery(
+                "SELECT ordinal, originalPageId, recipeRevision, recipeSha256, outputWidth, outputHeight " +
+                    "FROM ExportPage WHERE snapshotId = ? ORDER BY ordinal",
+                arrayOf(snapshotId),
+            ).use { rows ->
+                val result = mutableListOf<SelectedRecord>()
+                while (rows.moveToNext()) result += SelectedRecord(rows.getInt(0), rows.getString(1), rows.getLong(2),
+                    rows.getString(3), rows.getInt(4), rows.getInt(5))
+                result
+            }
+            assertEquals(pageIds.indices.toList(), records.map { it.ordinal })
+            assertEquals(pageIds.map { it.value }, records.map { it.pageId })
+            for (index in pageIds.indices) {
+                val current = db.rawQuery(
+                    """SELECT p.currentRecipeRevision, r.recipeSha256 FROM Page p JOIN RecipeRevision r
+                        ON r.pageId = p.pageId AND r.recipeRevision = p.currentRecipeRevision WHERE p.pageId = ?""",
+                    arrayOf(pageIds[index].value),
+                ).use { rows ->
+                    assertTrue(rows.moveToFirst())
+                    rows.getLong(0) to rows.getString(1)
+                }
+                assertEquals(current.first, records[index].recipeRevision)
+                assertEquals(current.second, records[index].recipeSha256)
+                assertEquals(outputs[index].first, records[index].outputWidth)
+                assertEquals(outputs[index].second, records[index].outputHeight)
+            }
+        }
+    }
+
+    private fun batchPage(pageId: PageId): SemanticsNodeInteraction {
+        val tag = "atelier-batch-page-${pageId.value}"
+        compose.onNodeWithTag("atelier-batch-pages").performScrollToNode(hasTestTag(tag))
+        return compose.onNodeWithTag(tag).assertIsDisplayed()
+    }
+
+    private fun batchControl(name: String): SemanticsNodeInteraction {
+        val tag = "atelier-batch-$name"
+        if (name in setOf("all", "clear", "rotate", "correction", "check-album")) {
+            compose.onNodeWithTag("atelier-batch-pages").performScrollToNode(hasTestTag(tag))
+        }
+        return compose.onNodeWithTag(tag).assertIsDisplayed()
+    }
+
     private fun awaitFocus(context: Context, external: Boolean, timeoutMillis: Long = 8_000) {
         compose.waitUntil(timeoutMillis) {
             val descriptor = InstrumentationRegistry.getInstrumentation().uiAutomation
