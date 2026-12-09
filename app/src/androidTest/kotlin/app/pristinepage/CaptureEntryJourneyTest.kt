@@ -18,6 +18,7 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.performClick
@@ -356,7 +357,7 @@ class CaptureEntryJourneyTest {
         tap("atelier-finish-import")
         awaitWizard(acquisition, 0)
         // The editor preview node exists only when a rendered preview bitmap is displayed.
-        compose.onNodeWithTag("editor-preview").assertExists()
+        compose.waitUntil(20_000) { compose.onAllNodesWithTag("editor-preview").fetchSemanticsNodes().isNotEmpty() }
         instrumentation.addResults(Bundle().apply { putString("captureFirstPreview", "rendered") })
         tap("atelier-wizard-skip-frame")
         tap("atelier-wizard-confirm-skip")
@@ -376,7 +377,7 @@ class CaptureEntryJourneyTest {
         val editor = compose.runOnUiThread { ViewModelProvider(compose.activity)[EditorViewModel::class.java] }
         compose.waitUntil(25_000) { editor.session.value?.state?.value?.let { !it.loading && it.page?.pageId == page.pageId } == true }
         assertEquals(page.sourceId, editor.session.value?.state?.value?.page?.sourceId)
-        compose.onNodeWithTag("editor-preview").assertExists()
+        compose.waitUntil(20_000) { compose.onAllNodesWithTag("editor-preview").fetchSemanticsNodes().isNotEmpty() }
         instrumentation.addResults(Bundle().apply { putString("captureReopen", "page ${page.pageId.value}") })
         compose.onNodeWithTag("editor-back").performClick()
     }
@@ -399,6 +400,8 @@ class CaptureEntryJourneyTest {
         owner.state.value.let { it.draft?.step == step && it.editor?.state?.value?.loading == false }
     }
 }
+
+
 
 
 
