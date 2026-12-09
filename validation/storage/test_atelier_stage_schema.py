@@ -318,7 +318,8 @@ class AtelierStageSchemaTest(unittest.TestCase):
 
     def test_room_exported_v2_and_v1_migration_have_equivalent_staging_layout(self):
         migrate(self.db)
-        exported = test_room_schema.SCHEMA.with_name("2.json")
+        # SCHEMAS names the exported-schema directory; version 2 is the staging layout this fixture migrates to.
+        exported = test_room_schema.SCHEMAS / "2.json"
         entity = next(e for e in json.loads(exported.read_text(encoding="utf-8"))["database"]["entities"] if e["tableName"] == "AtelierDraft")
         with sqlite3.connect(":memory:") as generated:
             generated.execute(entity["createSql"].replace("${TABLE_NAME}", "AtelierDraft"))
