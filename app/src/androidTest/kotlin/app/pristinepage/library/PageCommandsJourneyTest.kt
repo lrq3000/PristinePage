@@ -197,6 +197,3 @@ class PageCommandsJourneyTest {
         }
     }
 }
-
-
-

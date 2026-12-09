@@ -66,5 +66,3 @@ class BatchColdReadbackTest {
         Unit
     }
 }
-
-
