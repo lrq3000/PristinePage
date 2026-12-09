@@ -23,12 +23,25 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class AlbumPdfExportTest {
     @Test fun recordMemoryThroughRepeatedMixedAspectCandidateWritesAndReadback() = runBlocking {
+        // Nearly the provisional aggregate ceiling; mixed aspect and distinct,
+        // incompressible page samples defeat trivial deduplication.
+        profile(listOf(PixelSize(1024, 1024), PixelSize(768, 1360)), cycles = 3, capacityBytes = 64L * 1024 * 1024)
+    }
+
+    @Test fun recordSixCompactMixedAspectPages() = runBlocking {
+        // The ordinary-album boundary: six 4:3/3:4 COMPACT pages, 4,718,592 px.
+        profile(List(3) { listOf(PixelSize(1024, 768), PixelSize(768, 1024)) }.flatten(),
+            cycles = 2, capacityBytes = 192L * 1024 * 1024)
+    }
+
+    private suspend fun profile(sizes: List<PixelSize>, cycles: Int, capacityBytes: Long) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val file = File.createTempFile("album-profile-", ".pdf", instrumentation.targetContext.cacheDir)
-        val budget = ImageAllocationBudget(64L * 1024 * 1024)
-        // Nearly the provisional aggregate ceiling; mixed aspect and distinct, incompressible page samples defeat trivial deduplication.
-        val sizes = listOf(PixelSize(1024, 1024), PixelSize(768, 1360))
-        val notes = StringBuilder("sdk=${Build.VERSION.SDK_INT} abi=${Build.SUPPORTED_ABIS.first()} pages=$sizes pixels=2093056\n")
+        val budget = ImageAllocationBudget(capacityBytes)
+        val pixels = sizes.sumOf { it.width.toLong() * it.height }
+        val memoryClass = instrumentation.targetContext.getSystemService(android.app.ActivityManager::class.java).memoryClass
+        val notes = StringBuilder("sdk=${Build.VERSION.SDK_INT} abi=${Build.SUPPORTED_ABIS.first()} memoryClass=$memoryClass " +
+            "capacity=$capacityBytes charge=${AlbumPdf.charge(sizes)} pages=$sizes pixels=$pixels\n")
         val started = SystemClock.elapsedRealtime()
         fun sample(phase: String) {
             val (peak, current) = File("/proc/self/status").useLines { lines ->
@@ -39,7 +52,7 @@ class AlbumPdfExportTest {
         }
         try {
             sample("baseline")
-            repeat(3) { cycle ->
+            repeat(cycles) { cycle ->
                 AlbumPdf(budget).buildCandidate(sizes, {}) { index ->
                     val size = sizes[index]
                     Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888, false).apply {
