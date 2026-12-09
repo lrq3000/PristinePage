@@ -5,6 +5,8 @@ import android.content.ContextWrapper
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.pristinepage.ApplicationImports
@@ -669,7 +671,7 @@ class GcdrNetAppearancePersistenceTest {
         }
     }
 
-    @Test fun providerZipExportsAndPdfUsesTheGlobalProfileGate() = runBlocking {
+    @Test fun providerZipExportsAndPdfUsesTheMeasuredProfile() = runBlocking {
         val app = application()
         val runtime = runtime(app)
         Fixture(app.services.budget, runtime).use { fixture ->
@@ -737,25 +739,34 @@ class GcdrNetAppearancePersistenceTest {
             assertEquals(OperationErrorCode.PROVIDER_UNAVAILABLE, (neuralPdfFailure as RepositoryFailure).error.code)
             assertEquals("export_provider_freeze_unavailable", neuralPdfFailure.error.safeMessageKey)
 
-            // A classical PDF reaches the global measured-profile refusal.
+            // A classical PDF is admitted by the measured profile and must be
+            // independently readable by the platform renderer.
             val classicalPage = pages[2]
             val classicalPdf = ExportSettings(ExportFormat.PDF,
                 listOf(PageOutputSettings(classicalPage.pageId, OutputSpec(PixelSize(64, 48), RenderPurpose.EXPORT))),
                 AlbumArtifactEncoder.PDF, null, emptyList(),
                 AlbumExportScope("GCDRNet appearance persistence", listOf(3)))
-            val classicalPdfFailure = runCatching {
-                graph.store.withDefaultSourceRead { loan ->
-                    val encoder = AlbumArtifactEncoder.withAppearance(
-                        File(fixture.root, "classical-pdf-parts"), loan, graph.sourceRenderer.usingDefaultSource(loan),
-                        fixture.budget, null, runtime, { false },
-                    )
-                    exports.exportDurably(graph.activation, imported.first().documentId, documentRevision, classicalPdf,
-                        AlbumArtifactEncoder.PROFILE, encoder, loan, NamedExportRequest()) {}
+            val pdfRequest = NamedExportRequest()
+            graph.store.withDefaultSourceRead { loan ->
+                val encoder = AlbumArtifactEncoder.withAppearance(
+                    File(fixture.root, "classical-pdf-parts"), loan, graph.sourceRenderer.usingDefaultSource(loan),
+                    fixture.budget, null, runtime, { false },
+                )
+                exports.exportDurably(graph.activation, imported.first().documentId, documentRevision, classicalPdf,
+                    AlbumArtifactEncoder.PROFILE, encoder, loan, pdfRequest) {}
+            }
+            val pdfReady = exports.reopen(checkNotNull(pdfRequest.ticket))
+            assertEquals("application/pdf", pdfReady.mime)
+            assertTrue(pdfReady.filename.endsWith(".pdf"))
+            val pdfReadback = File(fixture.root, "classical-pdf-readback.pdf")
+            exports.copy(pdfReady) { input, _ -> input.copyTo(pdfReadback.outputStream()) }
+            PdfRenderer(ParcelFileDescriptor.open(pdfReadback, ParcelFileDescriptor.MODE_READ_ONLY)).use { reader ->
+                assertEquals(1, reader.pageCount)
+                reader.openPage(0).use { page ->
+                    assertEquals(32, page.width)
+                    assertEquals(24, page.height)
                 }
-            }.exceptionOrNull()
-            assertTrue("Classical PDF failed unusually: $classicalPdfFailure", classicalPdfFailure is RepositoryFailure)
-            assertEquals(OperationErrorCode.RESOURCE_LIMIT, (classicalPdfFailure as RepositoryFailure).error.code)
-            assertEquals("export_pdf_profile_unavailable", classicalPdfFailure.error.safeMessageKey)
+            }
             assertEquals(mediumAppearance(),
                 graph.store.editablePages.load(imported.first().documentId, imported.first().pageId).recipe.appearance)
             evidence("zip-pdf-boundary-ok")

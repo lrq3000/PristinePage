@@ -30,7 +30,7 @@
     <string name="album_export_verify_failed">The export could not be verified. No file is ready to save or share.</string>
     <string name="album_export_disk_capacity">There is not enough free device storage to create this export. Free up storage, then try again.</string>
     <string name="album_export_page_size">Page %1$d: %2$d × %3$d px</string>
-    <string name="album_pdf_capacity">PDF export is unavailable in this build because the PDF writer’s memory limits have not been verified.</string>
+    <string name="album_pdf_capacity">PDF export supports up to 12 pages and about 2 million pixels in total. Choose a smaller image size or fewer pages if this album is refused.</string>
     <string name="album_export_verified">The export is ready. Save it to Files or choose an app to share it with.</string>
     <string name="album_export_saved">The destination copy was saved and verified.</string>
     <string name="album_export_saved_unchecked">The destination acknowledged the write. Its copy could not be read back.</string>

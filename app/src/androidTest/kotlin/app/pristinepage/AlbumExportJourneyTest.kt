@@ -5,7 +5,9 @@ import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import androidx.core.content.FileProvider
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -19,6 +21,7 @@ import app.pristinepage.data.repository.NamedExportRequest
 import app.pristinepage.data.repository.NamedExportTicket
 import app.pristinepage.data.repository.PrivateImportStore
 import app.pristinepage.export.AlbumExportState
+import app.pristinepage.export.AlbumExportViewModel
 import app.pristinepage.export.ExportPagePlan
 import app.pristinepage.export.ExportSize
 import app.pristinepage.export.exportOutputs
@@ -33,16 +36,19 @@ import java.io.IOException
 import java.io.ByteArrayInputStream
 import java.io.DataInputStream
 import java.nio.file.Files
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.zip.ZipInputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Synthetic originals only. Product path reaches verified private output; never clicks a real Save as or Share target. */
+/** Synthetic originals only. Product paths reach verified private output; no destination copy is committed and no external recipient is selected. */
 @RunWith(AndroidJUnit4::class)
 class AlbumExportJourneyTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
@@ -391,6 +397,152 @@ class AlbumExportJourneyTest {
         }
     }
 
+    @Test fun ordinaryAlbumPdfIsVerifiedAndSharedThroughTheFileProvider(): Unit = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val title = "Album PDF ${UUID.randomUUID()}"
+        val services = (context.applicationContext as PristinePageApplication).services
+        val graph = services.imports()
+        val root = File(context.cacheDir, "editor-journey-fixtures")
+        check(root.isDirectory || root.mkdirs())
+        val ids = List(2) { UUID.randomUUID().toString() }
+        val files = ids.map { File(root, "$it.png") }
+        val dimensions = listOf(1280 to 800, 720 to 1280)
+        val colors = listOf(Color.RED, Color.GREEN)
+        val shareRoot = File(context.filesDir, "shared-exports")
+        val shareBefore = shareRoot.listFiles()?.map { it.name }?.toSet() ?: emptySet()
+        val witness = File(context.cacheDir, "t11-pdf-share-witness").apply { deleteRecursively(); check(mkdirs()) }
+        var createdShare: File? = null
+        try {
+            for ((index, file) in files.withIndex()) {
+                val (width, height) = dimensions[index]
+                val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                try {
+                    bitmap.eraseColor(colors[index])
+                    val canvas = android.graphics.Canvas(bitmap)
+                    val paint = android.graphics.Paint().apply { color = Color.WHITE }
+                    canvas.drawRect(width * .1f, height * .1f, width * .25f, height * .24f, paint)
+                    file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+                } finally { bitmap.recycle() }
+            }
+            val document = graph.store.documents.createDocument(title)
+            val batch = graph.store.imports.beginImport(document, 1, null)
+            graph.photoImports.importProviderReferences(
+                ids.map { "content://${context.packageName}.editor-fixtures/$it" }, batch.parentId,
+            )
+            val overview = graph.store.catalog.load(document)
+            val library = compose.runOnUiThread { ViewModelProvider(compose.activity)[ImportLibraryViewModel::class.java].session }
+            compose.waitUntil(10_000) { !library.state.value.loading }
+            compose.runOnUiThread { library.accept(LibraryEvent.Open(document)) }
+            compose.waitUntil(10_000) {
+                val state = library.state.value
+                state.activation == graph.activation && state.document == overview && !state.loading && state.request == null
+            }
+            awaitEnabled("album-export-all")
+            compose.onNodeWithTag("album-export-all").assertIsEnabled().performClick()
+            // The dialog composes before its page list and busy state settle; a
+            // disabled chip would ignore the click and leave the default format.
+            awaitEnabled("album-export-format-pdf")
+            compose.onNodeWithTag("album-export-format-pdf").performClick().assertIsSelected()
+            awaitEnabled("album-export-generate")
+            compose.onNodeWithTag("album-export-generate").performClick()
+            awaitReady(context)
+
+            // This is the exact PDF the ordinary UI path journaled and verified.
+            val pdf = uiAlbumArtifact(context, document, "application/pdf", null, listOf(1, 2), 32L * 1024 * 1024)
+            val sizes = listOf(1024 to 640, 576 to 1024)
+            PdfRenderer(ParcelFileDescriptor.open(pdf, ParcelFileDescriptor.MODE_READ_ONLY)).use { reader ->
+                assertEquals(2, reader.pageCount)
+                for (index in sizes.indices) reader.openPage(index).use { page ->
+                    assertEquals(sizes[index].first / 2, page.width)
+                    assertEquals(sizes[index].second / 2, page.height)
+                    val bitmap = Bitmap.createBitmap(sizes[index].first, sizes[index].second, Bitmap.Config.ARGB_8888)
+                    try {
+                        page.render(bitmap, null, android.graphics.Matrix().apply { setScale(2f, 2f) },
+                            PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        val center = bitmap.getPixel(bitmap.width / 2, bitmap.height / 2)
+                        if (index == 0) assertTrue(Color.red(center) > 240 && Color.green(center) < 15)
+                        else assertTrue(Color.green(center) > 240 && Color.red(center) < 15)
+                        val mark = bitmap.getPixel(bitmap.width / 6, bitmap.height / 6)
+                        assertTrue(listOf(Color.red(mark), Color.green(mark), Color.blue(mark)).all { it > 235 })
+                    } finally { bitmap.recycle() }
+                }
+            }
+
+            // Save as is the accepted format-independent path; the PDF must be offered there and for Share.
+            compose.onNodeWithTag("album-export-save-as").assertIsEnabled()
+            val exportCopy = File(witness, "export.pdf")
+            pdf.copyTo(exportCopy, overwrite = true)
+            val exportSha = sha256(exportCopy)
+            compose.onNodeWithTag("album-export-share").assertIsEnabled().performClick()
+            val export = ViewModelProvider(compose.activity)[AlbumExportViewModel::class.java]
+            compose.waitUntil(15_000) { export.state.value.shared }
+            // The chooser is an external system window. Close it without selecting a recipient;
+            // only the app's own share copy and provider grant are exercised here.
+            awaitFocus(context, external = true)
+            InstrumentationRegistry.getInstrumentation().uiAutomation
+                .executeShellCommand("input keyevent KEYCODE_BACK").close()
+            awaitFocus(context, external = false)
+            compose.onNodeWithTag("album-export-close").assertExists()
+
+            val shareDir = checkNotNull(shareRoot.listFiles()?.singleOrNull { it.isDirectory && it.name !in shareBefore })
+            createdShare = shareDir
+            val shared = checkNotNull(shareDir.listFiles()?.singleOrNull())
+            assertTrue("Shared output is not a PDF: ${shared.name}", shared.name.endsWith(".pdf"))
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.finished-exports", shared)
+            context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME,
+                android.provider.OpenableColumns.SIZE), null, null, null)!!.use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals(shared.name, cursor.getString(0))
+                assertEquals(shared.length(), cursor.getLong(1))
+            }
+            PdfRenderer(checkNotNull(context.contentResolver.openFileDescriptor(uri, "r"))).use { reader ->
+                assertEquals(2, reader.pageCount)
+            }
+            val sharedCopy = File(witness, "shared.pdf")
+            context.contentResolver.openInputStream(uri)!!.use { input -> sharedCopy.outputStream().use { input.copyTo(it) } }
+            val sharedSha = sha256(sharedCopy)
+            assertEquals(exportSha, sharedSha)
+            assertEquals(exportCopy.length(), sharedCopy.length())
+            assertThrows(FileNotFoundException::class.java) { context.contentResolver.openFileDescriptor(uri, "rw")?.close() }
+
+            compose.onNodeWithText(context.getString(R.string.album_export_stop_sharing)).performClick()
+            compose.waitUntil(10_000) { !export.state.value.shared }
+            assertFalse(shared.exists())
+            assertThrows(FileNotFoundException::class.java) { context.contentResolver.openFileDescriptor(uri, "r")?.close() }
+            File(witness, "receipt.json").writeText(JSONObject().apply {
+                put("title", title)
+                put("pdfSha256", exportSha)
+                put("pdfBytes", exportCopy.length())
+                put("pages", 2)
+                put("pageSizes", JSONArray(listOf(JSONArray(listOf(512, 320)), JSONArray(listOf(288, 512)))))
+                put("shareSha256", sharedSha)
+                put("shareBytes", sharedCopy.length())
+                put("providerReadback", true)
+                put("chooserDismissed", true)
+                put("shareRevoked", true)
+            }.toString(2))
+            compose.onNodeWithTag("album-export-close").performClick()
+        } finally {
+            files.forEach { it.delete() }
+            createdShare?.let { directory ->
+                directory.listFiles()?.forEach { it.delete() }
+                directory.delete()
+            }
+        }
+        Unit
+    }
+
+    private fun awaitFocus(context: Context, external: Boolean, timeoutMillis: Long = 8_000) {
+        compose.waitUntil(timeoutMillis) {
+            val descriptor = InstrumentationRegistry.getInstrumentation().uiAutomation
+                .executeShellCommand("dumpsys window windows")
+            val dump = ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { it.readText() }
+            val line = dump.lineSequence().firstOrNull { it.contains("mCurrentFocus=") } ?: return@waitUntil false
+            val focused = Regex("mCurrentFocus=Window\\{[^}]* ([^ /}]+)/").find(line)?.groupValues?.get(1)
+            focused != null && (focused != context.packageName) == external
+        }
+    }
+
     private fun awaitEnabled(tag: String, timeoutMillis: Long = 10_000) {
         compose.waitUntil(timeoutMillis) {
             compose.onAllNodes(hasTestTag(tag) and isEnabled()).fetchSemanticsNodes().size == 1
@@ -404,7 +556,8 @@ class AlbumExportJourneyTest {
     }
 
     /** Read only the one just-created private UI artifact of this synthetic album; no provider or share target is involved. */
-    private fun uiAlbumArtifact(context: Context, document: DocumentId, mime: String, quality: Int, positions: List<Int>): File {
+    private fun uiAlbumArtifact(context: Context, document: DocumentId, mime: String, quality: Int?, positions: List<Int>,
+        maxBytes: Long = 1_048_576): File {
         val (snapshotId, artifactId) = SQLiteDatabase.openDatabase(
             context.getDatabasePath("pristinepage.db").path, null, SQLiteDatabase.OPEN_READONLY,
         ).use { db ->
@@ -424,7 +577,7 @@ class AlbumExportJourneyTest {
         }
         check(UUID.fromString(snapshotId).toString() == snapshotId && UUID.fromString(artifactId).toString() == artifactId)
         val file = File(context.filesDir, "store/exports/$snapshotId/$artifactId.bin")
-        check(file.length() in 1..1_048_576)
+        check(file.length() in 1..maxBytes)
         return file
     }
 
@@ -436,6 +589,18 @@ class AlbumExportJourneyTest {
                 jpegQuantizerSum(zip.readBytes()).also { zip.closeEntry() }
             }.also { assertNull(zip.nextEntry) }
         }
+    }
+
+    private fun sha256(file: File): String = MessageDigest.getInstance("SHA-256").run {
+        file.inputStream().use { input ->
+            val buffer = ByteArray(65_536)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                update(buffer, 0, count)
+            }
+        }
+        digest().joinToString("") { "%02x".format(it.toInt() and 255) }
     }
 
     /** Inspect actual 8-bit baseline DQT payload bytes independently of the production decoder and settings model. */
