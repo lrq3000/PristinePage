@@ -84,7 +84,7 @@ def run_guest(args):
              "The guest did not enumerate a camera")
         run.save(run.path("synthetic-input.json"), {
             "vmDefinition": str(vbox), "webcamOrUsbPassthrough": passthrough,
-            "mediaCameraCaptured": True, "captureCase": CASE, "sourceCommit": head,
+            "mediaCameraCaptured": True, "captureCase": CASE, "apkSourceCommit": manifest["sourceCommit"], "runnerHead": head,
         }, durable=True)
 
         for package, path, digest in ((APP, app, manifest["app"]["sha256"]), (TEST, test, manifest["test"]["sha256"])):
@@ -125,7 +125,7 @@ def run_guest(args):
                              timeout=30, allowed=(0, 1))
         (output / "logcat.txt").write_text(logcat, encoding="utf-8")
         run.save(run.path("run-complete.json"), {
-            "app": manifest["app"]["sha256"], "test": manifest["test"]["sha256"], "sourceCommit": head,
+            "app": manifest["app"]["sha256"], "test": manifest["test"]["sha256"], "apkSourceCommit": manifest["sourceCommit"], "runnerHead": head,
             "case": CASE, "capture": fields, "original": original, "receipt": parsed,
             "webcamPassthrough": False,
         }, durable=True)
@@ -141,4 +141,5 @@ if __name__ == "__main__":
     parser.add_argument("guest", help="Guest name: agent-pristinepage-t05-<12 hex>")
     parser.add_argument("--reuse", action="store_true", help="Reuse the already provisioned, released guest")
     run_guest(parser.parse_args())
+
 
