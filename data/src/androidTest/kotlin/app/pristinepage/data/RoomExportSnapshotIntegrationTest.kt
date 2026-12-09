@@ -57,10 +57,9 @@ class RoomExportSnapshotIntegrationTest {
             val first = PageId(active[0].pageId)
             val second = PageId(active[1].pageId)
             val third = PageId(active[2].pageId)
-            val initial = revision(f)
             val repo = repository(f)
-            assertTrue(repo.rotatePage(third, initial, 1) is DocumentMutationResult.Applied)
-            assertTrue(repo.rotatePage(second, revision(f), 1) is DocumentMutationResult.Applied)
+            assertTrue("rotate the selected third page", repo.rotatePage(third, 1, 1) is DocumentMutationResult.Applied)
+            assertTrue("rotate the unselected second page", repo.rotatePage(second, 1, 1) is DocumentMutationResult.Applied)
             val rotated = revision(f)
             val settings = ExportSettings(ExportFormat.PDF,
                 listOf(PageOutputSettings(first, OutputSpec(PixelSize(3, 2), RenderPurpose.EXPORT)),
@@ -78,7 +77,7 @@ class RoomExportSnapshotIntegrationTest {
             assertEquals(2L, count(f, "ExportPage"))
 
             // The unselected page keeps its edit but never enters the frozen rows.
-            assertTrue(repository(f).rotatePage(second, rotated, 1) is DocumentMutationResult.Applied)
+            assertTrue(repository(f).rotatePage(second, 2, 1) is DocumentMutationResult.Applied)
             f.reopen()
             val rows = f.database.exportSnapshots().exportPages(frozen.snapshotId.value)
             assertEquals(listOf(first.value, third.value), rows.map { it.originalPageId })
