@@ -49,6 +49,88 @@ class RoomExportSnapshotIntegrationTest {
         }
     }
 
+    @Test fun selectedSubsetFreezesOnlyThosePagesInAlbumOrderWithTheirRecipes() = runBlocking {
+        RoomSourceIngestIntegrationTest.Fixture().use { f ->
+            for (child in f.reserve(3)) assertTrue(f.store.ingest(f.reference, child) is IngestResult.Committed)
+            val active = f.database.catalog().activePages(f.document.value)
+            assertEquals(3, active.size)
+            val first = PageId(active[0].pageId)
+            val second = PageId(active[1].pageId)
+            val third = PageId(active[2].pageId)
+            val repo = repository(f)
+            assertTrue("rotate the selected third page", repo.rotatePage(third, 1, 1) is DocumentMutationResult.Applied)
+            assertTrue("rotate the unselected second page", repo.rotatePage(second, 1, 1) is DocumentMutationResult.Applied)
+            val rotated = revision(f)
+            val settings = ExportSettings(ExportFormat.PDF,
+                listOf(PageOutputSettings(first, OutputSpec(PixelSize(3, 2), RenderPurpose.EXPORT)),
+                    PageOutputSettings(third, OutputSpec(PixelSize(3, 2), RenderPurpose.EXPORT))),
+                PdfSettings(PdfPageRule.IMAGE_ASPECT, 144.0, PdfMarginRule.NONE, 0.0, "android_pdfdocument", 1, 1),
+                null, emptyList(), AlbumExportScope("Synthetic ingest integration", listOf(1, 3)))
+            val frozen = repository(f).freezeExport(f.document, rotated, settings)
+            assertEquals(listOf(first, third), frozen.pages.map { it.pageId })
+            assertEquals(listOf(0, 1), frozen.pages.map { it.ordinal })
+            assertEquals(listOf(1, 3), frozen.settings.albumScope!!.positions)
+            assertEquals(listOf(1L, 2L), frozen.pages.map { it.recipeRevision })
+            assertEquals(0, RecipeCodec.decode(frozen.pages[0].canonicalRecipe).geometry.outputQuarterTurns)
+            assertEquals(1, RecipeCodec.decode(frozen.pages[1].canonicalRecipe).geometry.outputQuarterTurns)
+            assertTrue(frozen.pages.none { it.pageId == second })
+            assertEquals(2L, count(f, "ExportPage"))
+
+            // The unselected page keeps its edit but never enters the frozen rows.
+            assertTrue(repository(f).rotatePage(second, 2, 1) is DocumentMutationResult.Applied)
+            f.reopen()
+            val rows = f.database.exportSnapshots().exportPages(frozen.snapshotId.value)
+            assertEquals(listOf(first.value, third.value), rows.map { it.originalPageId })
+            assertEquals(listOf(0, 1), rows.map { it.ordinal })
+            assertEquals(0, RecipeCodec.decode(rows[0].recipe).geometry.outputQuarterTurns)
+            assertEquals(1, RecipeCodec.decode(rows[1].recipe).geometry.outputQuarterTurns)
+            assertEquals(rotated, frozen.documentRevision)
+            for (row in rows) {
+                val stored = f.database.openHelper.readableDatabase.query(
+                    "SELECT canonicalRecipe, recipeSha256 FROM RecipeRevision WHERE pageId = ? AND recipeRevision = ?",
+                    arrayOf(row.originalPageId, row.recipeRevision.toString()),
+                ).use { cursor ->
+                    assertTrue(cursor.moveToFirst())
+                    cursor.getBlob(0) to cursor.getString(1)
+                }
+                assertArrayEquals(stored.first, row.recipe)
+                assertEquals(stored.second, row.recipeSha256)
+            }
+            for (page in frozen.pages) {
+                val stored = f.database.openHelper.readableDatabase.query(
+                    "SELECT canonicalRecipe, recipeSha256 FROM RecipeRevision WHERE pageId = ? AND recipeRevision = ?",
+                    arrayOf(page.pageId.value, page.recipeRevision.toString()),
+                ).use { cursor ->
+                    assertTrue(cursor.moveToFirst())
+                    cursor.getBlob(0) to cursor.getString(1)
+                }
+                assertArrayEquals(stored.first, page.canonicalRecipe)
+                assertEquals(stored.second, page.recipeHash)
+            }
+            f.assertForeignKeys()
+        }
+    }
+
+    @Test fun selectedPositionsMustNameTheSameSettingsPages() = runBlocking {
+        RoomSourceIngestIntegrationTest.Fixture().use { f ->
+            for (child in f.reserve(3)) assertTrue(f.store.ingest(f.reference, child) is IngestResult.Committed)
+            val active = f.database.catalog().activePages(f.document.value)
+            val first = PageId(active[0].pageId)
+            val second = PageId(active[1].pageId)
+            val settings = ExportSettings(ExportFormat.PDF,
+                listOf(PageOutputSettings(first, OutputSpec(PixelSize(3, 2), RenderPurpose.EXPORT)),
+                    PageOutputSettings(second, OutputSpec(PixelSize(3, 2), RenderPurpose.EXPORT))),
+                PdfSettings(PdfPageRule.IMAGE_ASPECT, 144.0, PdfMarginRule.NONE, 0.0, "android_pdfdocument", 1, 1),
+                null, emptyList(), AlbumExportScope("Synthetic ingest integration", listOf(1, 3)))
+            val failure = runCatching { repository(f).freezeExport(f.document, revision(f), settings) }
+                .exceptionOrNull() as RepositoryFailure
+            assertEquals(OperationErrorCode.REVISION_CONFLICT, failure.error.code)
+            assertEquals("export_pages_changed", failure.error.safeMessageKey)
+            assertEquals(0L, count(f, "ExportPage"))
+            f.assertForeignKeys()
+        }
+    }
+
     @Test fun frozenRowsReopenWithReviewedOrderAndRecipesAfterLaterAlbumEdits() = runBlocking {
         RoomSourceIngestIntegrationTest.Fixture().use { f ->
             populate(f); val revision = revision(f); val settings = settings(f); val repo = repository(f)
