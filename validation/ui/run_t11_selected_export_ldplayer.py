@@ -35,7 +35,7 @@ MANIFEST = Path("validation/raw/ui/t11-selected-export-apks.json")
 WITNESS = "cache/t11-selected-witness"
 
 
-def require_files(manifest, root):
+def require_files(manifest, root, head):
     data = json.loads((root / manifest).read_text(encoding="utf-8"))
     need(Path(data["worktree"]).resolve() == root, "The APK manifest belongs to another worktree")
     retained = {"app": root / "validation/raw/ui/apk-by-sha256",
@@ -110,7 +110,7 @@ def run_guest(args):
     docs_only = all(line[2:].lstrip().startswith(("docs/", "validation/")) for line in dirty_lines)
     need(not dirty_lines or (args.allow_docs_dirty and docs_only),
          f"The candidate worktree is dirty outside docs/validation:\n{dirty}")
-    manifest, app, test, data_test = require_files(MANIFEST, root)
+    manifest, app, test, data_test = require_files(MANIFEST, root, head)
     output = root / "validation/raw/ui" / f"t11-selected-export-{uuid.uuid4().hex[:12]}"
     need(output.resolve() == output and root in output.resolve().parents, "Evidence must stay in the local worktree")
     output.mkdir(parents=True)
