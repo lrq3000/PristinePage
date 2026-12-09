@@ -95,7 +95,11 @@ object TiffOrientation {
                     }
                     0xa001 -> {
                         if (type != 3 || components != 1L) invalid()
-                        if (u16(value.toInt()) != 1) refuse(OperationErrorCode.UNSUPPORTED_FORMAT, "source_profile_unsupported")
+                        val color = u16(value.toInt())
+                        // A camera may declare an uncalibrated EXIF color space while its JPEG has no profile; the
+                        // strict codec still proves the decoded pixels are sRGB. Imported files stay strict because
+                        // their bytes are not produced by this camera pipeline.
+                        if (color != 1 && !(cameraJpeg && color == 65535)) refuse(OperationErrorCode.UNSUPPORTED_FORMAT, "source_profile_unsupported")
                     }
                     0x9003 -> if (captureDate && primaryExif && type == 2 && components == 20L) {
                         capturedOn = calendarDay(value.toInt())
