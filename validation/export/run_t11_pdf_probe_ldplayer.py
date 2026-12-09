@@ -52,7 +52,9 @@ def run_guest(args):
     run = run_type(ns, purpose=PURPOSE, operation="T-11 PDF writer envelope probe",
                    fresh_disk_floor_gib=16)(prefix, None, 0)
     try:
-        run.prepare(not args.reuse, None, True)
+        # A released guest already has local ADB enabled; re-running the config
+        # rewrite refuses by design because there is no disabled setting to patch.
+        run.prepare(not args.reuse, None, not args.reuse)
         adb = [ns["ADB"], "-s", run.serial]
         need(run.owned().get("api") == 28, "The PDF profile requires API 28")
         verify_target(run, ns)
