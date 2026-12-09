@@ -291,7 +291,7 @@ class CaptureEntryJourneyTest {
                         lastSize = candidate.size
                     }
                 }
-                Thread.sleep(5)
+                try { Thread.sleep(5) } catch (_: InterruptedException) { return@Thread }
             }
         }.apply { start() }
         tap("camera-shutter")
@@ -408,6 +408,7 @@ class CaptureEntryJourneyTest {
         owner.state.value.let { it.draft?.step == step && it.editor?.state?.value?.loading == false }
     }
 }
+
 
 
 
