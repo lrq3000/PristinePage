@@ -52,7 +52,7 @@ def run_guest(args):
     run = run_type(ns, purpose=PURPOSE, operation="T-11 PDF writer envelope probe",
                    fresh_disk_floor_gib=16)(prefix, None, 0)
     try:
-        run.prepare(True, None, True)
+        run.prepare(not args.reuse, None, True)
         adb = [ns["ADB"], "-s", run.serial]
         need(run.owned().get("api") == 28, "The PDF profile requires API 28")
         verify_target(run, ns)
@@ -95,4 +95,5 @@ if __name__ == "__main__":
     parser.add_argument("--sha256", required=True, help="Exact retained test APK SHA-256")
     parser.add_argument("--case", default=DEFAULT_CASE, help="Instrumentation class#method")
     parser.add_argument("--label", default="probe", help="Bounded evidence label")
+    parser.add_argument("--reuse", action="store_true", help="Reuse the stopped-released T-11 guest")
     run_guest(parser.parse_args())
