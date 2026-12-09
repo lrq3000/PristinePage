@@ -77,6 +77,21 @@ def pull_binary(run, adb, remote, destination):
     return {"path": str(destination), "bytes": destination.stat().st_size, "sha256": sha(destination)}
 
 
+def capture_crash(run, adb, output, stage):
+    """Capture crash evidence before any assertion can shut the guest down."""
+    for box in ("data_app_crash", "system_app_crash", "SYSTEM_TOMBSTONE"):
+        text = run.command([*adb, "shell", "dumpsys", "dropbox", "--print", box], timeout=60, allowed=(0, 1))
+        (output / f"dropbox-{stage}-{box}.txt").write_text(text, encoding="utf-8")
+    listing = run.command([*adb, "shell", "ls", "-lt", "/data/tombstones"], timeout=30, allowed=(0, 1))
+    (output / f"tombstones-{stage}.txt").write_text(listing, encoding="utf-8")
+    for line in listing.splitlines():
+        name = line.split()[-1] if line.split() else ""
+        if re.fullmatch(r"tombstone_\d+", name):
+            text = run.command([*adb, "shell", "cat", f"/data/tombstones/{name}"], timeout=60, allowed=(0, 1))
+            (output / f"tombstone-{stage}-{name}.txt").write_text(text, encoding="utf-8")
+            break
+
+
 def pdf_pages(path):
     data = path.read_bytes()
     need(data[:5] == b"%PDF-", f"{path.name} is not a PDF")
@@ -134,6 +149,7 @@ def run_guest(args):
         adb = [ns["ADB"], "-s", run.serial]
         need(run.owned().get("api") == 28, "The external destination witness requires API 28")
         verify_target(run, ns)
+        capture_crash(run, adb, output, "before")
         drop_package(run, adb, TEST)
         drop_package(run, adb, APP)
         for package, path, digest in ((APP, app, manifest["app"]["sha256"]), (TEST, test, manifest["test"]["sha256"])):
@@ -153,16 +169,17 @@ def run_guest(args):
             verify_target(run, ns)
             result = run.command([*adb, "shell", "am", "instrument", "-w", "-r", "-e", "class", case, RUNNER], timeout=480)
             (output / f"instrumentation-{name}.txt").write_text(result, encoding="utf-8")
+            # Capture the whole crash buffer before any assertion can enter the shutdown path.
+            logcat = run.command([*adb, "logcat", "-d", "-b", "all", "-v", "threadtime"], timeout=60, allowed=(0, 1))
+            (output / f"logcat-{name}.txt").write_text(logcat, encoding="utf-8")
+            capture_crash(run, adb, output, name)
             failure = re.search(r"(?m)^(?:java\.lang\.|android\.)[A-Za-z.]+(?:Error|Exception): (.+)$", result)
+            tail = "\n".join(result.splitlines()[-14:])
             need(re.search(r"(?m)^OK \(1 test\)[ \r]*$", result),
-                 f"The {name} external journey did not pass: {failure.group(1) if failure else 'no assertion detail'}")
+                 f"The {name} external journey did not pass: {failure.group(1) if failure else 'no assertion detail'}\n{tail}")
             need(not re.search(r"(?m)^(?:INSTRUMENTATION_FAILED|INSTRUMENTATION_ABORTED):", result),
                  f"The {name} external journey failed or aborted")
             results[name] = True
-
-        logcat = run.command([*adb, "logcat", "-d", "-v", "threadtime", "-s", "PristinePage:*", "AndroidRuntime:*", "*:S"],
-                             timeout=30, allowed=(0, 1))
-        (output / "logcat.txt").write_text(logcat, encoding="utf-8")
 
         def pull_witness(remote, name):
             destination = output / "witness" / name
