@@ -1189,6 +1189,22 @@ class ApplicationServices internal constructor(context: Context, internal val bu
     internal suspend fun undoDefaultBatch(issuedAt: LibraryActivation, undo: UndoId, revision: Long) =
         defaultAlbumMutation(issuedAt, "batch_mutation_delivery_unconfirmed") { it.undoDocumentEdit(undo, revision) }
 
+    /**
+     * The visible duplicate/move/remove commands reuse the same activation-bound delivery fence as the batch:
+     * a committed write that can no longer be re-verified is reported as unconfirmed, never as a canceled edit.
+     */
+    internal suspend fun duplicateDefaultPage(issuedAt: LibraryActivation, page: PageId, revision: Long) =
+        defaultAlbumMutation(issuedAt, "page_duplicate_delivery_unconfirmed") { it.duplicatePage(page, revision) }
+
+    internal suspend fun reorderDefaultPages(issuedAt: LibraryActivation, document: DocumentId, revision: Long, pageIds: List<PageId>) =
+        defaultAlbumMutation(issuedAt, "page_move_delivery_unconfirmed") { it.reorderPages(document, revision, pageIds) }
+
+    internal suspend fun removeDefaultPage(issuedAt: LibraryActivation, page: PageId, revision: Long) =
+        defaultAlbumMutation(issuedAt, "page_remove_delivery_unconfirmed") { it.removePage(page, revision) }
+
+    internal suspend fun undoDefaultPageCommand(issuedAt: LibraryActivation, undo: UndoId, revision: Long) =
+        defaultAlbumMutation(issuedAt, "page_undo_delivery_unconfirmed") { it.undoDocumentEdit(undo, revision) }
+
     private suspend fun defaultAlbumMutation(issuedAt: LibraryActivation, deliveryError: String,
         operation: suspend (DocumentRepository) -> DocumentMutationResult): DocumentMutationResult {
         var started = false

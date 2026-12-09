@@ -52,6 +52,7 @@ import app.pristinepage.editor.EditorIdentity
 import app.pristinepage.editor.EditorViewModel
 import app.pristinepage.editor.PageEditorScreen
 import app.pristinepage.library.LibraryEvent
+import app.pristinepage.library.PageCommandViewModel
 import app.pristinepage.library.LibraryBackupPickerHost
 import app.pristinepage.library.LibraryStoragePicker
 import app.pristinepage.library.LibraryStorageSettings
@@ -136,6 +137,14 @@ class MainActivity : ComponentActivity() {
                 return BatchEditViewModel(services, app.savedOcrSignals::onPagesSaved, app.savedOcrSignals::requireStartupReconciliation) as T
             }
         })[BatchEditViewModel::class.java]
+        val pageCommandOwner = ViewModelProvider(this, object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST") override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                require(modelClass == PageCommandViewModel::class.java)
+                // A confirmed membership command reloads the same album from the durable catalog; the grid never
+                // applies an optimistic local order that the repository might have refused.
+                return PageCommandViewModel(services, { _, _ -> retained.accept(LibraryEvent.RefreshAlbum) }) as T
+            }
+        })[PageCommandViewModel::class.java]
         val exportOwner = ViewModelProvider(this, object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST") override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 require(modelClass == AlbumExportViewModel::class.java)
@@ -224,6 +233,7 @@ class MainActivity : ComponentActivity() {
                   exportOwner.show(library.activation)
               }
             val batch by batchOwner.state.collectAsStateWithLifecycle()
+            val pageCommands by pageCommandOwner.state.collectAsStateWithLifecycle()
             val acquiring by acquisition.state.collectAsStateWithLifecycle()
              val camera = library.request?.takeIf { it.kind == PhotoImportKind.CAMERA && library.phase == ImportPhase.WAITING_PICKER }
              val atHome = !acquiring.open && batch.album == null && host.identity == null && camera == null && library.selectedId == null
@@ -316,6 +326,30 @@ class MainActivity : ComponentActivity() {
                          batchBusy = batch.saving && batch.issuingActivation == library.activation,
                          batchError = batch.error?.takeIf { batch.savedDocument == library.selectedId && batch.issuingActivation == library.activation },
                          batchUndoUnconfirmed = batch.undoUnconfirmed && batch.savedDocument == library.selectedId && batch.issuingActivation == library.activation,
+                         pageCommands = pageCommands,
+                         onDuplicatePage = { page ->
+                             val activation = issuing
+                             val album = library.document
+                             if (activation != null && album != null) pageCommandOwner.duplicate(activation, album, page)
+                         },
+                         onMovePage = { page, earlier ->
+                             val activation = issuing
+                             val album = library.document
+                             if (activation != null && album != null) pageCommandOwner.move(activation, album, page, earlier)
+                         },
+                         onRequestRemovePage = pageCommandOwner::requestRemove,
+                         onCancelRemovePage = pageCommandOwner::cancelRemove,
+                         onConfirmRemovePage = {
+                             val activation = issuing
+                             val album = library.document
+                             if (activation != null && album != null) pageCommandOwner.confirmRemove(activation, album)
+                         },
+                         onUndoPageCommand = { revision ->
+                             val activation = issuing
+                             val album = library.document?.document?.documentId
+                             if (activation != null && album != null) pageCommandOwner.undo(activation, album, revision)
+                         },
+                         onDismissPageCommand = pageCommandOwner::dismissNotice,
                          observeOcrPending = observeOcrPending,
                          thumbnailsCurrent = { album ->
                              batch.issuingActivation != library.activation || batch.savedDocument != album.documentId ||

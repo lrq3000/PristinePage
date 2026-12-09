@@ -86,6 +86,14 @@ import kotlinx.coroutines.launch
     batchError: OperationErrorCode? = null,
     batchUndoUnconfirmed: Boolean = false,
     reconcileBatchUndo: () -> Unit = {},
+    pageCommands: PageCommandHost = PageCommandHost(),
+    onDuplicatePage: (PageId) -> Unit = {},
+    onMovePage: (PageId, Boolean) -> Unit = { _, _ -> },
+    onRequestRemovePage: (PageId) -> Unit = {},
+    onCancelRemovePage: () -> Unit = {},
+    onConfirmRemovePage: () -> Unit = {},
+    onUndoPageCommand: (Long) -> Unit = {},
+    onDismissPageCommand: () -> Unit = {},
     thumbnailsCurrent: (DocumentSummary) -> Boolean = { true },
     observeOcrPending: ((DocumentId, DocumentPage) -> Flow<AlbumOcrPending.State?>)? = null,
     openAtelier: ((String, DocumentSummary?) -> Unit)? = null,
@@ -264,6 +272,11 @@ import kotlinx.coroutines.launch
         } else {
             val selectedId = state.selectedId
             val batchActivation = state.activation.takeUnless { state.selectedFolder }
+            // Page commands write membership, which exists only on the app-owned Default library; a Selected
+            // folder exposes recipes but no page-membership writer.
+            val pageCommandsEnabled = canAcquire && batchActivation != null && !pageCommands.busy
+            val pageNotice = pageCommands.noticeFor(state.activation, overview?.document?.documentId,
+                overview?.document?.documentRevision)
             key(selectedId) {
                 LazyVerticalGrid(GridCells.Adaptive(148.dp), Modifier.weight(1f).fillMaxWidth().testTag("document-overview"),
                     contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -296,12 +309,44 @@ import kotlinx.coroutines.launch
                                 if (batchUndoUnconfirmed) TextButton(onClick = reconcileBatchUndo) { Text(stringResource(R.string.atelier_batch_refresh_album)) }
                                 TextButton(onClick = closeBatchNotice) { Text(stringResource(R.string.atelier_batch_dismiss)) }
                             }
+                            if (pageNotice != null && pageCommands.error == null && !pageCommands.unconfirmed) {
+                                Text(stringResource(when (pageNotice.kind) {
+                                    PageCommandKind.DUPLICATE -> R.string.page_duplicated
+                                    PageCommandKind.MOVE -> R.string.page_moved
+                                    PageCommandKind.REMOVE -> R.string.page_removed
+                                }), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                                if (pageNotice.undoId != null) TextButton(
+                                    onClick = { onUndoPageCommand(checkNotNull(overview).document.documentRevision) },
+                                    enabled = !pageCommands.busy,
+                                    modifier = Modifier.testTag("page-command-undo"),
+                                ) { Text(stringResource(R.string.page_command_undo)) }
+                            }
+                            if (pageCommands.error != null || pageCommands.unconfirmed) {
+                                Text(
+                                    if (pageCommands.unconfirmed) stringResource(R.string.page_command_unconfirmed)
+                                    else if (pageCommands.error == OperationErrorCode.REVISION_CONFLICT) stringResource(R.string.page_command_changed)
+                                    else errorText(checkNotNull(pageCommands.error)),
+                                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                                TextButton(onClick = { session.accept(LibraryEvent.RefreshAlbum); onDismissPageCommand() },
+                                    enabled = !pageCommands.busy,
+                                    modifier = Modifier.testTag("page-command-refresh")) {
+                                    Text(stringResource(R.string.page_command_refresh))
+                                }
+                                TextButton(onClick = onDismissPageCommand, enabled = !pageCommands.busy,
+                                    modifier = Modifier.testTag("page-command-dismiss")) {
+                                    Text(stringResource(R.string.page_command_dismiss))
+                                }
+                            }
                             Text(stringResource(R.string.atelier_all_pages), style = MaterialTheme.typography.titleMedium)
                             overview?.document?.updatedAt?.let { Text(stringResource(R.string.atelier_modified_date, date(it))) }
                             if (overview?.pages?.isEmpty() == true) Text(stringResource(R.string.no_saved_pages))
                         }
                     }
                     items(overview?.pages.orEmpty(), key = { it.pageId.value }) { page ->
+                        val pageIndex = overview?.pages?.indexOfFirst { it.pageId == page.pageId } ?: -1
+                        val lastIndex = (overview?.pages?.size ?: 1) - 1
                         Surface(
                             modifier = Modifier.fillMaxWidth().testTag("original-page-${page.pageId.value}")
                                 .semantics { selected = state.selectedPage == page.pageId }
@@ -317,8 +362,50 @@ import kotlinx.coroutines.launch
                             Column(Modifier.padding(6.dp)) {
                                  val album = checkNotNull(overview).document
                                  val thumbnailSize = Modifier.fillMaxWidth().aspectRatio(1.18f)
-                                  if (thumbnailsCurrent(album)) AlbumPageThumbnail(album, page, loadThumbnail, thumbnailSize, observeOcrPending)
-                                 else Box(thumbnailSize.background(AtelierStyle.canvas, RoundedCornerShape(4.dp)))
+                                 Box {
+                                     if (thumbnailsCurrent(album)) AlbumPageThumbnail(album, page, loadThumbnail, thumbnailSize, observeOcrPending)
+                                     else Box(thumbnailSize.background(AtelierStyle.canvas, RoundedCornerShape(4.dp)))
+                                     // The overflow keeps reorder usable without dragging and without a simulated context menu.
+                                     if (pageCommandsEnabled) {
+                                         var actionsOpen by rememberSaveable(page.pageId.value) { mutableStateOf(false) }
+                                         Box(Modifier.align(Alignment.TopEnd).padding(2.dp)) {
+                                             IconButton(
+                                                 onClick = { actionsOpen = true },
+                                                 enabled = !pageCommands.busy,
+                                                 modifier = Modifier.size(AtelierStyle.touchTarget)
+                                                     .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.86f), CircleShape)
+                                                     .testTag("page-actions-${page.pageId.value}"),
+                                             ) {
+                                                 Icon(painterResource(R.drawable.ic_carnet_more),
+                                                     stringResource(R.string.page_actions, page.ordinal + 1))
+                                             }
+                                             DropdownMenu(expanded = actionsOpen, onDismissRequest = { actionsOpen = false }) {
+                                                 DropdownMenuItem(
+                                                     text = { Text(stringResource(R.string.page_action_duplicate)) },
+                                                     onClick = { actionsOpen = false; onDuplicatePage(page.pageId) },
+                                                     modifier = Modifier.testTag("page-action-duplicate-${page.pageId.value}"),
+                                                 )
+                                                 DropdownMenuItem(
+                                                     text = { Text(stringResource(R.string.page_action_move_earlier)) },
+                                                     enabled = pageIndex > 0,
+                                                     onClick = { actionsOpen = false; onMovePage(page.pageId, true) },
+                                                     modifier = Modifier.testTag("page-action-earlier-${page.pageId.value}"),
+                                                 )
+                                                 DropdownMenuItem(
+                                                     text = { Text(stringResource(R.string.page_action_move_later)) },
+                                                     enabled = pageIndex >= 0 && pageIndex < lastIndex,
+                                                     onClick = { actionsOpen = false; onMovePage(page.pageId, false) },
+                                                     modifier = Modifier.testTag("page-action-later-${page.pageId.value}"),
+                                                 )
+                                                 DropdownMenuItem(
+                                                     text = { Text(stringResource(R.string.page_action_remove), color = MaterialTheme.colorScheme.error) },
+                                                     onClick = { actionsOpen = false; onRequestRemovePage(page.pageId) },
+                                                     modifier = Modifier.testTag("page-action-remove-${page.pageId.value}"),
+                                                 )
+                                             }
+                                         }
+                                     }
+                                 }
                                 Text(stringResource(R.string.page_number, page.ordinal + 1), Modifier.padding(6.dp))
                             }
                         }
@@ -409,6 +496,28 @@ import kotlinx.coroutines.launch
                 TextButton(onClick = { session.accept(LibraryEvent.CancelAlbumDeletion) }, enabled = !state.deleting,
                     modifier = Modifier.heightIn(min = AtelierStyle.touchTarget)) {
                     Text(stringResource(R.string.album_delete_cancel))
+                }
+            },
+        )
+    }
+    val pendingRemove = pageCommands.pendingRemove
+    val pendingPage = pendingRemove?.let { id -> overview?.pages?.firstOrNull { it.pageId == id } }
+    if (pendingRemove != null && pendingPage != null) {
+        AlertDialog(
+            onDismissRequest = { if (!pageCommands.busy) onCancelRemovePage() },
+            title = { Text(stringResource(R.string.page_remove_title, pendingPage.ordinal + 1), Modifier.semantics { heading() }) },
+            text = { Text(stringResource(R.string.page_remove_body)) },
+            confirmButton = {
+                TextButton(onClick = onConfirmRemovePage, enabled = !pageCommands.busy,
+                    modifier = Modifier.heightIn(min = AtelierStyle.touchTarget).testTag("page-remove-confirm"),
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+                    Text(stringResource(R.string.page_remove_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onCancelRemovePage, enabled = !pageCommands.busy,
+                    modifier = Modifier.heightIn(min = AtelierStyle.touchTarget).testTag("page-remove-keep")) {
+                    Text(stringResource(R.string.page_remove_keep))
                 }
             },
         )
