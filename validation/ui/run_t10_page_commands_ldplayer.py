@@ -128,3 +128,8 @@ if __name__ == "__main__":
     parser.add_argument("guest", help="Guest name: agent-pristinepage-t10-<12 hex>")
     parser.add_argument("--reuse", action="store_true", help="Reuse the already provisioned, released guest")
     run_guest(parser.parse_args())
+
+
+
+
+
