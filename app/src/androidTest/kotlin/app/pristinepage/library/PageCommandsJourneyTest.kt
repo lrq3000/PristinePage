@@ -50,7 +50,7 @@ class PageCommandsJourneyTest {
         assertEquals(ids[1], duplicated.pages[1].pageId)
         assertEquals(duplicated.pages[1].sourceId, duplicated.pages[2].sourceId)
         assertNotEquals(ids[1], duplicated.pages[2].pageId)
-        compose.onNodeWithTag("page-command-undo").assertIsDisplayed().performClick()
+        noticeUndo()
         compose.waitUntil(20_000) { compose.onAllNodesWithTag("page-command-undo").fetchSemanticsNodes().isEmpty() }
         val duplicateUndone = awaitRevision(graph, document, revision)
         revision = duplicateUndone.document.documentRevision
@@ -63,14 +63,14 @@ class PageCommandsJourneyTest {
         val moved = awaitRevision(graph, document, revision)
         revision = moved.document.documentRevision
         assertEquals(listOf(ids[0], ids[2], ids[1], ids[3]), moved.pages.map { it.pageId })
-        compose.onNodeWithTag("page-command-dismiss").performClick()
+        dismissNotice()
         actions(ids[2])
         compose.onNodeWithTag("page-action-later-${ids[2].value}").performClick()
         compose.waitUntil(20_000) { compose.onAllNodesWithTag("page-command-undo").fetchSemanticsNodes().isNotEmpty() }
         val restored = awaitRevision(graph, document, revision)
         revision = restored.document.documentRevision
         assertEquals(ids, restored.pages.map { it.pageId })
-        compose.onNodeWithTag("page-command-dismiss").performClick()
+        dismissNotice()
 
         // Removal is confirmed; Cancel is a real no-write exit.
         actions(ids[1])
@@ -84,7 +84,7 @@ class PageCommandsJourneyTest {
         val removed = awaitRevision(graph, document, revision)
         revision = removed.document.documentRevision
         assertEquals(listOf(ids[0], ids[2], ids[3]), removed.pages.map { it.pageId })
-        compose.onNodeWithTag("page-command-undo").assertIsDisplayed().performClick()
+        noticeUndo()
         compose.waitUntil(20_000) { compose.onAllNodesWithTag("page-command-undo").fetchSemanticsNodes().isEmpty() }
         val removeUndone = awaitRevision(graph, document, revision)
         assertEquals(ids, removeUndone.pages.map { it.pageId })
@@ -108,7 +108,7 @@ class PageCommandsJourneyTest {
             compose.onAllNodesWithTag("page-command-refresh").fetchSemanticsNodes().isNotEmpty()
         }
         assertEquals(revision + 1, graph.store.catalog.load(document).document.documentRevision)
-        compose.onNodeWithTag("page-command-refresh").performClick()
+        refreshNotice()
         compose.waitUntil(20_000) { library.state.value.document?.document?.documentRevision == revision + 1 }
         actions(ids[1])
         compose.onNodeWithTag("page-action-duplicate-${ids[1].value}").performClick()
@@ -121,7 +121,7 @@ class PageCommandsJourneyTest {
         val graph = (context.applicationContext as PristinePageApplication).services.imports()
         val document = graph.store.documents.createDocument("Synthetic page commands ${UUID.randomUUID()}")
         val batch = graph.store.imports.beginImport(document, 1, null)
-        val root = File(context.cacheDir, "page-command-fixtures")
+        val root = File(context.cacheDir, "editor-journey-fixtures")
         check(root.isDirectory || root.mkdirs())
         val ids = List(4) { UUID.randomUUID().toString() }
         val owned = mutableListOf<File>()
@@ -139,7 +139,7 @@ class PageCommandsJourneyTest {
             }
             val pngs = owned.map(File::readBytes)
             val imports = graph.photoImports.importProviderReferences(
-                ids.map { "content://${context.packageName}.page-command-fixtures/$it" }, batch.parentId,
+                ids.map { "content://${context.packageName}.editor-fixtures/$it" }, batch.parentId,
             ).map { it as IngestResult.Committed }
             return Fixture(graph, document, imports, pngs)
         } finally {
@@ -168,6 +168,21 @@ class PageCommandsJourneyTest {
         throw AssertionError("The album did not reach a revision newer than $previous")
     }
 
+    private fun noticeUndo() {
+        grid.performScrollToNode(hasTestTag("page-command-undo"))
+        compose.onNodeWithTag("page-command-undo").assertIsDisplayed().performClick()
+    }
+
+    private fun dismissNotice() {
+        grid.performScrollToNode(hasTestTag("page-command-dismiss"))
+        compose.onNodeWithTag("page-command-dismiss").assertIsDisplayed().performClick()
+    }
+
+    private fun refreshNotice() {
+        grid.performScrollToNode(hasTestTag("page-command-refresh"))
+        compose.onNodeWithTag("page-command-refresh").assertIsDisplayed().performClick()
+    }
+
     private fun actions(pageId: PageId) {
         val tag = "page-actions-${pageId.value}"
         grid.performScrollToNode(hasTestTag(tag))
@@ -189,4 +204,5 @@ class PageCommandsJourneyTest {
         }
     }
 }
+
 
