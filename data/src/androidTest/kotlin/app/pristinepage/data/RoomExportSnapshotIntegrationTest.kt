@@ -84,6 +84,29 @@ class RoomExportSnapshotIntegrationTest {
             assertEquals(listOf(0, 1), rows.map { it.ordinal })
             assertEquals(0, RecipeCodec.decode(rows[0].recipe).geometry.outputQuarterTurns)
             assertEquals(1, RecipeCodec.decode(rows[1].recipe).geometry.outputQuarterTurns)
+            assertEquals(rotated, frozen.documentRevision)
+            for (row in rows) {
+                val stored = f.database.openHelper.readableDatabase.query(
+                    "SELECT canonicalRecipe, recipeSha256 FROM RecipeRevision WHERE pageId = ? AND recipeRevision = ?",
+                    arrayOf(row.originalPageId, row.recipeRevision.toString()),
+                ).use { cursor ->
+                    assertTrue(cursor.moveToFirst())
+                    cursor.getBlob(0) to cursor.getString(1)
+                }
+                assertArrayEquals(stored.first, row.recipe)
+                assertEquals(stored.second, row.recipeSha256)
+            }
+            for (page in frozen.pages) {
+                val stored = f.database.openHelper.readableDatabase.query(
+                    "SELECT canonicalRecipe, recipeSha256 FROM RecipeRevision WHERE pageId = ? AND recipeRevision = ?",
+                    arrayOf(page.pageId.value, page.recipeRevision.toString()),
+                ).use { cursor ->
+                    assertTrue(cursor.moveToFirst())
+                    cursor.getBlob(0) to cursor.getString(1)
+                }
+                assertArrayEquals(stored.first, page.canonicalRecipe)
+                assertEquals(stored.second, page.recipeHash)
+            }
             f.assertForeignKeys()
         }
     }

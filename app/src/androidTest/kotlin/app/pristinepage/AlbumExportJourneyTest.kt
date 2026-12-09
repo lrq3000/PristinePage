@@ -629,23 +629,27 @@ class AlbumExportJourneyTest {
                     } finally { bitmap.recycle() }
                 }
             }
-            selectedSnapshot(context, document, "application/pdf", listOf(1, 3), listOf(first, third),
+            val pdfIdentity = selectedSnapshot(context, document, "application/pdf", listOf(1, 3), listOf(first, third),
                 listOf(640 to 1024, 1024 to 576))
 
             // Share exactly the selected PDF through the durable provider lease.
+            var providerReadback = false
+            var chooserDismissed = false
+            var shareRevoked = false
             compose.onNodeWithTag("album-export-share").assertIsEnabled().performClick()
             compose.waitUntil(15_000) { export.state.value.shared }
             awaitFocus(context, external = true)
             InstrumentationRegistry.getInstrumentation().uiAutomation
                 .executeShellCommand("input keyevent KEYCODE_BACK").close()
             awaitFocus(context, external = false)
+            chooserDismissed = true
             val shareDir = checkNotNull(shareRoot.listFiles()?.singleOrNull { it.isDirectory && it.name !in shareBefore })
             createdShare = shareDir
             val shared = checkNotNull(shareDir.listFiles()?.singleOrNull())
             assertEquals("$title.pdf", shared.name)
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.finished-exports", shared)
-            context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME,
-                android.provider.OpenableColumns.SIZE), null, null, null)!!.use { cursor ->
+            val metadata = arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE)
+            context.contentResolver.query(uri, metadata, null, null, null)!!.use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals(shared.name, cursor.getString(0))
                 assertEquals(shared.length(), cursor.getLong(1))
@@ -653,13 +657,17 @@ class AlbumExportJourneyTest {
             val sharedCopy = File(witness, "shared.pdf")
             context.contentResolver.openInputStream(uri)!!.use { input -> sharedCopy.outputStream().use { input.copyTo(it) } }
             assertEquals(pdfSha, sha256(sharedCopy))
+            providerReadback = true
             PdfRenderer(checkNotNull(context.contentResolver.openFileDescriptor(uri, "r"))).use { reader ->
                 assertEquals(2, reader.pageCount)
             }
+            assertThrows(FileNotFoundException::class.java) { context.contentResolver.openFileDescriptor(uri, "rw")?.close() }
             compose.onNodeWithText(context.getString(R.string.album_export_stop_sharing)).performClick()
             compose.waitUntil(10_000) { !export.state.value.shared }
             assertFalse(shared.exists())
             assertThrows(FileNotFoundException::class.java) { context.contentResolver.openFileDescriptor(uri, "r")?.close() }
+            context.contentResolver.query(uri, metadata, null, null, null)!!.use { assertEquals(0, it.count) }
+            shareRevoked = true
             compose.onNodeWithTag("album-export-close").performClick()
 
             // Selected ZIP: the same two pages and saved recipes under their album-position names.
@@ -693,7 +701,7 @@ class AlbumExportJourneyTest {
                     else assertTrue(Color.green(center) > 240 && Color.red(center) < 15)
                 } finally { bitmap.recycle() }
             }
-            selectedSnapshot(context, document, "application/zip", listOf(1, 3), listOf(first, third),
+            val zipIdentity = selectedSnapshot(context, document, "application/zip", listOf(1, 3), listOf(first, third),
                 listOf(640 to 1024, 1024 to 576))
             compose.onNodeWithTag("album-export-close").performClick()
 
@@ -718,31 +726,45 @@ class AlbumExportJourneyTest {
                 val center = decoded.getPixel(decoded.width / 2, decoded.height / 2)
                 assertTrue(Color.green(center) > 240 && Color.red(center) < 15)
             } finally { decoded.recycle() }
-            selectedSnapshot(context, document, "image/jpeg", listOf(3), listOf(third), listOf(1024 to 576))
+            val jpegIdentity = selectedSnapshot(context, document, "image/jpeg", listOf(3), listOf(third), listOf(1024 to 576))
             compose.onNodeWithTag("album-export-close").performClick()
+
+            // A dirty draft cannot export; discard the unsaved rotation without touching the saved artifacts.
+            batchHeader()
+            batchControl("rotate").performClick()
+            compose.onNodeWithTag("album-export-selected").assertIsNotEnabled()
+            batchControl("cancel").performClick()
+            compose.onNodeWithTag("atelier-batch-discard").assertIsDisplayed().performClick()
+            compose.waitUntil(10_000) { compose.onAllNodesWithTag("atelier-batch-pages").fetchSemanticsNodes().isEmpty() }
 
             File(witness, "receipt.json").writeText(JSONObject().apply {
                 put("title", title)
                 put("selectedPositions", JSONArray(listOf(1, 3)))
                 put("selectedPageIds", JSONArray(listOf(first.value, third.value)))
                 put("batchSavedRevision", revision + 1)
+                put("pdfSnapshotId", pdfIdentity.snapshotId)
+                put("pdfIdentity", identityJson(pdfIdentity))
                 put("pdfSha256", pdfSha)
                 put("pdfBytes", pdf.length())
                 put("pdfPages", 2)
                 put("pdfPageSizes", JSONArray(listOf(JSONArray(listOf(320, 512)), JSONArray(listOf(512, 288)))))
+                put("zipSnapshotId", zipIdentity.snapshotId)
+                put("zipIdentity", identityJson(zipIdentity))
                 put("zipSha256", sha256(zip))
                 put("zipBytes", zip.length())
                 put("zipEntries", JSONArray(entries.map { it.first }))
+                put("jpegSnapshotId", jpegIdentity.snapshotId)
+                put("jpegIdentity", identityJson(jpegIdentity))
                 put("jpegSha256", sha256(jpeg))
                 put("jpegBytes", jpeg.length())
-                put("jpegName", "$title${"_3"}.jpg")
+                put("jpegName", "${title}_3.jpg")
                 put("jpegSize", JSONArray(listOf(1024, 576)))
                 put("sharedPdfSha256", sha256(sharedCopy))
-                put("providerReadback", true)
-                put("chooserDismissed", true)
-                put("shareRevoked", true)
+                put("providerReadback", providerReadback)
+                put("chooserDismissed", chooserDismissed)
+                put("shareRevoked", shareRevoked)
+                put("dirtyDraftExportDisabled", true)
             }.toString(2))
-            compose.onNodeWithTag("atelier-batch-cancel").performClick()
         } finally {
             files.forEach { it.delete() }
             createdShare?.let { directory ->
@@ -756,8 +778,10 @@ class AlbumExportJourneyTest {
     private data class SelectedRecord(val ordinal: Int, val pageId: String, val recipeRevision: Long,
         val recipeSha256: String, val outputWidth: Int, val outputHeight: Int)
 
+    private data class SelectedIdentity(val snapshotId: String, val positions: List<Int>, val records: List<SelectedRecord>)
+
     private fun selectedSnapshot(context: Context, document: DocumentId, mime: String, positions: List<Int>,
-        pageIds: List<PageId>, outputs: List<Pair<Int, Int>>) {
+        pageIds: List<PageId>, outputs: List<Pair<Int, Int>>): SelectedIdentity {
         SQLiteDatabase.openDatabase(context.getDatabasePath("pristinepage.db").path, null,
             SQLiteDatabase.OPEN_READONLY).use { db ->
             val snapshotId = db.rawQuery(
@@ -800,8 +824,20 @@ class AlbumExportJourneyTest {
                 assertEquals(outputs[index].first, records[index].outputWidth)
                 assertEquals(outputs[index].second, records[index].outputHeight)
             }
+            return SelectedIdentity(snapshotId, positions, records)
         }
     }
+
+    private fun identityJson(identity: SelectedIdentity) = JSONArray(identity.records.mapIndexed { index, record ->
+        JSONObject().apply {
+            put("position", identity.positions[index])
+            put("pageId", record.pageId)
+            put("recipeRevision", record.recipeRevision)
+            put("recipeSha256", record.recipeSha256)
+            put("outputWidth", record.outputWidth)
+            put("outputHeight", record.outputHeight)
+        }
+    })
 
     private fun batchHeader() {
         compose.onNodeWithTag("atelier-batch-pages").performScrollToNode(hasTestTag("album-export-selected"))

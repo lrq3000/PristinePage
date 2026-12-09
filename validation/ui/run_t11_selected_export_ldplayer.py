@@ -7,6 +7,7 @@ recipient is selected.
 """
 
 import argparse
+import io
 import json
 import os
 from pathlib import Path
@@ -49,6 +50,7 @@ def require_files(manifest, root):
     ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", data["sourceCommit"], "HEAD"],
                               capture_output=True).returncode
     need(ancestry == 0, "The APK source commit is not an ancestor of the candidate")
+    need(data["sourceCommit"] == head, "The APK source commit is not the exact runner candidate")
     return data, paths["app"], paths["test"], paths["dataTest"]
 
 
@@ -66,12 +68,12 @@ def pull_binary(run, adb, remote, destination):
     return {"path": str(destination), "bytes": destination.stat().st_size, "sha256": sha(destination)}
 
 
-def jpeg_size(path):
-    with path.open("rb") as stream:
-        need(stream.read(2) == b"\xff\xd8", f"{path.name} is not a JPEG")
+def jpeg_size_bytes(data):
+    with io.BytesIO(data) as stream:
+        need(stream.read(2) == b"\xff\xd8", "JPEG has no SOI marker")
         while True:
             marker = stream.read(2)
-            need(len(marker) == 2 and marker[0] == 0xFF, f"Malformed JPEG marker in {path.name}")
+            need(len(marker) == 2 and marker[0] == 0xFF, "Malformed JPEG marker")
             code = marker[1]
             if code in (0xD8, 0xD9):
                 continue
@@ -81,6 +83,20 @@ def jpeg_size(path):
                 height, width = struct.unpack(">HH", stream.read(4))
                 return width, height
             stream.seek(length - 2, 1)
+
+
+def jpeg_size(path):
+    return jpeg_size_bytes(path.read_bytes())
+
+
+def pdf_page_sizes(path):
+    data = path.read_bytes()
+    need(data[:5] == b"%PDF-", f"{path.name} is not a PDF")
+    boxes = [(int(width), int(height)) for width, height in
+             re.findall(rb"/MediaBox\s*\[\s*0\s+0\s+(\d+)\s+(\d+)\s*\]", data)]
+    counts = [int(value) for value in re.findall(rb"/Count\s+(\d+)", data)]
+    need(len(boxes) == 2 and 2 in counts, f"The selected PDF page geometry is missing: {path.name}")
+    return boxes
 
 
 def run_guest(args):
@@ -189,17 +205,52 @@ def run_guest(args):
              "The selected page IDs are missing or malformed")
         need(isinstance(receipt.get("batchSavedRevision"), int) and receipt["batchSavedRevision"] > 1,
              "The saved batch revision is missing")
+        positions = receipt["selectedPositions"]
+
+        def identity(key, expected_positions, expected_ids):
+            records = receipt.get(key)
+            need(isinstance(records, list) and len(records) == len(expected_positions),
+                 f"The {key} record count differs")
+            need([record.get("position") for record in records] == expected_positions,
+                 f"The {key} positions differ")
+            need([record.get("pageId") for record in records] == expected_ids,
+                 f"The {key} page IDs differ")
+            for record in records:
+                need(isinstance(record.get("recipeRevision"), int) and record["recipeRevision"] > 0,
+                     f"The {key} recipe revision is malformed")
+                need(re.fullmatch(r"[0-9a-f]{64}", record.get("recipeSha256", "")) is not None,
+                     f"The {key} recipe hash is malformed")
+                need(isinstance(record.get("outputWidth"), int) and record["outputWidth"] > 0
+                     and isinstance(record.get("outputHeight"), int) and record["outputHeight"] > 0,
+                     f"The {key} output size is malformed")
+            return records
+
+        pdf_records = identity("pdfIdentity", positions, selected_ids)
+        zip_records = identity("zipIdentity", positions, selected_ids)
+        jpeg_records = identity("jpegIdentity", [3], [selected_ids[1]])
+        pdf_sizes = pdf_page_sizes(evidence_dir / "selected.pdf")
+        need([list(size) for size in pdf_sizes] == receipt["pdfPageSizes"], "The parsed PDF page sizes differ")
+        need([(record["outputWidth"] // 2, record["outputHeight"] // 2) for record in pdf_records] == pdf_sizes,
+             "The PDF identity output sizes do not match the parsed pages")
+        with zipfile.ZipFile(evidence_dir / "selected.zip") as zipped:
+            names = zipped.namelist()
+            need(names == receipt.get("zipEntries") and len(names) == 2
+                 and names[0].endswith("_1.jpg") and names[1].endswith("_3.jpg"), "The selected ZIP entries differ")
+            members = [zipped.read(name) for name in names]
+            for name, member in zip(names, members):
+                need(member[:2] == b"\xff\xd8", f"{name} is not a JPEG member")
+            member_sizes = [jpeg_size_bytes(member) for member in members]
+        need(member_sizes == [(record["outputWidth"], record["outputHeight"]) for record in zip_records],
+             "The ZIP identity output sizes do not match the member JPEGs")
+        need(jpeg_size(evidence_dir / "selected.jpg") ==
+             (jpeg_records[0]["outputWidth"], jpeg_records[0]["outputHeight"]),
+             "The JPEG identity output size does not match the file")
+        need(receipt.get("dirtyDraftExportDisabled") is True, "The dirty-draft export gate is missing")
         for path in (evidence_dir / "selected.pdf", evidence_dir / "shared.pdf"):
             need(path.read_bytes()[:5] == b"%PDF-", f"{path.name} is not a PDF")
         need((evidence_dir / "selected.jpg").read_bytes()[:2] == b"\xff\xd8", "The selected JPEG has no SOI marker")
         width, height = jpeg_size(evidence_dir / "selected.jpg")
         need([width, height] == receipt.get("jpegSize") == [1024, 576], "The selected JPEG dimensions differ")
-        with zipfile.ZipFile(evidence_dir / "selected.zip") as zipped:
-            names = zipped.namelist()
-            need(names == receipt.get("zipEntries") and len(names) == 2
-                 and names[0].endswith("_1.jpg") and names[1].endswith("_3.jpg"), "The selected ZIP entries differ")
-            for name in names:
-                need(zipped.read(name)[:2] == b"\xff\xd8", f"{name} is not a JPEG member")
         run.save(run.path("run-complete.json"), {
             "app": manifest["app"]["sha256"], "test": manifest["test"]["sha256"],
             "dataTest": manifest["dataTest"]["sha256"], "apkSourceCommit": manifest["sourceCommit"], "runnerHead": head,
