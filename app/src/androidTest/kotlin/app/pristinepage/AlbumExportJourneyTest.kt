@@ -770,8 +770,9 @@ class AlbumExportJourneyTest {
                 val settings = ExportSettingsCodec.decode(rows.getBlob(1))
                 assertEquals(positions, settings.albumScope?.positions)
                 assertEquals(pageIds.size, rows.getInt(2))
+                val id = rows.getString(0)
                 assertFalse(rows.moveToNext())
-                rows.getString(0)
+                id
             }
             val records = db.rawQuery(
                 "SELECT ordinal, originalPageId, recipeRevision, recipeSha256, outputWidth, outputHeight " +
