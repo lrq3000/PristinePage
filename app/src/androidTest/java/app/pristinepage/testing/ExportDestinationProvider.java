@@ -2,7 +2,6 @@ package app.pristinepage.testing;
 
 import android.database.Cursor;
 import android.database.MatrixCursor;
-import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
@@ -11,9 +10,7 @@ import android.provider.DocumentsContract.Root;
 
 import java.io.File;
 import java.io.FileNotFoundException;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.List;
 
 /**
  * Test APK only. A create-capable local document provider used by the production
@@ -27,7 +24,6 @@ public final class ExportDestinationProvider extends android.provider.DocumentsP
         Root.COLUMN_TITLE, Root.COLUMN_SUMMARY, Root.COLUMN_FLAGS, Root.COLUMN_MIME_TYPES};
     private static final String[] DOCUMENT_COLUMNS = {Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
         Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED};
-    private boolean failNextWrite;
 
     @Override
     public boolean onCreate() {
@@ -66,7 +62,7 @@ public final class ExportDestinationProvider extends android.provider.DocumentsP
         File[] files = directory().listFiles();
         if (files != null) {
             Arrays.sort(files, (left, right) -> left.getName().compareTo(right.getName()));
-            for (File file : files) if (file.isFile()) append(rows, file.getName());
+            for (File file : files) if (file.isFile() && !file.getName().startsWith(".")) append(rows, file.getName());
         }
         return rows;
     }
@@ -97,66 +93,11 @@ public final class ExportDestinationProvider extends android.provider.DocumentsP
         if (!safe(id) || !file.isFile()) throw new FileNotFoundException("Unknown export document");
         if ("r".equals(mode)) return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
         if (!"rw".equals(mode) && !"w".equals(mode)) throw new FileNotFoundException("Unsupported export mode");
-        if (failNextWrite) {
-            failNextWrite = false;
-            throw new FileNotFoundException("Synthetic export write refusal");
-        }
-        // No truncation: the app must observe the existing size and refuse a non-empty target.
+        // The control service writes this marker before a deliberate refusal; never truncate an
+        // existing destination, because the app must observe its non-empty size and refuse it.
+        File marker = new File(directory(), ".fail-next-write");
+        if (marker.exists() && marker.delete()) throw new FileNotFoundException("Synthetic export write refusal");
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_WRITE);
-    }
-
-    @Override
-    public Bundle call(String method, String arg, Bundle extras) {
-        Bundle result = new Bundle();
-        if ("seed".equals(method)) {
-            String name = extras == null ? null : extras.getString("name");
-            if (name == null || !safe(name)) return result;
-            File file = destination(name);
-            try {
-                if (file.exists() && !file.delete()) throw new java.io.IOException("Existing target could not be replaced");
-                if (extras.containsKey("bytes")) {
-                    byte[] bytes = extras.getByteArray("bytes");
-                    java.io.FileOutputStream stream = new java.io.FileOutputStream(file);
-                    try { stream.write(bytes == null ? new byte[0] : bytes); } finally { stream.close(); }
-                } else if (!file.createNewFile()) {
-                    throw new java.io.IOException("Empty target could not be created");
-                }
-                String caller = extras.getString("appPackage");
-                if (caller == null) caller = getCallingPackage();
-                if (caller != null) {
-                    getContext().grantUriPermission(caller,
-                        DocumentsContract.buildDocumentUri(AUTHORITY, name),
-                        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION |
-                            android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-                }
-                result.putString("uri", DocumentsContract.buildDocumentUri(AUTHORITY, name).toString());
-                result.putBoolean("ok", true);
-            } catch (java.io.IOException failure) {
-                result.putString("error", failure.getMessage());
-            }
-            return result;
-        }
-        if ("failNextWrite".equals(method)) {
-            failNextWrite = true;
-            result.putBoolean("ok", true);
-            return result;
-        }
-        if ("list".equals(method)) {
-            File[] files = directory().listFiles();
-            ArrayList<String> names = new ArrayList<>();
-            if (files != null) for (File file : files) if (file.isFile()) names.add(file.getName());
-            java.util.Collections.sort(names);
-            result.putStringArrayList("names", names);
-            result.putBoolean("ok", true);
-            return result;
-        }
-        if ("clear".equals(method)) {
-            File[] files = directory().listFiles();
-            if (files != null) for (File file : files) file.delete();
-            result.putBoolean("ok", true);
-            return result;
-        }
-        return result;
     }
 
     private File directory() {

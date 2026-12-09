@@ -956,33 +956,58 @@ class AlbumExportJourneyTest {
     private data class SaveAsLaunch(val publicationId: String, val action: String, val type: String,
         val title: String, val pickerLine: String)
 
-    private fun destinationCall(method: String, name: String? = null, extras: Bundle = Bundle()): Bundle {
+    private fun controlCall(action: String, extras: Bundle = Bundle()): Bundle {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        extras.putString("appPackage", context.packageName)
-        return checkNotNull(context.contentResolver.call(Uri.parse("content://$DESTINATION_AUTHORITY"), method, name, extras)) {
-            "The synthetic destination provider did not respond to $method"
+        val testPackage = InstrumentationRegistry.getInstrumentation().context.packageName
+        val requestId = UUID.randomUUID().toString()
+        val received = AtomicReference<Bundle?>()
+        val latch = CountDownLatch(1)
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(receiverContext: Context, intent: Intent) {
+                if (intent.getStringExtra("requestId") == requestId) {
+                    received.set(intent.extras)
+                    latch.countDown()
+                }
+            }
+        }
+        context.registerReceiver(receiver, IntentFilter(CONTROL_RESULT_ACTION))
+        try {
+            val intent = Intent().setClassName(testPackage, CONTROL_SERVICE)
+                .putExtra("action", action)
+                .putExtra("requestId", requestId)
+                .putExtra("appPackage", context.packageName)
+                .putExtras(extras)
+            checkNotNull(context.startService(intent)) { "The synthetic export control service is unavailable" }
+            check(latch.await(20, TimeUnit.SECONDS)) { "The synthetic export control service did not respond" }
+            return checkNotNull(received.get())
+        } finally {
+            context.unregisterReceiver(receiver)
         }
     }
 
     private fun seedDestination(name: String, bytes: ByteArray?): Uri {
         val extras = Bundle().apply {
             putString("name", name)
-            if (bytes != null) putByteArray("bytes", bytes) else putBoolean("empty", true)
+            if (bytes != null) putString("text", String(bytes, Charsets.UTF_8)) else putBoolean("empty", true)
         }
-        val result = destinationCall("seed", name, extras)
+        val result = controlCall("seed", extras)
         assertTrue(result.getString("error"), result.getBoolean("ok"))
-        return Uri.parse(checkNotNull(result.getString("uri")))
+        val uri = Uri.parse(checkNotNull(result.getString("uri")))
+        assertTrue("Unexpected destination URI: $uri", uri.toString().startsWith("content://$DESTINATION_AUTHORITY/document/"))
+        return uri
     }
 
     private fun failNextDestinationWrite() {
-        assertTrue(destinationCall("failNextWrite").getBoolean("ok"))
+        val result = controlCall("failNextWrite")
+        assertTrue(result.getString("error"), result.getBoolean("ok"))
     }
 
     private fun destinationNames(): List<String> =
-        destinationCall("list").getStringArrayList("names").orEmpty()
+        controlCall("list").getStringArrayList("names").orEmpty()
 
     private fun clearDestinations() {
-        assertTrue(destinationCall("clear").getBoolean("ok"))
+        val result = controlCall("clear")
+        assertTrue(result.getString("error"), result.getBoolean("ok"))
     }
 
     private fun readDestination(context: Context, uri: Uri): ByteArray =
@@ -1246,6 +1271,8 @@ class AlbumExportJourneyTest {
 
     private companion object {
         const val DESTINATION_AUTHORITY = "com.pristinepage.export.fixture.documents"
+        const val CONTROL_RESULT_ACTION = "app.pristinepage.debug.EXPORT_CONTROL_RESULT"
+        const val CONTROL_SERVICE = "app.pristinepage.testing.ExportDestinationControlService"
         const val RECIPIENT_ACTION = "app.pristinepage.debug.SHARE_RECEIVED"
         const val RECIPIENT_LABEL = "PristinePage QA receiver"
     }

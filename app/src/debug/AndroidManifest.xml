@@ -2,12 +2,6 @@
     <application>
         <!-- Internal synthetic test input only: never exported, never granted and never included by the release source set. It is not an import picker or export/share provider. -->
         <provider android:name="app.pristinepage.testing.PrivateEditorFixtureProvider" android:authorities="${applicationId}.editor-fixtures" android:exported="false" android:grantUriPermissions="false" />
-        <!-- Debug-only synthetic Save as target. It is a real DocumentsProvider, so the platform requires MANAGE_DOCUMENTS; the app itself shares this UID and no release source set contains it. -->
-        <provider android:name="app.pristinepage.testing.ExportDestinationProvider" android:authorities="com.pristinepage.export.fixture.documents" android:exported="true" android:grantUriPermissions="true" android:permission="android.permission.MANAGE_DOCUMENTS">
-            <intent-filter>
-                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
-            </intent-filter>
-        </provider>
         <activity android:name="app.pristinepage.testing.LibraryInterruptionPickerActivity" android:exported="false" />
     </application>
 </manifest>
