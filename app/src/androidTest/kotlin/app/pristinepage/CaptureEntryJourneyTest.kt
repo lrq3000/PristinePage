@@ -350,7 +350,7 @@ class CaptureEntryJourneyTest {
         }
         File(evidence, "receipt.json").writeText(
             """{"pageId":"${page.pageId.value}","sourceId":"${page.sourceId.value}","sha256":"$digest",""" +
-                """"byteCount":${bytes.size},"width":$width,"height":$height,"stageDigests":${stageDigests.size},"observedStage":${observedSize.get()},"observedDigest":${observedDigest ?: ""}""",
+                """"byteCount":${bytes.size},"width":$width,"height":$height,"stageDigests":${stageDigests.size},"observedStage":${observedSize.get()},"observedDigest":"${observedDigest ?: ""}"}""",
             Charsets.UTF_8,
         )
         instrumentation.addResults(Bundle().apply {
@@ -408,6 +408,7 @@ class CaptureEntryJourneyTest {
         owner.state.value.let { it.draft?.step == step && it.editor?.state?.value?.loading == false }
     }
 }
+
 
 
 
