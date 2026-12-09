@@ -1121,8 +1121,18 @@ class AlbumExportJourneyTest {
             onShare()
             compose.waitUntil(15_000) { export.state.value.shared }
             awaitFocus(context, external = true)
-            check(tapLabel(RECIPIENT_LABEL)) { "The synthetic share recipient was not present in the chooser" }
-            check(latch.await(20, TimeUnit.SECONDS)) { "The synthetic share recipient did not acknowledge the share" }
+            Thread.sleep(1_000)
+            var acknowledged = false
+            for (attempt in 0 until 4) {
+                if (tapLabel(RECIPIENT_LABEL) && latch.await(5, TimeUnit.SECONDS)) {
+                    acknowledged = true
+                    break
+                }
+                // A direct-share placeholder may carry the label before its row is selectable.
+                if (!awaitChooser(context, 1_500)) break
+                Thread.sleep(500)
+            }
+            check(acknowledged) { "The synthetic share recipient did not acknowledge the share" }
             val intent = checkNotNull(received.get())
             assertNull(intent.getStringExtra("error"))
             val bytes = checkNotNull(intent.getByteArrayExtra("bytes")) { "The recipient did not return the shared bytes" }
@@ -1203,13 +1213,31 @@ class AlbumExportJourneyTest {
 
     private fun awaitFocus(context: Context, external: Boolean, timeoutMillis: Long = 8_000) {
         compose.waitUntil(timeoutMillis) {
-            val descriptor = InstrumentationRegistry.getInstrumentation().uiAutomation
-                .executeShellCommand("dumpsys window windows")
-            val dump = ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { it.readText() }
-            val line = dump.lineSequence().firstOrNull { it.contains("mCurrentFocus=") } ?: return@waitUntil false
-            val focused = Regex("mCurrentFocus=Window\\{[^}]* ([^ /}]+)/").find(line)?.groupValues?.get(1)
+            val focused = focusedPackage()
             focused != null && (focused != context.packageName) == external
         }
+    }
+
+    private fun focusedPackage(): String? {
+        val descriptor = InstrumentationRegistry.getInstrumentation().uiAutomation
+            .executeShellCommand("dumpsys window windows")
+        val dump = ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { it.readText() }
+        val line = dump.lineSequence().firstOrNull { it.contains("mCurrentFocus=") } ?: return null
+        return Regex("mCurrentFocus=Window\\{[^}]* ([^ /}]+)/").find(line)?.groupValues?.get(1)
+    }
+
+    private fun awaitChooser(context: Context, timeoutMillis: Long = 2_000): Boolean {
+        val deadline = SystemClock.uptimeMillis() + timeoutMillis
+        while (SystemClock.uptimeMillis() < deadline) {
+            val focused = focusedPackage()
+            if (focused == "android" || focused?.startsWith("com.android.internal.app") == true) return true
+            if (focused == null || focused == context.packageName) {
+                Thread.sleep(100)
+                continue
+            }
+            return false
+        }
+        return false
     }
 
     private fun awaitEnabled(tag: String, timeoutMillis: Long = 10_000) {
