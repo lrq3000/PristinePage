@@ -106,7 +106,10 @@ def run_guest(args):
     head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
     dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], capture_output=True, text=True,
                            check=True).stdout.strip()
-    need(dirty == "", f"The candidate worktree is dirty:\n{dirty}")
+    dirty_lines = [line for line in dirty.splitlines() if line.strip()]
+    docs_only = all(line[3:].startswith(("docs/", "validation/")) for line in dirty_lines)
+    need(not dirty_lines or (args.allow_docs_dirty and docs_only),
+         f"The candidate worktree is dirty outside docs/validation:\n{dirty}")
     manifest, app, test, data_test = require_files(MANIFEST, root)
     output = root / "validation/raw/ui" / f"t11-selected-export-{uuid.uuid4().hex[:12]}"
     need(output.resolve() == output and root in output.resolve().parents, "Evidence must stay in the local worktree")
@@ -274,4 +277,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("guest", help="Guest name: agent-pristinepage-t11-selected-<12 hex>")
     parser.add_argument("--reuse", action="store_true", help="Reuse the stopped-released T-11 selected guest")
+    parser.add_argument("--allow-docs-dirty", action="store_true",
+                        help="Allow uncommitted docs/validation evidence while the exact APK source is clean")
     run_guest(parser.parse_args())
