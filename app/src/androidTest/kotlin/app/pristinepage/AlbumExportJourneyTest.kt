@@ -397,7 +397,7 @@ class AlbumExportJourneyTest {
         }
     }
 
-    @Test fun ordinaryAlbumPdfIsVerifiedAndSharedThroughTheFileProvider() = runBlocking {
+    @Test fun ordinaryAlbumPdfIsVerifiedAndSharedThroughTheFileProvider(): Unit = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val title = "Album PDF ${UUID.randomUUID()}"
         val services = (context.applicationContext as PristinePageApplication).services
@@ -526,6 +526,7 @@ class AlbumExportJourneyTest {
                 directory.delete()
             }
         }
+        Unit
     }
 
     private fun awaitFocus(context: Context, external: Boolean, timeoutMillis: Long = 8_000) {
