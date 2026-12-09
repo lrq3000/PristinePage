@@ -13,7 +13,7 @@ Both were copied to the local digest-addressed store before the final run and re
 
 ## Target
 
-One exclusively claimed agent-created LDPlayer 9 guest, `agent-pristinepage-t11-external-635b76d5f7f9`, index 2, serial `emulator-5558`, Android 9 / API 28 (`x86_64` plus 32-bit and arm translation ABIs). The per-index `LdNatNetwork2` engine at process 45648 was already live and was observed, not started a second time. The allocator recorded the claim, both original runtime processes (6972 and 74880), the exact serial, and a verified shutdown; the final record is `stopped-released` with no owner. Guest 1 belongs to another session and was not touched.
+One exclusively claimed agent-created LDPlayer 9 guest, `agent-pristinepage-t11-external-635b76d5f7f9`, index 2, serial `emulator-5558`, Android 9 / API 28 (`x86_64` plus 32-bit and arm translation ABIs). The per-index `LdNatNetwork2` engine at process 45648 was already live and was observed, not started a second time. The allocator recorded the claim, both original runtime processes (6972 and 74880), the exact serial, and a verified shutdown. After the evidence and review, the guest was retired by exact index 2 (`ldconsole remove --index 2`, exit 0): `vms/leidian2` is absent, `list2` now shows only the base and the other session's index 1, and free space increased by 3,409,354,752 bytes. The allocator record is `removed`, `storageDeleted=true`, and points to the retirement record. Guest 1 and the shared `LdNatNetwork2` engine (process 45648) were kept; the base guest was untouched.
 
 ## Ordinary PDF: Save as and recipient
 
@@ -86,7 +86,7 @@ The runner verified the retained app/test APK hashes, installed both, re-read ea
 | Ordinary PDF, Save as, failure paths and recipient | `app.pristinepage.AlbumExportJourneyTest#ordinaryAlbumPdfIsVerifiedAndSharedThroughTheFileProvider` | `OK (1 test)` |
 | Selected PDF, identity, Save as, recipient, ZIP/JPEG and dirty gate | `app.pristinepage.AlbumExportJourneyTest#selectedPagesExportWithFrozenOrderRecipesAndSharedBytes` | `OK (1 test)` |
 
-Raw evidence is under `validation/raw/ui/t11-external-destinations-f2f779e3dd0c` (Git-ignored) and the durable copy is under `.local-evidence/t11-external-destinations-f2f779e3dd0c/` in the project store. The durable copy includes the evidence tree, the exact app/test APKs by digest, the APK manifest, the guest record before retirement, the runner log and an `evidence-manifest.json` with per-file hashes. The final instrumented logcat contains no fatal exception, `am_crash` or tombstone for either journey; earlier provider/service harness crashes were test-only defects corrected before this run.
+Raw evidence is under `validation/raw/ui/t11-external-destinations-f2f779e3dd0c` (Git-ignored) and the durable copy is under `.local-evidence/t11-external-destinations-f2f779e3dd0c/` in the project store. The durable copy includes the evidence tree, the exact app/test APKs by digest, the APK manifest, the guest record before retirement, the runner log, the growth reports and an `evidence-manifest.json` with per-file hashes; `guest-retirement.json` records the exact removal and free-space delta. The final instrumented logcat contains no fatal exception, `am_crash` or tombstone for either journey; earlier provider/service harness crashes were test-only defects corrected before this run. After the review, the worktree build outputs were removed by exact path (+1,397,530,624 bytes); the final observed free space was 29,220,245,504 bytes.
 
 ## Independent review
 
