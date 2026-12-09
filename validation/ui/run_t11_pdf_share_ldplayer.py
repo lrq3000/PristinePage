@@ -49,6 +49,13 @@ def pull_binary(run, adb, remote, destination):
     return {"path": str(destination), "bytes": destination.stat().st_size, "sha256": sha(destination)}
 
 
+def drop_package(run, adb, package):
+    """Uninstall only when present; pm uninstall of an absent package exits 255."""
+    present = run.command([*adb, "shell", "pm", "list", "packages", package], timeout=30)
+    if f"package:{package}" in present.splitlines():
+        run.command([*adb, "shell", "pm", "uninstall", package], timeout=60)
+
+
 def run_guest(args):
     root = Path.cwd().resolve()
     need(re.fullmatch(r"agent-pristinepage-t11-[a-f0-9]{12}", args.guest), "Require the T-11 guest name")
@@ -81,8 +88,8 @@ def run_guest(args):
         verify_target(run, ns)
         # The image module's self-target test APK shares this test package but has
         # a different instrumentation target. Remove it before the app pair.
-        run.command([*adb, "shell", "pm", "uninstall", TEST], timeout=60, allowed=(0, 1))
-        run.command([*adb, "shell", "pm", "uninstall", APP], timeout=60, allowed=(0, 1))
+        drop_package(run, adb, TEST)
+        drop_package(run, adb, APP)
         for package, path, digest in ((APP, app, manifest["app"]["sha256"]), (TEST, test, manifest["test"]["sha256"])):
             installed = run.command([*adb, "install", "-r", "--no-streaming", str(path)], timeout=240)
             need(installed.strip().splitlines()[-1:] == ["Success"], "The APK install was not acknowledged")

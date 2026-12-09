@@ -26,6 +26,13 @@ PURPOSE = "pristinepage-t11-pdf-profile"
 DEFAULT_CASE = "app.pristinepage.image.export.AlbumPdfExportTest#recordMemoryThroughRepeatedMixedAspectCandidateWritesAndReadback"
 
 
+def drop_package(run, adb, package):
+    """Uninstall only when present; pm uninstall of an absent package exits 255."""
+    present = run.command([*adb, "shell", "pm", "list", "packages", package], timeout=30)
+    if f"package:{package}" in present.splitlines():
+        run.command([*adb, "shell", "pm", "uninstall", package], timeout=60)
+
+
 def run_guest(args):
     root = Path.cwd().resolve()
     need(re.fullmatch(r"agent-pristinepage-t11-[a-f0-9]{12}", args.guest), "Require the new T-11 guest name")
@@ -60,7 +67,7 @@ def run_guest(args):
         verify_target(run, ns)
         # The app test pair may have installed the same test package with a
         # different target; remove it before the image self-target APK.
-        run.command([*adb, "shell", "pm", "uninstall", TEST], timeout=60, allowed=(0, 1))
+        drop_package(run, adb, TEST)
         installed = run.command([*adb, "install", "-r", "--no-streaming", str(apk)], timeout=240)
         need(installed.strip().splitlines()[-1:] == ["Success"], "The image test APK install was not acknowledged")
         need(run.installed_hash(TEST) == sha(apk), "Installed image test APK is not byte-identical")
