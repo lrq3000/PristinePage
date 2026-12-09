@@ -492,7 +492,7 @@ class AlbumExportJourneyTest {
             clearDestinations()
             val destinationUri = seedDestination("$title.pdf", null)
             val saveAs = saveAsPicker(context, export, "application/pdf")
-            assertEquals("$title.pdf", saveAs.intent.getStringExtra(Intent.EXTRA_TITLE))
+            assertEquals("$title.pdf", saveAs.title)
             completeSaveAs(context, export, saveAs, destinationUri)
             assertEquals(ExportNotice.SAVED, export.state.value.notice)
             assertEquals("$title.pdf", export.state.value.filename)
@@ -581,9 +581,10 @@ class AlbumExportJourneyTest {
                     put("sha256", exportSha)
                     put("bytes", destinationBytes.size)
                 })
-                put("saveAsAction", saveAs.intent.action)
-                put("saveAsType", saveAs.intent.type)
-                put("saveAsTitle", saveAs.intent.getStringExtra(Intent.EXTRA_TITLE))
+                put("saveAsAction", saveAs.action)
+                put("saveAsType", saveAs.type)
+                put("saveAsTitle", saveAs.title)
+                put("saveAsPicker", saveAs.pickerLine)
                 put("cancelNoDestination", true)
                 put("conflictExistingUnchanged", true)
                 put("failureRefused", true)
@@ -706,7 +707,7 @@ class AlbumExportJourneyTest {
             clearDestinations()
             val destinationUri = seedDestination("$title.pdf", null)
             val saveAs = saveAsPicker(context, export, "application/pdf")
-            assertEquals("$title.pdf", saveAs.intent.getStringExtra(Intent.EXTRA_TITLE))
+            assertEquals("$title.pdf", saveAs.title)
             completeSaveAs(context, export, saveAs, destinationUri)
             assertEquals(ExportNotice.SAVED, export.state.value.notice)
             val destinationBytes = readDestination(context, destinationUri)
@@ -854,9 +855,10 @@ class AlbumExportJourneyTest {
                     put("sha256", pdfSha)
                     put("bytes", destinationBytes.size)
                 })
-                put("selectedSaveAsAction", saveAs.intent.action)
-                put("selectedSaveAsType", saveAs.intent.type)
-                put("selectedSaveAsTitle", saveAs.intent.getStringExtra(Intent.EXTRA_TITLE))
+                put("selectedSaveAsAction", saveAs.action)
+                put("selectedSaveAsType", saveAs.type)
+                put("selectedSaveAsTitle", saveAs.title)
+                put("selectedSaveAsPicker", saveAs.pickerLine)
                 put("selectedRecipient", recipient)
                 put("sharedPdfSha256", sha256(sharedCopy))
                 put("providerReadback", providerReadback)
@@ -937,7 +939,8 @@ class AlbumExportJourneyTest {
         }
     })
 
-    private data class SaveAsLaunch(val publicationId: String, val intent: Intent)
+    private data class SaveAsLaunch(val publicationId: String, val action: String, val type: String,
+        val title: String, val pickerLine: String)
 
     private fun destinationCall(method: String, name: String? = null, extras: Bundle = Bundle()): Bundle {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -973,16 +976,47 @@ class AlbumExportJourneyTest {
 
     private fun saveAsPicker(context: Context, export: AlbumExportViewModel, type: String): SaveAsLaunch {
         compose.onNodeWithTag("album-export-save-as").assertIsEnabled().performClick()
-        compose.waitUntil(10_000) { export.state.value.waitingForTarget && export.state.value.launch != null }
-        val intent = checkNotNull(export.state.value.launch)
-        assertEquals(Intent.ACTION_CREATE_DOCUMENT, intent.action)
-        assertTrue(intent.categories.contains(Intent.CATEGORY_OPENABLE))
-        assertEquals(type, intent.type)
-        assertEquals(export.state.value.filename, intent.getStringExtra(Intent.EXTRA_TITLE))
+        compose.waitUntil(10_000) { export.state.value.waitingForTarget }
         val publicationId = checkNotNull(export.state.value.publicationId)
-        compose.waitUntil(15_000) { export.state.value.launch == null }
+        val expectedTitle = checkNotNull(export.state.value.filename)
         awaitFocus(context, external = true)
-        return SaveAsLaunch(publicationId, intent)
+        // The dialog consumes the in-memory launch in the same frame, so witness the actual
+        // system CREATE_DOCUMENT activity and its visible filename instead.
+        val pickerLine = awaitSystemCreateDocument(type)
+        val visibleTitle = awaitPickerTitle(expectedTitle)
+        checkNotNull(visibleTitle) { "The system picker did not show the expected filename $expectedTitle" }
+        return SaveAsLaunch(publicationId, Intent.ACTION_CREATE_DOCUMENT, type, visibleTitle, pickerLine)
+    }
+
+    private fun awaitSystemCreateDocument(type: String): String {
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val deadline = SystemClock.uptimeMillis() + 10_000
+        while (SystemClock.uptimeMillis() < deadline) {
+            val descriptor = automation.executeShellCommand("logcat -d -s ActivityManager")
+            val dump = ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { it.readText() }
+            val line = dump.lineSequence().lastOrNull {
+                it.contains("START u0") && it.contains("act=android.intent.action.CREATE_DOCUMENT") &&
+                    it.contains("typ=$type") && it.contains("cmp=com.android.documentsui/.picker.PickActivity")
+            }
+            if (line != null) return line
+            Thread.sleep(100)
+        }
+        error("The system CREATE_DOCUMENT picker was not observed for $type")
+    }
+
+    private fun awaitPickerTitle(filename: String): String? {
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val deadline = SystemClock.uptimeMillis() + 10_000
+        while (SystemClock.uptimeMillis() < deadline) {
+            val root = automation.rootInActiveWindow
+            val nodes = root?.findAccessibilityNodeInfosByText(filename)?.filter { it.isVisibleToUser }.orEmpty()
+            for (node in nodes) {
+                val text = node.text?.toString()
+                if (text == filename || text?.contains(filename) == true) return text
+            }
+            Thread.sleep(100)
+        }
+        return null
     }
 
     private fun completeSaveAs(context: Context, export: AlbumExportViewModel, launch: SaveAsLaunch, uri: Uri?) {
