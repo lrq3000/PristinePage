@@ -273,10 +273,32 @@ class CaptureEntryJourneyTest {
         compose.waitUntil(20_000) {
             compose.onAllNodes(hasTestTag("camera-shutter") and hasClickAction() and isEnabled()).fetchSemanticsNodes().size == 1
         }
+        val observedStage = File(evidence, "stage-observed.jpg")
+        val observedSize = java.util.concurrent.atomic.AtomicInteger(-1)
+        val watcher = Thread {
+            val deadline = System.currentTimeMillis() + 30_000
+            while (System.currentTimeMillis() < deadline && !Thread.currentThread().isInterrupted) {
+                val files = File(context.cacheDir, "capture-staging").listFiles()
+                    ?.filter { it.isFile && it.extension == "jpg" }.orEmpty()
+                for (file in files) {
+                    val candidate = runCatching { file.readBytes() }.getOrNull() ?: continue
+                    if (candidate.size > 4 && candidate[candidate.size - 2] == 0xFF.toByte() &&
+                        candidate[candidate.size - 1] == 0xD9.toByte()
+                    ) {
+                        observedStage.writeBytes(candidate)
+                        observedSize.set(candidate.size)
+                        return@Thread
+                    }
+                }
+                Thread.sleep(5)
+            }
+        }.apply { start() }
         tap("camera-shutter")
         try {
             compose.waitUntil(25_000) { acquisition.state.value.let { it.draft?.pages?.size == 1 && !it.busy } }
         } catch (miss: ComposeTimeoutException) {
+            watcher.interrupt()
+            watcher.join(1_000)
             val state = acquisition.state.value
             // Keep the exact failed camera handoff and the safe error categories; never a raw exception message.
             File(context.cacheDir, "capture-staging").listFiles()?.filter { it.isFile && it.extension == "jpg" }?.forEach { stage ->
@@ -287,6 +309,8 @@ class CaptureEntryJourneyTest {
                 "issues=${state.importIssues.map { "${it.error?.code}:${it.error?.safeMessageKey}" }} " +
                 "error=${state.error?.code}:${state.error?.safeMessageKey}", miss)
         }
+        watcher.interrupt()
+        watcher.join(1_000)
         val page = checkNotNull(acquisition.state.value.draft).pages.single()
         val graph = app.services.imports()
         val original = graph.store.committedSources.load(page.sourceId)
@@ -300,6 +324,11 @@ class CaptureEntryJourneyTest {
         assertTrue(width > 0 && height > 0)
         val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
         assertEquals(original.sourceByteHash, digest)
+        val observedDigest = if (observedSize.get() > 0) {
+            val observed = observedStage.readBytes()
+            java.security.MessageDigest.getInstance("SHA-256").digest(observed).joinToString("") { "%02x".format(it) }
+        } else null
+        if (observedDigest != null && observedDigest != digest) throw AssertionError("The observed camera stage and committed source differ")
         val stageFiles = File(context.cacheDir, "capture-staging").listFiles()
             ?.filter { it.isFile && it.extension == "jpg" }.orEmpty()
         val stageDigests = stageFiles.map { stage ->
@@ -312,7 +341,7 @@ class CaptureEntryJourneyTest {
         File(evidence, "original.jpg").writeBytes(bytes)
         File(evidence, "receipt.json").writeText(
             """{"pageId":"${page.pageId.value}","sourceId":"${page.sourceId.value}","sha256":"$digest",""" +
-                """"byteCount":${bytes.size},"width":$width,"height":$height,"stageDigests":${stageDigests.size}}""",
+                """"byteCount":${bytes.size},"width":$width,"height":$height,"stageDigests":${stageDigests.size},"observedStage":${observedSize.get()}}""",
             Charsets.UTF_8,
         )
         instrumentation.addResults(Bundle().apply {
@@ -370,6 +399,8 @@ class CaptureEntryJourneyTest {
         owner.state.value.let { it.draft?.step == step && it.editor?.state?.value?.loading == false }
     }
 }
+
+
 
 
 
