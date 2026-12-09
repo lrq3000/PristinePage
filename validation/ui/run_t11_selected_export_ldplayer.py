@@ -107,7 +107,7 @@ def run_guest(args):
     dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], capture_output=True, text=True,
                            check=True).stdout.strip()
     dirty_lines = [line for line in dirty.splitlines() if line.strip()]
-    docs_only = all(line[3:].startswith(("docs/", "validation/")) for line in dirty_lines)
+    docs_only = all(line[2:].lstrip().startswith(("docs/", "validation/")) for line in dirty_lines)
     need(not dirty_lines or (args.allow_docs_dirty and docs_only),
          f"The candidate worktree is dirty outside docs/validation:\n{dirty}")
     manifest, app, test, data_test = require_files(MANIFEST, root)
