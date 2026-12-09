@@ -267,6 +267,8 @@ class CaptureEntryJourneyTest {
         assertEquals("Use only a guest with approved synthetic camera access", PackageManager.PERMISSION_GRANTED,
             context.checkSelfPermission(Manifest.permission.CAMERA))
         val acquisition = openNewScan()
+        val evidence = File(context.cacheDir, "t05-capture-witness")
+        check(evidence.isDirectory || evidence.mkdirs())
         compose.onNodeWithTag("camera-preview").assertExists()
         compose.waitUntil(20_000) {
             compose.onAllNodes(hasTestTag("camera-shutter") and hasClickAction() and isEnabled()).fetchSemanticsNodes().size == 1
@@ -276,9 +278,14 @@ class CaptureEntryJourneyTest {
             compose.waitUntil(25_000) { acquisition.state.value.let { it.draft?.pages?.size == 1 && !it.busy } }
         } catch (miss: ComposeTimeoutException) {
             val state = acquisition.state.value
+            // Keep the exact failed camera handoff and the safe error categories; never a raw exception message.
+            File(context.cacheDir, "capture-staging").listFiles()?.filter { it.isFile && it.extension == "jpg" }?.forEach { stage ->
+                runCatching { File(evidence, "failed-${stage.name}").writeBytes(stage.readBytes()) }
+            }
             throw AssertionError("Camera still did not commit: request=${state.request?.kind} busy=${state.busy} " +
                 "pending=${state.draft?.pending != null} pages=${state.draft?.pages?.size} " +
-                "issues=${state.importIssues.map { it.error?.safeMessageKey }} error=${state.error?.safeMessageKey}", miss)
+                "issues=${state.importIssues.map { "${it.error?.code}:${it.error?.safeMessageKey}" }} " +
+                "error=${state.error?.code}:${state.error?.safeMessageKey}", miss)
         }
         val page = checkNotNull(acquisition.state.value.draft).pages.single()
         val graph = app.services.imports()
@@ -293,12 +300,19 @@ class CaptureEntryJourneyTest {
         assertTrue(width > 0 && height > 0)
         val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
         assertEquals(original.sourceByteHash, digest)
-        val evidence = File(context.cacheDir, "t05-capture-witness")
-        check(evidence.isDirectory || evidence.mkdirs())
+        val stageFiles = File(context.cacheDir, "capture-staging").listFiles()
+            ?.filter { it.isFile && it.extension == "jpg" }.orEmpty()
+        val stageDigests = stageFiles.map { stage ->
+            val stageBytes = stage.readBytes()
+            val stageDigest = java.security.MessageDigest.getInstance("SHA-256").digest(stageBytes).joinToString("") { "%02x".format(it) }
+            File(evidence, "stage-${stage.name}").writeBytes(stageBytes)
+            if (stageDigest != digest) throw AssertionError("The camera handoff and committed source differ")
+            stageDigest
+        }
         File(evidence, "original.jpg").writeBytes(bytes)
         File(evidence, "receipt.json").writeText(
             """{"pageId":"${page.pageId.value}","sourceId":"${page.sourceId.value}","sha256":"$digest",""" +
-                """"byteCount":${bytes.size},"width":$width,"height":$height}""",
+                """"byteCount":${bytes.size},"width":$width,"height":$height,"stageDigests":${stageDigests.size}}""",
             Charsets.UTF_8,
         )
         instrumentation.addResults(Bundle().apply {
@@ -312,6 +326,9 @@ class CaptureEntryJourneyTest {
         tap("atelier-review-import")
         tap("atelier-finish-import")
         awaitWizard(acquisition, 0)
+        // The editor preview node exists only when a rendered preview bitmap is displayed.
+        compose.onNodeWithTag("editor-preview").assertExists()
+        instrumentation.addResults(Bundle().apply { putString("captureFirstPreview", "rendered") })
         tap("atelier-wizard-skip-frame")
         tap("atelier-wizard-confirm-skip")
         awaitWizard(acquisition, 1)
@@ -330,6 +347,7 @@ class CaptureEntryJourneyTest {
         val editor = compose.runOnUiThread { ViewModelProvider(compose.activity)[EditorViewModel::class.java] }
         compose.waitUntil(25_000) { editor.session.value?.state?.value?.let { !it.loading && it.page?.pageId == page.pageId } == true }
         assertEquals(page.sourceId, editor.session.value?.state?.value?.page?.sourceId)
+        compose.onNodeWithTag("editor-preview").assertExists()
         instrumentation.addResults(Bundle().apply { putString("captureReopen", "page ${page.pageId.value}") })
         compose.onNodeWithTag("editor-back").performClick()
     }
@@ -352,4 +370,6 @@ class CaptureEntryJourneyTest {
         owner.state.value.let { it.draft?.step == step && it.editor?.state?.value?.loading == false }
     }
 }
+
+
 

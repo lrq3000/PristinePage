@@ -110,26 +110,31 @@ def run_guest(args):
         verify_target(run, ns)
         result = instrument(run, adb)
         (output / "instrumentation.txt").write_text(result, encoding="utf-8")
-        need(re.search(r"(?m)^OK \(1 test\)[ \r]*$", result), "The camera witness did not pass")
+        # Always retain the safe diagnostics, including a failed capture's stage JPEG and the app log.
+        evidence_dir = output / "captured"
+        evidence_dir.mkdir(exist_ok=True)
+        listing = run.command([*adb, "shell", "run-as", APP, "ls", "-1", "cache/t05-capture-witness"],
+                              timeout=30, allowed=(0, 1))
+        for name in (line.strip() for line in listing.splitlines()):
+            if re.fullmatch(r"[A-Za-z0-9._-]{1,80}\.(jpg|json)", name):
+                pull_binary(run, adb, f"cache/t05-capture-witness/{name}", evidence_dir / name)
+        logcat = run.command([*adb, "logcat", "-d", "-v", "threadtime", "-s", "CameraX:*", "PristinePage:*", "*:S"],
+                             timeout=30, allowed=(0, 1))
+        (output / "logcat.txt").write_text(logcat, encoding="utf-8")
+        failure = re.search(r"(?m)^java\.lang\.AssertionError: (.+)$", result)
+        need(re.search(r"(?m)^OK \(1 test\)[ \r]*$", result),
+             f"The camera witness did not pass: {failure.group(1) if failure else 'no assertion detail'}")
         need(not re.search(r"(?m)^(?:INSTRUMENTATION_FAILED|INSTRUMENTATION_ABORTED):", result),
              "The camera witness failed or aborted")
         fields = dict(re.findall(r"(?m)^INSTRUMENTATION_(?:STATUS|RESULT): ([A-Za-z0-9]+)=(.+)$", result))
         need(re.fullmatch(r"[a-f0-9]{64}", fields["captureSha256"]) is not None, "Malformed capture digest")
         need(fields.get("captureReopen", "").startswith("page "), "The page reopen result is missing")
 
-        evidence_dir = output / "captured"
-        evidence_dir.mkdir()
-        original = pull_binary(run, adb, "cache/t05-capture-witness/original.jpg", evidence_dir / "original.jpg")
+        original = run.evidence(evidence_dir / "original.jpg")
         need(original["sha256"] == fields["captureSha256"], "The pulled JPEG is not the captured source")
-        receipt = run.command([*adb, "shell", "run-as", APP, "cat", "cache/t05-capture-witness/receipt.json"],
-                              timeout=30)
-        (evidence_dir / "receipt.json").write_text(receipt, encoding="utf-8")
-        parsed = json.loads(receipt)
+        parsed = json.loads((evidence_dir / "receipt.json").read_text(encoding="utf-8"))
         need(parsed.get("sha256") == fields["captureSha256"], "The app receipt does not match the captured source")
         need(Path(original["path"]).read_bytes()[:2] == b"\xff\xd8", "The captured source is not a JPEG")
-        logcat = run.command([*adb, "logcat", "-d", "-v", "threadtime", "-s", "CameraX:*", "PristinePage:*", "*:S"],
-                             timeout=30, allowed=(0, 1))
-        (output / "logcat.txt").write_text(logcat, encoding="utf-8")
         run.save(run.path("run-complete.json"), {
             "app": manifest["app"]["sha256"], "test": manifest["test"]["sha256"], "apkSourceCommit": manifest["sourceCommit"], "runnerHead": head,
             "case": CASE, "capture": fields, "original": original, "receipt": parsed,
