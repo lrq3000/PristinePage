@@ -183,7 +183,7 @@ def run_guest(args):
 
         def pull_witness(remote, name):
             destination = output / "witness" / name
-            destination.parent.mkdir(exist_ok=True)
+            destination.mkdir(parents=True, exist_ok=True)
             listing = run.command([*adb, "shell", "run-as", APP, "ls", "-1", remote], timeout=30, allowed=(0, 1))
             for entry in (line.strip() for line in listing.splitlines()):
                 if re.fullmatch(r"[A-Za-z0-9._-]{1,100}\.(pdf|jpg|zip|json)", entry):
