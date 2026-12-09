@@ -325,21 +325,25 @@ class CaptureEntryJourneyTest {
         assertTrue(width > 0 && height > 0)
         val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
         assertEquals(original.sourceByteHash, digest)
+        File(evidence, "original.jpg").writeBytes(bytes)
         val observedDigest = if (observedSize.get() > 0) {
             val observed = observedStage.readBytes()
             java.security.MessageDigest.getInstance("SHA-256").digest(observed).joinToString("") { "%02x".format(it) }
         } else null
-        if (observedDigest != null && observedDigest != digest) throw AssertionError("The observed camera stage and committed source differ")
+        if (observedDigest != null && observedDigest != digest) {
+            throw AssertionError("The observed camera stage and committed source differ: observed=${observedSize.get()}/$observedDigest committed=${bytes.size}/$digest")
+        }
         val stageFiles = File(context.cacheDir, "capture-staging").listFiles()
             ?.filter { it.isFile && it.extension == "jpg" }.orEmpty()
         val stageDigests = stageFiles.map { stage ->
             val stageBytes = stage.readBytes()
             val stageDigest = java.security.MessageDigest.getInstance("SHA-256").digest(stageBytes).joinToString("") { "%02x".format(it) }
             File(evidence, "stage-${stage.name}").writeBytes(stageBytes)
-            if (stageDigest != digest) throw AssertionError("The camera handoff and committed source differ")
+            if (stageDigest != digest) {
+                throw AssertionError("The camera handoff and committed source differ: stage=${stageBytes.size}/$stageDigest committed=${bytes.size}/$digest")
+            }
             stageDigest
         }
-        File(evidence, "original.jpg").writeBytes(bytes)
         File(evidence, "receipt.json").writeText(
             """{"pageId":"${page.pageId.value}","sourceId":"${page.sourceId.value}","sha256":"$digest",""" +
                 """"byteCount":${bytes.size},"width":$width,"height":$height,"stageDigests":${stageDigests.size},"observedStage":${observedSize.get()}}""",
@@ -400,6 +404,7 @@ class CaptureEntryJourneyTest {
         owner.state.value.let { it.draft?.step == step && it.editor?.state?.value?.loading == false }
     }
 }
+
 
 
 
