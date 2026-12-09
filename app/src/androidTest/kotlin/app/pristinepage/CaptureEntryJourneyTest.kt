@@ -21,6 +21,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -34,7 +35,9 @@ import app.pristinepage.core.pipeline.OutputSpec
 import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.RenderPurpose
 import app.pristinepage.library.ImportLibraryViewModel
+import app.pristinepage.editor.EditorViewModel
 import app.pristinepage.testing.SyntheticDocumentsProvider
+import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule
@@ -269,11 +272,42 @@ class CaptureEntryJourneyTest {
             compose.onAllNodes(hasTestTag("camera-shutter") and hasClickAction() and isEnabled()).fetchSemanticsNodes().size == 1
         }
         tap("camera-shutter")
-        compose.waitUntil(25_000) { acquisition.state.value.let { it.draft?.pages?.size == 1 && !it.busy } }
+        try {
+            compose.waitUntil(25_000) { acquisition.state.value.let { it.draft?.pages?.size == 1 && !it.busy } }
+        } catch (miss: ComposeTimeoutException) {
+            val state = acquisition.state.value
+            throw AssertionError("Camera still did not commit: request=${state.request?.kind} busy=${state.busy} " +
+                "pending=${state.draft?.pending != null} pages=${state.draft?.pages?.size} " +
+                "issues=${state.importIssues.map { it.error?.safeMessageKey }} error=${state.error?.safeMessageKey}", miss)
+        }
         val page = checkNotNull(acquisition.state.value.draft).pages.single()
         val graph = app.services.imports()
         val original = graph.store.committedSources.load(page.sourceId)
         assertTrue(original.byteCount > 0)
+        val bytes = original.file.readBytes()
+        assertArrayEquals(byteArrayOf(0xFF.toByte(), 0xD8.toByte()), bytes.copyOf(2))
+        val bitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        val width = checkNotNull(bitmap).width
+        val height = bitmap.height
+        bitmap.recycle()
+        assertTrue(width > 0 && height > 0)
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        assertEquals(original.sourceByteHash, digest)
+        val evidence = File(context.cacheDir, "t05-capture-witness")
+        check(evidence.isDirectory || evidence.mkdirs())
+        File(evidence, "original.jpg").writeBytes(bytes)
+        File(evidence, "receipt.json").writeText(
+            """{"pageId":"${page.pageId.value}","sourceId":"${page.sourceId.value}","sha256":"$digest",""" +
+                """"byteCount":${bytes.size},"width":$width,"height":$height}""",
+            Charsets.UTF_8,
+        )
+        instrumentation.addResults(Bundle().apply {
+            putString("capturePageId", page.pageId.value)
+            putString("captureSourceId", page.sourceId.value)
+            putString("captureSha256", digest)
+            putInt("captureWidth", width)
+            putInt("captureHeight", height)
+        })
 
         tap("atelier-review-import")
         tap("atelier-finish-import")
@@ -288,6 +322,16 @@ class CaptureEntryJourneyTest {
         compose.waitUntil(25_000) { !acquisition.state.value.open && library.state.value.document?.pages?.singleOrNull()?.pageId == page.pageId }
         val album = checkNotNull(library.state.value.document).document.documentId
         assertEquals(page.sourceId, graph.store.editablePages.load(album, page.pageId).sourceId)
+
+        // Reopen the committed page through the ordinary album grid and prove its first preview loads.
+        val tile = "original-page-${page.pageId.value}"
+        compose.onNodeWithTag("document-overview").performScrollToNode(hasTestTag(tile))
+        compose.onNodeWithTag(tile).performClick()
+        val editor = compose.runOnUiThread { ViewModelProvider(compose.activity)[EditorViewModel::class.java] }
+        compose.waitUntil(25_000) { editor.session.value?.state?.value?.let { !it.loading && it.page?.pageId == page.pageId } == true }
+        assertEquals(page.sourceId, editor.session.value?.state?.value?.page?.sourceId)
+        instrumentation.addResults(Bundle().apply { putString("captureReopen", "page ${page.pageId.value}") })
+        compose.onNodeWithTag("editor-back").performClick()
     }
 
     private suspend fun openNewScan(): AtelierCaptureViewModel {
@@ -308,3 +352,4 @@ class CaptureEntryJourneyTest {
         owner.state.value.let { it.draft?.step == step && it.editor?.state?.value?.loading == false }
     }
 }
+
