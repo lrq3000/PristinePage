@@ -1,7 +1,10 @@
 """Measure the native PDF writer envelope on one exclusively claimed LDPlayer API 28 guest.
 
-Installs the image module's self-target test APK only, runs the mixed-aspect PDF write/readback probe, and keeps
-the instrumentation profile string. No app install, external provider or model is involved.
+Installs the image module's self-target test APK only, runs one named mixed-aspect PDF write/readback case, and
+keeps the instrumentation profile string. No app install, external provider or model is involved.
+
+The APK and case are explicit so a diagnostic sampling case and the product profile case share the same guarded
+runner without reusing a mutable build output.
 """
 
 import argparse
@@ -20,21 +23,22 @@ from run_local_ocr_airplane import LOCAL_ADB_OVERRIDES, verify_target
 from run_local_ocr_guest import TEST, load_allocator, need, run_type, sha
 
 PURPOSE = "pristinepage-t11-pdf-profile"
-CASE = "app.pristinepage.image.export.AlbumPdfExportTest#recordMemoryThroughRepeatedMixedAspectCandidateWritesAndReadback"
-APK = Path(r"validation/raw/export/apk-by-sha256/7ea91287f252fc66e16ab06b7aeb10e4c71d635cf5a142f34aec3de8170d0d20.apk")
+DEFAULT_CASE = "app.pristinepage.image.export.AlbumPdfExportTest#recordMemoryThroughRepeatedMixedAspectCandidateWritesAndReadback"
 
 
 def run_guest(args):
     root = Path.cwd().resolve()
     need(re.fullmatch(r"agent-pristinepage-t11-[a-f0-9]{12}", args.guest), "Require the new T-11 guest name")
     need(not any(os.environ.get(key) for key in LOCAL_ADB_OVERRIDES), "Do not replace the local shared ADB server")
+    need(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", args.label), "Require a bounded lowercase evidence label")
+    need(re.fullmatch(r"[0-9a-f]{64}", args.sha256), "Require the exact retained APK SHA-256")
     head = subprocess_head()
     dirty = subprocess_run(["git", "status", "--porcelain", "--untracked-files=all"])
     need(dirty.strip() == "", f"The candidate worktree is dirty:\n{dirty}")
-    apk = (root / APK).resolve(strict=True)
-    need(sha(apk) == "7ea91287f252fc66e16ab06b7aeb10e4c71d635cf5a142f34aec3de8170d0d20",
-         "The retained image test APK changed")
-    output = root / "validation/raw/export" / f"t11-pdf-probe-{uuid.uuid4().hex[:12]}"
+    apk = (root / args.apk).resolve(strict=True)
+    need(root in apk.parents, "The test APK must stay in the local worktree")
+    need(sha(apk) == args.sha256, "The retained image test APK changed")
+    output = root / "validation/raw/export" / f"t11-pdf-{args.label}-{uuid.uuid4().hex[:12]}"
     need(root in output.resolve().parents, "Evidence must stay in the local worktree")
     output.mkdir(parents=True)
     print(f"Evidence: {output}", flush=True)
@@ -59,15 +63,15 @@ def run_guest(args):
         need(registry == [f"instrumentation:{TEST}/androidx.test.runner.AndroidJUnitRunner (target={TEST})"],
              "Wrong self-target test registration")
         run.command([*adb, "shell", "pm", "clear", TEST], timeout=60, allowed=(0, 1))
-        result = run.command([*adb, "shell", "am", "instrument", "-w", "-r", "-e", "class", CASE,
+        result = run.command([*adb, "shell", "am", "instrument", "-w", "-r", "-e", "class", args.case,
                               f"{TEST}/androidx.test.runner.AndroidJUnitRunner"], timeout=420)
         (output / "instrumentation.txt").write_text(result, encoding="utf-8")
-        need(re.search(r"(?m)^OK \(1 test\)[ \r]*$", result), "The PDF profile probe did not pass")
+        need(re.search(r"(?m)^OK \(1 test\)[ \r]*$", result), "The PDF probe case did not pass")
         profile = re.search(r"(?ms)^INSTRUMENTATION_RESULT: pristinepage_pdf_profile=(.*?)(?=^\w|\Z)", result)
         need(profile is not None, "The instrumentation profile string is missing")
         (output / "profile.txt").write_text(profile.group(1), encoding="utf-8")
         run.save(run.path("profile.json"), {"sourceCommit": head, "apk": sha(apk),
-                                            "profile": profile.group(1), "case": CASE}, durable=True)
+                                            "profile": profile.group(1), "case": args.case}, durable=True)
         print(profile.group(1), flush=True)
     finally:
         run.command([*adb, "shell", "pm", "clear", TEST], timeout=60, allowed=(0, 1)) if "adb" in locals() else None
@@ -87,4 +91,8 @@ def subprocess_run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("guest", help="Guest name: agent-pristinepage-t11-<12 hex>")
+    parser.add_argument("--apk", required=True, help="Retained test APK path relative to the worktree")
+    parser.add_argument("--sha256", required=True, help="Exact retained test APK SHA-256")
+    parser.add_argument("--case", default=DEFAULT_CASE, help="Instrumentation class#method")
+    parser.add_argument("--label", default="probe", help="Bounded evidence label")
     run_guest(parser.parse_args())
