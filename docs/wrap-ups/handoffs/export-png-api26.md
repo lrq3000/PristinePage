@@ -1,0 +1,42 @@
+# PNG export and API 26/27 PDF readback attempt - handoff
+
+Date: 2026-12-10. Branch `feat/export-png-api26`. Code candidate `ddaf010cb14374f72b5196d8cbcff0852116195c` (tested initial code `62211e3e98c56e7e8c3d938d39d7962ff009bc01`; `ddaf010c` adds only the review's `sBIT`-before-`PLTE` strictness, its container tests and a comment correction), based on sanitized `main` `b8bcc94c4d40b4dbb4aecce655a13f42fde0352a` (0.18.0, code 37). This is a bounded local slice; no push, merge, tag, version bump or publication was performed.
+
+## Scope and verdict
+
+PNG is now a first-class still-image format for the named album export path. A single reviewed page is a direct `.png`; multiple reviewed pages are an ordered ZIP of `.png` members. Names, MIME, frozen page order, reviewed metadata, the journal, Save as, FileProvider share/revocation and cancellation follow the existing JPEG/ZIP path. The final raster is opaque sRGB: source alpha is composited to white at import, and the closed PNG is independently decoded and compared exactly to the rendered RGB. The API 28 platform encoder's benign `sBIT` chunk is accepted only in its bounded 3/4-byte, 1..8 form; other unreviewed carriers stay refused.
+
+The API 26/27 PDF readback row is **not closed**. The available ARM64 API 26/27 AVDs failed to boot on this x86_64 Windows host, LDPlayer 9.5.39.0 is API 28 only, and no physical device was used. `AlbumPdf.readbackSupported` therefore stays at API 28 and the dialog hides PDF on API 26/27. The legacy API-level gate is host-tested; the API 26/27 PDF writer, readback and share were not run and have no legacy-device evidence.
+
+Receipt: [PNG/API 26-27 receipt](../../../validation/ui/t11-png-api26-receipt.md). Existing PDF receipt: [ordinary PDF/share](../../../validation/ui/t11-pdf-share-receipt.md).
+
+## Journeys and evidence
+
+| ID | Start -> action | Expected outcome | Observed | Status |
+| --- | --- | --- | --- | --- |
+| P1 | Album -> Export album -> PNG -> Create export | Ordered ZIP of PNG members, exact colors and opacity | `<title>_1.png`/`<title>_2.png` at 1024x640 and 576x1024; alpha 255; red/green centres; `OK (1 test)` 5.926 s | Device pass, LDPlayer API 28 |
+| P2 | Selected page -> Export selected -> PNG | Direct `.png`, no JPEG quality chips | `image/png` `<title>_2.png` at 576x1024; alpha 255; green centre | Device pass |
+| P3 | PNG codec controls | Alpha, color, metadata, CRC, wrong-pixel and cancellation boundaries | `OrdinaryPngExportTest` `OK (18 tests)` 0.141 s | Device pass |
+| P4 | Existing PDF/share journey | Unchanged API 28 PDF verification and provider lease | `OK (1 test)` 9.651 s | Device pass |
+| P5 | API 26/27 AVD | PDF readback and share on legacy API | No boot: `qemu-system-aarch64: PCI bus not available for hda`; no serial or test | Blocked, no evidence |
+| P6 | Real third-party destination, representative pages, performance/accessibility | Separate gates | Not run here | Not run |
+
+## Host checks
+
+Data 1,493 tests, image 345 tests (one known `UvDocCpuParityTest` skip) and app 436 tests, all 0 failures/0 errors. Lint was not rerun for this slice. The focused new cases cover PNG names, container MIME, format selection, named PNG settings, ZIP member order, PDF gate levels, and `sBIT` acceptance/refusal.
+
+## API 26/27 blocker
+
+Official `system-images;android-26;google_apis;arm64-v8a` and `system-images;android-27;google_apis;arm64-v8a` were installed. One AVD was created and launched both headless and windowed; QEMU exited before Android boot with the PCI/hda error above. The AVD was deleted and both images were uninstalled. An x86_64 image cannot install the arm64-v8a app APK without ARM translation. The exact images, attempts and cleanup are in the receipt. No API 26/27 PDF claim is made.
+
+## Operational incident
+
+`ldconsole add` selected index 2 while the allocator still recorded the sibling `agent-pristinepage-release-models-5a9501ba920c` guest at that index. The release-models process was not running and the record was stale, but it had not been released. The new guest replaced `vms/leidian2/data.vmdk` (previously about 2.94 GB) with a fresh 36 MB image; no backup exists. This is an operational loss outside the product code. The test guest was stopped, removed, and its storage absence verified; the sibling record must be reconciled by the coordinator. Do not treat the index-2 guest history as a product result.
+
+## Open items and next observations
+
+- API 26/27 PDF readback: exact ARM64 AVD or a verified ARM64-capable backend; then run the PDF/share journey and the writer/readback control before changing the gate.
+- PNG below API 28: not implemented; a different strict readback path would need its own evidence and contract.
+- Real third-party destination, picker-returned URI/`createDocument`, short-write/revoked-grant, representative fidelity, performance/accessibility and release gates remain separate.
+- PNG-specific Save as and FileProvider share/revocation were not separately exercised. The generic publication/provider paths are format-agnostic, the `.png` provider allowlist is host-tested, and the PDF device journey exercises the same lease/readback path; the grouped T-11 summary is not per-format device evidence.
+- Independent export/persistence review: **PASS WITH LIMITATIONS - 0 Critical, 0 Important, 4 Minor**; M-1 fixed at `ddaf010c`, M-2/M-3 corrected, M-4 documented. See [review dispositions](../../../validation/reviews/t11-png-api26-review-dispositions.md). No release acceptance follows.
