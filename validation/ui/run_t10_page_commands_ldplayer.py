@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import uuid
 
@@ -47,6 +48,12 @@ def run_guest(args):
     root = Path.cwd().resolve()
     need(re.fullmatch(r"agent-pristinepage-t10-[a-f0-9]{12}", args.guest), "Require the new T-10 guest name")
     need(not any(os.environ.get(key) for key in LOCAL_ADB_OVERRIDES), "Do not replace the local shared ADB server")
+    head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    need(re.fullmatch(r"[0-9a-f]{40}", head) is not None, "The source commit is unavailable")
+    dirty = subprocess.run(["git", "status", "--porcelain", "--", "app", "data", "core", "image-android", "gradle",
+                            "validation/ui/run_t10_page_commands_ldplayer.py"],
+                           capture_output=True, text=True, check=True).stdout.strip()
+    need(dirty == "", f"Product, test or runner sources are dirty:\n{dirty}")
     app = (root / "app/build/outputs/apk/debug/app-debug.apk").resolve(strict=True)
     test = (root / "app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk").resolve(strict=True)
     need(app.is_relative_to(root) and test.is_relative_to(root), "The two APKs must be built in this worktree")
@@ -58,6 +65,7 @@ def run_guest(args):
     (output / f"{prefix}-artifacts.json").write_text(json.dumps({
         "app": {"path": str(app), "sha256": app_sha, "bytes": app.stat().st_size},
         "test": {"path": str(test), "sha256": test_sha, "bytes": test.stat().st_size},
+        "sourceCommit": head, "sourceDirty": False,
     }, indent=2), encoding="utf-8")
     print(f"Evidence: {output}", flush=True)
 
@@ -65,7 +73,7 @@ def run_guest(args):
     ns = load_allocator(root, args.guest, output, owner)
     run = run_type(ns, purpose=PURPOSE, operation="T-10 page commands and batch cold readback")(prefix, None, 0)
     try:
-        run.prepare(True, None, True)
+        run.prepare(not args.reuse, None, not args.reuse)
         adb = [ns["ADB"], "-s", run.serial]
         verify_target(run, ns)
         for package, path, digest in ((APP, app, app_sha), (TEST, test, test_sha)):
@@ -108,7 +116,7 @@ def run_guest(args):
         need(run.command([*adb, "shell", "pidof", APP], allowed=(0, 1)).strip() != dead_pid,
              "The readback reused the dead process identity")
         run.save(run.path("run-complete.json"), {
-            "app": app_sha, "test": test_sha, "document": document, "deadPid": dead_pid,
+            "app": app_sha, "test": test_sha, "sourceCommit": head, "document": document, "deadPid": dead_pid,
             "journey": "OK (2 tests)", "batch": "OK (1 test)", "cold": "OK (1 test)",
         }, durable=True)
         print(json.dumps({"app": app_sha, "test": test_sha, "document": document, "deadPid": dead_pid}), flush=True)
@@ -118,6 +126,10 @@ def run_guest(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("guest", help="New unique guest name: agent-pristinepage-t10-<12 hex>")
+    parser.add_argument("guest", help="Guest name: agent-pristinepage-t10-<12 hex>")
+    parser.add_argument("--reuse", action="store_true", help="Reuse the already provisioned, released guest")
     run_guest(parser.parse_args())
+
+
+
 

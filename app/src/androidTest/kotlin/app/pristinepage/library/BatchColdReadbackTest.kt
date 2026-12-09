@@ -54,7 +54,8 @@ class BatchColdReadbackTest {
         for ((index, page) in pages.withIndex()) {
             val tag = "atelier-batch-page-${page.pageId.value}"
             grid.performScrollToNode(hasTestTag(tag))
-            compose.onNodeWithTag(tag).assertIsOn().assertTextContains("${turns[index]}° clockwise")
+            // The batch tile renders the composed quarter-turns as degrees.
+            compose.onNodeWithTag(tag).assertIsOn().assertTextContains("${turns[index] * 90}° clockwise")
         }
         val shadowPage = "atelier-batch-page-${pages[1].pageId.value}"
         grid.performScrollToNode(hasTestTag(shadowPage))

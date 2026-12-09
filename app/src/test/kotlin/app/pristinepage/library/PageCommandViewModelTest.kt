@@ -29,6 +29,7 @@ class PageCommandViewModelTest {
         f.owner.move(f.activation, f.overview(), f.pages[2].pageId, earlier = true)
         val expected = listOf(0, 2, 1, 3).map { f.pages[it].pageId }
         assertEquals(listOf(f.activation to (f.document to expected)), f.reorderCalls.map { it.first to (it.second to it.third) })
+        assertEquals(listOf(7L), f.reorderRevisions)
         assertEquals(PageCommandKind.MOVE, f.owner.noticeFor(f.activation, f.document, 8L)?.kind)
     }
 
@@ -122,6 +123,32 @@ class PageCommandViewModelTest {
         assertEquals(1, f.duplicateCalls.size)
     }
 
+    @Test fun aConfirmedCommandClearsAPreviousUnconfirmedState() = Fixture().use { f ->
+        f.failNextStorage = true
+        f.owner.duplicate(f.activation, f.overview(), f.pages[1].pageId)
+        assertTrue(f.owner.state.value.unconfirmed)
+        f.owner.duplicate(f.activation, f.overview(), f.pages[2].pageId)
+        assertFalse(f.owner.state.value.unconfirmed)
+        assertNull(f.owner.state.value.error)
+        assertEquals(PageCommandKind.DUPLICATE, f.owner.noticeFor(f.activation, f.document, 8L)?.kind)
+    }
+
+    @Test fun undoFromAnotherActivationIsRefusedWithoutAWrite() = Fixture().use { f ->
+        f.owner.duplicate(f.activation, f.overview(), f.pages[1].pageId)
+        val other = LibraryActivation(f.activation.libraryId, f.activation.number + 1)
+        f.owner.undo(other, f.document, 8L)
+        assertTrue(f.undoCalls.isEmpty())
+        assertEquals(OperationErrorCode.REVISION_CONFLICT, f.owner.state.value.error)
+    }
+
+    @Test fun anUnexpectedFailureIsReportedAsUnconfirmed() = Fixture().use { f ->
+        f.failNextUnexpected = true
+        f.owner.duplicate(f.activation, f.overview(), f.pages[1].pageId)
+        assertTrue(f.owner.state.value.unconfirmed)
+        assertNull(f.owner.state.value.notice)
+        assertEquals(listOf(f.activation), f.unconfirmedMutations)
+    }
+
     private class Fixture(
         conflict: Boolean = false,
         rejected: Boolean = false,
@@ -139,11 +166,14 @@ class PageCommandViewModelTest {
         private val undelivered = unconfirmed
         val duplicateCalls = mutableListOf<Triple<LibraryActivation, PageId, Long>>()
         val reorderCalls = mutableListOf<Triple<LibraryActivation, DocumentId, List<PageId>>>()
+        val reorderRevisions = mutableListOf<Long>()
         val removeCalls = mutableListOf<Triple<LibraryActivation, PageId, Long>>()
         val undoCalls = mutableListOf<Triple<LibraryActivation, UndoId, Long>>()
         val changes = mutableListOf<Pair<LibraryActivation, DocumentId>>()
         val unconfirmedMutations = mutableListOf<LibraryActivation>()
         var duplicateGate: CompletableDeferred<Unit>? = null
+        var failNextStorage = false
+        var failNextUnexpected = false
 
         val owner = PageCommandViewModel(
             duplicatePage = { activation, page, revision ->
@@ -153,6 +183,7 @@ class PageCommandViewModelTest {
             },
             reorderPages = { activation, document, revision, order ->
                 reorderCalls += Triple(activation, document, order)
+                reorderRevisions += revision
                 result(revision)
             },
             removePage = { activation, page, revision ->
@@ -169,6 +200,9 @@ class PageCommandViewModelTest {
         )
 
         private fun result(revision: Long): DocumentMutationResult = when {
+            failNextStorage -> { failNextStorage = false; throw RepositoryFailure(
+                OperationError(OperationErrorCode.STORAGE_FAILED, false, "page_mutation_delivery_unconfirmed", null)) }
+            failNextUnexpected -> { failNextUnexpected = false; throw IllegalStateException("synthetic") }
             conflict -> DocumentMutationResult.Conflict(revision + 1)
             rejected -> DocumentMutationResult.Rejected(OperationError(OperationErrorCode.RESOURCE_LIMIT, false, "document_page_limit", null))
             undelivered -> throw RepositoryFailure(
@@ -184,6 +218,8 @@ class PageCommandViewModelTest {
         override fun close() { job.cancel() }
     }
 }
+
+
 
 
 

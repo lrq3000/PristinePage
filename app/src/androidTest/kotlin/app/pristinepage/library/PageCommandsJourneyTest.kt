@@ -63,9 +63,9 @@ class PageCommandsJourneyTest {
         val moved = awaitRevision(graph, document, revision)
         revision = moved.document.documentRevision
         assertEquals(listOf(ids[0], ids[2], ids[1], ids[3]), moved.pages.map { it.pageId })
-        actions(ids[2])
-        compose.onNodeWithTag("page-action-later-${ids[2].value}").performClick()
-        compose.waitUntil(20_000) { compose.onAllNodesWithTag("page-command-undo").fetchSemanticsNodes().isNotEmpty() }
+        // The visible Undo, not a second manual move, restores the original order and consumes its notice.
+        noticeUndo()
+        compose.waitUntil(20_000) { compose.onAllNodesWithTag("page-command-undo").fetchSemanticsNodes().isEmpty() }
         val restored = awaitRevision(graph, document, revision)
         revision = restored.document.documentRevision
         assertEquals(ids, restored.pages.map { it.pageId })
@@ -87,7 +87,7 @@ class PageCommandsJourneyTest {
         val removeUndone = awaitRevision(graph, document, revision)
         assertEquals(ids, removeUndone.pages.map { it.pageId })
         assertEquals(4, removeUndone.pages.size)
-        assertEquals(4, library.state.value.document?.pages?.size)
+        compose.waitUntil(20_000) { library.state.value.document?.pages?.size == 4 }
         fixture.assertSourcesUnchanged()
     }
 

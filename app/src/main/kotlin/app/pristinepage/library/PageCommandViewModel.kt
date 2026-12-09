@@ -121,7 +121,7 @@ internal class PageCommandViewModel(
     fun undo(activation: LibraryActivation, document: DocumentId, currentRevision: Long) {
         val notice = mutable.value.notice ?: return
         if (mutable.value.busy) return
-        if (notice.document != document || notice.revision != currentRevision || notice.undoId == null) {
+        if (notice.activation != activation || notice.document != document || notice.revision != currentRevision || notice.undoId == null) {
             mutable.value = mutable.value.copy(error = OperationErrorCode.REVISION_CONFLICT)
             return
         }
@@ -139,7 +139,7 @@ internal class PageCommandViewModel(
                 }
             } catch (canceled: CancellationException) { throw canceled }
             catch (failure: RepositoryFailure) { showFailure(activation, failure.error) }
-            catch (_: Exception) { mutable.value = mutable.value.copy(error = OperationErrorCode.STORAGE_FAILED) }
+            catch (_: Exception) { showFailure(activation, OperationError(OperationErrorCode.STORAGE_FAILED, true, "page_command_unexpected_failure", null)) }
             finally { mutable.value = mutable.value.copy(busy = false) }
         }
     }
@@ -160,7 +160,7 @@ internal class PageCommandViewModel(
         operation: suspend (Long) -> DocumentMutationResult,
     ) {
         if (mutable.value.busy) return
-        mutable.value = mutable.value.copy(busy = true, pendingRemove = null, error = null)
+        mutable.value = mutable.value.copy(busy = true, pendingRemove = null, error = null, unconfirmed = false, notice = null)
         commands.launch {
             try {
                 currentCoroutineContext().ensureActive()
@@ -177,7 +177,7 @@ internal class PageCommandViewModel(
                 }
             } catch (canceled: CancellationException) { throw canceled }
             catch (failure: RepositoryFailure) { showFailure(activation, failure.error) }
-            catch (_: Exception) { mutable.value = mutable.value.copy(error = OperationErrorCode.STORAGE_FAILED) }
+            catch (_: Exception) { showFailure(activation, OperationError(OperationErrorCode.STORAGE_FAILED, true, "page_command_unexpected_failure", null)) }
             finally { mutable.value = mutable.value.copy(busy = false) }
         }
     }
@@ -193,6 +193,7 @@ internal class PageCommandViewModel(
         } else mutable.value = mutable.value.copy(error = error.code)
     }
 }
+
 
 
 

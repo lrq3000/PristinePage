@@ -326,9 +326,11 @@ import kotlinx.coroutines.launch
                                     if (pageCommands.unconfirmed) stringResource(R.string.page_command_unconfirmed)
                                     else if (pageCommands.error == OperationErrorCode.REVISION_CONFLICT) stringResource(R.string.page_command_changed)
                                     else errorText(checkNotNull(pageCommands.error)),
+                                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                                     color = MaterialTheme.colorScheme.error,
                                 )
-                                TextButton(onClick = { session.accept(LibraryEvent.RefreshAlbum) }, enabled = !pageCommands.busy,
+                                TextButton(onClick = { session.accept(LibraryEvent.RefreshAlbum); onDismissPageCommand() },
+                                    enabled = !pageCommands.busy,
                                     modifier = Modifier.testTag("page-command-refresh")) {
                                     Text(stringResource(R.string.page_command_refresh))
                                 }
