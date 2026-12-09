@@ -439,6 +439,9 @@ class AlbumExportJourneyTest {
             }
             awaitEnabled("album-export-all")
             compose.onNodeWithTag("album-export-all").assertIsEnabled().performClick()
+            // The dialog composes before its page list and busy state settle; a
+            // disabled chip would ignore the click and leave the default format.
+            awaitEnabled("album-export-format-pdf")
             compose.onNodeWithTag("album-export-format-pdf").performClick().assertIsSelected()
             awaitEnabled("album-export-generate")
             compose.onNodeWithTag("album-export-generate").performClick()
