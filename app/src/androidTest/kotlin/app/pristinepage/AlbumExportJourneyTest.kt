@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -14,6 +15,7 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.view.InputDevice
@@ -491,10 +493,15 @@ class AlbumExportJourneyTest {
             val export = ViewModelProvider(compose.activity)[AlbumExportViewModel::class.java]
             clearDestinations()
             val destinationUri = seedDestination("$title.pdf", null)
+            assertDocumentDestination(context, destinationUri)
             val saveAs = saveAsPicker(context, export, "application/pdf")
             assertEquals("$title.pdf", saveAs.title)
             completeSaveAs(context, export, saveAs, destinationUri)
-            assertEquals(ExportNotice.SAVED, export.state.value.notice)
+            assertEquals("notice=${export.state.value.notice} error=${export.state.value.error?.code} " +
+                "busy=${export.state.value.busy} waiting=${export.state.value.waitingForTarget} " +
+                "filename=${export.state.value.filename} library=${library.state.value.activation} " +
+                "expected=${graph.activation}",
+                ExportNotice.SAVED, export.state.value.notice)
             assertEquals("$title.pdf", export.state.value.filename)
             val destinationBytes = readDestination(context, destinationUri)
             assertEquals(exportSha, sha256(destinationBytes))
@@ -523,6 +530,7 @@ class AlbumExportJourneyTest {
 
             val existing = "existing destination bytes".toByteArray()
             val conflictUri = seedDestination("conflict.pdf", existing)
+            assertDocumentDestination(context, conflictUri)
             val conflict = saveAsPicker(context, export, "application/pdf")
             completeSaveAs(context, export, conflict, conflictUri)
             assertEquals(ExportNotice.PARTIAL_OUTPUT, export.state.value.notice)
@@ -530,6 +538,7 @@ class AlbumExportJourneyTest {
             assertEquals("$title.pdf", export.state.value.filename)
 
             val failureUri = seedDestination("failure.pdf", null)
+            assertDocumentDestination(context, failureUri)
             failNextDestinationWrite()
             val failure = saveAsPicker(context, export, "application/pdf")
             completeSaveAs(context, export, failure, failureUri)
@@ -706,10 +715,15 @@ class AlbumExportJourneyTest {
             // Save as writes the exact selected PDF through the platform document contract to a local provider.
             clearDestinations()
             val destinationUri = seedDestination("$title.pdf", null)
+            assertDocumentDestination(context, destinationUri)
             val saveAs = saveAsPicker(context, export, "application/pdf")
             assertEquals("$title.pdf", saveAs.title)
             completeSaveAs(context, export, saveAs, destinationUri)
-            assertEquals(ExportNotice.SAVED, export.state.value.notice)
+            assertEquals("notice=${export.state.value.notice} error=${export.state.value.error?.code} " +
+                "busy=${export.state.value.busy} waiting=${export.state.value.waitingForTarget} " +
+                "filename=${export.state.value.filename} library=${library.state.value.activation} " +
+                "expected=${graph.activation}",
+                ExportNotice.SAVED, export.state.value.notice)
             val destinationBytes = readDestination(context, destinationUri)
             assertEquals(pdfSha, sha256(destinationBytes))
             File(witness, "selected-destination.pdf").writeBytes(destinationBytes)
@@ -974,6 +988,14 @@ class AlbumExportJourneyTest {
     private fun readDestination(context: Context, uri: Uri): ByteArray =
         context.contentResolver.openInputStream(uri)!!.use { it.readBytes() }
 
+    private fun assertDocumentDestination(context: Context, uri: Uri) {
+        assertTrue("The synthetic destination is not a document URI: $uri",
+            DocumentsContract.isDocumentUri(context, uri))
+        assertEquals("The synthetic destination lacks a write grant: $uri", PackageManager.PERMISSION_GRANTED,
+            context.checkUriPermission(uri, Process.myPid(), Process.myUid(),
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION))
+    }
+
     private fun saveAsPicker(context: Context, export: AlbumExportViewModel, type: String): SaveAsLaunch {
         compose.onNodeWithTag("album-export-save-as").assertIsEnabled().performClick()
         compose.waitUntil(10_000) { export.state.value.waitingForTarget }
@@ -1020,6 +1042,9 @@ class AlbumExportJourneyTest {
     }
 
     private fun completeSaveAs(context: Context, export: AlbumExportViewModel, launch: SaveAsLaunch, uri: Uri?) {
+        assertEquals(launch.publicationId, export.state.value.publicationId)
+        assertTrue("The save-as picker is no longer waiting", export.state.value.waitingForTarget)
+        assertNull("The launch intent is still unconsumed", export.state.value.launch)
         val data = uri?.let {
             Intent().setData(it).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         }
