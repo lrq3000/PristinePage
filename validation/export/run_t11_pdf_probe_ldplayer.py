@@ -58,6 +58,9 @@ def run_guest(args):
         adb = [ns["ADB"], "-s", run.serial]
         need(run.owned().get("api") == 28, "The PDF profile requires API 28")
         verify_target(run, ns)
+        # The app test pair may have installed the same test package with a
+        # different target; remove it before the image self-target APK.
+        run.command([*adb, "shell", "pm", "uninstall", TEST], timeout=60, allowed=(0, 1))
         installed = run.command([*adb, "install", "-r", "--no-streaming", str(apk)], timeout=240)
         need(installed.strip().splitlines()[-1:] == ["Success"], "The image test APK install was not acknowledged")
         need(run.installed_hash(TEST) == sha(apk), "Installed image test APK is not byte-identical")
