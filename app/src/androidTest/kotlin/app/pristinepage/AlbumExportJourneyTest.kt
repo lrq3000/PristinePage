@@ -1147,10 +1147,21 @@ class AlbumExportJourneyTest {
             val root = automation.rootInActiveWindow
             val nodes = root?.findAccessibilityNodeInfosByText(label)?.filter { it.isVisibleToUser }.orEmpty()
             for (node in nodes) {
+                // A chooser row is handled by its ListView, not by a clickable text node. Tap the
+                // nearest row-sized ancestor so the touch lands on the recipient, not the list.
                 var target: AccessibilityNodeInfo? = node
-                while (target != null && !target.isClickable) target = target.parent
-                if (target != null && target.isEnabled) {
-                    tapNode(automation, target)
+                var row: AccessibilityNodeInfo? = null
+                while (target != null) {
+                    val bounds = Rect().also(target::getBoundsInScreen)
+                    if (!bounds.isEmpty && bounds.height() in 1..320) {
+                        row = target
+                        break
+                    }
+                    target = target.parent
+                }
+                val bounds = Rect().also((row ?: node)::getBoundsInScreen)
+                if (!bounds.isEmpty) {
+                    tapBounds(automation, bounds)
                     return true
                 }
             }
@@ -1159,9 +1170,7 @@ class AlbumExportJourneyTest {
         return false
     }
 
-    private fun tapNode(automation: android.app.UiAutomation, node: AccessibilityNodeInfo) {
-        val bounds = Rect().also(node::getBoundsInScreen)
-        check(!bounds.isEmpty)
+    private fun tapBounds(automation: android.app.UiAutomation, bounds: Rect) {
         val time = SystemClock.uptimeMillis()
         for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
             val event = MotionEvent.obtain(time, SystemClock.uptimeMillis(), action, bounds.exactCenterX(), bounds.exactCenterY(), 0)
