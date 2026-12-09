@@ -2,9 +2,11 @@ package app.pristinepage
 
 import android.app.Activity
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
@@ -14,6 +16,11 @@ import android.graphics.Rect
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
@@ -53,6 +60,7 @@ import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipInputStream
@@ -960,28 +968,42 @@ class AlbumExportJourneyTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val testPackage = InstrumentationRegistry.getInstrumentation().context.packageName
         val requestId = UUID.randomUUID().toString()
-        val received = AtomicReference<Bundle?>()
-        val latch = CountDownLatch(1)
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(receiverContext: Context, intent: Intent) {
-                if (intent.getStringExtra("requestId") == requestId) {
-                    received.set(intent.extras)
-                    latch.countDown()
-                }
+        val replies = LinkedBlockingQueue<Bundle>()
+        val reply = Messenger(Handler(Looper.getMainLooper()) { message ->
+            message.data?.let { replies.put(it) }
+            true
+        })
+        val connected = CountDownLatch(1)
+        var remote: Messenger? = null
+        val connection = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+                remote = Messenger(binder)
+                connected.countDown()
+            }
+
+            override fun onServiceDisconnected(name: ComponentName) {
+                connected.countDown()
             }
         }
-        context.registerReceiver(receiver, IntentFilter(CONTROL_RESULT_ACTION))
+        check(context.bindService(Intent().setClassName(testPackage, CONTROL_SERVICE), connection,
+            Context.BIND_AUTO_CREATE)) { "The synthetic export control service is unavailable" }
         try {
-            val intent = Intent().setClassName(testPackage, CONTROL_SERVICE)
-                .putExtra("action", action)
-                .putExtra("requestId", requestId)
-                .putExtra("appPackage", context.packageName)
-                .putExtras(extras)
-            checkNotNull(context.startService(intent)) { "The synthetic export control service is unavailable" }
-            check(latch.await(20, TimeUnit.SECONDS)) { "The synthetic export control service did not respond" }
-            return checkNotNull(received.get())
+            check(connected.await(20, TimeUnit.SECONDS)) { "The synthetic export control service did not connect" }
+            val message = Message.obtain(null, CONTROL_MESSAGE).apply {
+                data = Bundle().apply {
+                    putString("action", action)
+                    putString("requestId", requestId)
+                    putString("appPackage", context.packageName)
+                    putAll(extras)
+                }
+                replyTo = reply
+            }
+            checkNotNull(remote).send(message)
+            return checkNotNull(replies.poll(20, TimeUnit.SECONDS)) {
+                "The synthetic export control service did not respond"
+            }
         } finally {
-            context.unregisterReceiver(receiver)
+            context.unbindService(connection)
         }
     }
 
@@ -1271,7 +1293,7 @@ class AlbumExportJourneyTest {
 
     private companion object {
         const val DESTINATION_AUTHORITY = "com.pristinepage.export.fixture.documents"
-        const val CONTROL_RESULT_ACTION = "app.pristinepage.debug.EXPORT_CONTROL_RESULT"
+        const val CONTROL_MESSAGE = 1
         const val CONTROL_SERVICE = "app.pristinepage.testing.ExportDestinationControlService"
         const val RECIPIENT_ACTION = "app.pristinepage.debug.SHARE_RECEIVED"
         const val RECIPIENT_LABEL = "PristinePage QA receiver"

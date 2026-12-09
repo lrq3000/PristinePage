@@ -4,7 +4,12 @@ import android.app.Service;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
+import android.os.Message;
+import android.os.Messenger;
+import android.os.RemoteException;
 import android.provider.DocumentsContract;
 
 import java.io.File;
@@ -16,41 +21,50 @@ import java.util.Collections;
 
 /**
  * Test APK only. The app cannot call a MANAGE_DOCUMENTS-protected provider's
- * control method, so this exported service runs in the same UID as the test
- * provider, seeds its cache, grants the selected document URI to the app across
- * UIDs, and broadcasts the result. It removes no app data and is absent from
- * the production source set.
+ * control method, so this exported bound service runs in the same UID as the
+ * test provider, seeds its cache, grants the selected document URI to the app
+ * across UIDs, and replies through a Messenger. It removes no app data and is
+ * absent from the production source set.
  */
 public final class ExportDestinationControlService extends Service {
-    public static final String ACTION_RESULT = "app.pristinepage.debug.EXPORT_CONTROL_RESULT";
+    static final int CONTROL = 1;
     private static final String AUTHORITY = "com.pristinepage.export.fixture.documents";
+    private final Messenger messenger = new Messenger(new Handler(Looper.getMainLooper(), this::handle));
 
     @Override
     public IBinder onBind(Intent intent) {
-        return null;
+        return messenger.getBinder();
     }
 
-    @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent == null) {
-            stopSelf(startId);
-            return START_NOT_STICKY;
-        }
-        Bundle result = new Bundle();
-        String requestId = intent.getStringExtra("requestId");
-        String appPackage = intent.getStringExtra("appPackage");
-        result.putString("requestId", requestId);
+    private boolean handle(Message message) {
+        if (message.what != CONTROL || message.replyTo == null) return false;
+        Bundle result = control(message.getData());
+        Message reply = Message.obtain(null, CONTROL);
+        reply.setData(result);
         try {
+            message.replyTo.send(reply);
+        } catch (RemoteException ignored) {
+            // The test process can disappear while a control reply is in flight.
+        }
+        return true;
+    }
+
+    private Bundle control(Bundle request) {
+        Bundle result = new Bundle();
+        result.putString("requestId", request == null ? null : request.getString("requestId"));
+        try {
+            if (request == null) throw new IOException("Missing control request");
+            String appPackage = request.getString("appPackage");
             File directory = new File(getCacheDir(), "export-destinations");
             if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("Export directory unavailable");
-            String action = intent.getStringExtra("action");
+            String action = request.getString("action");
             if ("seed".equals(action)) {
-                String name = intent.getStringExtra("name");
+                String name = request.getString("name");
                 if (!safe(name)) throw new IOException("Invalid export name");
                 File file = new File(directory, name);
                 if (file.exists() && !file.delete()) throw new IOException("Existing target could not be replaced");
-                if (intent.hasExtra("text")) {
-                    byte[] bytes = intent.getStringExtra("text").getBytes(StandardCharsets.UTF_8);
+                if (request.containsKey("text")) {
+                    byte[] bytes = request.getString("text").getBytes(StandardCharsets.UTF_8);
                     try (FileOutputStream stream = new FileOutputStream(file)) {
                         stream.write(bytes);
                     }
@@ -85,9 +99,7 @@ public final class ExportDestinationControlService extends Service {
             result.putBoolean("ok", false);
             result.putString("error", failure.getClass().getSimpleName() + ": " + failure.getMessage());
         }
-        if (appPackage != null) sendBroadcast(new Intent(ACTION_RESULT).setPackage(appPackage).putExtras(result));
-        stopSelf(startId);
-        return START_NOT_STICKY;
+        return result;
     }
 
     private static boolean safe(String name) {
