@@ -69,7 +69,7 @@ def run_guest(args):
                               f"{TEST}/androidx.test.runner.AndroidJUnitRunner"], timeout=420)
         (output / "instrumentation.txt").write_text(result, encoding="utf-8")
         need(re.search(r"(?m)^OK \(1 test\)[ \r]*$", result), "The PDF probe case did not pass")
-        profile = re.search(r"(?ms)^INSTRUMENTATION_RESULT: pristinepage_pdf_profile=(.*?)(?=^\w|\Z)", result)
+        profile = re.search(r"(?ms)^INSTRUMENTATION_RESULT: pristinepage_pdf_profile=(.*?)(?=^INSTRUMENTATION_(?:STATUS|CODE|RESULT)|\Z)", result)
         need(profile is not None, "The instrumentation profile string is missing")
         (output / "profile.txt").write_text(profile.group(1), encoding="utf-8")
         run.save(run.path("profile.json"), {"sourceCommit": head, "apk": sha(apk),

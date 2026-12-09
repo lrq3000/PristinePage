@@ -94,12 +94,41 @@ internal class AlbumPdf(private val budget: ImageAllocationBudget) {
         val h = size.height
         val expected = IntArray(w * h)
         val sample = PageSample(points, size, expected)
-        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        // Render the placed page at its natural 2 px/point raster, including white
+        // margins, then area-average it to the compact comparison sample. A Canvas
+        // bilinear downscale is not equivalent to PDF's area filter and rejected
+        // correctly written noise pages; the measured diagnostic showed the box
+        // average matching PdfRenderer within one channel level at every scale.
+        val natural = Bitmap.createBitmap(points.width * 2, points.height * 2, Bitmap.Config.ARGB_8888)
         try {
-            bitmap.eraseColor(Color.WHITE)
-            Canvas(bitmap).apply { concat(sample.transform()); drawBitmap(raster, null, rect, paint) }
-            bitmap.getPixels(expected, 0, w, 0, 0, w, h)
-        } finally { bitmap.recycle() }
+            natural.eraseColor(Color.WHITE)
+            Canvas(natural).apply { scale(2f, 2f); drawBitmap(raster, null, rect, paint) }
+            val sw = natural.width
+            val sh = natural.height
+            val source = IntArray(sw * sh)
+            natural.getPixels(source, 0, sw, 0, 0, sw, sh)
+            for (y in 0 until h) {
+                val y0 = y * sh / h
+                val y1 = ((y + 1) * sh / h).coerceAtLeast(y0 + 1)
+                for (x in 0 until w) {
+                    val x0 = x * sw / w
+                    val x1 = ((x + 1) * sw / w).coerceAtLeast(x0 + 1)
+                    var r = 0L
+                    var g = 0L
+                    var b = 0L
+                    var count = 0
+                    for (yy in y0 until y1) for (xx in x0 until x1) {
+                        val pixel = source[yy * sw + xx]
+                        r += pixel shr 16 and 255
+                        g += pixel shr 8 and 255
+                        b += pixel and 255
+                        count++
+                    }
+                    expected[y * w + x] = (0xff shl 24) or ((r / count).toInt() shl 16) or
+                        ((g / count).toInt() shl 8) or (b / count).toInt()
+                }
+            }
+        } finally { natural.recycle() }
         return sample
     }
 
@@ -155,7 +184,10 @@ internal class AlbumPdf(private val budget: ImageAllocationBudget) {
             }
             val pixels = sizes.sumOf { it.width.toLong() * it.height }
             if (pixels > 2_097_152L) refuse(OperationErrorCode.RESOURCE_LIMIT, "export_pdf_envelope")
-            // Charge writer/recordings until native close, plus samples and a conservative current-page readback allowance. Neither coefficient is a measured device bound.
+            // Charge writer/recordings and the current page's natural-scale sampling
+            // transient until native close, plus compact expected samples and a
+            // current-page readback allowance. Neither coefficient is a measured
+            // physical bound; the API 28 profile probe records the observed peak.
             return Cost(16L * pixels + 4L * 1024 * 1024, 8L * sizes.maxOf { it.pixelCount } + 4L * 1024 * 1024)
         }
 
