@@ -62,6 +62,8 @@ class BatchColdReadbackTest {
         val colorPage = "atelier-batch-page-${pages[2].pageId.value}"
         grid.performScrollToNode(hasTestTag(colorPage))
         compose.onNodeWithTag(colorPage).assertTextContains("Color Boost")
+        Unit
     }
 }
+
 

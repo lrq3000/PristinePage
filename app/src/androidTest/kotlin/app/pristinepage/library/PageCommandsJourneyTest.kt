@@ -63,14 +63,12 @@ class PageCommandsJourneyTest {
         val moved = awaitRevision(graph, document, revision)
         revision = moved.document.documentRevision
         assertEquals(listOf(ids[0], ids[2], ids[1], ids[3]), moved.pages.map { it.pageId })
-        dismissNotice()
         actions(ids[2])
         compose.onNodeWithTag("page-action-later-${ids[2].value}").performClick()
         compose.waitUntil(20_000) { compose.onAllNodesWithTag("page-command-undo").fetchSemanticsNodes().isNotEmpty() }
         val restored = awaitRevision(graph, document, revision)
         revision = restored.document.documentRevision
         assertEquals(ids, restored.pages.map { it.pageId })
-        dismissNotice()
 
         // Removal is confirmed; Cancel is a real no-write exit.
         actions(ids[1])
@@ -173,11 +171,6 @@ class PageCommandsJourneyTest {
         compose.onNodeWithTag("page-command-undo").assertIsDisplayed().performClick()
     }
 
-    private fun dismissNotice() {
-        grid.performScrollToNode(hasTestTag("page-command-dismiss"))
-        compose.onNodeWithTag("page-command-dismiss").assertIsDisplayed().performClick()
-    }
-
     private fun refreshNotice() {
         grid.performScrollToNode(hasTestTag("page-command-refresh"))
         compose.onNodeWithTag("page-command-refresh").assertIsDisplayed().performClick()
@@ -204,5 +197,6 @@ class PageCommandsJourneyTest {
         }
     }
 }
+
 
 
