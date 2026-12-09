@@ -1,0 +1,78 @@
+# Testing-track and rollout plan
+
+This plan is for the operator's Play Console actions after the release blockers are resolved. It does not authorize a track upload or a production release. Feature acceptance is owned by T-01–T-11 and is not re-run here; the testing tracks check distribution, install/update, policy and release behavior.
+
+## Track sequence
+
+| Stage | Track | Purpose | Exit criteria |
+| --- | --- | --- | --- |
+| 0 | Local only | Exact AAB/APK inspection and operator review | This package reviewed; rights, signing and scope blockers dispositioned |
+| 1 | Internal testing | Fast install/update and policy check with a small trusted group | Signed upload accepted; install/update on the internal track; no immediate crash/ANR; listing preview and data-safety form consistent |
+| 2 | Closed testing (alpha) | Bounded external validation and Play review feedback | The closed-testing requirement that applies to the account is met; no release-blocking crash, data-loss or policy finding; store listing assets approved |
+| 3 | Open testing (optional beta) | Wider optional testing if the operator wants it | No new release blocker; feedback triaged; rollout decision recorded |
+| 4 | Production staged rollout | Percentage-based release | 5% → 20% → 50% → 100%, with halt criteria below |
+
+A new personal Play developer account may be subject to a closed-testing requirement (tester count and duration) before production access. Recheck the current requirement in Play Console at submission; this plan does not assert a specific number or duration.
+
+## Internal testing checklist
+
+- [ ] Resolve the release blockers in [`README.md`](README.md): rights/notices, U-01 neural distribution, API 26/27 export and PNG scope.
+- [ ] Create the production upload key outside the repository; enroll in Play App Signing; record the upload certificate SHA-256.
+- [ ] Sign a copy of the exact AAB with the upload key; verify with `jarsigner -verify`; do not overwrite the retained unsigned receipt artifact.
+- [ ] Upload to internal testing with a new version code only if the binary changes; do not reuse version code 37 for a different binary.
+- [ ] Complete App content: privacy policy URL, ads, app access, content rating, target audience, data safety, government/financial/health/news declarations.
+- [ ] Verify the store listing preview: title, short/full description, icon, screenshots, category, contact details.
+- [ ] Install from the internal track on a clean device/emulator and update over an older internal build. Confirm the application ID, version, signature and data behavior.
+- [ ] Run the Play pre-launch report and review crashes, ANRs, accessibility and screenshot captures. Pre-launch devices are a distribution check, not a substitute for the owning feature evidence.
+- [ ] Confirm the offline behavior: no network permission, import/edit/save/reopen/export/OCR work with only installed assets.
+- [ ] Confirm backup is disabled and exported files are the user's portability route.
+
+## Closed testing checklist
+
+- [ ] Use a representative group of testers; do not target children.
+- [ ] Exercise the ordinary journeys on the signed build: import/capture, correct, save/reopen, OCR/search, export PDF/JPEG/ZIP, share, delete album, cancel/interruption recovery.
+- [ ] Exercise the known limits explicitly: API 26/27 export refusal (if still supported), PNG absence, real third-party share destinations, selected-folder commands, cold-process recovery.
+- [ ] Review Play Console vitals for crashes/ANRs; no app telemetry is collected by the app, so use Play/system vitals and tester reports.
+- [ ] Confirm the privacy policy, data safety answers and content rating still match the build.
+- [ ] Record every finding with build hash, device/API, reproduction and disposition.
+
+## Production rollout
+
+| Step | Percentage | Duration / gate |
+| --- | --- | --- |
+| 1 | 5% | At least one full day or the operator's chosen observation window; no release-blocking crash/ANR or data-loss report |
+| 2 | 20% | Same gate; review vitals and support reports |
+| 3 | 50% | Same gate |
+| 4 | 100% | Only after the prior steps show no release blocker |
+
+The exact observation windows are operator decisions; do not claim a measured crash-free rate without Play Console data.
+
+## Halt and rollback criteria
+
+Halt the rollout and investigate if any of the following occurs:
+
+- A crash or ANR attributable to the release on an ordinary journey.
+- Data loss, source overwrite, wrong-document export, or a committed metadata/file mismatch.
+- An unexpected network permission or transmission, or a backup/transfer path that exposes app data.
+- A privacy-policy, data-safety or content-rating mismatch.
+- A share/export that exposes a path outside the intended provider grant.
+- A rights/notice challenge or a store-policy enforcement notice.
+
+Rollback is a staged-rollout halt plus a fixed AAB with a higher version code. Play does not offer an instant universal un-publish; users who already installed the release retain it until they update or uninstall. Keep the previous AAB and its receipts. Do not reuse a version code for different bytes.
+
+## Evidence and release-record fields
+
+For every track action, record:
+
+- Track, version name/code, AAB SHA-256, upload certificate SHA-256 and app signing certificate SHA-256.
+- Play Console release status and rollout percentage.
+- Pre-launch report ID and the reviewed devices/APIs.
+- Tester group size and the closed-testing requirement status, if applicable.
+- Every halt/rollback decision with the finding and the fix.
+
+## Limits stated up front
+
+- The T-12 build was inspected locally; no Play Console upload or track run occurred.
+- Emulator/LDPlayer evidence is sufficient for feature validation under U-07, not for physical performance, thermal, OEM, representative-page fidelity or all-device compatibility.
+- The app has no telemetry, so production monitoring relies on Play Console vitals, system crash reporting and user reports; do not claim an in-app analytics dashboard.
+- The five draft screenshots are not a substitute for the final store asset review.

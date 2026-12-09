@@ -1,0 +1,5 @@
+android.permission.CAMERA
+android.permission.FOREGROUND_SERVICE
+android.permission.RECEIVE_BOOT_COMPLETED
+android.permission.WAKE_LOCK
+app.pristinepage.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION

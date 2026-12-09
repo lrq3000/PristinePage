@@ -1,0 +1,1 @@
+No META-INF signature entries: the release AAB is unsigned. Production signing is not authorized.

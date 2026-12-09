@@ -1,0 +1,14 @@
+kind	name	exported	permission	authorities	grantUriPermissions
+activity	app.pristinepage.MainActivity	true			
+activity	com.anggrayudi.storage.EmptyActivity	false			
+service	androidx.camera.core.impl.MetadataHolderService	false			
+service	androidx.work.impl.background.systemjob.SystemJobService	true	android.permission.BIND_JOB_SERVICE		
+service	androidx.work.impl.foreground.SystemForegroundService	false			
+service	androidx.room.MultiInstanceInvalidationService	false			
+receiver	androidx.work.impl.utils.ForceStopRunnable$BroadcastReceiver	false			
+receiver	androidx.work.impl.background.systemalarm.RescheduleReceiver	false			
+receiver	androidx.work.impl.diagnostics.DiagnosticsReceiver	true	android.permission.DUMP		
+receiver	androidx.profileinstaller.ProfileInstallReceiver	true	android.permission.DUMP		
+provider	app.pristinepage.capture.CaptureStageProvider	false		app.pristinepage.capture-staging	false
+provider	app.pristinepage.export.FinishedExportProvider	false		app.pristinepage.finished-exports	true
+provider	androidx.startup.InitializationProvider	false		app.pristinepage.androidx-startup	

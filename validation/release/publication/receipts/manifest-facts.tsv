@@ -1,0 +1,13 @@
+key	value
+package	app.pristinepage
+versionCode	37
+versionName	0.18.0
+minSdkVersion	26
+targetSdkVersion	36
+allowBackup	false
+fullBackupContent	@xml/backup_rules
+dataExtractionRules	@xml/data_extraction_rules
+debuggable	(absent)
+extractNativeLibs	false
+largeHeap	true
+usesCleartextTraffic	(absent)

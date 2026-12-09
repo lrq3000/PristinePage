@@ -1,0 +1,85 @@
+{
+  "candidate": "f1a8943ab3888982e58f52dfa3e69c2d54a9e648",
+  "artifact": "app/build/outputs/bundle/release/app-release.aab",
+  "bytes": 226964260,
+  "sha256": "2541858ad858226c02c9805e4814563b35880fd130036c8709f3c016921d3391",
+  "entries": 633,
+  "compressed_total": 226826598,
+  "uncompressed_total": 468486940,
+  "base_compressed": 213030198,
+  "base_uncompressed": 432030819,
+  "native_libs": [
+    {
+      "path": "base/lib/arm64-v8a/libandroidx.graphics.path.so",
+      "bytes": 10096,
+      "compressed": 4386,
+      "sha256": "41e9a793c43a0f4fddb19e33f346bace464f30f888ba7b9eaf96294ea115bfb6"
+    },
+    {
+      "path": "base/lib/arm64-v8a/libimage_processing_util_jni.so",
+      "bytes": 32528,
+      "compressed": 15588,
+      "sha256": "0292b063fafccf734472cbb59588e756c2dbca907c72021ba6fbf126385508a2"
+    },
+    {
+      "path": "base/lib/arm64-v8a/libjpeg.so",
+      "bytes": 305216,
+      "compressed": 160606,
+      "sha256": "f8e9fbc6e6d3e26750e951611685fce67e654d26b9945b48c87ea65257aca97e"
+    },
+    {
+      "path": "base/lib/arm64-v8a/libleptonica.so",
+      "bytes": 3030976,
+      "compressed": 1317218,
+      "sha256": "6d6d1d6063df2f71ab1c97106c17ea403615911f548b66d972f8a43f51dcbde3"
+    },
+    {
+      "path": "base/lib/arm64-v8a/libonnxruntime.so",
+      "bytes": 36307776,
+      "compressed": 13739662,
+      "sha256": "580c8a2e25cde963e753dac1d0d3f52467016b7f4a52ce11a5d2800a0a1a3150"
+    },
+    {
+      "path": "base/lib/arm64-v8a/libonnxruntime4j_jni.so",
+      "bytes": 91808,
+      "compressed": 29232,
+      "sha256": "8b3d9427a9013a265987668b36332fa69967a761e90295c7bdca9a41c97c56bd"
+    },
+    {
+      "path": "base/lib/arm64-v8a/libpngx.so",
+      "bytes": 233864,
+      "compressed": 116022,
+      "sha256": "157e23fde3e7d836d0486aad218148faae83526b1fa1cc2f6530ce96192072fb"
+    },
+    {
+      "path": "base/lib/arm64-v8a/libsurface_util_jni.so",
+      "bytes": 4896,
+      "compressed": 1759,
+      "sha256": "a5c9d1928ea92ec7a94dff8cf666e7739cd734198b9f0ae1d4e28ea3c86516ba"
+    },
+    {
+      "path": "base/lib/arm64-v8a/libtesseract.so",
+      "bytes": 4264888,
+      "compressed": 1721029,
+      "sha256": "b2c7c35fb0e0ad91c9357ee3131b7dcf933ef7c146c513e02d8910c3e6d018d8"
+    }
+  ],
+  "native_libs_total_bytes": 44282048,
+  "ocr_asset_files": 132,
+  "ocr_asset_bytes": 345836572,
+  "tessdata_files": 124,
+  "tessdata_bytes": 344846851,
+  "tessdata_compressed": 180883244,
+  "notice_files": 8,
+  "notice_bytes": 989721,
+  "model_bytes_present": false,
+  "model_like_entries": [],
+  "has_bundle_config": true,
+  "has_base_manifest": true,
+  "meta_inf_signed": [],
+  "modules": [
+    "BUNDLE-METADATA",
+    "BundleConfig.pb",
+    "base"
+  ]
+}

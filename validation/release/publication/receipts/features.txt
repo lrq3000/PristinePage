@@ -1,0 +1,1 @@
+android.hardware.camera.any required=false
