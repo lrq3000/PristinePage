@@ -95,6 +95,10 @@ class OrdinaryPngContainerTest {
             "pHYs" to (be(3780) + be(3780) + byteArrayOf(1)), "eXIf" to identityLe,
         )
         read(png(*fields.map { chunk(it.first, it.second) }.toTypedArray(), data))
+        // RGBA uses four significant-bit bytes; the table order still keeps
+        // sBIT before PLTE/IDAT.
+        read(png(chunk("sBIT", byteArrayOf(8, 8, 8, 8)), data, header = ihdr(type = 6)))
+        refuses(png(chunk("PLTE", byteArrayOf(0, 0, 0)), chunk("sBIT", byteArrayOf(8, 8, 8)), data), "export_png_structure")
         for ((name, payload) in fields) {
             val field = chunk(name, payload)
             refuses(png(field, field, data), "export_png_structure")

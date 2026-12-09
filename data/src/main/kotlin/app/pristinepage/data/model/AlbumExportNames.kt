@@ -15,8 +15,9 @@ class AlbumExportNames(scope: AlbumExportScope) {
      * A single PNG is one direct `.png` image. A multi-page PNG export is an
      * ordered image set, so it uses the same `.zip` container convention as the
      * JPEG image ZIP; the members remain `.png` and are never re-encoded as
-     * JPEG. The returned name states the container, while [ExportSettings] and
-     * the artifact MIME state the actual member format.
+     * JPEG. The returned name states the container; the artifact MIME states
+     * `image/png` for one page or `application/zip` for an image set, and the
+     * export dialog states that the ZIP members are PNG.
      */
     fun file(format: ExportFormat): String = when (format) {
         ExportFormat.JPEG -> jpegs.single()

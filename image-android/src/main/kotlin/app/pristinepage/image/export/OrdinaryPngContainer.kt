@@ -86,7 +86,8 @@ internal class OrdinaryPngContainer(private val budget: ImageAllocationBudget) {
                         "eXIf" -> count == EXIF_LE.size.toLong()
                         else -> metadata()
                     }
-                    if (dataStarted || !singletons.add(kind) || (kind in COLOR_FIELDS && "PLTE" in singletons)) structure()
+                    if (dataStarted || !singletons.add(kind) || (kind in COLOR_FIELDS && "PLTE" in singletons) ||
+                        (kind == "sBIT" && "PLTE" in singletons)) structure()
                     if (!legalExtent) metadata()
                     val small = count.toInt()
                     cursor.read(small)
