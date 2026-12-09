@@ -582,6 +582,7 @@ class AlbumExportJourneyTest {
             awaitEnabled("album-export-selected")
             compose.onNodeWithText(context.getString(R.string.atelier_batch_selected, 1)).assertIsDisplayed()
             batchPage(third).performClick()
+            batchHeader()
             compose.onNodeWithText(context.getString(R.string.atelier_batch_selected, 2)).assertIsDisplayed()
             batchControl("rotate").performClick()
             batchControl("done").performClick()
@@ -595,10 +596,12 @@ class AlbumExportJourneyTest {
             compose.onNodeWithTag("original-page-${first.value}").performTouchInput { longClick() }
             awaitEnabled("album-export-selected")
             batchPage(third).performClick()
+            batchHeader()
             compose.onNodeWithText(context.getString(R.string.atelier_batch_selected, 2)).assertIsDisplayed()
 
             // Selected PDF: two pages in album order, with the saved quarter turns.
-            compose.onNodeWithTag("album-export-selected").performClick()
+            batchHeader()
+            compose.onNodeWithTag("album-export-selected").assertIsEnabled().performClick()
             compose.onNodeWithText(context.getString(R.string.album_export_count, 2)).assertExists()
             awaitEnabled("album-export-format-pdf")
             compose.onNodeWithTag("album-export-format-pdf").performClick().assertIsSelected()
@@ -660,8 +663,9 @@ class AlbumExportJourneyTest {
             compose.onNodeWithTag("album-export-close").performClick()
 
             // Selected ZIP: the same two pages and saved recipes under their album-position names.
+            batchHeader()
             awaitEnabled("album-export-selected")
-            compose.onNodeWithTag("album-export-selected").performClick()
+            compose.onNodeWithTag("album-export-selected").assertIsEnabled().performClick()
             compose.onNodeWithText(context.getString(R.string.album_export_count, 2)).assertExists()
             awaitEnabled("album-export-generate")
             compose.onNodeWithTag("album-export-generate").performClick()
@@ -694,10 +698,12 @@ class AlbumExportJourneyTest {
             compose.onNodeWithTag("album-export-close").performClick()
 
             // Selected single-page JPEG: only page 3, with its saved turn and position name.
+            batchHeader()
             awaitEnabled("album-export-selected")
             batchPage(first).performClick()
+            batchHeader()
             compose.onNodeWithText(context.getString(R.string.atelier_batch_selected, 1)).assertIsDisplayed()
-            compose.onNodeWithTag("album-export-selected").performClick()
+            compose.onNodeWithTag("album-export-selected").assertIsEnabled().performClick()
             compose.onNodeWithText(context.getString(R.string.album_export_count, 1)).assertExists()
             awaitEnabled("album-export-generate")
             compose.onNodeWithTag("album-export-generate").performClick()
@@ -794,6 +800,10 @@ class AlbumExportJourneyTest {
                 assertEquals(outputs[index].second, records[index].outputHeight)
             }
         }
+    }
+
+    private fun batchHeader() {
+        compose.onNodeWithTag("atelier-batch-pages").performScrollToNode(hasTestTag("album-export-selected"))
     }
 
     private fun batchPage(pageId: PageId): SemanticsNodeInteraction {
