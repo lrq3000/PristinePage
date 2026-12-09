@@ -64,4 +64,21 @@ class TiffOrientationTest {
         assertEquals(1, read(tiff(entries = listOf(intArrayOf(0xa001, 3, 1, 1)))))
         reject(OperationErrorCode.UNSUPPORTED_FORMAT, tiff(entries = listOf(intArrayOf(0xa001, 3, 1, 2))))
     }
+
+    @Test fun uncalibratedCameraColorSpaceIsAcceptedOnlyForCameraJpeg() {
+        val cls = Class.forName("app.pristinepage.image.decode.TiffOrientation")
+        val inspect = cls.declaredMethods.single { it.name.startsWith("inspect") && it.parameterCount == 4 }
+        fun camera(bytes: ByteArray): Int {
+            val metadata = try {
+                inspect.invoke(cls.getField("INSTANCE").get(null), bytes, {}, true, false)
+            } catch (failure: InvocationTargetException) { throw failure.targetException }
+            return metadata.javaClass.getDeclaredMethod("getOrientation").apply { isAccessible = true }.invoke(metadata) as Int
+        }
+        val uncalibrated = tiff(entries = listOf(intArrayOf(0x112, 3, 1, 6), intArrayOf(0xa001, 3, 1, 65535)))
+        assertEquals(6, camera(uncalibrated))
+        reject(OperationErrorCode.UNSUPPORTED_FORMAT, uncalibrated)
+        assertEquals(6, camera(tiff(entries = listOf(intArrayOf(0x112, 3, 1, 6), intArrayOf(0xa001, 3, 1, 1)))))
+        reject(OperationErrorCode.UNSUPPORTED_FORMAT, tiff(entries = listOf(intArrayOf(0xa001, 3, 1, 2))))
+    }
 }
+

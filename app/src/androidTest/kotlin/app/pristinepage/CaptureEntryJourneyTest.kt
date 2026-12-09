@@ -18,9 +18,11 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -34,7 +36,9 @@ import app.pristinepage.core.pipeline.OutputSpec
 import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.RenderPurpose
 import app.pristinepage.library.ImportLibraryViewModel
+import app.pristinepage.editor.EditorViewModel
 import app.pristinepage.testing.SyntheticDocumentsProvider
+import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule
@@ -264,20 +268,108 @@ class CaptureEntryJourneyTest {
         assertEquals("Use only a guest with approved synthetic camera access", PackageManager.PERMISSION_GRANTED,
             context.checkSelfPermission(Manifest.permission.CAMERA))
         val acquisition = openNewScan()
+        val evidence = File(context.cacheDir, "t05-capture-witness")
+        check(evidence.isDirectory || evidence.mkdirs())
         compose.onNodeWithTag("camera-preview").assertExists()
         compose.waitUntil(20_000) {
             compose.onAllNodes(hasTestTag("camera-shutter") and hasClickAction() and isEnabled()).fetchSemanticsNodes().size == 1
         }
+        val observedStage = File(evidence, "stage-observed.jpg")
+        val observedSize = java.util.concurrent.atomic.AtomicInteger(-1)
+        val watcher = Thread {
+            // The camera can append a vendor trailer after the JPEG EOI, so keep the last stable full file.
+            val deadline = System.currentTimeMillis() + 30_000
+            var lastSize = -1
+            while (System.currentTimeMillis() < deadline && !Thread.currentThread().isInterrupted) {
+                val files = File(context.cacheDir, "capture-staging").listFiles()
+                    ?.filter { it.isFile && it.extension == "jpg" }.orEmpty()
+                for (file in files) {
+                    val candidate = runCatching { file.readBytes() }.getOrNull() ?: continue
+                    if (candidate.size != lastSize && candidate.size > 2) {
+                        observedStage.writeBytes(candidate)
+                        observedSize.set(candidate.size)
+                        lastSize = candidate.size
+                    }
+                }
+                try { Thread.sleep(5) } catch (_: InterruptedException) { return@Thread }
+            }
+        }.apply { start() }
+        val viewfinder = instrumentation.uiAutomation.takeScreenshot()
+        File(evidence, "viewfinder.png").outputStream().use { check(viewfinder.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)) }
+        viewfinder.recycle()
         tap("camera-shutter")
-        compose.waitUntil(25_000) { acquisition.state.value.let { it.draft?.pages?.size == 1 && !it.busy } }
+        try {
+            compose.waitUntil(25_000) { acquisition.state.value.let { it.draft?.pages?.size == 1 && !it.busy } }
+        } catch (miss: ComposeTimeoutException) {
+            watcher.interrupt()
+            watcher.join(1_000)
+            val state = acquisition.state.value
+            // Keep the exact failed camera handoff and the safe error categories; never a raw exception message.
+            File(context.cacheDir, "capture-staging").listFiles()?.filter { it.isFile && it.extension == "jpg" }?.forEach { stage ->
+                runCatching { File(evidence, "failed-${stage.name}").writeBytes(stage.readBytes()) }
+            }
+            throw AssertionError("Camera still did not commit: request=${state.request?.kind} busy=${state.busy} " +
+                "pending=${state.draft?.pending != null} pages=${state.draft?.pages?.size} " +
+                "issues=${state.importIssues.map { "${it.error?.code}:${it.error?.safeMessageKey}" }} " +
+                "error=${state.error?.code}:${state.error?.safeMessageKey}", miss)
+        }
+        watcher.interrupt()
+        watcher.join(1_000)
+        // If the handoff still exists, its current full bytes win over the last sample.
+        File(context.cacheDir, "capture-staging").listFiles()
+            ?.firstOrNull { it.isFile && it.extension == "jpg" }?.let { stage ->
+                runCatching {
+                    val final = stage.readBytes()
+                    if (final.size > 2) { observedStage.writeBytes(final); observedSize.set(final.size) }
+                }
+            }
         val page = checkNotNull(acquisition.state.value.draft).pages.single()
         val graph = app.services.imports()
         val original = graph.store.committedSources.load(page.sourceId)
         assertTrue(original.byteCount > 0)
+        val bytes = original.file.readBytes()
+        assertArrayEquals(byteArrayOf(0xFF.toByte(), 0xD8.toByte()), bytes.copyOf(2))
+        val bitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        val width = checkNotNull(bitmap).width
+        val height = bitmap.height
+        bitmap.recycle()
+        assertTrue(width > 0 && height > 0)
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        assertEquals(original.sourceByteHash, digest)
+        File(evidence, "original.jpg").writeBytes(bytes)
+        val observedDigest = if (observedSize.get() > 0) {
+            val observed = observedStage.readBytes()
+            java.security.MessageDigest.getInstance("SHA-256").digest(observed).joinToString("") { "%02x".format(it) }
+        } else null
+        // The camera may finalize EXIF after ImageCapture reports the file; the committed source hash is the authority.
+        val stageFiles = File(context.cacheDir, "capture-staging").listFiles()
+            ?.filter { it.isFile && it.extension == "jpg" }.orEmpty()
+        val stageDigests = stageFiles.map { stage ->
+            val stageBytes = stage.readBytes()
+            val stageDigest = java.security.MessageDigest.getInstance("SHA-256").digest(stageBytes).joinToString("") { "%02x".format(it) }
+            File(evidence, "stage-${stage.name}").writeBytes(stageBytes)
+            // The live handoff can be an earlier camera write; record it without overriding the committed identity.
+            stageDigest
+        }
+        File(evidence, "receipt.json").writeText(
+            """{"pageId":"${page.pageId.value}","sourceId":"${page.sourceId.value}","sha256":"$digest",""" +
+                """"byteCount":${bytes.size},"width":$width,"height":$height,"stageDigests":${stageDigests.size},"observedStage":${observedSize.get()},"observedDigest":"${observedDigest ?: ""}"}""",
+            Charsets.UTF_8,
+        )
+        instrumentation.addResults(Bundle().apply {
+            putString("capturePageId", page.pageId.value)
+            putString("captureSourceId", page.sourceId.value)
+            putString("captureSha256", digest)
+            putInt("captureWidth", width)
+            putInt("captureHeight", height)
+        })
 
         tap("atelier-review-import")
         tap("atelier-finish-import")
         awaitWizard(acquisition, 0)
+        // The editor preview node exists only when a rendered preview bitmap is displayed.
+        compose.waitUntil(20_000) { compose.onAllNodesWithTag("editor-preview").fetchSemanticsNodes().isNotEmpty() }
+        instrumentation.addResults(Bundle().apply { putString("captureFirstPreview", "rendered") })
         tap("atelier-wizard-skip-frame")
         tap("atelier-wizard-confirm-skip")
         awaitWizard(acquisition, 1)
@@ -288,6 +380,22 @@ class CaptureEntryJourneyTest {
         compose.waitUntil(25_000) { !acquisition.state.value.open && library.state.value.document?.pages?.singleOrNull()?.pageId == page.pageId }
         val album = checkNotNull(library.state.value.document).document.documentId
         assertEquals(page.sourceId, graph.store.editablePages.load(album, page.pageId).sourceId)
+
+        // Reopen the committed page through the ordinary album grid and prove its first preview loads.
+        val tile = "original-page-${page.pageId.value}"
+        compose.onNodeWithTag("document-overview").performScrollToNode(hasTestTag(tile))
+        compose.onNodeWithTag(tile).performClick()
+        val editor = compose.runOnUiThread { ViewModelProvider(compose.activity)[EditorViewModel::class.java] }
+        compose.waitUntil(25_000) { editor.session.value?.state?.value?.let { !it.loading && it.page?.pageId == page.pageId } == true }
+        val reopened = editor.session.value?.state?.value?.page
+        assertEquals(page.sourceId, reopened?.sourceId)
+        instrumentation.addResults(Bundle().apply {
+            putString("captureReopenSource", reopened?.sourceId?.value)
+            putString("captureReopenPage", reopened?.pageId?.value)
+        })
+        compose.waitUntil(20_000) { compose.onAllNodesWithTag("editor-preview").fetchSemanticsNodes().isNotEmpty() }
+        instrumentation.addResults(Bundle().apply { putString("captureReopen", "page ${page.pageId.value}") })
+        compose.onNodeWithTag("editor-back").performClick()
     }
 
     private suspend fun openNewScan(): AtelierCaptureViewModel {
@@ -308,3 +416,17 @@ class CaptureEntryJourneyTest {
         owner.state.value.let { it.draft?.step == step && it.editor?.state?.value?.loading == false }
     }
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
