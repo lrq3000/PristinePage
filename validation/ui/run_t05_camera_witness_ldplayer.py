@@ -65,9 +65,15 @@ def run_guest(args):
     output.mkdir(parents=True)
     print(f"Evidence: {output}", flush=True)
 
+    prefix = f"picker-adapter-{args.guest[-12:]}"
+    (output / f"{prefix}-artifacts.json").write_text(json.dumps({
+        "app": {"path": str(app), "sha256": manifest["app"]["sha256"], "bytes": app.stat().st_size},
+        "test": {"path": str(test), "sha256": manifest["test"]["sha256"], "bytes": test.stat().st_size},
+        "apkSourceCommit": manifest["sourceCommit"], "runnerHead": head,
+    }, indent=2), encoding="utf-8")
     owner = f"t05-{os.environ.get('OPENCODE_SESSION_ID', 'local')}"
     ns = load_allocator(root, args.guest, output, owner)
-    run = run_type(ns, purpose=PURPOSE, operation="T-05 synthetic camera witness")(f"picker-adapter-{args.guest[-12:]}", None, 0)
+    run = run_type(ns, purpose=PURPOSE, operation="T-05 synthetic camera witness")(prefix, None, 0)
     try:
         run.prepare(not args.reuse, None, not args.reuse)
         adb = [ns["ADB"], "-s", run.serial]
