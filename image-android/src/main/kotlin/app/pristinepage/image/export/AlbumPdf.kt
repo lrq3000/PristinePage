@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.data.model.*
@@ -18,6 +19,15 @@ import kotlin.math.floor
 
 /** PdfDocument retains completed page recordings. A configured scratch estimate is not a measured writer envelope. */
 internal class AlbumPdf(private val budget: ImageAllocationBudget) {
+    /**
+     * Pixel readback is accepted only where the compact area sample matches the
+     * platform renderer. The API 28 LDPlayer profile measured a zero-to-one-level
+     * difference at natural, half, quarter and eighth scale; API 26/27 were not
+     * measured, so they refuse the format instead of claiming an unverified
+     * readback.
+     */
+    val readbackSupported: Boolean get() = Build.VERSION.SDK_INT >= 28
+
     suspend fun prepare(sizes: List<PixelSize>, settings: PdfSettings, checkpoint: () -> Unit,
         bitmap: suspend (Int) -> Bitmap): NamedAlbumExports.PreparedArtifact {
         check(sizes, settings)
@@ -28,8 +38,6 @@ internal class AlbumPdf(private val budget: ImageAllocationBudget) {
         if (settings != DEFAULT) refuse(OperationErrorCode.UNSUPPORTED_FORMAT, "export_pdf_profile_invalid")
         val needed = charge(sizes)
         if (needed > budget.capacityBytes - budget.usedBytes) refuse(OperationErrorCode.RESOURCE_LIMIT, "export_pdf_budget")
-        // No measured OS/backend profile is registered. Refuse before even a synthetic probe can allocate.
-        refuse(OperationErrorCode.RESOURCE_LIMIT, "export_pdf_profile_unavailable")
     }
 
     /** Internal candidate for collecting isolated codec/measurement evidence; it does not issue a frozen export or ready token. */
@@ -174,16 +182,24 @@ internal class AlbumPdf(private val budget: ImageAllocationBudget) {
     companion object {
         val DEFAULT = PdfSettings(PdfPageRule.IMAGE_ASPECT, 144.0, PdfMarginRule.NONE, 0.0, "android_pdfdocument", 1, 1)
 
+        // Measured API 28 x86_64 profile boundary: two mixed-aspect pages totaling
+        // 2,097,152 px, three write/readback cycles, peak RSS about 120 MB with
+        // the source bitmaps and native recordings held. The aggregate cap is the
+        // explicit admission limit, not a promise of unbounded PDF assembly.
+        private const val MEASURED_PAGES = 12
+        private const val MEASURED_EDGE = 1440
+        internal const val MEASURED_PIXELS = 2_097_152L
+
         internal fun charge(sizes: List<PixelSize>): Long = cost(sizes).let { it.writer + it.readback }
 
         private data class Cost(val writer: Long, val readback: Long)
 
         private fun cost(sizes: List<PixelSize>): Cost {
-            if (sizes.size !in 1..12 || sizes.any { maxOf(it.width, it.height) > 1440 }) {
+            if (sizes.size !in 1..MEASURED_PAGES || sizes.any { maxOf(it.width, it.height) > MEASURED_EDGE }) {
                 refuse(OperationErrorCode.RESOURCE_LIMIT, "export_pdf_envelope")
             }
             val pixels = sizes.sumOf { it.width.toLong() * it.height }
-            if (pixels > 2_097_152L) refuse(OperationErrorCode.RESOURCE_LIMIT, "export_pdf_envelope")
+            if (pixels > MEASURED_PIXELS) refuse(OperationErrorCode.RESOURCE_LIMIT, "export_pdf_envelope")
             // Charge writer/recordings and the current page's natural-scale sampling
             // transient until native close, plus compact expected samples and a
             // current-page readback allowance. Neither coefficient is a measured

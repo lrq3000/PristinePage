@@ -67,7 +67,10 @@ class AlbumArtifactEncoder internal constructor(
                     }
                 }
             }
-            ExportFormat.PDF -> pdf.check(snapshot.pages.map { it.output.size }, checkNotNull(snapshot.settings.pdf))
+            ExportFormat.PDF -> {
+                if (!pdf.readbackSupported) refuse(OperationErrorCode.UNSUPPORTED_VERSION, "export_pdf_readback_api")
+                pdf.check(snapshot.pages.map { it.output.size }, checkNotNull(snapshot.settings.pdf))
+            }
             ExportFormat.PNG -> refuse(OperationErrorCode.UNSUPPORTED_FORMAT, "named_png_unsupported")
         }
         null
@@ -123,8 +126,8 @@ class AlbumArtifactEncoder internal constructor(
         if (snapshot.settings.format == ExportFormat.PDF) {
             return pdf.prepare(snapshot.pages.map { it.output.size }, checkNotNull(snapshot.settings.pdf), checkpoint) { index ->
                 // A frozen PDF page must be allowed to consume its verified
-                // provider/UV assets. The separate AlbumPdf.check profile gate
-                // remains the current PDF refusal; this flag is not that gate.
+                // provider/UV assets. AlbumPdf.check already validated the exact
+                // measured settings, readback platform and aggregate envelope.
                 render.render(snapshot.pages[index], allowUvDoc = true).use { albumBitmap(checkNotNull(it.image), checkpoint) }
             }
         }

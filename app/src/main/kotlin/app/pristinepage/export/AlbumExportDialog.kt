@@ -56,7 +56,12 @@ import java.util.Locale
     val enabled = !state.busy && !state.waitingForTarget
     val unresolved = state.retainedTicket != null
     val editable = state.canEdit
-    val formats = if (review.pages.size == 1) listOf(ExportFormat.JPEG, ExportFormat.PDF) else listOf(ExportFormat.IMAGE_ZIP, ExportFormat.PDF)
+    val formats = buildList {
+        add(if (review.pages.size == 1) ExportFormat.JPEG else ExportFormat.IMAGE_ZIP)
+        // Pixel readback is only profiled on API 28+; do not offer a format whose
+        // verification cannot be established on this device.
+        if (android.os.Build.VERSION.SDK_INT >= 28) add(ExportFormat.PDF)
+    }
     val name = when (format) {
         ExportFormat.JPEG -> checkNotNull(review.singleJpegName)
         ExportFormat.PDF -> review.pdfName
@@ -139,7 +144,7 @@ import java.util.Locale
                  modifier = Modifier.heightIn(min = 48.dp).testTag("album-export-check")) { Text(stringResource(R.string.album_export_check)) }
               else if (state.filename == null) {
                   if (!state.reenteredFromAnotherAlbum) Button(owner::generate,
-                      enabled = editable && format != ExportFormat.PDF && outputs.size == review.pages.size,
+                      enabled = editable && outputs.size == review.pages.size,
                       modifier = Modifier.heightIn(min = 48.dp).testTag("album-export-generate")) { Text(stringResource(R.string.album_export_generate)) }
               }
             else FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {

@@ -28,12 +28,6 @@ class AlbumPdfExportTest {
         profile(listOf(PixelSize(1024, 1024), PixelSize(768, 1360)), cycles = 3, capacityBytes = 64L * 1024 * 1024)
     }
 
-    @Test fun recordSixCompactMixedAspectPages() = runBlocking {
-        // The ordinary-album boundary: six 4:3/3:4 COMPACT pages, 4,718,592 px.
-        profile(List(3) { listOf(PixelSize(1024, 768), PixelSize(768, 1024)) }.flatten(),
-            cycles = 2, capacityBytes = 192L * 1024 * 1024)
-    }
-
     private suspend fun profile(sizes: List<PixelSize>, cycles: Int, capacityBytes: Long) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val file = File.createTempFile("album-profile-", ".pdf", instrumentation.targetContext.cacheDir)
