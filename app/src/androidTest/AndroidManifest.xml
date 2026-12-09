@@ -6,5 +6,22 @@
                 <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
             </intent-filter>
         </provider>
+        <!-- Test APK only. A real create-capable DocumentsProvider. The platform requires MANAGE_DOCUMENTS; the test control service seeds it and grants the selected URI to the app across UIDs. -->
+        <provider android:name="app.pristinepage.testing.ExportDestinationProvider" android:authorities="com.pristinepage.export.fixture.documents" android:exported="true" android:grantUriPermissions="true" android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
+        <service android:name="app.pristinepage.testing.ExportDestinationControlService" android:exported="true" />
+        <!-- Test APK only. A local ACTION_SEND recipient selected through the real system chooser. It reads the FileProvider URI and broadcasts the exact received bytes to the test process. -->
+        <activity android:name="app.pristinepage.testing.ExportShareRecipientActivity" android:exported="true" android:label="PristinePage QA receiver">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+                <data android:mimeType="application/zip" />
+                <data android:mimeType="image/jpeg" />
+            </intent-filter>
+        </activity>
     </application>
 </manifest>
