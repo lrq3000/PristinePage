@@ -29,9 +29,11 @@ Data 1,493 tests, image 345 tests (one known `UvDocCpuParityTest` skip) and app 
 
 Official `system-images;android-26;google_apis;arm64-v8a` and `system-images;android-27;google_apis;arm64-v8a` were installed. One AVD was created and launched both headless and windowed; QEMU exited before Android boot with the PCI/hda error above. The AVD was deleted and both images were uninstalled. An x86_64 image cannot install the arm64-v8a app APK without ARM translation. The exact images, attempts and cleanup are in the receipt. No API 26/27 PDF claim is made.
 
-## Operational incident
+## Allocator record reconciliation
 
-`ldconsole add` selected index 2 while the allocator still recorded the sibling `agent-pristinepage-release-models-5a9501ba920c` guest at that index. The release-models process was not running and the record was stale, but it had not been released. The new guest replaced `vms/leidian2/data.vmdk` (previously about 2.94 GB) with a fresh 36 MB image; no backup exists. This is an operational loss outside the product code. The test guest was stopped, removed, and its storage absence verified; the sibling record must be reconciled by the coordinator. Do not treat the index-2 guest history as a product result.
+An earlier draft of this handoff reported that the index-2 test guest had overwritten the sibling release-models guest's data. That claim is retracted. The release record `%LOCALAPPDATA%\agent-emulators\ldplayer\agent-pristinepage-release-models-5a9501ba920c.json` records `state: removed` at `2026-12-09T23:15:23.1884442Z`, `shutdown_verified: true`, `evidence_saved: true` and `retirementReceipt` at the sibling worktree path `release-models-signing/.local-evidence/release-models-signing-aff5523c/guest-retirement.txt`. That retirement receipt records `vms_leidian2_exists=False` and `free_delta=3159220224`, so the release guest was already absent before this worker's `ldconsole add`. This worker's own record `%LOCALAPPDATA%\agent-emulators\ldplayer\agent-pp-export-api28-ab210260.json` was removed at `2026-12-09T23:28:10.7314019Z`; its later `vms/leidian2/data.vmdk` was the test guest's own disk. No release data or evidence was lost.
+
+The legitimate lesson is to read the allocator record and retirement receipt before `ldconsole add`; a prior `list2` observation or remembered index is not current ownership. The test guest was stopped, removed, and its storage absence verified. Do not treat the index-2 guest history as a product result.
 
 ## Open items and next observations
 
