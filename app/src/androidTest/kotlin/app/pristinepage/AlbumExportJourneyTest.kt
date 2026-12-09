@@ -1,13 +1,24 @@
 package app.pristinepage
 
+import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.Bundle
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.provider.DocumentsContract
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.core.content.FileProvider
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -22,6 +33,7 @@ import app.pristinepage.data.repository.NamedExportTicket
 import app.pristinepage.data.repository.PrivateImportStore
 import app.pristinepage.export.AlbumExportState
 import app.pristinepage.export.AlbumExportViewModel
+import app.pristinepage.export.ExportNotice
 import app.pristinepage.export.ExportPagePlan
 import app.pristinepage.export.ExportSize
 import app.pristinepage.export.exportOutputs
@@ -38,6 +50,9 @@ import java.io.DataInputStream
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipInputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -48,7 +63,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Synthetic originals only. Product paths reach verified private output; no destination copy is committed and no external recipient is selected. */
+/** Synthetic originals only. Product paths use a test-only local document provider and a test-only local ACTION_SEND recipient; no real external app, network or data is involved. */
 @RunWith(AndroidJUnit4::class)
 class AlbumExportJourneyTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
@@ -468,20 +483,64 @@ class AlbumExportJourneyTest {
                 }
             }
 
-            // Save as is the accepted format-independent path; the PDF must be offered there and for Share.
+            // Save as writes the exact private PDF through the platform document contract to a local provider.
             compose.onNodeWithTag("album-export-save-as").assertIsEnabled()
             val exportCopy = File(witness, "export.pdf")
             pdf.copyTo(exportCopy, overwrite = true)
             val exportSha = sha256(exportCopy)
-            compose.onNodeWithTag("album-export-share").assertIsEnabled().performClick()
             val export = ViewModelProvider(compose.activity)[AlbumExportViewModel::class.java]
-            compose.waitUntil(15_000) { export.state.value.shared }
-            // The chooser is an external system window. Close it without selecting a recipient;
-            // only the app's own share copy and provider grant are exercised here.
-            awaitFocus(context, external = true)
-            InstrumentationRegistry.getInstrumentation().uiAutomation
-                .executeShellCommand("input keyevent KEYCODE_BACK").close()
-            awaitFocus(context, external = false)
+            clearDestinations()
+            val destinationUri = seedDestination("$title.pdf", null)
+            val saveAs = saveAsPicker(context, export, "application/pdf")
+            assertEquals("$title.pdf", saveAs.intent.getStringExtra(Intent.EXTRA_TITLE))
+            completeSaveAs(context, export, saveAs, destinationUri)
+            assertEquals(ExportNotice.SAVED, export.state.value.notice)
+            assertEquals("$title.pdf", export.state.value.filename)
+            val destinationBytes = readDestination(context, destinationUri)
+            assertEquals(exportSha, sha256(destinationBytes))
+            File(witness, "ordinary-destination.pdf").writeBytes(destinationBytes)
+            context.contentResolver.query(destinationUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_SIZE),
+                null, null, null)!!.use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("$title.pdf", cursor.getString(0))
+                assertEquals(destinationBytes.size.toLong(), cursor.getLong(1))
+            }
+            PdfRenderer(checkNotNull(context.contentResolver.openFileDescriptor(destinationUri, "r"))).use { reader ->
+                assertEquals(2, reader.pageCount)
+                assertEquals(512, reader.openPage(0).use { it.width })
+                assertEquals(320, reader.openPage(0).use { it.height })
+                assertEquals(288, reader.openPage(1).use { it.width })
+                assertEquals(512, reader.openPage(1).use { it.height })
+            }
+
+            val cancelSeed = destinationNames()
+            val cancel = saveAsPicker(context, export, "application/pdf")
+            completeSaveAs(context, export, cancel, null)
+            assertNull(export.state.value.notice)
+            assertEquals(cancelSeed, destinationNames())
+            assertEquals("$title.pdf", export.state.value.filename)
+
+            val existing = "existing destination bytes".toByteArray()
+            val conflictUri = seedDestination("conflict.pdf", existing)
+            val conflict = saveAsPicker(context, export, "application/pdf")
+            completeSaveAs(context, export, conflict, conflictUri)
+            assertEquals(ExportNotice.PARTIAL_OUTPUT, export.state.value.notice)
+            assertArrayEquals(existing, readDestination(context, conflictUri))
+            assertEquals("$title.pdf", export.state.value.filename)
+
+            val failureUri = seedDestination("failure.pdf", null)
+            failNextDestinationWrite()
+            val failure = saveAsPicker(context, export, "application/pdf")
+            completeSaveAs(context, export, failure, failureUri)
+            assertEquals(ExportNotice.PARTIAL_OUTPUT, export.state.value.notice)
+            assertEquals(0, readDestination(context, failureUri).size)
+            assertEquals("$title.pdf", export.state.value.filename)
+
+            // A test-only local ACTION_SEND recipient is selected through the real system chooser.
+            val recipient = shareToRecipient(export, exportSha, File(witness, "ordinary-received.pdf")) {
+                compose.onNodeWithTag("album-export-share").assertIsEnabled().performClick()
+            }
             compose.onNodeWithTag("album-export-close").assertExists()
 
             val shareDir = checkNotNull(shareRoot.listFiles()?.singleOrNull { it.isDirectory && it.name !in shareBefore })
@@ -517,8 +576,19 @@ class AlbumExportJourneyTest {
                 put("pageSizes", JSONArray(listOf(JSONArray(listOf(512, 320)), JSONArray(listOf(288, 512)))))
                 put("shareSha256", sharedSha)
                 put("shareBytes", sharedCopy.length())
+                put("destination", JSONObject().apply {
+                    put("uri", destinationUri.toString())
+                    put("sha256", exportSha)
+                    put("bytes", destinationBytes.size)
+                })
+                put("saveAsAction", saveAs.intent.action)
+                put("saveAsType", saveAs.intent.type)
+                put("saveAsTitle", saveAs.intent.getStringExtra(Intent.EXTRA_TITLE))
+                put("cancelNoDestination", true)
+                put("conflictExistingUnchanged", true)
+                put("failureRefused", true)
+                put("recipient", recipient)
                 put("providerReadback", true)
-                put("chooserDismissed", true)
                 put("shareRevoked", true)
             }.toString(2))
             compose.onNodeWithTag("album-export-close").performClick()
@@ -632,17 +702,37 @@ class AlbumExportJourneyTest {
             val pdfIdentity = selectedSnapshot(context, document, "application/pdf", listOf(1, 3), listOf(first, third),
                 listOf(640 to 1024, 1024 to 576))
 
-            // Share exactly the selected PDF through the durable provider lease.
+            // Save as writes the exact selected PDF through the platform document contract to a local provider.
+            clearDestinations()
+            val destinationUri = seedDestination("$title.pdf", null)
+            val saveAs = saveAsPicker(context, export, "application/pdf")
+            assertEquals("$title.pdf", saveAs.intent.getStringExtra(Intent.EXTRA_TITLE))
+            completeSaveAs(context, export, saveAs, destinationUri)
+            assertEquals(ExportNotice.SAVED, export.state.value.notice)
+            val destinationBytes = readDestination(context, destinationUri)
+            assertEquals(pdfSha, sha256(destinationBytes))
+            File(witness, "selected-destination.pdf").writeBytes(destinationBytes)
+            PdfRenderer(checkNotNull(context.contentResolver.openFileDescriptor(destinationUri, "r"))).use { reader ->
+                assertEquals(2, reader.pageCount)
+                assertEquals(320, reader.openPage(0).use { it.width })
+                assertEquals(512, reader.openPage(0).use { it.height })
+                assertEquals(512, reader.openPage(1).use { it.width })
+                assertEquals(288, reader.openPage(1).use { it.height })
+            }
+            context.contentResolver.query(destinationUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_SIZE),
+                null, null, null)!!.use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("$title.pdf", cursor.getString(0))
+                assertEquals(destinationBytes.size.toLong(), cursor.getLong(1))
+            }
+
+            // Share exactly the selected PDF through the durable provider lease to a local chooser recipient.
             var providerReadback = false
-            var chooserDismissed = false
             var shareRevoked = false
-            compose.onNodeWithTag("album-export-share").assertIsEnabled().performClick()
-            compose.waitUntil(15_000) { export.state.value.shared }
-            awaitFocus(context, external = true)
-            InstrumentationRegistry.getInstrumentation().uiAutomation
-                .executeShellCommand("input keyevent KEYCODE_BACK").close()
-            awaitFocus(context, external = false)
-            chooserDismissed = true
+            val recipient = shareToRecipient(export, pdfSha, File(witness, "selected-received.pdf")) {
+                compose.onNodeWithTag("album-export-share").assertIsEnabled().performClick()
+            }
             val shareDir = checkNotNull(shareRoot.listFiles()?.singleOrNull { it.isDirectory && it.name !in shareBefore })
             createdShare = shareDir
             val shared = checkNotNull(shareDir.listFiles()?.singleOrNull())
@@ -759,9 +849,17 @@ class AlbumExportJourneyTest {
                 put("jpegBytes", jpeg.length())
                 put("jpegName", "${title}_3.jpg")
                 put("jpegSize", JSONArray(listOf(1024, 576)))
+                put("selectedDestination", JSONObject().apply {
+                    put("uri", destinationUri.toString())
+                    put("sha256", pdfSha)
+                    put("bytes", destinationBytes.size)
+                })
+                put("selectedSaveAsAction", saveAs.intent.action)
+                put("selectedSaveAsType", saveAs.intent.type)
+                put("selectedSaveAsTitle", saveAs.intent.getStringExtra(Intent.EXTRA_TITLE))
+                put("selectedRecipient", recipient)
                 put("sharedPdfSha256", sha256(sharedCopy))
                 put("providerReadback", providerReadback)
-                put("chooserDismissed", chooserDismissed)
                 put("shareRevoked", shareRevoked)
                 put("dirtyDraftExportDisabled", true)
             }.toString(2))
@@ -838,6 +936,137 @@ class AlbumExportJourneyTest {
             put("outputHeight", record.outputHeight)
         }
     })
+
+    private data class SaveAsLaunch(val publicationId: String, val intent: Intent)
+
+    private fun destinationCall(method: String, name: String? = null, extras: Bundle = Bundle()): Bundle {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        extras.putString("appPackage", context.packageName)
+        return checkNotNull(context.contentResolver.call(Uri.parse("content://$DESTINATION_AUTHORITY"), method, name, extras)) {
+            "The synthetic destination provider did not respond to $method"
+        }
+    }
+
+    private fun seedDestination(name: String, bytes: ByteArray?): Uri {
+        val extras = Bundle().apply {
+            putString("name", name)
+            if (bytes != null) putByteArray("bytes", bytes) else putBoolean("empty", true)
+        }
+        val result = destinationCall("seed", name, extras)
+        assertTrue(result.getString("error"), result.getBoolean("ok"))
+        return Uri.parse(checkNotNull(result.getString("uri")))
+    }
+
+    private fun failNextDestinationWrite() {
+        assertTrue(destinationCall("failNextWrite").getBoolean("ok"))
+    }
+
+    private fun destinationNames(): List<String> =
+        destinationCall("list").getStringArrayList("names").orEmpty()
+
+    private fun clearDestinations() {
+        assertTrue(destinationCall("clear").getBoolean("ok"))
+    }
+
+    private fun readDestination(context: Context, uri: Uri): ByteArray =
+        context.contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+
+    private fun saveAsPicker(context: Context, export: AlbumExportViewModel, type: String): SaveAsLaunch {
+        compose.onNodeWithTag("album-export-save-as").assertIsEnabled().performClick()
+        compose.waitUntil(10_000) { export.state.value.waitingForTarget && export.state.value.launch != null }
+        val intent = checkNotNull(export.state.value.launch)
+        assertEquals(Intent.ACTION_CREATE_DOCUMENT, intent.action)
+        assertTrue(intent.categories.contains(Intent.CATEGORY_OPENABLE))
+        assertEquals(type, intent.type)
+        assertEquals(export.state.value.filename, intent.getStringExtra(Intent.EXTRA_TITLE))
+        val publicationId = checkNotNull(export.state.value.publicationId)
+        compose.waitUntil(15_000) { export.state.value.launch == null }
+        awaitFocus(context, external = true)
+        return SaveAsLaunch(publicationId, intent)
+    }
+
+    private fun completeSaveAs(context: Context, export: AlbumExportViewModel, launch: SaveAsLaunch, uri: Uri?) {
+        val data = uri?.let {
+            Intent().setData(it).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        }
+        compose.runOnUiThread {
+            export.result(launch.publicationId, if (uri == null) Activity.RESULT_CANCELED else Activity.RESULT_OK, data)
+        }
+        // The picker phase ends before the destination write and readback; wait for the whole publication.
+        compose.waitUntil(20_000) { !export.state.value.waitingForTarget && !export.state.value.busy }
+        InstrumentationRegistry.getInstrumentation().uiAutomation
+            .executeShellCommand("input keyevent KEYCODE_BACK").close()
+        awaitFocus(context, external = false)
+    }
+
+    private fun shareToRecipient(export: AlbumExportViewModel, expectedSha: String, destination: File,
+        onShare: () -> Unit): JSONObject {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val received = AtomicReference<Intent?>()
+        val latch = CountDownLatch(1)
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(receiverContext: Context, intent: Intent) {
+                received.set(intent)
+                latch.countDown()
+            }
+        }
+        context.registerReceiver(receiver, IntentFilter(RECIPIENT_ACTION))
+        try {
+            onShare()
+            compose.waitUntil(15_000) { export.state.value.shared }
+            awaitFocus(context, external = true)
+            check(tapLabel(RECIPIENT_LABEL)) { "The synthetic share recipient was not present in the chooser" }
+            check(latch.await(20, TimeUnit.SECONDS)) { "The synthetic share recipient did not acknowledge the share" }
+            val intent = checkNotNull(received.get())
+            assertNull(intent.getStringExtra("error"))
+            val bytes = checkNotNull(intent.getByteArrayExtra("bytes")) { "The recipient did not return the shared bytes" }
+            assertEquals(expectedSha, sha256(bytes))
+            destination.writeBytes(bytes)
+            awaitFocus(context, external = false)
+            return JSONObject().apply {
+                put("sha256", sha256(bytes))
+                put("bytes", bytes.size)
+                put("name", intent.getStringExtra("name"))
+                put("uri", intent.getStringExtra("uri"))
+            }
+        } finally {
+            context.unregisterReceiver(receiver)
+        }
+    }
+
+    private fun tapLabel(label: String): Boolean {
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val deadline = SystemClock.uptimeMillis() + 10_000
+        while (SystemClock.uptimeMillis() < deadline) {
+            val root = automation.rootInActiveWindow
+            val nodes = root?.findAccessibilityNodeInfosByText(label)?.filter { it.isVisibleToUser }.orEmpty()
+            for (node in nodes) {
+                var target: AccessibilityNodeInfo? = node
+                while (target != null && !target.isClickable) target = target.parent
+                if (target != null && target.isEnabled) {
+                    tapNode(automation, target)
+                    return true
+                }
+            }
+            Thread.sleep(100)
+        }
+        return false
+    }
+
+    private fun tapNode(automation: android.app.UiAutomation, node: AccessibilityNodeInfo) {
+        val bounds = Rect().also(node::getBoundsInScreen)
+        check(!bounds.isEmpty)
+        val time = SystemClock.uptimeMillis()
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val event = MotionEvent.obtain(time, SystemClock.uptimeMillis(), action, bounds.exactCenterX(), bounds.exactCenterY(), 0)
+            try {
+                event.source = InputDevice.SOURCE_TOUCHSCREEN
+                check(automation.injectInputEvent(event, true))
+            } finally {
+                event.recycle()
+            }
+        }
+    }
 
     private fun batchHeader() {
         compose.onNodeWithTag("atelier-batch-pages").performScrollToNode(hasTestTag("album-export-selected"))
@@ -916,6 +1145,9 @@ class AlbumExportJourneyTest {
         }
     }
 
+    private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes)
+        .joinToString("") { "%02x".format(it.toInt() and 255) }
+
     private fun sha256(file: File): String = MessageDigest.getInstance("SHA-256").run {
         file.inputStream().use { input ->
             val buffer = ByteArray(65_536)
@@ -951,5 +1183,11 @@ class AlbumExportJourneyTest {
         }
         assertEquals(2, tables)
         total
+    }
+
+    private companion object {
+        const val DESTINATION_AUTHORITY = "com.pristinepage.export.fixture.documents"
+        const val RECIPIENT_ACTION = "app.pristinepage.debug.SHARE_RECEIVED"
+        const val RECIPIENT_LABEL = "PristinePage QA receiver"
     }
 }
