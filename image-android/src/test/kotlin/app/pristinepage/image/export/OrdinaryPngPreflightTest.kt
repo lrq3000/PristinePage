@@ -127,7 +127,8 @@ class OrdinaryPngPreflightTest {
         for (format in listOf(ExportFormat.JPEG, ExportFormat.PDF)) {
             assertError(OperationErrorCode.UNSUPPORTED_FORMAT, "export_png_format", check(budget, format = format))
         }
-        for (sdk in listOf(26, 27)) assertError(OperationErrorCode.PROVIDER_UNAVAILABLE, "export_png_api_unavailable", check(budget, sdk = { sdk }))
+        for (sdk in listOf(26, 27)) assertError(OperationErrorCode.UNSUPPORTED_VERSION, "source_conversion_unavailable", check(budget, sdk = { sdk }))
+        assertError(OperationErrorCode.PROVIDER_UNAVAILABLE, "export_png_api_unavailable", check(budget, sdk = { 25 }))
         assertNull(check(budget, sdk = { 28 }))
         assertEquals(0L, budget.usedBytes)
     }

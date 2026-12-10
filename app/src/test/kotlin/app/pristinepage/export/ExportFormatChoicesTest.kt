@@ -18,18 +18,21 @@ class ExportFormatChoicesTest {
             availableExportFormats(pageCount = 2, sdk = 28))
     }
 
-    @Test fun api26And27KeepTheCurrentEvidenceGateClosed() {
+    @Test fun api26And27OfferAllThreeReadbackFormats() {
         for (sdk in listOf(26, 27)) {
-            assertEquals(listOf(ExportFormat.JPEG), availableExportFormats(pageCount = 1, sdk = sdk))
-            assertEquals(listOf(ExportFormat.IMAGE_ZIP), availableExportFormats(pageCount = 2, sdk = sdk))
-            assertFalse(exportFormatAllowed(ExportFormat.PNG, pageCount = 1, sdk = sdk))
-            assertFalse(exportFormatAllowed(ExportFormat.PDF, pageCount = 1, sdk = sdk))
+            assertEquals(listOf(ExportFormat.JPEG, ExportFormat.PNG, ExportFormat.PDF),
+                availableExportFormats(pageCount = 1, sdk = sdk))
+            assertEquals(listOf(ExportFormat.IMAGE_ZIP, ExportFormat.PNG, ExportFormat.PDF),
+                availableExportFormats(pageCount = 2, sdk = sdk))
+            assertTrue(exportFormatAllowed(ExportFormat.PNG, pageCount = 1, sdk = sdk))
+            assertTrue(exportFormatAllowed(ExportFormat.PDF, pageCount = 1, sdk = sdk))
         }
     }
 
-    @Test fun pngRequiresTheApi28Readback() {
-        assertFalse(exportFormatAllowed(ExportFormat.PNG, pageCount = 2, sdk = 27))
-        assertTrue(exportFormatAllowed(ExportFormat.PNG, pageCount = 2, sdk = 28))
+    @Test fun allReadbackFormatsRequireTheMinimumApi() {
+        assertFalse(exportFormatAllowed(ExportFormat.PNG, pageCount = 2, sdk = 25))
         assertFalse(exportFormatAllowed(ExportFormat.PDF, pageCount = 2, sdk = 25))
+        assertTrue(exportFormatAllowed(ExportFormat.PNG, pageCount = 2, sdk = 26))
+        assertTrue(exportFormatAllowed(ExportFormat.PDF, pageCount = 2, sdk = 26))
     }
 }

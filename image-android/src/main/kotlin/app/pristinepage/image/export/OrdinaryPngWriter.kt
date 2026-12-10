@@ -73,7 +73,7 @@ internal class OrdinaryPngWriter(private val budget: ImageAllocationBudget) {
 }
 
 internal fun requireOrdinaryPngApi(sdk: Int = Build.VERSION.SDK_INT) {
-    if (sdk < 28) pngRefuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "export_png_api_unavailable")
+    if (sdk < 26) pngRefuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "export_png_api_unavailable")
 }
 
 /** Admission, not a measured native limit: one 4N bitmap, one 4N potential copy, a 4W ARGB row, 1 MiB fixed codec workspace and encoded exposure if decoding. The caller's live RGB remains charged by its own owner. */

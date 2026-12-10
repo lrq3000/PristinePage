@@ -2,8 +2,8 @@ package app.pristinepage.image.export
 
 import android.annotation.TargetApi
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.ColorSpace
-import android.graphics.ImageDecoder
 import android.os.Build
 import app.pristinepage.core.image.RgbImage
 import app.pristinepage.core.pipeline.PixelSize
@@ -63,7 +63,9 @@ internal class OrdinaryPngVerifier(private val budget: ImageAllocationBudget) {
                 try {
                     checkpoint()
                     if (bitmap.width != expected.width || bitmap.height != expected.height) dimensions()
-                    if (bitmap.config != Bitmap.Config.ARGB_8888 || bitmap.colorSpace?.isSrgb != true ||
+                    val colorAccepted = if (Build.VERSION.SDK_INT >= 28) bitmap.colorSpace?.isSrgb == true
+                        else bitmap.colorSpace?.isSrgb != false
+                    if (bitmap.config != Bitmap.Config.ARGB_8888 || !colorAccepted ||
                         (Build.VERSION.SDK_INT >= 34 && bitmap.hasGainmap())) {
                         pngRefuse(OperationErrorCode.UNSUPPORTED_FORMAT, "export_png_decode_color")
                     }
@@ -91,33 +93,36 @@ internal class OrdinaryPngVerifier(private val budget: ImageAllocationBudget) {
         }
     }
 
-    @TargetApi(28)
-    private fun decode(file: File, expected: RgbImage, checkpoint: () -> Unit): Bitmap {
-        var strictHeaderApplied = false
+    private fun decode(file: File, expected: RgbImage, checkpoint: () -> Unit): Bitmap =
+        if (Build.VERSION.SDK_INT >= 28) OrdinaryPngStrictDecoder.decode(file, expected, checkpoint)
+        else decodeLegacy(file, expected, checkpoint)
+
+    /**
+     * API 26/27 have no ImageDecoder. The closed-file container scan above already
+     * proved the PNG signature, IHDR dimensions/method, chunk order/CRC and
+     * bounded ancillary profile; BitmapFactory then supplies the independent
+     * full decode. Exact pixels and opacity are still compared below.
+     */
+    @TargetApi(26)
+    private fun decodeLegacy(file: File, expected: RgbImage, checkpoint: () -> Unit): Bitmap {
+        checkpoint()
+        val options = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inScaled = false
+            inPremultiplied = false
+            inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+        }
+        val bitmap = try { BitmapFactory.decodeFile(file.path, options) }
+        catch (_: IllegalArgumentException) { pngRefuse(OperationErrorCode.PROCESSING_FAILED, "export_png_decode_failed") }
+            ?: pngRefuse(OperationErrorCode.PROCESSING_FAILED, "export_png_decode_failed")
         try {
-            // Same strict platform codec as import, but its container/normalization/identity policy does not prove this export.
-            return ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
-                checkpoint()
-                if (info.isAnimated || info.mimeType != "image/png") pngRefuse(OperationErrorCode.UNSUPPORTED_FORMAT, "export_png_format")
-                if (info.size.width != expected.width || info.size.height != expected.height) dimensions()
-                // File source, no target size or sample size; verify dimensions again on the resulting bitmap. Header color is not encoded metadata.
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                decoder.isUnpremultipliedRequired = true
-                decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
-                decoder.setOnPartialImageListener { false }
-                strictHeaderApplied = true
-            }
-        } catch (failure: ImageDecoder.DecodeException) {
-            when (failure.error) {
-                ImageDecoder.DecodeException.SOURCE_EXCEPTION -> readFailed()
-                ImageDecoder.DecodeException.SOURCE_INCOMPLETE, ImageDecoder.DecodeException.SOURCE_MALFORMED_DATA ->
-                    pngRefuse(OperationErrorCode.INTEGRITY_FAILED, if (strictHeaderApplied) "export_png_decode_data" else "export_png_decode_header_data")
-                else -> pngRefuse(OperationErrorCode.PROCESSING_FAILED, "export_png_decode_failed")
-            }
-        } catch (_: IOException) {
-            readFailed()
-        } catch (_: IllegalArgumentException) {
-            pngRefuse(OperationErrorCode.PROCESSING_FAILED, "export_png_decode_failed")
+            checkpoint()
+            if (bitmap.width != expected.width || bitmap.height != expected.height) dimensions()
+            bitmap.density = Bitmap.DENSITY_NONE
+            return bitmap
+        } catch (failure: Throwable) {
+            bitmap.recycle()
+            throw failure
         }
     }
 

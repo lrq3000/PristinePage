@@ -55,11 +55,10 @@ class AlbumArtifactEncoder internal constructor(
                 checkImagePages(snapshot, verifyAsset, ::jpegPeakBytes, "export_jpeg_budget")
             }
             ExportFormat.PNG -> {
-                // The ordinary PNG codec uses the strict ImageDecoder readback
-                // introduced in API 28 to prove exact opaque-sRGB pixels. The
-                // dialog hides PNG earlier; this guard keeps a direct caller or a
-                // restored request from claiming an unverified format.
-                if (Build.VERSION.SDK_INT < 28) refuse(OperationErrorCode.UNSUPPORTED_VERSION, "export_png_readback_api")
+                // API 26/27 use the same opaque-sRGB writer and a BitmapFactory
+                // readback; API 28+ keeps the strict ImageDecoder path. Both
+                // compare the complete decoded raster exactly.
+                if (Build.VERSION.SDK_INT < 26) refuse(OperationErrorCode.UNSUPPORTED_VERSION, "export_png_readback_api")
                 if (artifactVolume != null && !NamedAlbumExports.jpegDiskAdmitted(
                         checkNotNull(scratch.parentFile).usableSpace, artifactVolume.usableSpace,
                     )

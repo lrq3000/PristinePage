@@ -64,10 +64,11 @@ class AlbumPdfAdmissionTest {
 
     @Test fun pdfReadbackEvidenceGateIsExplicitAndIndependentlyTestable() {
         val ledger = ImageAllocationBudget(64L * 1024 * 1024)
-        // The current evidence profile admits API 28 only. API 26/27 remain a
-        // separate proof gate, not an inferred PdfRenderer capability.
-        assertFalse(AlbumPdf(ledger, { 26 }).readbackSupported)
-        assertFalse(AlbumPdf(ledger, { 27 }).readbackSupported)
+        // PdfRenderer exists from API 21; the supported minimum is API 26 and
+        // the host-testable gate also rejects an older level.
+        assertFalse(AlbumPdf(ledger, { 25 }).readbackSupported)
+        assertTrue(AlbumPdf(ledger, { 26 }).readbackSupported)
+        assertTrue(AlbumPdf(ledger, { 27 }).readbackSupported)
         assertTrue(AlbumPdf(ledger, { 28 }).readbackSupported)
         assertEquals(0L, ledger.usedBytes)
     }
