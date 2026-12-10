@@ -1,0 +1,9 @@
+no_backup/appearance-models:
+total 21460
+-rw-rw-rw- 1 u0_a61 u0_a61 16015066 2026-12-09 23:14 gcdrnet-drnet-v1-98be60c14440ac7ea1a422de2e0b1edd9bb6b9a6060d57f22a96edaf19849b94.asset
+-rw-rw-rw- 1 u0_a61 u0_a61  5958076 2026-12-09 23:14 gcdrnet-gcnet-v1-403e576a9bdee9bb2c19de9933cd6476046264b87b5f700fac4805d7b2767dc3.asset
+
+no_backup/geometry-models:
+total 44036
+-rw-rw-rw- 1 u0_a61 u0_a61 13404960 2026-12-09 23:14 docquad-v1-f0f2f52d7d79ff02d346c8f9d0c9e903407366aeea1747cdcff160c401e3e72a.asset
+-rw-rw-rw- 1 u0_a61 u0_a61 31684150 2026-12-09 23:14 paddle-uvdoc-v1-54cab30dc2cf347b4f3d6971c833b1c3d84f5ef17280f1f6d15796bff20e63d6.asset

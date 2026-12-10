@@ -1,1 +1,9 @@
-No META-INF signature entries: the release AAB is unsigned. Production signing is not authorized.
+AAB: app-release.aab
+Bytes: 289373190
+SHA-256: 805dd165ad226ff29717eda21e36f7f36228307387290711831ad38c7d67601b
+META-INF signature entries: PRISTINE.SF (95686), PRISTINE.RSA (1985), MANIFEST.MF (95637)
+Signer: X.509, CN=PristinePage Upload, O=PristinePage
+Signature algorithm: SHA384withRSA, 4096-bit key
+jarsigner -verify: jar verified
+The upload certificate is self-signed, has no trusted chain and no timestamp; those are expected
+upload-key properties and are not a debug-signer or corruption finding.

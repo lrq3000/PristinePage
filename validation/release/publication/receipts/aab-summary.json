@@ -1,13 +1,11 @@
 {
-  "candidate": "f1a8943ab3888982e58f52dfa3e69c2d54a9e648",
-  "artifact": "app/build/outputs/bundle/release/app-release.aab",
-  "bytes": 226964260,
-  "sha256": "2541858ad858226c02c9805e4814563b35880fd130036c8709f3c016921d3391",
-  "entries": 633,
-  "compressed_total": 226826598,
-  "uncompressed_total": 468486940,
-  "base_compressed": 213030198,
-  "base_uncompressed": 432030819,
+  "artifact": "dist/release-models-signing-publication/app-release.aab",
+  "build_output": null,
+  "bytes": 289373190,
+  "sha256": "805dd165ad226ff29717eda21e36f7f36228307387290711831ad38c7d67601b",
+  "entries": 727,
+  "compressed_total": 289232074,
+  "uncompressed_total": 536562607,
   "native_libs": [
     {
       "path": "base/lib/arm64-v8a/libandroidx.graphics.path.so",
@@ -65,21 +63,56 @@
     }
   ],
   "native_libs_total_bytes": 44282048,
-  "ocr_asset_files": 132,
-  "ocr_asset_bytes": 345836572,
-  "tessdata_files": 124,
-  "tessdata_bytes": 344846851,
-  "tessdata_compressed": 180883244,
-  "notice_files": 8,
-  "notice_bytes": 989721,
-  "model_bytes_present": false,
-  "model_like_entries": [],
-  "has_bundle_config": true,
-  "has_base_manifest": true,
-  "meta_inf_signed": [],
+  "ocr_asset_files": 124,
+  "ocr_asset_bytes": 344846851,
+  "app_notice_files": 87,
+  "app_notice_bytes": 808780,
+  "ocr_notice_files": 8,
+  "ocr_notice_bytes": 989721,
+  "model_files": 4,
+  "model_bytes": 67062252,
+  "models": [
+    {
+      "path": "base/assets/models/docquadnet256_trained_opset17.ort",
+      "bytes": 13404960,
+      "compressed": 12401347,
+      "sha256": "f0f2f52d7d79ff02d346c8f9d0c9e903407366aeea1747cdcff160c401e3e72a"
+    },
+    {
+      "path": "base/assets/models/gcdrnet_drnet_sim.onnx",
+      "bytes": 16015066,
+      "compressed": 14822525,
+      "sha256": "98be60c14440ac7ea1a422de2e0b1edd9bb6b9a6060d57f22a96edaf19849b94"
+    },
+    {
+      "path": "base/assets/models/gcdrnet_gcnet_sim.onnx",
+      "bytes": 5958076,
+      "compressed": 5477087,
+      "sha256": "403e576a9bdee9bb2c19de9933cd6476046264b87b5f700fac4805d7b2767dc3"
+    },
+    {
+      "path": "base/assets/models/uvdoc-inference.onnx",
+      "bytes": 31684150,
+      "compressed": 29402723,
+      "sha256": "54cab30dc2cf347b4f3d6971c833b1c3d84f5ef17280f1f6d15796bff20e63d6"
+    }
+  ],
+  "meta_inf_files": [
+    "META-INF/MANIFEST.MF",
+    "META-INF/PRISTINE.RSA",
+    "META-INF/PRISTINE.SF"
+  ],
+  "abis": [
+    "arm64-v8a"
+  ],
+  "base_compressed": 275362812,
+  "base_uncompressed": 499913179,
   "modules": [
     "BUNDLE-METADATA",
     "BundleConfig.pb",
+    "META-INF",
     "base"
-  ]
+  ],
+  "has_bundle_config": true,
+  "has_base_manifest": true
 }

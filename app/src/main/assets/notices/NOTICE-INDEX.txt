@@ -1,0 +1,59 @@
+PristinePage third-party notice and attribution bundle
+=======================================================
+
+This directory ships with the application. It is the notice bundle for the exact
+release binary. It is an attribution record, not a claim that every legal question
+has been cleared. The rights review status is recorded in
+validation/release/publication/RIGHTS-AND-NOTICES.md in the source repository.
+
+Application
+-----------
+PristinePage application code: GNU Affero General Public License version 3.
+See LICENSE-AGPL-3.0.txt and SOURCE-OFFER.txt. The application also contains
+classical algorithm work derived from or inspired by MakeACopy and FairScan; see
+MakeACopy-Sheet-FairScan-PROVENANCE.txt.
+
+Neural runtime and models
+-------------------------
+ONNX Runtime Android 1.32.0 (MIT): ONNX-RUNTIME-NOTICE.txt.
+DocQuad detector graph (Apache-2.0 declared by its maintainer): DocQuad-NOTICE.txt.
+Paddle UVDoc ONNX graph (Apache-2.0 model card): Paddle-UVDoc-NOTICE.txt.
+Sdcb.SimdGcdrNet.Models 1.0.0 GC-Net/DR-Net graphs (MIT package; the package
+notice states that the upstream weights are MIT, which was not independently
+verified): GCDRNet-THIRD-PARTY-NOTICES.txt and Sdcb.SimdGcdrNet.Models.nuspec.txt.
+
+OCR runtime and data
+--------------------
+Tesseract4Android, Tesseract, Leptonica, IJG JPEG, libpng and the tessdata_fast
+4.1.0 language data are packaged under assets/ocr-local/notices/:
+  tesseract4android.txt, tesseract.txt, tessdata-fast.txt, leptonica.txt,
+  ijg-jpeg.txt, libpng.txt, clang-r522817c-NOTICE.txt,
+  ndk-r28c-NOTICE.toolchain.txt.
+The same Apache-2.0 and BSD texts are also included here for convenience where
+appropriate. The OCR language data is Apache-2.0 from the pinned tessdata_fast
+4.1.0 commit 65727574dfcd264acbb0c3e07860e4e9e9b22185.
+
+AndroidX, CameraX and native libraries
+--------------------------------------
+AndroidX and CameraX components are Apache-2.0; CameraX packages static libyuv
+under BSD-3-Clause. See AndroidX-CameraX-NOTICE.txt, libyuv-BSD-3-Clause.txt and
+native-linkage-NOTICE.txt. The retained dependency legal texts shipped by the
+project are in dependency-texts/ (73 files, 709,723 bytes, including the
+historical 69-text deduplicated set and supplemental SimpleStorage/EJML texts).
+
+Kotlin, Coroutines, Room, WorkManager, Lifecycle, Activity, Compose, SimpleStorage,
+EJML and the other Java/Kotlin dependencies are recorded in dependency-texts/ and
+in the project dependency notice register. Their declared licenses are
+predominantly Apache-2.0; no dependency is relicensed by this bundle.
+
+Build tools
+-----------
+Gradle, the Android Gradle Plugin, the Android SDK/NDK and the JDK are build-time
+tools. They are not application content and are not distributed in the APK/AAB.
+
+Open items carried by the release record
+----------------------------------------
+The exact native linkage correspondence for ONNX Runtime and the independent
+MakeACopy/Sheet/FairScan provenance review remain deferred legal-review items.
+The operator deferred legal review to the end and accepted that residual risk.
+This bundle does not convert a declared license into a legal clearance.

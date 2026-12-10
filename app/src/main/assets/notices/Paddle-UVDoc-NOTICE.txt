@@ -1,0 +1,21 @@
+Paddle UVDoc ONNX curved-correction graph
+=========================================
+
+The shipped UVDoc inference graph is the PaddlePaddle ONNX export published on
+Hugging Face. Its official model card declares Apache-2.0. The full Apache
+License 2.0 text is in Apache-2.0.txt.
+
+Model card: https://huggingface.co/PaddlePaddle/UVDoc_onnx
+Pinned commit: 3bcf535371727d11e783101f79a504c68848aae3
+Packaged file: uvdoc-inference.onnx
+Packaged size: 31,684,150 bytes
+Packaged SHA-256: 54cab30dc2cf347b4f3d6971c833b1c3d84f5ef17280f1f6d15796bff20e63d6
+
+The original UVDoc research code is MIT-licensed:
+https://github.com/tanguymagne/UVDoc/tree/4c9b82b537057aff2526e6dd118a847cdd072e82
+
+The application does not claim that this ONNX export is byte- or numerically
+identical to the original research checkpoint. The model card's declaration is
+recorded as provenance, not as an independent verification of training-data or
+trademark rights. The app uses the graph as a local CPU image-output provider and
+does not add a network path.

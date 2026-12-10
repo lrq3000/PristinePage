@@ -1,0 +1,31 @@
+Classical-code provenance: MakeACopy, the earlier Sheet port and FairScan
+==========================================================================
+
+PristinePage's classical geometry and appearance work was implemented with
+reference to two public Android projects. The exact source references are:
+
+MakeACopy (Apache-2.0), pinned commit
+1041932d2c9906d3e907a1bbae59022e845a7e25:
+https://github.com/egdels/makeacopy
+Referenced files include the manual geometry, DocQuad integration, Enhance and
+BlackWhite raster sources and the project README/LICENSE.
+The MakeACopy Enhance code credits an earlier "Sheet" port. That earlier
+provenance chain was not independently established by PristinePage. The
+MakeACopy Apache-2.0 notice and this provenance record are retained; any
+copied or adapted expression remains subject to the upstream terms.
+
+FairScan (GPL-3.0-or-later), pinned commit
+bd3dff9d6b20831eb6730c075590eeb974116773:
+https://github.com/pynicolas/FairScan
+Referenced file: imageprocessing/src/main/java/org/fairscan/imageprocessing/PostProcessing.kt
+The FairScan segmentation training/export repository is separately referenced at
+commit 78cde680c36137922218260ffdd74dcde4ee1c8b:
+https://github.com/pynicolas/fairscan-segmentation-model
+
+The full GPL-3.0 text is in GPL-3.0.txt. The PristinePage application is
+AGPL-3.0; the GPL-3.0-or-later references are recorded because a derived or
+adapted implementation must satisfy the applicable upstream terms. The operator
+deferred the independent provenance and legal review to the end and accepted the
+residual risk. This file records the references and the deferred review; it does
+not assert that no code was copied, that every obligation is satisfied, or that
+the classical implementation is legally cleared.

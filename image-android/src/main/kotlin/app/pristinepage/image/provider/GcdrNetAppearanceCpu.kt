@@ -7,6 +7,7 @@ import ai.onnxruntime.OrtException
 import ai.onnxruntime.OrtProvider
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
+import android.content.Context
 import app.pristinepage.core.image.GcdrNetGcField
 import app.pristinepage.core.image.ProtectionMask
 import app.pristinepage.core.image.RgbImage
@@ -44,6 +45,7 @@ class GcdrNetAppearanceCpu(
     @Volatile private var storePrepared = false
     @Volatile private var storePreparationFailed = false
     private var storeCleanup: (ModelAssetStore) -> Unit = { it.removeInterruptedInstalls() }
+    private var bundledModels: BundledModelAssets? = null
 
     internal constructor(
         root: Path,
@@ -51,6 +53,14 @@ class GcdrNetAppearanceCpu(
         cleanup: (ModelAssetStore) -> Unit,
     ) : this(root, supportedDevice) {
         storeCleanup = cleanup
+    }
+
+    internal constructor(
+        root: Path,
+        supportedDevice: () -> Boolean,
+        bundledModels: BundledModelAssets,
+    ) : this(root, supportedDevice) {
+        this.bundledModels = bundledModels
     }
 
     /**
@@ -64,6 +74,7 @@ class GcdrNetAppearanceCpu(
         if (storePrepared) return
         try {
             storeCleanup(store)
+            bundledModels?.provisionAppearance(store)
             storePrepared = true
             storePreparationFailed = false
         } catch (canceled: CancellationException) {
@@ -293,7 +304,14 @@ class GcdrNetAppearanceCpu(
     private fun fail(key: String): Nothing =
         throw RepositoryFailure(OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, key, null))
 
-    private companion object {
-        val GC_SPEC = ModelAssetSpec(GcdrNetGc.ASSET_ID, 1, GcdrNetGc.ASSET_BYTES, GcdrNetGc.ASSET_SHA256, null)
+    companion object {
+        /** Publication composition: the same runtime seeds its private store from release-bundled assets first. */
+        fun withBundledModels(
+            context: Context,
+            root: Path,
+            supportedDevice: () -> Boolean = { NeuralDeviceCapability.supported },
+        ): GcdrNetAppearanceCpu = GcdrNetAppearanceCpu(root, supportedDevice, BundledModelAssets(context.assets))
+
+        private val GC_SPEC = GcdrNetModels.GC
     }
 }

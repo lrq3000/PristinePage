@@ -96,7 +96,7 @@ PristinePage is a document and photo scanning tool, not a forensic or archival g
 
 The listing must not claim any of the following without a new evidence slice:
 
-- "AI", "neural", "automatic book dewarping", or any named DocQuad/UVDoc/GCDRNet capability. The release AAB contains no model bytes and cannot offer those methods on a fresh install.
+- "AI", "neural", "automatic book dewarping", or any named DocQuad/UVDoc/GCDRNet capability as a store claim. The model-inclusive AAB does bundle the four models, and the corrected API 28 release package now opens its private library and exercises UVDoc, DocQuad and the GC illumination UI gate; that proof is one synthetic page on one emulator, not representative quality or a distribution-scope decision. Do not advertise named neural capabilities or quality/performance claims until the remaining distribution and fidelity gates are recorded.
 - Searchable PDF, a PDF text layer, or PDF text extraction.
 - PNG export. The current UI and T-11 evidence cover JPEG, image ZIP and PDF only.
 - A specific OCR accuracy, speed, language count beyond "more than 20 bundled languages", or a claim that every bundled pack recognizes well.
@@ -126,7 +126,7 @@ The icon is 512×512 RGBA, 10,567 bytes, SHA-256 `9d6fa2c12a7d291907eed75ba01716
 
 ## Screenshot status
 
-Five current-build screenshots were captured on one exclusively claimed LDPlayer API 28 guest with the retained 0.18.0-debug APK `d7972f76…`:
+Five screenshots that predate the model-inclusive publication build were captured on one exclusively claimed LDPlayer API 28 guest with the retained 0.18.0-debug APK `d7972f76…`:
 
 | File | Surface | Status |
 | --- | --- | --- |
@@ -136,7 +136,7 @@ Five current-build screenshots were captured on one exclusively claimed LDPlayer
 | [`store/screenshots/phone-camera.png`](store/screenshots/phone-camera.png) | Camera / Take photo | Draft; virtual camera scene, not a real photograph |
 | [`store/screenshots/phone-camera-imported.png`](store/screenshots/phone-camera-imported.png) | Camera with one imported synthetic receipt | Draft; shows the import count and thumbnail |
 
-All five are 1280×720 landscape (16:9), which is within Play's screenshot dimension/aspect envelope, but they are not a final marketing set. The album grid, page editor, correction carousel and export sheet were not captured: the owned guest's boot/ADB readiness failed on two later attempts after a successful import, and the guest was retired at the storage checkpoint. The exact return condition is one clean API 28 boot with the same retained debug APK and a populated synthetic album; no feature acceptance is re-run for screenshots.
+All five are 1280×720 landscape (16:9), which is within Play's screenshot dimension/aspect envelope, but they are not a final marketing set. They predate the model-inclusive publication build and must be recaptured from that exact UI before submission. The album grid, page editor, correction carousel and export sheet were not captured: the owned guest's boot/ADB readiness failed on two later attempts after a successful import, and the guest was retired at the storage checkpoint. The exact return condition is one clean API 28 boot with the same retained debug APK and a populated synthetic album; no feature acceptance is re-run for screenshots.
 
 Recommended final set before submission: Home with a populated album, album grid, page editor with Correction, export sheet, and OCR/search result. Capture in portrait if the store presentation requires it; the current landscape captures are valid but less conventional for a phone utility.
 
@@ -161,7 +161,7 @@ The produced icon meets the icon format and size. The five screenshots meet the 
 ## Store-listing blockers
 
 1. **Feature graphic absent.** Play requires a 1024×500 JPEG or 24-bit PNG. The operator/brand owner must approve and supply one before the listing can be published.
-2. **Final screenshot set not approved.** The five current-build captures are draft landscape phone screenshots; an album/editor/export set and any tablet screenshots remain to be captured or approved.
+2. **Final screenshot set not approved.** The five pre-model-inclusive draft captures are landscape phone screenshots; an album/editor/export set and any tablet screenshots remain to be captured or approved.
 3. **Contact/website/privacy-policy fields are placeholders.** The operator must supply them.
 4. **The title/name trademark and any store-listing rights are not cleared.** See [`RIGHTS-AND-NOTICES.md`](RIGHTS-AND-NOTICES.md).
 

@@ -39,7 +39,7 @@ This package separates what the exact release artifact verifies from what the op
 
 The app's production manifest has no network permission. ONNX Runtime's network declarations and startup telemetry provider are removed in every variant, and its session setup disables telemetry. Android's system picker or document provider may itself be cloud-backed; the app reads only the bytes the user selects at that moment, then owns a private copy. A user-selected library folder can be on a provider the user controls; that is the explicit portability feature, not a hidden backup. A recipient app may upload a shared file; the app cannot prevent that.
 
-The release AAB has no model bytes. A user can import a local model file through the app's neural import action; that file is processed locally and is not transmitted by the app. The release does not bundle DocQuad, UVDoc or GCDRNet weights.
+The publication AAB bundles the DocQuad, UVDoc, GC-Net and DR-Net graphs inside the app. They are processed locally and are not transmitted by the app; the app still has no `INTERNET` permission. A user can also import a local model file through the app's neural import action; that file is processed locally and is not transmitted. The default and debug builds remain model-free; the bundled-model path is enabled only by the explicit publication Gradle property.
 
 ## Permissions and declarations
 
@@ -74,7 +74,7 @@ The app does not promise secure flash erasure from unlinking, cache eviction or 
 
 | Component | Data practice | Status |
 | --- | --- | --- |
-| ONNX Runtime Android 1.32.0 | Telemetry disabled; network permissions removed; no model bytes bundled | Runtime included; native notice correspondence unresolved |
+| ONNX Runtime Android 1.32.0 | Telemetry disabled; network permissions removed; four model graphs bundled | Runtime and models included; native notice correspondence and model terms deferred to legal review |
 | Tesseract4Android / Tesseract / Leptonica / JPEG / PNG | Local OCR only; no network or analytics path | Notices packaged; independent rights inventory open |
 | AndroidX / Compose / Room / WorkManager / CameraX / SimpleStorage / EJML | Local framework/runtime; WorkManager stores opaque job IDs only | Dependency notice inventory exists; final APK notice correspondence open |
 | Google Play Services / Firebase / ads / analytics | Not included | No Play Services, Firebase, ad or analytics dependency |
@@ -92,4 +92,4 @@ The app does not promise secure flash erasure from unlinking, cache eviction or 
 - The privacy policy must match these answers: no collection, no app-initiated sharing, local processing, camera-only runtime permission, backup off, user-controlled export/share and local deletion.
 - The store listing must not claim "no data leaves the device" without the recipient/provider caveat.
 - The content-rating questionnaire must not claim an ad-free app if an ad SDK is later added; the current artifact has none.
-- If model bytes or a new network-capable dependency are added, this entire package must be re-reviewed before publication.
+- If additional model bytes or a new network-capable dependency are added, this entire package must be re-reviewed before publication. The four bundled models are already covered by this revision.

@@ -16,6 +16,7 @@ import java.nio.file.Paths
 /** Read-only observation, not a write permit. Callers keep all three descriptors open and undetached and separately bind provider locators to them. Sequential walks do not exclude a concurrent rename; a writer must also hold stable, cooperative topology ownership through its operation. */
 internal object AndroidLibraryDescriptorAncestry {
     private const val MAX_FD_INFO_BYTES = 1_024
+    private const val PRIVATE_MOUNT = 0L
 
     fun admit(left: ParcelFileDescriptor, right: ParcelFileDescriptor, anchor: ParcelFileDescriptor,
         checkpoint: () -> Unit = {},
@@ -101,7 +102,18 @@ internal object AndroidLibraryDescriptorAncestry {
     data class Observation(val mount: Long, val identity: Identity)
 
     /** Compare the actual immediate parent to its held descriptor, not to an ID derived from its displayed name. */
-    fun requireDirectChild(child: ParcelFileDescriptor, parent: ParcelFileDescriptor) {
+    fun requireDirectChild(child: ParcelFileDescriptor, parent: ParcelFileDescriptor) =
+        requireDirectChild(child, parent, ::observe)
+
+    /** App-private variant: no `/proc/self/fdinfo` dependency; see [observePrivate]. */
+    fun requireDirectChildPrivate(child: ParcelFileDescriptor, parent: ParcelFileDescriptor) =
+        requireDirectChild(child, parent, ::observePrivate)
+
+    private fun requireDirectChild(
+        child: ParcelFileDescriptor,
+        parent: ParcelFileDescriptor,
+        observe: (ParcelFileDescriptor) -> Observation,
+    ) {
         val expected = observe(parent)
         val leaf = observe(child)
         if (leaf.identity == expected.identity || !leaf.sameFilesystem(expected)) unavailable()
@@ -109,7 +121,19 @@ internal object AndroidLibraryDescriptorAncestry {
     }
 
     /** Bind a literal child name without following a final symlink, independently of the provider's reported ID. */
-    fun requireNamedDirectory(parent: ParcelFileDescriptor, name: String, held: ParcelFileDescriptor) = descriptorIo {
+    fun requireNamedDirectory(parent: ParcelFileDescriptor, name: String, held: ParcelFileDescriptor) =
+        requireNamedDirectory(parent, name, held, ::observe)
+
+    /** App-private variant: no `/proc/self/fdinfo` dependency; see [observePrivate]. */
+    fun requireNamedDirectoryPrivate(parent: ParcelFileDescriptor, name: String, held: ParcelFileDescriptor) =
+        requireNamedDirectory(parent, name, held, ::observePrivate)
+
+    private fun requireNamedDirectory(
+        parent: ParcelFileDescriptor,
+        name: String,
+        held: ParcelFileDescriptor,
+        observe: (ParcelFileDescriptor) -> Observation,
+    ) = descriptorIo {
         val root = observe(parent)
         val seen = observe(held)
         if (root == seen || !root.sameFilesystem(seen)) unavailable()
@@ -164,6 +188,20 @@ internal object AndroidLibraryDescriptorAncestry {
         Observation(mountId(descriptor), Identity(stat.st_dev, stat.st_ino))
     }
 
+    /**
+     * Observation for a root obtained from `Context.filesDir`, not from a user-selected or
+     * provider-supplied tree. The app cannot create a bind mount or replace an ancestor in
+     * its own OS-owned data directory, so `/proc/self/fdinfo` mount IDs add no authority
+     * here and are unavailable to non-debuggable release processes on the tested API 28
+     * image. Device and inode identity, the directory type, the no-follow open and the
+     * direct-child/no-follow checks below remain in force.
+     */
+    fun observePrivate(descriptor: ParcelFileDescriptor): Observation = descriptorIo {
+        val stat = Os.fstat(descriptor.fileDescriptor)
+        if (!OsConstants.S_ISDIR(stat.st_mode) || stat.st_ino <= 0L || stat.st_nlink <= 0L) unavailable()
+        Observation(PRIVATE_MOUNT, Identity(stat.st_dev, stat.st_ino))
+    }
+
     fun requireRegularFileOnMount(
         descriptor: ParcelFileDescriptor, directory: Observation, key: Any?, extent: Long, singleLink: Boolean = false,
     ) = descriptorIo {
@@ -171,6 +209,17 @@ internal object AndroidLibraryDescriptorAncestry {
         if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_nlink <= 0L || stat.st_ino <= 0L || stat.st_size != extent ||
             (singleLink && stat.st_nlink != 1L) || key != (stat.st_dev to stat.st_ino) ||
             stat.st_dev != directory.identity.device || mountId(descriptor) != directory.mount
+        ) unavailable()
+    }
+
+    /** App-private file check: the same identity/link/extent rules without a `/proc/self/fdinfo` mount ID. */
+    fun requireRegularFileInPrivateDirectory(
+        descriptor: ParcelFileDescriptor, directory: Observation, key: Any?, extent: Long, singleLink: Boolean = false,
+    ) = descriptorIo {
+        val stat = Os.fstat(descriptor.fileDescriptor)
+        if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_nlink <= 0L || stat.st_ino <= 0L || stat.st_size != extent ||
+            (singleLink && stat.st_nlink != 1L) || key != (stat.st_dev to stat.st_ino) ||
+            stat.st_dev != directory.identity.device
         ) unavailable()
     }
 

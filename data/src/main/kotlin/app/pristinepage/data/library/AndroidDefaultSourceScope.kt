@@ -10,7 +10,7 @@ import java.nio.file.Path
 
 /** Storage-only interlock. All participants must retain this marker; it is never a reclaim candidate. */
 internal class AndroidDefaultSourceScope(private val privateFiles: Path) {
-    private val anchor = open(privateFiles.toString(), directoryFlags).use(AndroidLibraryDescriptorAncestry::observe)
+    private val anchor = open(privateFiles.toString(), directoryFlags).use(AndroidLibraryDescriptorAncestry::observePrivate)
     private val storeObservation = Any()
     private var knownStore: AndroidLibraryDescriptorAncestry.Observation? = null
 
@@ -30,7 +30,7 @@ internal class AndroidDefaultSourceScope(private val privateFiles: Path) {
             fun requireCurrent() {
                 withAnchor { current ->
                     if (markerIdentity("${descriptorPath(current)}/$MARKER") != identity) unavailable()
-                    AndroidLibraryDescriptorAncestry.requireRegularFileOnMount(marker, anchor, identity, extent = 0, singleLink = true)
+                    AndroidLibraryDescriptorAncestry.requireRegularFileInPrivateDirectory(marker, anchor, identity, extent = 0, singleLink = true)
                 }
             }
             requireCurrent()
@@ -45,7 +45,7 @@ internal class AndroidDefaultSourceScope(private val privateFiles: Path) {
 
     private fun <T> withAnchor(block: (ParcelFileDescriptor) -> T): T =
         open(privateFiles.toString(), directoryFlags).use { parent ->
-            if (AndroidLibraryDescriptorAncestry.observe(parent) != anchor) unavailable()
+            if (AndroidLibraryDescriptorAncestry.observePrivate(parent) != anchor) unavailable()
             block(parent)
         }
 
@@ -59,9 +59,9 @@ internal class AndroidDefaultSourceScope(private val privateFiles: Path) {
         }
         if (!OsConstants.S_ISDIR(stat.st_mode)) unavailable()
         open(name, directoryFlags).use { store ->
-            AndroidLibraryDescriptorAncestry.requireDirectChild(store, parent)
-            AndroidLibraryDescriptorAncestry.requireNamedDirectory(parent, "store", store)
-            val current = AndroidLibraryDescriptorAncestry.observe(store)
+            AndroidLibraryDescriptorAncestry.requireDirectChildPrivate(store, parent)
+            AndroidLibraryDescriptorAncestry.requireNamedDirectoryPrivate(parent, "store", store)
+            val current = AndroidLibraryDescriptorAncestry.observePrivate(store)
             if (current.identity.device != stat.st_dev || current.identity.inode != stat.st_ino ||
                 knownStore?.let { it != current } == true) unavailable()
             // The first normal writer may create the directory; once witnessed, disappearance or substitution is a refusal for this scope.

@@ -25,11 +25,15 @@ import kotlinx.coroutines.CancellationException
 class NeuralPageDetection internal constructor(modelsDirectory: () -> Path, private val budget: ImageAllocationBudget,
     private val supportedBuild: () -> Boolean, cpuAvailable: () -> Boolean,
     private val appearanceRuntime: ProviderAppearanceRuntime? = null,
-    detectionManifest: ProviderManifest = ProviderRegistry.docQuad) {
+    detectionManifest: ProviderManifest = ProviderRegistry.docQuad,
+    private val provisionBundledModels: ((ModelAssetStore) -> Unit)? = null) {
     enum class Availability { UNSUPPORTED, NEEDS_MODEL, INVALID_MODEL, INSUFFICIENT_MEMORY, READY, UNAVAILABLE }
 
     private val store by lazy {
-        ModelAssetStore(modelsDirectory()).also { it.removeInterruptedInstalls() }
+        ModelAssetStore(modelsDirectory()).also {
+            it.removeInterruptedInstalls()
+            provisionBundledModels?.invoke(it)
+        }
     }
     private val manifest = detectionManifest.let { it.copy(asset = it.asset.copy(peakInferenceBytes = DocQuadCpuRuntime.reservation)) }
     private val registry by lazy { ProviderRegistry(store, listOf(manifest), cpuAvailable) }
@@ -162,8 +166,10 @@ class NeuralPageDetection internal constructor(modelsDirectory: () -> Path, priv
         private fun create(context: Context, budget: ImageAllocationBudget,
             appearanceRuntime: ProviderAppearanceRuntime?): NeuralPageDetection {
             val app = context.applicationContext
+            val bundled = BundledModelAssets(app.assets)
             return NeuralPageDetection({ app.noBackupFilesDir.toPath().resolve("geometry-models") }, budget,
-                { DocQuadCpuRuntime.supportedBuild }, DocQuadCpuRuntime::available, appearanceRuntime).also { instance = it }
+                { DocQuadCpuRuntime.supportedBuild }, DocQuadCpuRuntime::available, appearanceRuntime,
+                provisionBundledModels = bundled::provisionGeometry).also { instance = it }
         }
     }
 }
