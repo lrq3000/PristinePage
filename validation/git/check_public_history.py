@@ -159,7 +159,48 @@ REVIEWED_EMAIL_FALSE_POSITIVES = {
      b"app/src/main/assets/notices/dependency-texts/sha256-bcb83645cb4d1a46e551f21a53477b3f8b7518471480e1b6afe04a5f9fc3af80.txt",
      "7c98052339bd6c0b1f7deedc7bbad3612a474b0b62629d6c919f19c77f0deef8"):
         b"kevina" + b"@" + b"gnu.org",
+    # The API 26/27 feature branch's main-sync merge re-adds the same public
+    # license lines relative to its first parent. The bytes are unchanged.
+    ("46faffdcd0fc70daea704952fb265727d6151b55",
+     b"app/src/main/assets/notices/dependency-texts/sha256-0e529f7dd092a0c4675485e14c3f79b0c2855fc84830a5b2d79564ba89f71ee6.txt",
+     "7c98052339bd6c0b1f7deedc7bbad3612a474b0b62629d6c919f19c77f0deef8"):
+        b"kevina" + b"@" + b"gnu.org",
+    ("46faffdcd0fc70daea704952fb265727d6151b55",
+     b"app/src/main/assets/notices/dependency-texts/sha256-4b23560a504770a90d629fd835f4a2b70d775f8364a20c74b96392feeb6ae043.txt",
+     "74afb4c1d35aeafd9553353189b0e2189f5dd5f9442a117af0b42f417c85076d"):
+        b"jseward" + b"@" + b"acm.org",
+    ("46faffdcd0fc70daea704952fb265727d6151b55",
+     b"app/src/main/assets/notices/dependency-texts/sha256-791061c250425012443de2ebb80cfa6b4e7362bd3711a07f6d812bbfc0e43bd7.txt",
+     "7c98052339bd6c0b1f7deedc7bbad3612a474b0b62629d6c919f19c77f0deef8"):
+        b"kevina" + b"@" + b"gnu.org",
+    ("46faffdcd0fc70daea704952fb265727d6151b55",
+     b"app/src/main/assets/notices/dependency-texts/sha256-8fd9818130aa4f195e6d12ab38143d75d8736ac168f572efa0db6d1beafcd682.txt",
+     "7c98052339bd6c0b1f7deedc7bbad3612a474b0b62629d6c919f19c77f0deef8"):
+        b"kevina" + b"@" + b"gnu.org",
+    ("46faffdcd0fc70daea704952fb265727d6151b55",
+     b"app/src/main/assets/notices/dependency-texts/sha256-bcb83645cb4d1a46e551f21a53477b3f8b7518471480e1b6afe04a5f9fc3af80.txt",
+     "7c98052339bd6c0b1f7deedc7bbad3612a474b0b62629d6c919f19c77f0deef8"):
+        b"kevina" + b"@" + b"gnu.org",
 }
+REVIEWED_COMMIT_TOKEN_FALSE_POSITIVES = {
+    # the eight-character receipt suffix is a suffix of the retained release-models retirement-receipt
+    # directory name, not a commit citation. The final docs use <receipt-id>;
+    # these exact historical/merge added lines were checked as path fragments.
+    ("e3d68d601b2ddfd57021093dc1ec16c8a4d91ef1", b"docs/specs/TODO.md",
+     "e5a930c1bae7dd19976eacc0598242d9ce81dc7a7cea301c0461a8ab08ed553e", b"aff55" + b"23c"),
+    ("e3d68d601b2ddfd57021093dc1ec16c8a4d91ef1", b"docs/wrap-ups/handoffs/export-png-api26.md",
+     "2c0db0b5dd74489be252e8e5a2dfcb46a88f71b9e3cc78bdd4cfc6fc698a9a4c", b"aff55" + b"23c"),
+    ("e3d68d601b2ddfd57021093dc1ec16c8a4d91ef1", b"validation/ui/t11-png-api26-receipt.md",
+     "e5813f04bfa4968d7e488cca40a56bdd743d5fd6b3f7ba5d1c8bb752a758d61c", b"aff55" + b"23c"),
+    ("69596662bd4cde40ffa9bbb654de37f8a72da37c", b"docs/specs/TODO.md",
+     "e5a930c1bae7dd19976eacc0598242d9ce81dc7a7cea301c0461a8ab08ed553e", b"aff55" + b"23c"),
+    ("69596662bd4cde40ffa9bbb654de37f8a72da37c", b"docs/wrap-ups/handoffs/export-png-api26.md",
+     "2c0db0b5dd74489be252e8e5a2dfcb46a88f71b9e3cc78bdd4cfc6fc698a9a4c", b"aff55" + b"23c"),
+    ("69596662bd4cde40ffa9bbb654de37f8a72da37c", b"validation/ui/t11-png-api26-receipt.md",
+     "e5813f04bfa4968d7e488cca40a56bdd743d5fd6b3f7ba5d1c8bb752a758d61c", b"aff55" + b"23c"),
+}
+
+
 LOCAL_PATH = re.compile(rb"(?:[a-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+|/(?:home|Users)/)[^\\/ \t\r\n`]+", re.I)
 COMMIT_TOKEN = re.compile(rb"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])", re.I)
 PRIVATE_PATH = re.compile(
@@ -184,13 +225,15 @@ class HistoryCheck:
         self.allowed = self.public | {line.split()[0] for line in self.outgoing}
         self.checked_tokens = set()
 
-    def inspect(self, value, reviewed_email=None):
+    def inspect(self, value, reviewed_email=None, reviewed_tokens=()):
         if LOCAL_PATH.search(value):
             raise ValueError("a workstation home path needs review")
         if any(email != reviewed_email and email.lower() not in PUBLIC_EMAILS for email in EMAIL.findall(value)):
             raise ValueError("an email address needs destination approval")
         for match in COMMIT_TOKEN.finditer(value):
             token = match[0].lower()
+            if token in reviewed_tokens:
+                continue
             if token in self.checked_tokens:
                 continue
             for oid in git("rev-parse", f"--disambiguate={token.decode('ascii')}").splitlines():
@@ -203,7 +246,12 @@ class HistoryCheck:
     def inspect_added_line(self, oid, path, line):
         # Suppress only the reviewed match on the exact original line; keep every other check active.
         key = (oid, path, hashlib.sha256(line).hexdigest()) if b"@" in line else None
-        self.inspect(line, REVIEWED_EMAIL_FALSE_POSITIVES.get(key))
+        line_hash = hashlib.sha256(line).hexdigest()
+        reviewed_tokens = {
+            token for commit, checked_path, checked_hash, token in REVIEWED_COMMIT_TOKEN_FALSE_POSITIVES
+            if commit == oid and checked_path == path and checked_hash == line_hash
+        }
+        self.inspect(line, REVIEWED_EMAIL_FALSE_POSITIVES.get(key), reviewed_tokens)
 
     def check(self):
         for line in self.outgoing:

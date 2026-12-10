@@ -53,6 +53,10 @@ To turn the guard off again, verify the installed files match the reviewed pair,
 To restore the exact pre-disable **blocking** installation instead of installing the current source, verify the original archived files against `SHA256SUMS` and copy them to the same vacant hook paths, helper first, with the permissions above. Retain the archive. Its original hook predates warn-only mode; install the current reviewed pair to use warn-only.
 
 
+## Reviewed commit-token path fragments
+
+The broad 7–40 hex token matcher can match a directory-name fragment. The exact `aff55`/`23c` suffix in the retained release-models retirement-receipt path is a path fragment, not a commit citation. The final docs use `<receipt-id>`; the exact historical and integration-merge added lines are keyed in `REVIEWED_COMMIT_TOKEN_FALSE_POSITIVES`. A different line, path, commit or token does not inherit the exception.
+
 ## Troubleshooting: Kotlin labeled receivers flagged as email
 
 The error `an email address needs destination approval` can be raised for a Kotlin expression such as `this@Outer` followed immediately by `.property`. The email matcher sees one address-shaped token; Kotlin interprets it as access to a property on the labeled receiver. The same text in a string literal, comment, path, or commit message does not establish that it is Kotlin code. Inspect the match in context before classifying it.
