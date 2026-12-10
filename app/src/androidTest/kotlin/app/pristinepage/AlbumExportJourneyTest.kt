@@ -571,7 +571,8 @@ class AlbumExportJourneyTest {
             compose.onNodeWithTag("album-export-all").assertIsEnabled().performClick()
             // The dialog composes before its page list and busy state settle; a
             // disabled chip would ignore the click and leave the default format.
-            awaitEnabled("album-export-format-pdf")
+            // The unaccelerated API 26/27 guests need a wider review-load budget.
+            awaitEnabled("album-export-format-pdf", 300_000)
             compose.onNodeWithTag("album-export-format-pdf").performClick().assertIsSelected()
             awaitEnabled("album-export-generate")
             compose.onNodeWithTag("album-export-generate").performClick()
@@ -1150,7 +1151,11 @@ class AlbumExportJourneyTest {
 
     private fun saveAsPicker(context: Context, export: AlbumExportViewModel, type: String): SaveAsLaunch {
         compose.onNodeWithTag("album-export-save-as").assertIsEnabled().performClick()
-        compose.waitUntil(120_000) { export.state.value.waitingForTarget }
+        val targetDeadline = SystemClock.uptimeMillis() + 120_000
+        while (SystemClock.uptimeMillis() < targetDeadline && !export.state.value.waitingForTarget) {
+            SystemClock.sleep(50)
+        }
+        assertTrue("Save-as did not wait for a target", export.state.value.waitingForTarget)
         val publicationId = checkNotNull(export.state.value.publicationId)
         val expectedTitle = checkNotNull(export.state.value.filename)
         awaitFocus(context, external = true)
@@ -1173,7 +1178,7 @@ class AlbumExportJourneyTest {
                     it.contains("typ=$type") && it.contains("cmp=com.android.documentsui/.picker.PickActivity")
             }
             if (line != null) return line
-            Thread.sleep(100)
+            Thread.sleep(1000)
         }
         error("The system CREATE_DOCUMENT picker was not observed for $type")
     }
@@ -1188,7 +1193,7 @@ class AlbumExportJourneyTest {
                 val text = node.text?.toString()
                 if (text == filename || text?.contains(filename) == true) return text
             }
-            Thread.sleep(100)
+            Thread.sleep(500)
         }
         return null
     }
@@ -1319,18 +1324,24 @@ class AlbumExportJourneyTest {
     }
 
     private fun awaitFocus(context: Context, external: Boolean, timeoutMillis: Long = 60_000) {
-        compose.waitUntil(timeoutMillis) {
+        // The system picker owns the focused window. Pumping the paused
+        // activity's Compose clock here can force a layout during the system
+        // layout pass, so wait on the real uptime clock instead.
+        val deadline = SystemClock.uptimeMillis() + timeoutMillis
+        while (SystemClock.uptimeMillis() < deadline) {
             val focused = focusedPackage()
-            focused != null && (focused != context.packageName) == external
+            if (focused != null && (focused != context.packageName) == external) return
+            SystemClock.sleep(1000)
         }
+        fail("Timed out waiting for ${if (external) "an external" else "the app"} window")
     }
 
     private fun focusedPackage(): String? {
-        val descriptor = InstrumentationRegistry.getInstrumentation().uiAutomation
-            .executeShellCommand("dumpsys window windows")
-        val dump = ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { it.readText() }
-        val line = dump.lineSequence().firstOrNull { it.contains("mCurrentFocus=") } ?: return null
-        return Regex("mCurrentFocus=Window\\{[^}]* ([^ /}]+)/").find(line)?.groupValues?.get(1)
+        // The accessibility root is the active window's own package and avoids
+        // the heavy `dumpsys window windows` shell round-trip that starves
+        // systemui on an unaccelerated ARM guest.
+        val root = InstrumentationRegistry.getInstrumentation().uiAutomation.rootInActiveWindow ?: return null
+        return try { root.packageName?.toString() } finally { root.recycle() }
     }
 
     private fun awaitChooser(context: Context, timeoutMillis: Long = 60_000): Boolean {
@@ -1339,7 +1350,7 @@ class AlbumExportJourneyTest {
             val focused = focusedPackage()
             if (focused == "android" || focused?.startsWith("com.android.internal.app") == true) return true
             if (focused == null || focused == context.packageName) {
-                Thread.sleep(100)
+                Thread.sleep(500)
                 continue
             }
             return false
