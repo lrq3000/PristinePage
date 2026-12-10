@@ -1,0 +1,19 @@
+Native linkage and platform runtime notice
+==========================================
+
+The packaged native libraries statically include parts of the Android Bionic C
+runtime and, for the Tesseract4Android build, LLVM libc++, libc++abi, libunwind
+and compiler-rt. The full notices for the NDK r28c toolchain and Clang are
+packaged with the OCR runtime at:
+  assets/ocr-local/notices/ndk-r28c-NOTICE.toolchain.txt
+  assets/ocr-local/notices/clang-r522817c-NOTICE.txt
+
+CameraX's libimage_processing_util_jni.so includes static libyuv. The libyuv
+BSD-3-Clause notice is in libyuv-BSD-3-Clause.txt.
+
+The exact publisher link inputs, selected archive members and the immutable
+CameraX libyuv build revision were not independently reconstructed for this
+binary. That correspondence remains deferred legal review, not a clearance.
+The two ONNX Runtime native libraries were not covered by the historical
+seven-library OCR audit. This file records the known static linkage and points
+to the retained toolchain notices; it does not claim a complete native notice set.

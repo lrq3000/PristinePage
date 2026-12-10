@@ -1,0 +1,16 @@
+Debug-package capability witness; not release evidence.
+Date: 2026-12-09
+Package: app.pristinepage.debug
+Test: app.pristinepage.provider.PublicationModelRuntimeTest
+Result: OK (1 test), Time 0,889
+This focused test installs the three active model files into the debug package's private
+stores and asserts READY through the production import/availability paths; DR-Net remains
+inventory-only. The release package now has
+its own release-targeted PrivateSourceScopeTest and device journey; see
+release-private-scope-test.txt and device-evidence.txt.
+
+app.pristinepage.provider.PublicationModelRuntimeTest:.
+
+Time: 0,889
+
+OK (1 test)

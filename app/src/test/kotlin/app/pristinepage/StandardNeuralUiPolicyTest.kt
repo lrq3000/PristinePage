@@ -31,7 +31,10 @@ class StandardNeuralUiPolicyTest {
     @Test
     fun theStandardApplicationSuppliesTheIlluminationRuntime() {
         val application = text("app/src/main/kotlin/app/pristinepage/PristinePageApplication.kt")
-        assertTrue(application.contains("GcdrNetAppearanceCpu("))
+        assertTrue(
+            "The standard Application must supply the real illumination runtime, including publication seeding",
+            application.contains("GcdrNetAppearanceCpu.withBundledModels(") || application.contains("GcdrNetAppearanceCpu("),
+        )
         assertFalse("The provider runtime must not be supplied by a debug-only Application", Files.exists(root.resolve("app/src/debug/kotlin/app/pristinepage/DebugPristinePageApplication.kt")))
     }
 

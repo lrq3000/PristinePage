@@ -16,9 +16,12 @@ A new personal Play developer account may be subject to a closed-testing require
 
 ## Internal testing checklist
 
-- [ ] Resolve the release blockers in [`README.md`](README.md): rights/notices, U-01 neural distribution, API 26/27 export and PNG scope.
-- [ ] Create the production upload key outside the repository; enroll in Play App Signing; record the upload certificate SHA-256.
-- [ ] Sign a copy of the exact AAB with the upload key; verify with `jarsigner -verify`; do not overwrite the retained unsigned receipt artifact.
+- [x] Bundle the four verified models for the publication build; keep default/debug builds model-free and fail closed on a missing or changed model.
+- [x] Package the notice/attribution bundle and the AGPL corresponding-source offer; record the deferred legal review rather than claiming clearance.
+- [x] Create the production upload key outside the repository; record the upload certificate SHA-256.
+- [x] Sign the exact AAB/APK with the upload key; verify with `apksigner` and `jarsigner`; no debug signer.
+- [x] Prepare [`INTERNAL-TRACK.md`](INTERNAL-TRACK.md) with the exact artifact, tester setup, data-safety/content-rating reuse, privacy-policy hosting and app-size note.
+- [ ] Resolve or explicitly disposition the remaining release blockers in [`README.md`](README.md): the deferred legal review/final source commit, API 26/27 export and PNG scope. The API 28 release private-library defect is fixed by the private release source and release-tested; do not re-open it as a current blocker.
 - [ ] Upload to internal testing with a new version code only if the binary changes; do not reuse version code 37 for a different binary.
 - [ ] Complete App content: privacy policy URL, ads, app access, content rating, target audience, data safety, government/financial/health/news declarations.
 - [ ] Verify the store listing preview: title, short/full description, icon, screenshots, category, contact details.
@@ -72,7 +75,7 @@ For every track action, record:
 
 ## Limits stated up front
 
-- The T-12 build was inspected locally; no Play Console upload or track run occurred.
+- The corrected signed T-12 APK (`ee101d9a…`) was installed on one LDPlayer API 28 guest; no Play Console upload or track run occurred. It launched in 797 ms, opened its private library without `private_store_open_failed`, ran a synthetic import/save/reopen journey, exercised UVDoc and DocQuad and the GC illumination UI gate, and exported a JPEG with a verified destination copy. The release-targeted `PrivateSourceScopeTest` passed `OK (1 test)` in the non-debuggable `app.pristinepage` process. This is one synthetic page set on one emulator; it is not a physical-performance, thermal, OEM or representative-page claim, and the persisted album recipe is UVDoc rather than a persisted-GC-fidelity claim.
 - Emulator/LDPlayer evidence is sufficient for feature validation under U-07, not for physical performance, thermal, OEM, representative-page fidelity or all-device compatibility.
 - The app has no telemetry, so production monitoring relies on Play Console vitals, system crash reporting and user reports; do not claim an in-app analytics dashboard.
 - The five draft screenshots are not a substitute for the final store asset review.

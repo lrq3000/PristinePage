@@ -1,55 +1,60 @@
 # Signing readiness and key separation
 
-This record prepares the signing decision only. **No production or upload key was created, used or committed.** The release AAB and APK in this package are unsigned.
+The 9 December 2026 publication-preparation decision authorized creation of the production upload key under Play App Signing and a signed local release build. That work is complete. The key and its recovery record are outside the repository and outside `.local-evidence`; no password is present in Git, the build, or this record.
 
 ## Current signers
 
 | Signer | Location | Use | Status |
 | --- | --- | --- | --- |
 | Local development | `.local-signing/debug.keystore` in the main clone (ignored), alias `androiddebugkey`, PKCS12 | Debug APK only, through the `localDevelopment` signing config | Ignored by Git; not a release signer |
-| Release build | `app/build.gradle.kts` release block has `signingConfig = null` | Produces unsigned release artifacts | Correct for this task |
-| Production/upload | None present | None | **Not created and not authorized** |
+| Publication upload | `<operator-secret-dir>/pristinepage-upload.p12` (operator-local, restricted ACL) | Signed release AAB and local release APK | Created; RSA 4096; alias `pristinepage-upload`; validity 10000 days |
+| Play app signing | Held by Google after Play Console enrollment | Distribution signing | Not yet enrolled; operator action at upload |
 
-The development certificate is `CN=PristinePage Development, O=Local Development`, RSA 2048, SHA-256 `7ef552d3eab5d93fac15b3d2dd7233f1b50a170d2baf68460b12f6085f8dadee` (colon-free form of `7E:F5:52:D3:EA:B5:D9:3F:AC:15:B3:D2:DD:72:33:F1:B5:0A:17:0D:2B:AF:68:46:0B:12:F6:08:5F:8D:AD:EE`). It is a disposable local identity and must never be used for Play or any user-facing release.
+The development certificate is `CN=PristinePage Development, O=Local Development`, RSA 2048, SHA-256 `7ef552d3eab5d93fac15b3d2dd7233f1b50a170d2baf68460b12f6085f8dadee`. It is a disposable local identity and must never be used for Play or any user-facing release.
 
-The release APK's `apksigner` receipt is [`receipts/apk-signature.txt`](receipts/apk-signature.txt); it reports `DOES NOT VERIFY` with `Missing META-INF/MANIFEST.MF`, which is the unsigned state. The AAB receipt is [`receipts/aab-signature.txt`](receipts/aab-signature.txt).
+## Publication upload key
 
-## Play App Signing plan
+| Item | Value |
+| --- | --- |
+| Keystore | `<operator-secret-dir>/pristinepage-upload.p12` (PKCS12) |
+| Alias | `pristinepage-upload` |
+| Key | RSA 4096, self-signed SHA384withRSA |
+| Validity | 10000 days (created 9 December 2026; expires 26 April 2054) |
+| Certificate SHA-256 | `DA:24:83:57:62:B5:EF:53:8A:E8:C5:06:4E:2C:9F:83:25:3E:7D:03:7F:DF:54:37:EB:E8:39:91:AD:2D:90:E1` |
+| Password | Random, stored only in the restricted key directory's `password.txt`; never printed in this record |
+| Recovery | `RECOVERY.md`, `key-metadata.json` and `certificate.txt` in the same restricted directory |
 
-Google Play App Signing separates the app signing key (held by Google) from the upload key (held by the operator):
+The directory ACL grants the current user, SYSTEM and Administrators only. The keystore and password must be copied to an offline operator-controlled secret store; this workstation copy is not a backup.
 
-1. The operator creates the Play Console app record and enrolls the app in Play App Signing. For a new app, this is the normal Play Console path; the app signing key is generated/protected by Google.
-2. The operator creates **one upload keystore** outside the repository, for example under an operator-controlled secrets store or an ignored local directory. It must not be the development keystore and must not be committed.
-3. The operator builds or signs the exact AAB with the upload key, records the upload certificate SHA-256, and uploads it to the internal testing track first. Google verifies the upload certificate against the enrolled upload key and re-signs the distributed APK set with the app signing key.
-4. The operator retains the upload keystore, alias, store password and key password in an operator-controlled secret store with a tested recovery copy. Losing the upload key can be recovered through Play Console's upload-key reset process, subject to Google's current requirements; losing the app signing key is not an operator recovery path when Play App Signing holds it.
-5. The operator records the app signing certificate SHA-256 shown in Play Console and the upload certificate SHA-256 in the internal release record. Those are public certificate fingerprints, not private keys.
-6. Every later release must use the same upload key or an approved replacement. The release workflow's protected `release` environment is the existing model for secret injection; this task did not add Play credentials to it.
+## Build configuration
 
-The exact Play Console labels and key-reset eligibility must be rechecked at submission; this package does not claim current Play policy beyond the separation model.
-
-## Illustrative operator commands (not executed)
-
-These commands are for the operator's own signing environment. They are intentionally not run by this task, and the placeholders must be replaced with operator-controlled values. Do not commit the keystore or passwords.
+Release signing is opt-in and secret-free in Git:
 
 ```text
-keytool -genkeypair -noprompt -storetype PKCS12 -keyalg RSA -keysize 4096 -validity 10000 \
-  -alias pristinepage-upload -keystore <operator-secret-path>/pristinepage-upload.p12 \
-  -dname "CN=PristinePage Upload, O=<operator>" -storepass <secret> -keypass <secret>
-
-jarsigner -keystore <operator-secret-path>/pristinepage-upload.p12 \
-  -storepass <secret> -sigalg SHA256withRSA -digestalg SHA-256 \
-  app/build/outputs/bundle/release/app-release.aab pristinepage-upload
-
-jarsigner -verify -verbose -certs app/build/outputs/bundle/release/app-release.aab
+-PpristinepageSigningProperties=<operator-local signing.properties>
 ```
 
-The AAB produced in this task is unsigned, so the signing command would create a new signed file or modify a copy; do not overwrite the retained unsigned artifact used by the receipts.
+The untracked properties file supplies `storeFile`, `storeType`, `storePassword`, `keyAlias` and `keyPassword`. `app/build.gradle.kts` reads it only when the property is supplied; a default build keeps `signingConfig = null` for release. A publication build (`-PpristinepagePublication=true`) fails closed if either the signing properties or the verified model directory is absent.
+
+The release build uses the upload key only. Play App Signing re-signs the distributed APK set with the app signing key after enrollment. The upload certificate is not the distribution certificate.
+
+## Verification commands
+
+Run after the build, with the build-tools and JDK already installed:
+
+```text
+apksigner verify --print-certs dist/release-models-signing-publication/app-release.apk
+jarsigner -verify -verbose -certs dist/release-models-signing-publication/app-release.aab
+keytool -list -v -keystore <operator-secret-dir>/pristinepage-upload.p12 -alias pristinepage-upload
+```
+
+The exact local commands, artifact hashes, certificate digest and signer count are recorded in [`RELEASE-IDENTITY.md`](RELEASE-IDENTITY.md) and [`receipts/`](receipts/). Passwords are supplied through `-storepass:env` or the untracked properties file, never on a logged command line.
 
 ## Separation rules
 
 - The development signer is debug-only and is not an upgrade identity. Debug and release packages have different application IDs (`app.pristinepage.debug` versus `app.pristinepage`), so they do not share an install/upgrade chain.
 - No production key, keystore password, Play service-account JSON, API token or upload credential is present in the repository, the publication package or the AAB.
-- `.local-signing/` is ignored by Git. The release build's `signingConfig = null` means a routine `assembleRelease` cannot silently pick up the development key.
+- `.local-signing/` is ignored by Git. The release build's `signingConfig = null` default means a routine `assembleRelease` cannot silently pick up the development key.
 - A signed AAB is not a publication. It still requires Play Console app content, listing, data safety, content rating, testing-track and production-release actions.
 - Any future automation must read signing material from an operator-controlled secret store, never from a tracked file, and must verify the certificate fingerprint before upload.
 
@@ -57,10 +62,8 @@ The AAB produced in this task is unsigned, so the signing command would create a
 
 | Item | State |
 | --- | --- |
-| Production/upload key creation | **Not authorized and not performed** |
-| Play Console app record and App Signing enrollment | **Not authorized and not performed** |
-| Signed upload AAB | **Not produced** |
-| Key custody and recovery plan | **Operator action required** |
-| Play Console upload and publication | **Not authorized and not performed** |
-
-This record is ready for the operator to review the plan; it is not evidence that any signing action occurred.
+| Production/upload key creation | **Done** — upload key created outside the repository |
+| Play Console app record and App Signing enrollment | **Not performed**; operator action at internal-track upload |
+| Signed upload AAB | **Done locally** — exact hash in `RELEASE-IDENTITY.md` |
+| Key custody and recovery plan | **Local restricted copy created**; offline operator backup still required |
+| Play Console upload and publication | **Not performed and not authorized** |

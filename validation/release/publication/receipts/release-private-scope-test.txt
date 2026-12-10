@@ -1,0 +1,76 @@
+Release-targeted PrivateSourceScopeTest
+=======================================
+
+Date: 2026-12-10
+Guest: agent-pristinepage-batch-94ebea5ddec3, index 1, serial emulator-5556, API 28
+Target package: app.pristinepage (release, versionName 0.18.0, versionCode 37)
+Target APK SHA-256: ee101d9a12a76b77caf9c8b9efb5d1c25cff1d08459eb4b660f1c87f5940e658
+
+Test APK
+--------
+Path: dist/release-models-signing-publication/app-release-androidTest.apk
+Bytes: 859448
+SHA-256: 7caae0c7079d006e0754f44bdf76ed769128569e170f422b8f26b305dd6efdd1
+Package: app.pristinepage.test
+Instrumentation: androidx.test.runner.AndroidJUnitRunner
+Target package: app.pristinepage
+Signer: CN=PristinePage Upload, O=PristinePage
+Certificate SHA-256: da24835762b5ef538ae8c5064e2c9f83253e7d037fdf5437ebe83991ad2d90e1
+
+The test source is retained at receipts/release-private-scope-test.kt
+(SHA-256 95e081b70c90eabcb982408a857f694be6dd7252db3c1ab72612a3053efce8ed).
+
+Why this is the release-process counterpart
+-------------------------------------------
+The data module's androidTest APK targets its own debuggable test application
+(app.pristinepage.debug.test) and therefore cannot reproduce the non-debuggable release
+process restriction. This test APK targets the installed release package app.pristinepage.
+The test calls ApplicationServices.imports(), which opens PrivateImportStore and constructs
+AndroidDefaultSourceScope(context.filesDir), including the private marker check, then closes
+the graph. A failure is the same private_store_open_failed path that blocked the release.
+
+Build shape
+-----------
+The ordinary app androidTest suite is debug-oriented and does not compile for the release
+variant. For this focused proof, the app's src/androidTest and src/sharedTest directories
+were temporarily held outside the source tree; the gated build property
+-PpristinepageReleaseProof=true set testBuildType=release, added src/releaseProof/kotlin and
+used src/releaseProof/AndroidManifest.xml. The test APK was assembled successfully. The
+temporary build-config and lockfile changes were not part of the release artifact and were
+reverted after the proof.
+
+Install and run
+---------------
+adb -s emulator-5556 install -r dist/release-models-signing-publication/app-release-androidTest.apk
+  Performing Streamed Install
+  Success
+
+adb -s emulator-5556 shell am instrument -w \
+  -e class app.pristinepage.PrivateSourceScopeTest \
+  app.pristinepage.test/androidx.test.runner.AndroidJUnitRunner
+
+  app.pristinepage.PrivateSourceScopeTest:.
+  Time: 0,151
+  OK (1 test)
+
+Process evidence
+----------------
+adb -s emulator-5556 shell dumpsys package app.pristinepage
+  versionName=0.18.0
+  versionCode=37 minSdk=26 targetSdk=36
+  flags=[ HAS_CODE ALLOW_CLEAR_USER_DATA LARGE_HEAP ]
+  primaryCpuAbi=arm64-v8a
+
+adb -s emulator-5556 shell run-as app.pristinepage id
+  run-as: package not debuggable: app.pristinepage
+
+The test log shows newApplication app.pristinepage.PristinePageApplication, then
+started/finished: appPrivateFilesDirectoryOpensInTheReleaseProcess(
+app.pristinepage.PrivateSourceScopeTest). No private_store_open_failed or library-failed
+entry appears in the captured logcat.
+
+Limits
+------
+Emulator API 28 only; no physical-device, API 26/27 or performance claim. The test target is
+the exact retained signed release APK; the current on-device installed base hash/size is in
+pull-installed-base.txt and matches it.

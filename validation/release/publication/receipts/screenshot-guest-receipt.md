@@ -1,6 +1,6 @@
 # Screenshot guest receipt — sanitized
 
-Date: 2026-12-09.
+Date: 2026-12-09. Historical store-screenshot guest; this is not the corrected-release proof guest (`agent-pristinepage-batch-94ebea5ddec3`, index 1, `emulator-5556`).
 
 | Field | Value |
 | --- | --- |

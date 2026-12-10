@@ -28,6 +28,7 @@ import android.provider.DocumentsContract
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -1116,7 +1117,9 @@ class AlbumExportJourneyTest {
                 latch.countDown()
             }
         }
-        context.registerReceiver(receiver, IntentFilter(RECIPIENT_ACTION))
+        ContextCompat.registerReceiver(
+            context, receiver, IntentFilter(RECIPIENT_ACTION), ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
         try {
             onShare()
             compose.waitUntil(15_000) { export.state.value.shared }
