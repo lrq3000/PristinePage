@@ -1,6 +1,6 @@
 # API 26/27 export readback evidence
 
-Candidate: `feat/export-png-api26` at code tip `922c019a`, merged onto `main` `9b2f598f` at `46faffdc`. The evidence commit is the commit that adds this file. No release, publication, signing, physical-device, thermal or performance acceptance is claimed.
+Candidate: `feat/export-png-api26` at product code tip `6edbab4a` (initial API 26/27 implementation `922c019a`, review fixes `6edbab4a`), merged onto `main` `9b2f598f` at `46faffdc`. Evidence/docs tip: `5ffecf6b` plus the final pin correction. No release, publication, signing, physical-device, thermal or performance acceptance is claimed.
 
 Scope: single/multi-page PNG export, PDF generation and `PdfRenderer` readback, PNG/JPEG/PDF readback controls, and the Save-as/share publication path on official `google_apis` ARM64 API 26 and API 27 Android Studio AVDs.
 

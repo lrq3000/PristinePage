@@ -4,7 +4,7 @@ Date: 2026-12-10. Branch `feat/export-png-api26`. Code candidate `ddaf010cb14374
 
 ## 10 December 2026 continuation - API 26/27 AVD evidence
 
-Code tip `922c019a`, merged onto `main` `9b2f598f` at `46faffdc`. The earlier API 26/27 boot blocker is reopened and substantially cleared by the documented `-qemu -machine virt` fix. Both official ARM64 `google_apis` AVDs booted and reported the expected SDK, ABI, boot and package-manager properties. PNG single/multi-page journeys passed on API 26 and 27; PDF generation and `PdfRenderer` readback passed on both. The system `ACTION_CREATE_DOCUMENT` Save-as picker did not appear on either AVD, so no API 26/27 system-picker Save-as/share pass is claimed.
+Code tip `6edbab4a` (initial API 26/27 implementation `922c019a`, review fixes `6edbab4a`), merged onto `main` `9b2f598f` at `46faffdc`; evidence at `5ffecf6b`. The earlier API 26/27 boot blocker is reopened and substantially cleared by the documented `-qemu -machine virt` fix. Both official ARM64 `google_apis` AVDs booted and reported the expected SDK, ABI, boot and package-manager properties. PNG single/multi-page journeys passed on API 26 and 27; PDF generation and `PdfRenderer` readback passed on both. The system `ACTION_CREATE_DOCUMENT` Save-as picker did not appear on either AVD, so no API 26/27 system-picker Save-as/share pass is claimed.
 
 ### What changed
 
