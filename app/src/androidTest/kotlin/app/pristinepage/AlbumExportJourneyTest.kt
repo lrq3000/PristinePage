@@ -79,7 +79,7 @@ import org.junit.runner.RunWith
 class AlbumExportJourneyTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
 
-    @Test fun longPressExportsOnlyOneOfThreePagesAndOffersTheTwoSinglePageFormats() = runBlocking {
+    @Test fun longPressExportsOnlyOneOfThreePagesAndOffersTheSinglePageFormats() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val title = "Invoices ${UUID.randomUUID()}"
         val services = (context.applicationContext as PristinePageApplication).services
@@ -110,9 +110,9 @@ class AlbumExportJourneyTest {
             ).map { it as IngestResult.Committed }
             val overview = graph.store.catalog.load(document)
             val library = compose.runOnUiThread { ViewModelProvider(compose.activity)[ImportLibraryViewModel::class.java].session }
-            compose.waitUntil(10_000) { !library.state.value.loading }
+            compose.waitUntil(120_000) { !library.state.value.loading }
             compose.runOnUiThread { library.accept(LibraryEvent.Open(document)) }
-            compose.waitUntil(10_000) {
+            compose.waitUntil(120_000) {
                 val state = library.state.value
                 state.activation == graph.activation && state.document == overview && !state.loading && state.request == null
             }
@@ -123,6 +123,7 @@ class AlbumExportJourneyTest {
             compose.onNodeWithTag("album-export-selected").assertIsEnabled().performClick()
             compose.onNodeWithText("${title}_2.jpg").assertExists()
             compose.onNodeWithTag("album-export-format-jpeg").assertExists()
+            compose.onNodeWithTag("album-export-format-png").assertExists()
             compose.onNodeWithTag("album-export-format-pdf").assertExists()
             compose.onNodeWithTag("album-export-format-image_zip").assertDoesNotExist()
             awaitEnabled("album-export-generate")
@@ -423,6 +424,109 @@ class AlbumExportJourneyTest {
         }
     }
 
+    @Test fun pngSingleAndMultiPageExportsKeepPngMembersAndOpaqueColor(): Unit = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val title = "Png ${UUID.randomUUID()}"
+        val services = (context.applicationContext as PristinePageApplication).services
+        val graph = services.imports()
+        val root = File(context.cacheDir, "editor-journey-fixtures")
+        check(root.isDirectory || root.mkdirs())
+        val ids = List(2) { UUID.randomUUID().toString() }
+        val dimensions = listOf(1280 to 800, 720 to 1280)
+        val colors = listOf(Color.RED, Color.GREEN)
+        try {
+            for (index in ids.indices) {
+                val (width, height) = dimensions[index]
+                val file = File(root, "${ids[index]}.png")
+                val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                try {
+                    bitmap.eraseColor(colors[index])
+                    val canvas = android.graphics.Canvas(bitmap)
+                    val paint = android.graphics.Paint().apply { color = Color.WHITE }
+                    canvas.drawRect(width * .1f, height * .1f, width * .25f, height * .24f, paint)
+                    file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+                } finally { bitmap.recycle() }
+            }
+            val document = graph.store.documents.createDocument(title)
+            val batch = graph.store.imports.beginImport(document, 1, null)
+            val input = graph.photoImports.importProviderReferences(
+                ids.map { "content://${context.packageName}.editor-fixtures/$it" }, batch.parentId,
+            ).map { it as IngestResult.Committed }
+            val overview = graph.store.catalog.load(document)
+            val library = compose.runOnUiThread { ViewModelProvider(compose.activity)[ImportLibraryViewModel::class.java].session }
+            compose.waitUntil(120_000) { !library.state.value.loading }
+            compose.runOnUiThread { library.accept(LibraryEvent.Open(document)) }
+            compose.waitUntil(120_000) {
+                val state = library.state.value
+                state.activation == graph.activation && state.document == overview && !state.loading && state.request == null
+            }
+
+            // Multi-page PNG is an ordered image set in a ZIP, never a JPEG re-encode.
+            awaitEnabled("album-export-all")
+            compose.onNodeWithTag("album-export-all").performClick()
+            compose.onNodeWithText("$title.zip").assertExists()
+            compose.onNodeWithTag("album-export-format-image_zip").assertIsSelected()
+            awaitEnabled("album-export-format-png")
+            compose.onNodeWithTag("album-export-format-png").performClick()
+            compose.onNodeWithTag("album-export-quality-maximum").assertDoesNotExist()
+            compose.onNodeWithText(context.getString(R.string.album_export_png_zip_note)).assertExists()
+            awaitEnabled("album-export-generate")
+            compose.onNodeWithTag("album-export-generate").performClick()
+            awaitReady(context)
+            val archive = uiAlbumPngArtifact(context, document, "application/zip", listOf(1, 2))
+            ZipInputStream(archive.inputStream().buffered()).use { zip ->
+                for (position in 1..2) {
+                    assertEquals("${title}_$position.png", zip.nextEntry.name)
+                    val bytes = zip.readBytes()
+                    zip.closeEntry()
+                    val decoded = checkNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
+                    try {
+                        val expected = dimensions[position - 1]
+                        val scale = minOf(1.0, 1024.0 / maxOf(expected.first, expected.second))
+                        assertEquals(maxOf(1, kotlin.math.floor(expected.first * scale).toInt()) to
+                            maxOf(1, kotlin.math.floor(expected.second * scale).toInt()),
+                            decoded.width to decoded.height)
+                        val pixel = decoded.getPixel(decoded.width / 2, decoded.height / 2)
+                        assertEquals(255, Color.alpha(pixel))
+                        if (position == 1) {
+                            assertTrue(Color.red(pixel) > 240 && Color.green(pixel) < 15 && Color.blue(pixel) < 15)
+                        } else {
+                            assertTrue(Color.green(pixel) > 240 && Color.red(pixel) < 15 && Color.blue(pixel) < 15)
+                        }
+                    } finally { decoded.recycle() }
+                }
+                assertNull(zip.nextEntry)
+            }
+            compose.onNodeWithTag("album-export-close").performClick()
+            awaitEnabled("album-export-all")
+
+            // A one-page PNG review stays a direct .png image.
+            compose.onNodeWithTag("original-page-${input[1].pageId.value}").performTouchInput { longClick() }
+            awaitEnabled("album-export-selected")
+            compose.onNodeWithTag("album-export-selected").performClick()
+            compose.onNodeWithText("${title}_2.jpg").assertExists()
+            compose.onNodeWithTag("album-export-format-jpeg").assertIsSelected()
+            awaitEnabled("album-export-format-png")
+            compose.onNodeWithTag("album-export-format-png").performClick()
+            compose.onNodeWithText("${title}_2.png").assertExists()
+            compose.onNodeWithTag("album-export-quality-maximum").assertDoesNotExist()
+            awaitEnabled("album-export-generate")
+            compose.onNodeWithTag("album-export-generate").performClick()
+            awaitReady(context)
+            val png = uiAlbumPngArtifact(context, document, "image/png", listOf(2))
+            val decoded = checkNotNull(BitmapFactory.decodeFile(png.path))
+            try {
+                assertEquals(576 to 1024, decoded.width to decoded.height)
+                val pixel = decoded.getPixel(288, 512)
+                assertEquals(255, Color.alpha(pixel))
+                assertTrue(Color.green(pixel) > 240 && Color.red(pixel) < 15 && Color.blue(pixel) < 15)
+            } finally { decoded.recycle() }
+            compose.onNodeWithTag("album-export-close").performClick()
+        } finally {
+            ids.forEach { File(root, "$it.png").delete() }
+        }
+    }
+
     @Test fun ordinaryAlbumPdfIsVerifiedAndSharedThroughTheFileProvider(): Unit = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val title = "Album PDF ${UUID.randomUUID()}"
@@ -457,9 +561,9 @@ class AlbumExportJourneyTest {
             )
             val overview = graph.store.catalog.load(document)
             val library = compose.runOnUiThread { ViewModelProvider(compose.activity)[ImportLibraryViewModel::class.java].session }
-            compose.waitUntil(10_000) { !library.state.value.loading }
+            compose.waitUntil(120_000) { !library.state.value.loading }
             compose.runOnUiThread { library.accept(LibraryEvent.Open(document)) }
-            compose.waitUntil(10_000) {
+            compose.waitUntil(120_000) {
                 val state = library.state.value
                 state.activation == graph.activation && state.document == overview && !state.loading && state.request == null
             }
@@ -467,7 +571,8 @@ class AlbumExportJourneyTest {
             compose.onNodeWithTag("album-export-all").assertIsEnabled().performClick()
             // The dialog composes before its page list and busy state settle; a
             // disabled chip would ignore the click and leave the default format.
-            awaitEnabled("album-export-format-pdf")
+            // The unaccelerated API 26/27 guests need a wider review-load budget.
+            awaitEnabled("album-export-format-pdf", 300_000)
             compose.onNodeWithTag("album-export-format-pdf").performClick().assertIsSelected()
             awaitEnabled("album-export-generate")
             compose.onNodeWithTag("album-export-generate").performClick()
@@ -583,7 +688,7 @@ class AlbumExportJourneyTest {
             assertThrows(FileNotFoundException::class.java) { context.contentResolver.openFileDescriptor(uri, "rw")?.close() }
 
             compose.onNodeWithText(context.getString(R.string.album_export_stop_sharing)).performClick()
-            compose.waitUntil(10_000) { !export.state.value.shared }
+            compose.waitUntil(120_000) { !export.state.value.shared }
             assertFalse(shared.exists())
             assertThrows(FileNotFoundException::class.java) { context.contentResolver.openFileDescriptor(uri, "r")?.close() }
             File(witness, "receipt.json").writeText(JSONObject().apply {
@@ -655,9 +760,9 @@ class AlbumExportJourneyTest {
             ).map { it as IngestResult.Committed }
             val overview = graph.store.catalog.load(document)
             val library = compose.runOnUiThread { ViewModelProvider(compose.activity)[ImportLibraryViewModel::class.java].session }
-            compose.waitUntil(10_000) { !library.state.value.loading }
+            compose.waitUntil(120_000) { !library.state.value.loading }
             compose.runOnUiThread { library.accept(LibraryEvent.Open(document)) }
-            compose.waitUntil(10_000) {
+            compose.waitUntil(120_000) {
                 val state = library.state.value
                 state.activation == graph.activation && state.document == overview && !state.loading && state.request == null
             }
@@ -675,7 +780,7 @@ class AlbumExportJourneyTest {
             compose.onNodeWithText(context.getString(R.string.atelier_batch_selected, 2)).assertIsDisplayed()
             batchControl("rotate").performClick()
             batchControl("done").performClick()
-            compose.waitUntil(15_000) { library.state.value.document?.document?.documentRevision == revision + 1 }
+            compose.waitUntil(120_000) { library.state.value.document?.document?.documentRevision == revision + 1 }
             val saved = graph.store.catalog.load(document)
             assertEquals(revision + 1, saved.document.documentRevision)
             assertEquals(listOf(1, 0, 1, 0), imported.map { graph.store.editablePages.load(document, it.pageId).recipe.geometry.outputQuarterTurns })
@@ -777,7 +882,7 @@ class AlbumExportJourneyTest {
             }
             assertThrows(FileNotFoundException::class.java) { context.contentResolver.openFileDescriptor(uri, "rw")?.close() }
             compose.onNodeWithText(context.getString(R.string.album_export_stop_sharing)).performClick()
-            compose.waitUntil(10_000) { !export.state.value.shared }
+            compose.waitUntil(120_000) { !export.state.value.shared }
             assertFalse(shared.exists())
             assertThrows(FileNotFoundException::class.java) { context.contentResolver.openFileDescriptor(uri, "r")?.close() }
             context.contentResolver.query(uri, metadata, null, null, null)!!.use { assertEquals(0, it.count) }
@@ -849,7 +954,7 @@ class AlbumExportJourneyTest {
             compose.onNodeWithTag("album-export-selected").assertIsNotEnabled()
             batchControl("cancel").performClick()
             compose.onNodeWithTag("atelier-batch-discard").assertIsDisplayed().performClick()
-            compose.waitUntil(10_000) { compose.onAllNodesWithTag("atelier-batch-pages").fetchSemanticsNodes().isEmpty() }
+            compose.waitUntil(120_000) { compose.onAllNodesWithTag("atelier-batch-pages").fetchSemanticsNodes().isEmpty() }
 
             File(witness, "receipt.json").writeText(JSONObject().apply {
                 put("title", title)
@@ -1046,7 +1151,11 @@ class AlbumExportJourneyTest {
 
     private fun saveAsPicker(context: Context, export: AlbumExportViewModel, type: String): SaveAsLaunch {
         compose.onNodeWithTag("album-export-save-as").assertIsEnabled().performClick()
-        compose.waitUntil(10_000) { export.state.value.waitingForTarget }
+        val targetDeadline = SystemClock.uptimeMillis() + 120_000
+        while (SystemClock.uptimeMillis() < targetDeadline && !export.state.value.waitingForTarget) {
+            SystemClock.sleep(50)
+        }
+        assertTrue("Save-as did not wait for a target", export.state.value.waitingForTarget)
         val publicationId = checkNotNull(export.state.value.publicationId)
         val expectedTitle = checkNotNull(export.state.value.filename)
         awaitFocus(context, external = true)
@@ -1060,7 +1169,7 @@ class AlbumExportJourneyTest {
 
     private fun awaitSystemCreateDocument(type: String): String {
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
-        val deadline = SystemClock.uptimeMillis() + 10_000
+        val deadline = SystemClock.uptimeMillis() + 60_000
         while (SystemClock.uptimeMillis() < deadline) {
             val descriptor = automation.executeShellCommand("logcat -d -s ActivityManager")
             val dump = ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { it.readText() }
@@ -1069,14 +1178,14 @@ class AlbumExportJourneyTest {
                     it.contains("typ=$type") && it.contains("cmp=com.android.documentsui/.picker.PickActivity")
             }
             if (line != null) return line
-            Thread.sleep(100)
+            Thread.sleep(1000)
         }
         error("The system CREATE_DOCUMENT picker was not observed for $type")
     }
 
     private fun awaitPickerTitle(filename: String): String? {
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
-        val deadline = SystemClock.uptimeMillis() + 10_000
+        val deadline = SystemClock.uptimeMillis() + 60_000
         while (SystemClock.uptimeMillis() < deadline) {
             val root = automation.rootInActiveWindow
             val nodes = root?.findAccessibilityNodeInfosByText(filename)?.filter { it.isVisibleToUser }.orEmpty()
@@ -1084,7 +1193,7 @@ class AlbumExportJourneyTest {
                 val text = node.text?.toString()
                 if (text == filename || text?.contains(filename) == true) return text
             }
-            Thread.sleep(100)
+            Thread.sleep(500)
         }
         return null
     }
@@ -1100,7 +1209,7 @@ class AlbumExportJourneyTest {
             export.result(launch.publicationId, if (uri == null) Activity.RESULT_CANCELED else Activity.RESULT_OK, data)
         }
         // The picker phase ends before the destination write and readback; wait for the whole publication.
-        compose.waitUntil(20_000) { !export.state.value.waitingForTarget && !export.state.value.busy }
+        compose.waitUntil(180_000) { !export.state.value.waitingForTarget && !export.state.value.busy }
         InstrumentationRegistry.getInstrumentation().uiAutomation
             .executeShellCommand("input keyevent KEYCODE_BACK").close()
         awaitFocus(context, external = false)
@@ -1122,7 +1231,7 @@ class AlbumExportJourneyTest {
         )
         try {
             onShare()
-            compose.waitUntil(15_000) { export.state.value.shared }
+            compose.waitUntil(120_000) { export.state.value.shared }
             awaitFocus(context, external = true)
             Thread.sleep(1_000)
             var acknowledged = false
@@ -1155,7 +1264,7 @@ class AlbumExportJourneyTest {
 
     private fun tapLabel(label: String): Boolean {
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
-        val deadline = SystemClock.uptimeMillis() + 10_000
+        val deadline = SystemClock.uptimeMillis() + 60_000
         while (SystemClock.uptimeMillis() < deadline) {
             val root = automation.rootInActiveWindow
             val nodes = root?.findAccessibilityNodeInfosByText(label)?.filter { it.isVisibleToUser }.orEmpty()
@@ -1214,28 +1323,34 @@ class AlbumExportJourneyTest {
         return compose.onNodeWithTag(tag).assertIsDisplayed()
     }
 
-    private fun awaitFocus(context: Context, external: Boolean, timeoutMillis: Long = 8_000) {
-        compose.waitUntil(timeoutMillis) {
+    private fun awaitFocus(context: Context, external: Boolean, timeoutMillis: Long = 60_000) {
+        // The system picker owns the focused window. Pumping the paused
+        // activity's Compose clock here can force a layout during the system
+        // layout pass, so wait on the real uptime clock instead.
+        val deadline = SystemClock.uptimeMillis() + timeoutMillis
+        while (SystemClock.uptimeMillis() < deadline) {
             val focused = focusedPackage()
-            focused != null && (focused != context.packageName) == external
+            if (focused != null && (focused != context.packageName) == external) return
+            SystemClock.sleep(1000)
         }
+        fail("Timed out waiting for ${if (external) "an external" else "the app"} window")
     }
 
     private fun focusedPackage(): String? {
-        val descriptor = InstrumentationRegistry.getInstrumentation().uiAutomation
-            .executeShellCommand("dumpsys window windows")
-        val dump = ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { it.readText() }
-        val line = dump.lineSequence().firstOrNull { it.contains("mCurrentFocus=") } ?: return null
-        return Regex("mCurrentFocus=Window\\{[^}]* ([^ /}]+)/").find(line)?.groupValues?.get(1)
+        // The accessibility root is the active window's own package and avoids
+        // the heavy `dumpsys window windows` shell round-trip that starves
+        // systemui on an unaccelerated ARM guest.
+        val root = InstrumentationRegistry.getInstrumentation().uiAutomation.rootInActiveWindow ?: return null
+        return try { root.packageName?.toString() } finally { root.recycle() }
     }
 
-    private fun awaitChooser(context: Context, timeoutMillis: Long = 2_000): Boolean {
+    private fun awaitChooser(context: Context, timeoutMillis: Long = 60_000): Boolean {
         val deadline = SystemClock.uptimeMillis() + timeoutMillis
         while (SystemClock.uptimeMillis() < deadline) {
             val focused = focusedPackage()
             if (focused == "android" || focused?.startsWith("com.android.internal.app") == true) return true
             if (focused == null || focused == context.packageName) {
-                Thread.sleep(100)
+                Thread.sleep(500)
                 continue
             }
             return false
@@ -1243,14 +1358,14 @@ class AlbumExportJourneyTest {
         return false
     }
 
-    private fun awaitEnabled(tag: String, timeoutMillis: Long = 10_000) {
+    private fun awaitEnabled(tag: String, timeoutMillis: Long = 120_000) {
         compose.waitUntil(timeoutMillis) {
             compose.onAllNodes(hasTestTag(tag) and isEnabled()).fetchSemanticsNodes().size == 1
         }
     }
 
     private fun awaitReady(context: Context) {
-        awaitEnabled("album-export-save-as", 30_000)
+        awaitEnabled("album-export-save-as", 180_000)
         compose.onNodeWithTag("album-export-share").assertIsEnabled()
         compose.onNodeWithText(context.getString(R.string.album_export_verified)).assertExists()
     }
@@ -1278,6 +1393,38 @@ class AlbumExportJourneyTest {
         check(UUID.fromString(snapshotId).toString() == snapshotId && UUID.fromString(artifactId).toString() == artifactId)
         val file = File(context.filesDir, "store/exports/$snapshotId/$artifactId.bin")
         check(file.length() in 1..maxBytes)
+        return file
+    }
+
+    /**
+     * Select the exact PNG artifact among the same-document rows. A JPEG image
+     * ZIP and a PNG image ZIP legitimately share application/zip, so the MIME
+     * alone cannot identify the container; the frozen settings must match.
+     */
+    private fun uiAlbumPngArtifact(context: Context, document: DocumentId, mime: String, positions: List<Int>): File {
+        val ids = SQLiteDatabase.openDatabase(
+            context.getDatabasePath("pristinepage.db").path, null, SQLiteDatabase.OPEN_READONLY,
+        ).use { db ->
+            db.rawQuery(
+                """SELECT s.snapshotId, a.artifactId, s.settings FROM ExportSnapshot s JOIN ExportArtifact a ON a.snapshotId = s.snapshotId
+                    WHERE s.documentId = ? AND s.state = 'PRIVATE_READY' AND a.state = 'READY' AND a.mime = ? LIMIT 8""",
+                arrayOf(document.value, mime),
+            ).use { rows ->
+                var found: Pair<String, String>? = null
+                while (rows.moveToNext()) {
+                    val frozen = ExportSettingsCodec.decode(rows.getBlob(2))
+                    if (frozen.format == ExportFormat.PNG && frozen.albumScope?.positions == positions) {
+                        assertNull("More than one matching PNG artifact", found)
+                        found = rows.getString(0) to rows.getString(1)
+                    }
+                }
+                checkNotNull(found) { "No PNG artifact for $positions with $mime" }
+            }
+        }
+        val (snapshotId, artifactId) = ids
+        check(UUID.fromString(snapshotId).toString() == snapshotId && UUID.fromString(artifactId).toString() == artifactId)
+        val file = File(context.filesDir, "store/exports/$snapshotId/$artifactId.bin")
+        check(file.length() in 1..1_048_576)
         return file
     }
 

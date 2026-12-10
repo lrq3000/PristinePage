@@ -91,10 +91,14 @@ class OrdinaryPngContainerTest {
         val fields = listOf(
             "gAMA" to be(45455),
             "cHRM" to listOf(31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000).flatMap { be(it).asList() }.toByteArray(),
-            "sRGB" to byteArrayOf(3), "PLTE" to byteArrayOf(0, 0, 0),
+            "sRGB" to byteArrayOf(3), "sBIT" to byteArrayOf(8, 8, 8), "PLTE" to byteArrayOf(0, 0, 0),
             "pHYs" to (be(3780) + be(3780) + byteArrayOf(1)), "eXIf" to identityLe,
         )
         read(png(*fields.map { chunk(it.first, it.second) }.toTypedArray(), data))
+        // RGBA uses four significant-bit bytes; the table order still keeps
+        // sBIT before PLTE/IDAT.
+        read(png(chunk("sBIT", byteArrayOf(8, 8, 8, 8)), data, header = ihdr(type = 6)))
+        refuses(png(chunk("PLTE", byteArrayOf(0, 0, 0)), chunk("sBIT", byteArrayOf(8, 8, 8)), data), "export_png_structure")
         for ((name, payload) in fields) {
             val field = chunk(name, payload)
             refuses(png(field, field, data), "export_png_structure")
@@ -106,6 +110,7 @@ class OrdinaryPngContainerTest {
         }
         for ((name, field) in listOf(
             "gAMA" to be(45454), "cHRM" to ByteArray(32), "sRGB" to byteArrayOf(4),
+            "sBIT" to byteArrayOf(8, 8, 9), "sBIT" to byteArrayOf(8, 8, 8, 8),
             "pHYs" to (be(3780) + be(3780) + byteArrayOf(2)),
         )) refuses(png(chunk(name, field), data), "export_png_metadata", OperationErrorCode.UNSUPPORTED_FORMAT)
     }

@@ -215,7 +215,7 @@ internal class RoomFreshExportAssembly private constructor(
                 val snapshot = service.storage(id.value, captured::authenticate)
                 // Metadata prefilter only; the render proof owns exact ordinary descriptor/recipe validation before terminal I/O.
                 val formatAccepted = if (service.namedAlbum) snapshot.settings.albumScope != null &&
-                    snapshot.settings.format in setOf(ExportFormat.JPEG, ExportFormat.IMAGE_ZIP, ExportFormat.PDF)
+                    snapshot.settings.format in setOf(ExportFormat.JPEG, ExportFormat.PNG, ExportFormat.IMAGE_ZIP, ExportFormat.PDF)
                     else snapshot.settings.albumScope == null && snapshot.settings.format == ExportFormat.PNG
                 val providerAssetSets = setOf(
                     OrdinaryExportProfile.uvDocAssetSetHash,
@@ -225,7 +225,7 @@ internal class RoomFreshExportAssembly private constructor(
                 if (!formatAccepted || snapshot.settings.acceptedDegraded.isNotEmpty() ||
                     snapshot.pages.any { page ->
                         val providerAssetSet = service.namedAlbum &&
-                            snapshot.settings.format in setOf(ExportFormat.JPEG, ExportFormat.IMAGE_ZIP) &&
+                            snapshot.settings.format in setOf(ExportFormat.JPEG, ExportFormat.PNG, ExportFormat.IMAGE_ZIP) &&
                             page.assetSetHash in providerAssetSets
                         page.fallbackPolicy != FallbackPolicy.FAIL || !page.masks.contentEquals("[]".encodeToByteArray()) ||
                             page.assetSetHash != OrdinaryExportProfile.emptyAssetSetHash && !providerAssetSet

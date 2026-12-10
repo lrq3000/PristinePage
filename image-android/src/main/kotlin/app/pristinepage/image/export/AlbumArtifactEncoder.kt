@@ -6,6 +6,7 @@ import app.pristinepage.core.pipeline.RenderCoordinator
 import app.pristinepage.core.recipe.AppearanceRecipe
 import app.pristinepage.core.recipe.GcdrNetGc
 import app.pristinepage.core.recipe.GeometryRecipe
+import android.os.Build
 import app.pristinepage.data.model.*
 import app.pristinepage.image.provider.ProviderAppearanceRuntime
 import app.pristinepage.data.repository.NamedAlbumExports
@@ -51,31 +52,58 @@ class AlbumArtifactEncoder internal constructor(
                         checkNotNull(scratch.parentFile).usableSpace, artifactVolume.usableSpace,
                     )
                 ) refuse(OperationErrorCode.RESOURCE_LIMIT, "named_export_disk_capacity")
-                snapshot.pages.forEach { page ->
-                    val request = requests.build(page, allowUvDoc = true)
-                    if (verifyAsset && request.recipe.geometry is GeometryRecipe.RoughCropDewarp && !uvDocAvailable { context.ensureActive() }) {
-                        throw RepositoryFailure(OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, "uvdoc_geometry_unavailable", page.pageId.value))
-                    }
-                    val appearanceRecipe = request.recipe.appearance as? AppearanceRecipe.ProviderAppearanceV1
-                    if (appearanceRecipe != null && verifyAsset &&
-                        (appearance == null || appearance.availability { context.ensureActive() } != ProviderAppearanceRuntime.Availability.READY)
-                    ) {
-                        throw RepositoryFailure(OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, "gcdr_model_unavailable", page.pageId.value))
-                    }
-                    if (jpegPeakBytes(page, request.recipe) > budget.availableBytes.value) {
-                        refuse(OperationErrorCode.RESOURCE_LIMIT, "export_jpeg_budget")
-                    }
+                checkImagePages(snapshot, verifyAsset, ::jpegPeakBytes, "export_jpeg_budget")
+            }
+            ExportFormat.PNG -> {
+                // API 26/27 use the same opaque-sRGB writer and a BitmapFactory
+                // readback; API 28+ keeps the strict ImageDecoder path. Both
+                // compare the complete decoded raster exactly.
+                if (Build.VERSION.SDK_INT < 26) refuse(OperationErrorCode.UNSUPPORTED_VERSION, "export_png_readback_api")
+                if (artifactVolume != null && !NamedAlbumExports.jpegDiskAdmitted(
+                        checkNotNull(scratch.parentFile).usableSpace, artifactVolume.usableSpace,
+                    )
+                ) refuse(OperationErrorCode.RESOURCE_LIMIT, "named_export_disk_capacity")
+                checkImagePages(snapshot, verifyAsset, ::pngPeakBytes, "export_png_budget")
+                if (pngArchiveByteCap(snapshot.pages) > NamedAlbumExports.MAX_ARTIFACT_BYTES) {
+                    refuse(OperationErrorCode.RESOURCE_LIMIT, "export_png_byte_limit")
                 }
             }
             ExportFormat.PDF -> {
                 if (!pdf.readbackSupported) refuse(OperationErrorCode.UNSUPPORTED_VERSION, "export_pdf_readback_api")
                 pdf.check(snapshot.pages.map { it.output.size }, checkNotNull(snapshot.settings.pdf))
             }
-            ExportFormat.PNG -> refuse(OperationErrorCode.UNSUPPORTED_FORMAT, "named_png_unsupported")
         }
         null
     } catch (failure: RepositoryFailure) { failure.error }
     catch (failure: IllegalArgumentException) { OperationError(OperationErrorCode.INVALID_INPUT, false, "named_export_encoder_mismatch", snapshot.documentId.value) }
+
+    /**
+     * Shared provider-asset and ledger admission for the two raster formats.
+     * JPEG adds its compressed-stream planning charge to [jpegPeakBytes]; PNG
+     * charges the strict writer plus readback transient in [pngPeakBytes]. The
+     * actual format writer still performs the final byte/pixel verification.
+     */
+    private suspend fun checkImagePages(
+        snapshot: ExportSnapshot, verifyAsset: Boolean,
+        peakBytes: suspend (ExportPageSnapshot, Recipe) -> Long, budgetKey: String,
+    ) {
+        val context = currentCoroutineContext()
+        snapshot.pages.forEach { page ->
+            val request = requests.build(page, allowUvDoc = true)
+            if (verifyAsset && request.recipe.geometry is GeometryRecipe.RoughCropDewarp && !uvDocAvailable { context.ensureActive() }) {
+                throw RepositoryFailure(OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, "uvdoc_geometry_unavailable", page.pageId.value))
+            }
+            val appearanceRecipe = request.recipe.appearance as? AppearanceRecipe.ProviderAppearanceV1
+            if (appearanceRecipe != null && verifyAsset &&
+                (appearance == null || appearance.availability { context.ensureActive() } != ProviderAppearanceRuntime.Availability.READY)
+            ) {
+                throw RepositoryFailure(OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, "gcdr_model_unavailable", page.pageId.value))
+            }
+            if (peakBytes(page, request.recipe) > budget.availableBytes.value) {
+                refuse(OperationErrorCode.RESOURCE_LIMIT, budgetKey)
+            }
+        }
+    }
 
     private suspend fun jpegPeakBytes(page: ExportPageSnapshot, recipe: Recipe): Long {
         val size = page.output.size
@@ -116,6 +144,55 @@ class AlbumArtifactEncoder internal constructor(
 
     private fun compressedJpegLimit(size: PixelSize): Long = compressedJpegLimitBytes(size)
 
+    /**
+     * PNG admission mirrors the raster pipeline but charges the strict writer's
+     * bitmap and the closed-file verifier's encoded readback instead of a JPEG
+     * stream. [stagedByteCap] is the pre-write ceiling for the private part; the
+     * verifier uses the actual closed length, so a normal compressed PNG may
+     * pass a request that a worst-case cap would reject only at write time.
+     */
+    private suspend fun pngPeakBytes(page: ExportPageSnapshot, recipe: Recipe): Long {
+        val size = page.output.size
+        val codec = pngCodecBytes(size)
+        val appearanceCharge = AppearanceEngine.ordinaryCharge(recipe, size, appearance)
+        val learned = recipe.geometry as? GeometryRecipe.RoughCropDewarp
+        if (learned == null) {
+            if (recipe.appearance !is AppearanceRecipe.ProviderAppearanceV1) {
+                val source = render.checkedOriginal(page)
+                val encoded = source.inspection.encodedSize
+                val geometryCharge = GeometryEngine.ordinaryCharge(recipe.geometry, size)
+                return classicalPngPeakBytes(size, source.byteCount, encoded, source.inspection.exifOrientation,
+                    geometryCharge, appearanceCharge, codec)
+            }
+            val source = render.checkedOriginal(page)
+            val encoded = source.inspection.encodedSize
+            val normalized = source.inspection.normalizedSize
+            val fullFrame = fullFrameAdmission(recipe, size, normalized, renderer, budget)
+            val geometryCharge = if (fullFrame) 0L else GeometryEngine.ordinaryCharge(recipe.geometry, size)
+            return providerPngPeakBytes(size, source.byteCount, encoded, source.inspection.exifOrientation,
+                appearanceCharge, fullFrame, geometryCharge, codec)
+        }
+        val source = render.checkedOriginal(page)
+        val encoded = source.inspection.encodedSize
+        val decode = DecodeAdmission.estimate(source.byteCount, encoded.width.toLong(), encoded.height.toLong(), source.inspection.exifOrientation)
+        return maxOf(sourceParserBytes(source.byteCount), GeometryEngine.uvDocRenderPeak(learned, size, decode.bytes, appearanceCharge),
+            appearanceCharge + codec)
+    }
+
+    private fun pngCodecBytes(size: PixelSize): Long = maxOf(
+        pngNativeBytes(size.width, size.height),
+        OrdinaryPngContainer.scanBytes,
+        pngNativeBytes(size.width, size.height, stagedByteCap(size.width, size.height)),
+    )
+
+    private fun pngArchiveByteCap(pages: List<ExportPageSnapshot>): Long {
+        var total = 1_048_576L // ZIP headers, central directory and checksum slack
+        for (page in pages) {
+            total = Math.addExact(total, stagedByteCap(page.output.size.width, page.output.size.height))
+        }
+        return total
+    }
+
     override suspend fun prepare(snapshot: ExportSnapshot): NamedAlbumExports.PreparedArtifact {
         // Freeze/admission checks hash the installed asset. Execution acquires its own verified lease before decode.
         check(snapshot, verifyAsset = false)?.let { throw RepositoryFailure(it) }
@@ -131,6 +208,7 @@ class AlbumArtifactEncoder internal constructor(
                 render.render(snapshot.pages[index], allowUvDoc = true).use { albumBitmap(checkNotNull(it.image), checkpoint) }
             }
         }
+        if (snapshot.settings.format == ExportFormat.PNG) return preparePng(snapshot, checkpoint)
         val jpegSettings = checkNotNull(snapshot.settings.jpeg)
         // Keep verified JPEGs on private scratch storage, not simultaneously in RAM. These random files are not share targets.
         val temporary = ArrayList<Part>(snapshot.pages.size)
@@ -171,7 +249,63 @@ class AlbumArtifactEncoder internal constructor(
                 val length = file.length()
                 temporary += Part(file, length, file.inputStream().use { it.hashExactly(length, checkpoint) })
             }
-            return JpegParts(temporary, AlbumExportNames(checkNotNull(snapshot.settings.albumScope)).jpegs, snapshot.settings.format)
+            return ImageParts(temporary, AlbumExportNames(checkNotNull(snapshot.settings.albumScope)).jpegs)
+        } catch (failure: Throwable) {
+            scratchFiles.forEach { runCatching { it.delete() } }
+            throw failure
+        }
+    }
+
+    /**
+     * PNG uses the already-tested ordinary codec pair. Each frozen page is
+     * rendered once, encoded into an opaque-sRGB PNG on private scratch, then
+     * closed-file verified against the exact retained RGB raster. A multi-page
+     * set is assembled in reviewed order into the established ZIP container;
+     * the members stay PNG and are never handed to the JPEG encoder.
+     */
+    private suspend fun preparePng(snapshot: ExportSnapshot, checkpoint: () -> Unit): NamedAlbumExports.PreparedArtifact {
+        val names = AlbumExportNames(checkNotNull(snapshot.settings.albumScope)).pngs
+        require(names.size == snapshot.pages.size)
+        val writer = OrdinaryPngWriter(budget)
+        val verifier = OrdinaryPngVerifier(budget)
+        val temporary = ArrayList<Part>(snapshot.pages.size)
+        var remaining = NamedAlbumExports.MAX_ARTIFACT_BYTES
+        val scratchFiles = ArrayList<File>()
+        try {
+            for (page in snapshot.pages) {
+                checkpoint()
+                val cap = stagedByteCap(page.output.size.width, page.output.size.height)
+                val file = File.createTempFile("album-png-", ".part", scratch).also(scratchFiles::add)
+                render.render(page, allowUvDoc = true).use { result ->
+                    val image = checkNotNull(result.image)
+                    // Release the optional provider session before the PNG writer
+                    // allocates its opaque bitmap, as the JPEG path does.
+                    appearance?.releaseMemory()
+                    result.settleForEncoding(3L * image.width * image.height)
+                    var pageBytes = 0L
+                    file.outputStream().use { raw ->
+                        val sink = object : OutputStream() {
+                            override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
+                            override fun write(bytes: ByteArray, off: Int, len: Int) {
+                                checkpoint()
+                                if (len > cap - pageBytes) refuse(OperationErrorCode.RESOURCE_LIMIT, "export_png_byte_limit")
+                                if (len > remaining) refuse(OperationErrorCode.RESOURCE_LIMIT, "named_export_byte_limit")
+                                raw.write(bytes, off, len)
+                                pageBytes += len
+                                remaining -= len
+                            }
+                        }
+                        writer.write(image, sink, checkpoint)
+                    }
+                    // The verifier proves dimensions, opaque sRGB and exact RGB
+                    // before the part can enter the archive or a single-page
+                    // artifact. It also reopens the closed bytes for identity.
+                    verifier.verifyClosed(file, image, cap, checkpoint)
+                }
+                val length = file.length()
+                temporary += Part(file, length, file.inputStream().use { it.hashExactly(length, checkpoint) })
+            }
+            return ImageParts(temporary, names)
         } catch (failure: Throwable) {
             scratchFiles.forEach { runCatching { it.delete() } }
             throw failure
@@ -179,9 +313,18 @@ class AlbumArtifactEncoder internal constructor(
     }
 
     private data class Part(val file: File, val size: Long, val sha256: String)
-    private class JpegParts(private val parts: List<Part>, private val names: List<String>, private val format: ExportFormat) :
+
+    /**
+     * One verified image part (JPEG single page) or an ordered archive of
+     * verified parts (JPEG ZIP, multi-page PNG). The container choice follows
+     * the reviewed member count rather than a lossy re-encode.
+     */
+    private class ImageParts(private val parts: List<Part>, private val names: List<String>) :
         NamedAlbumExports.PreparedArtifact {
+        private val archive = names.size > 1
         private val proof = parts.mapIndexed { index, part -> AlbumArchive.Entry(names[index], part.size, part.sha256) }
+
+        init { require(parts.isNotEmpty() && parts.size == names.size) }
 
         override fun write(sink: OutputStream, checkpoint: () -> Unit) {
             val buffer = ByteArray(65_536)
@@ -199,15 +342,17 @@ class AlbumArtifactEncoder internal constructor(
                     require(input.read() == -1)
                 }
             }
-            if (format == ExportFormat.JPEG) writePart(0, sink)
-            else require(AlbumArchive.write(sink, names, checkpoint, ::writePart) == proof)
+            if (archive) require(AlbumArchive.write(sink, names, checkpoint, ::writePart) == proof)
+            else writePart(0, sink)
         }
 
         override fun verify(closed: File, checkpoint: () -> Unit) {
-            if (format == ExportFormat.JPEG) {
+            if (archive) {
+                AlbumArchive.verify(closed, proof, checkpoint)
+            } else {
                 val part = parts.single()
                 require(closed.length() == part.size && closed.inputStream().use { it.hashExactly(part.size, checkpoint) } == part.sha256)
-            } else AlbumArchive.verify(closed, proof, checkpoint)
+            }
         }
 
         override fun close() { parts.forEach { runCatching { it.file.delete() } } }
@@ -224,6 +369,32 @@ class AlbumArtifactEncoder internal constructor(
             val decode = DecodeAdmission.estimate(sourceBytes, encoded.width.toLong(), encoded.height.toLong(), exifOrientation)
             return maxOf(sourceParserBytes(sourceBytes), decode.bytes + geometryCharge + appearanceCharge,
                 appearanceCharge + codec + compressedJpegRamBytes(size))
+        }
+
+        /**
+         * Classical PNG peak: the same render stages, but the codec term already
+         * includes the strict closed-file readback bound. No lossy-stream RAM
+         * allowance is added because the writer emits the PNG directly.
+         */
+        internal fun classicalPngPeakBytes(size: PixelSize, sourceBytes: Long, encoded: PixelSize,
+            exifOrientation: Int, geometryCharge: Long, appearanceCharge: Long, codec: Long): Long {
+            val decode = DecodeAdmission.estimate(sourceBytes, encoded.width.toLong(), encoded.height.toLong(), exifOrientation)
+            return maxOf(sourceParserBytes(sourceBytes), decode.bytes + geometryCharge + appearanceCharge,
+                appearanceCharge + codec)
+        }
+
+        /** Provider PNG peak for a non-UVDoc geometry. Mirrors the JPEG stage ownership, without compression RAM. */
+        internal fun providerPngPeakBytes(size: PixelSize, sourceBytes: Long, encoded: PixelSize,
+            exifOrientation: Int, appearanceCharge: Long, fullFrame: Boolean = false,
+            genericGeometryCharge: Long = 0L, codec: Long): Long {
+            val decode = DecodeAdmission.estimate(sourceBytes, encoded.width.toLong(), encoded.height.toLong(), exifOrientation)
+            if (fullFrame) {
+                val retained = 3L * size.pixelCount
+                return maxOf(sourceParserBytes(sourceBytes), decode.bytes, retained + appearanceCharge, retained + codec)
+            }
+            return maxOf(sourceParserBytes(sourceBytes),
+                decode.bytes + genericGeometryCharge + appearanceCharge,
+                appearanceCharge + codec)
         }
 
         /** The coordinator's exact full-frame provider branch: None, no turn, output equal to the normalized source. */

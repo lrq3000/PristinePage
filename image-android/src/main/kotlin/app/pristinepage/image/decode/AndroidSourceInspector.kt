@@ -2,8 +2,8 @@ package app.pristinepage.image.decode
 
 import android.annotation.TargetApi
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.ColorSpace
-import android.graphics.ImageDecoder
 import android.os.Build
 import app.pristinepage.core.image.RgbImage
 import app.pristinepage.core.pipeline.requireSha256
@@ -18,7 +18,6 @@ import app.pristinepage.data.repository.CommittedSource
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
-import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
@@ -40,7 +39,7 @@ class DecodedSource internal constructor(
     override fun close() { if (closed.compareAndSet(false, true)) { try { image.close() } finally { permit.close() } } }
 }
 
-/** Closed private bytes only; no URI/provider/database access, original mutation or source downsampling. Use API28+'s strict partial-image policy. Only the explicitly admitted sRGB profiles and SDR projections are supported. */
+/** Closed private bytes only; no URI/provider/database access, original mutation or source downsampling. API 28+ uses the strict partial-image policy; API 26/27 use a bounded BitmapFactory decode of unprofiled SDR JPEG/PNG/WebP with the same orientation/alpha/identity normalization. */
 class AndroidSourceInspector @JvmOverloads constructor(private val budget: ImageAllocationBudget, private val dispatcher: CoroutineDispatcher = Dispatchers.IO) : SourceInspector, SourceFileDecoder {
     override suspend fun inspect(file: File, expectedByteSha256: String): SourceInspection = decodeFile(file, expectedByteSha256).use { it.inspection }
 
@@ -75,7 +74,6 @@ class AndroidSourceInspector @JvmOverloads constructor(private val budget: Image
                 val context = currentCoroutineContext()
                 context.ensureActive()
                 requireSha256(expectedByteSha256)
-                if (Build.VERSION.SDK_INT < 28) refuse(OperationErrorCode.PROVIDER_UNAVAILABLE, "strict_decode_api_unavailable")
                 if (!file.isFile) refuse(OperationErrorCode.SOURCE_UNAVAILABLE, "source_file_unavailable")
                 // Bound and account the parser workspace BEFORE inspecting metadata. This reservation ends once only scalar header values remain; the larger decode permit then accounts all live raster buffers/workspace.
                 val parserBytes = sourceParserBytes(file.length())
@@ -93,22 +91,44 @@ class AndroidSourceInspector @JvmOverloads constructor(private val budget: Image
                 var transferred = false
                 try {
                     val checkpoint = { context.ensureActive() }
-                    val projected = (header.sdrPrimary ?: header.projectedBytes)?.read(file, expectedByteSha256, checkpoint)
-                        ?: header.jpegProjection?.read(file, expectedByteSha256, checkpoint)
-                    val codecSource = if (projected != null) ImageDecoder.createSource(ByteBuffer.wrap(projected))
-                        else ImageDecoder.createSource(file)
-                    val bitmap = decodeStrict(codecSource, header, permit) { context.ensureActive() }
+                    // ImageDecoder arrived in API 28. API 26/27 use BitmapFactory,
+                    // which ignores EXIF; the stored orientation is therefore
+                    // applied exactly once by CanonicalSourcePixels below.
+                    val bitmap: Bitmap
+                    val normalizeOrientation: Int
+                    val fingerprint: String
+                    if (Build.VERSION.SDK_INT < 28) {
+                        // The strict path converts a reviewed embedded sRGB profile
+                        // to working sRGB through ImageDecoder. That legacy codec
+                        // conversion has not been measured, so profiled and HDR
+                        // input is refused instead of being relabelled as
+                        // ordinary sRGB. Unprofiled SDR JPEG/PNG/WebP uses the
+                        // platform's assumed sRGB interpretation.
+                        if (header.profileSha256 != null || header.projectedBytes != null || header.sdrPrimary != null) {
+                            refuse(OperationErrorCode.UNSUPPORTED_FORMAT, "source_conversion_unavailable")
+                        }
+                        val view = header.jpegProjection?.read(file, expectedByteSha256, checkpoint)
+                        if (view == null) verifyBytes(file, expectedByteSha256, checkpoint)
+                        bitmap = decodeLegacy(view, file, header, checkpoint)
+                        normalizeOrientation = orientation
+                        fingerprint = SourceDecodePolicy.legacyFingerprint(Build.VERSION.SDK_INT, Build.FINGERPRINT)
+                    } else {
+                        val projected = (header.sdrPrimary ?: header.projectedBytes)?.read(file, expectedByteSha256, checkpoint)
+                            ?: header.jpegProjection?.read(file, expectedByteSha256, checkpoint)
+                        bitmap = SourceStrictDecoder.decode(file, projected, header, permit, checkpoint)
+                        // ImageDecoder applies EXIF itself; native asymmetric1..8 fixtures must verify this. Do NOT pass the stored EXIF to CanonicalSourcePixels a second time.
+                        normalizeOrientation = 1
+                        fingerprint = SourceDecodePolicy.fingerprint(Build.VERSION.SDK_INT, Build.FINGERPRINT) + when {
+                            header.sdrPrimary != null -> SourceDecodePolicy.HDR_SDR_PRIMARY
+                            header.projectedBytes != null -> SourceDecodePolicy.PROFILED_SRGB
+                            header.jpegProjection != null -> SourceDecodePolicy.CAMERA_JPEG
+                            else -> ""
+                        }
+                    }
                     try {
                         context.ensureActive()
-                        // ImageDecoder applies EXIF itself; native asymmetric1..8 fixtures must verify this. Do NOT pass the stored EXIF to CanonicalSourcePixels a second time.
-                        val image = CanonicalSourcePixels.normalize(bitmap.width, bitmap.height, 1, { y, row -> bitmap.getPixels(row, 0, bitmap.width, 0, y, bitmap.width, 1) }) { context.ensureActive() }
+                        val image = CanonicalSourcePixels.normalize(bitmap.width, bitmap.height, normalizeOrientation, { y, row -> bitmap.getPixels(row, 0, bitmap.width, 0, y, bitmap.width, 1) }) { context.ensureActive() }
                         try {
-                            val fingerprint = SourceDecodePolicy.fingerprint(Build.VERSION.SDK_INT, Build.FINGERPRINT) + when {
-                                header.sdrPrimary != null -> SourceDecodePolicy.HDR_SDR_PRIMARY
-                                header.projectedBytes != null -> SourceDecodePolicy.PROFILED_SRGB
-                                header.jpegProjection != null -> SourceDecodePolicy.CAMERA_JPEG
-                                else -> ""
-                            }
                             val hash = CanonicalSourcePixels.hash(image, fingerprint) { context.ensureActive() }
                             val inspection = SourceInspection(header.mime, header.size, permit.size, orientation, header.profileSha256, fingerprint, hash)
                             context.ensureActive()
@@ -127,24 +147,34 @@ class AndroidSourceInspector @JvmOverloads constructor(private val budget: Image
         catch (_: IOException) { completed?.close(); refuse(OperationErrorCode.STORAGE_FAILED, "source_decode_read_failed", true) }
     }
 
-    @TargetApi(28)
-    private fun decodeStrict(source: ImageDecoder.Source, header: EncodedSourceHeader, permit: DecodePermit, checkpoint: () -> Unit): Bitmap {
+    /**
+     * API 26/27 BitmapFactory fallback for unprofiled SDR input. The container
+     * parser already fixed the encoded extent, and the decode permit already
+     * holds the post-orientation extent. BitmapFactory does not rotate, so its
+     * dimensions must still equal the encoded header here; EXIF is applied once
+     * later by CanonicalSourcePixels. An absent color space is the documented
+     * legacy platform interpretation of unprofiled input and is accepted only
+     * after the caller has rejected every recorded profile.
+     */
+    @TargetApi(26)
+    private fun decodeLegacy(view: ByteArray?, file: File, header: EncodedSourceHeader, checkpoint: () -> Unit): Bitmap {
+        val options = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inScaled = false
+            inPremultiplied = false
+            inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+        }
         val bitmap = try {
-            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                checkpoint()
-                if (info.isAnimated || info.mimeType != header.mime) refuse(OperationErrorCode.UNSUPPORTED_FORMAT, "source_codec_format_unsupported")
-                if (info.size.width != permit.size.width || info.size.height != permit.size.height) refuse(OperationErrorCode.INVALID_INPUT, "source_decode_dimension_mismatch")
-                if (info.colorSpace != null && !checkNotNull(info.colorSpace).isSrgb) refuse(OperationErrorCode.UNSUPPORTED_FORMAT, "source_profile_unsupported")
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                decoder.isUnpremultipliedRequired = true
-                decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
-                decoder.setOnPartialImageListener { false }
-            }
-        } catch (_: ImageDecoder.DecodeException) { refuse(OperationErrorCode.INVALID_INPUT, "incomplete_source_decode") }
+            if (view != null) BitmapFactory.decodeByteArray(view, 0, view.size, options)
+            else BitmapFactory.decodeFile(file.path, options)
+        } catch (_: IllegalArgumentException) {
+            refuse(OperationErrorCode.INVALID_INPUT, "invalid_source_decode")
+        } ?: refuse(OperationErrorCode.INVALID_INPUT, "incomplete_source_decode")
         try {
             checkpoint()
-            if (bitmap.width != permit.size.width || bitmap.height != permit.size.height) refuse(OperationErrorCode.INVALID_INPUT, "source_decode_dimension_mismatch")
-            if (bitmap.config != Bitmap.Config.ARGB_8888 || bitmap.colorSpace?.isSrgb != true || (Build.VERSION.SDK_INT >= 34 && bitmap.hasGainmap())) refuse(OperationErrorCode.UNSUPPORTED_FORMAT, "source_codec_color_unsupported")
+            if (bitmap.width != header.size.width || bitmap.height != header.size.height) refuse(OperationErrorCode.INVALID_INPUT, "source_decode_dimension_mismatch")
+            if (bitmap.config != Bitmap.Config.ARGB_8888 || bitmap.colorSpace?.isSrgb == false) refuse(OperationErrorCode.UNSUPPORTED_FORMAT, "source_codec_color_unsupported")
+            bitmap.density = Bitmap.DENSITY_NONE
             return bitmap
         } catch (failure: Throwable) { bitmap.recycle(); throw failure }
     }
@@ -175,16 +205,33 @@ internal object SourceDecodePolicy {
     const val HDR_SDR_PRIMARY = "/jpeg-ultrahdr-sdr-v1"
     const val PROFILED_SRGB = "/matrix-srgb-profile-v1"
     const val CAMERA_JPEG = "/jpeg-camera-view-v1"
+    const val LEGACY_BITMAPFACTORY = "android-bitmapfactory-v1"
 
     fun fingerprint(sdk: Int, build: String, projectedJpeg: Boolean = false): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(build.toByteArray(Charsets.UTF_8))
-        val prefix = digest.take(8).joinToString("") { "%02x".format(it.toInt() and 255) }
-        val base = "android-imagedecoder-v2/api$sdk/$prefix/srgb-straight-white-exif-v1"
+        val base = "android-imagedecoder-v2/api$sdk/${buildPrefix(build)}/srgb-straight-white-exif-v1"
         return if (projectedJpeg) "$base$CAMERA_JPEG" else base
+    }
+
+    /**
+     * API 26/27 identity for the BitmapFactory fallback. It is deliberately a
+     * distinct policy prefix: pixels produced by the legacy codec must never be
+     * mistaken for ImageDecoder output. On API 28+ the legacy identity is
+     * intentionally refused with `source_conversion_unavailable`; a source
+     * imported on API 26/27 requires an explicit re-import or re-decode
+     * migration before it can be used on a newer platform. No automatic
+     * identity rewrite exists.
+     */
+    fun legacyFingerprint(sdk: Int, build: String): String =
+        "$LEGACY_BITMAPFACTORY/api$sdk/${buildPrefix(build)}/srgb-straight-white-exif-v1"
+
+    private fun buildPrefix(build: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(build.toByteArray(Charsets.UTF_8))
+        return digest.take(8).joinToString("") { "%02x".format(it.toInt() and 255) }
     }
 
     fun requireReproducible(inspection: SourceInspection, sdk: Int, build: String) {
         val base = fingerprint(sdk, build)
+        val legacy = legacyFingerprint(sdk, build)
         val jpeg = inspection.mime == "image/jpeg"
         val profiled = inspection.profileSha256 != null
         if (profiled && (inspection.conversionFingerprint == base ||
@@ -192,10 +239,17 @@ internal object SourceDecodePolicy {
             throw RepositoryFailure(OperationError(OperationErrorCode.UNSUPPORTED_FORMAT, false, "source_profile_unsupported", null))
         }
         val supported = when (inspection.conversionFingerprint) {
-            base -> !profiled
-            "$base$CAMERA_JPEG" -> jpeg && !profiled
-            "$base$HDR_SDR_PRIMARY" -> jpeg
-            "$base$PROFILED_SRGB" -> profiled && (jpeg || inspection.mime == "image/png")
+            // ImageDecoder output can only exist on API 28+; refusing a forged
+            // or migrated `api26` ImageDecoder identity keeps the two codec
+            // policies from being confused when a database moves between
+            // devices.
+            base -> sdk >= 28 && !profiled
+            "$base$CAMERA_JPEG" -> sdk >= 28 && jpeg && !profiled
+            "$base$HDR_SDR_PRIMARY" -> sdk >= 28 && jpeg
+            "$base$PROFILED_SRGB" -> sdk >= 28 && profiled && (jpeg || inspection.mime == "image/png")
+            // The legacy import path admits only unprofiled SDR JPEG/PNG/WebP.
+            legacy -> sdk in 26..27 && !profiled &&
+                (jpeg || inspection.mime == "image/png" || inspection.mime == "image/webp")
             else -> false
         }
         if (!supported) {

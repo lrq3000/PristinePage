@@ -37,6 +37,22 @@ class AlbumArchiveTest {
         assertThrows(IllegalArgumentException::class.java) { AlbumArchive.verify(file, proof) {} }
     }
 
+    @Test fun pngMembersPreserveReviewedOrderAndRemainPng() {
+        val file = folder.newFile()
+        val items = listOf("Factures_2.png" to byteArrayOf(9, 3), "Factures_5.png" to byteArrayOf(3, 5, 7))
+        val evidence = file.outputStream().use { sink ->
+            AlbumArchive.write(sink, items.map { it.first }, {}) { ordinal, output -> output.write(items[ordinal].second) }
+        }
+        AlbumArchive.verify(file, evidence) {}
+        ZipInputStream(ByteArrayInputStream(file.readBytes())).use { zip ->
+            for ((name, bytes) in items) {
+                assertEquals(name, zip.nextEntry.name)
+                assertArrayEquals(bytes, zip.readBytes())
+            }
+            assertNull(zip.nextEntry)
+        }
+    }
+
     @Test fun unsafeOrUnexpectedEntriesAreNotExportable() {
         val file = folder.newFile()
         for (names in listOf(listOf("../Factures.jpg", "Factures_5.jpg"), listOf("x.jpg", "x.jpg"), listOf("x.png", "y.jpg"))) {

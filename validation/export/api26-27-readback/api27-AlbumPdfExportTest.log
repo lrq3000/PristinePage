@@ -1,0 +1,80 @@
+INSTRUMENTATION_STATUS: class=app.pristinepage.image.export.AlbumPdfExportTest
+INSTRUMENTATION_STATUS: current=1
+INSTRUMENTATION_STATUS: id=AndroidJUnitRunner
+INSTRUMENTATION_STATUS: numtests=4
+INSTRUMENTATION_STATUS: stream=
+app.pristinepage.image.export.AlbumPdfExportTest:
+INSTRUMENTATION_STATUS: test=diagnoseCompactReadbackFilter
+INSTRUMENTATION_STATUS_CODE: 1
+INSTRUMENTATION_STATUS: class=app.pristinepage.image.export.AlbumPdfExportTest
+INSTRUMENTATION_STATUS: current=1
+INSTRUMENTATION_STATUS: id=AndroidJUnitRunner
+INSTRUMENTATION_STATUS: numtests=4
+INSTRUMENTATION_STATUS: stream=.
+INSTRUMENTATION_STATUS: test=diagnoseCompactReadbackFilter
+INSTRUMENTATION_STATUS_CODE: 0
+INSTRUMENTATION_STATUS: class=app.pristinepage.image.export.AlbumPdfExportTest
+INSTRUMENTATION_STATUS: current=2
+INSTRUMENTATION_STATUS: id=AndroidJUnitRunner
+INSTRUMENTATION_STATUS: numtests=4
+INSTRUMENTATION_STATUS: stream=
+INSTRUMENTATION_STATUS: test=recordMemoryThroughRepeatedMixedAspectCandidateWritesAndReadback
+INSTRUMENTATION_STATUS_CODE: 1
+INSTRUMENTATION_STATUS: class=app.pristinepage.image.export.AlbumPdfExportTest
+INSTRUMENTATION_STATUS: current=2
+INSTRUMENTATION_STATUS: id=AndroidJUnitRunner
+INSTRUMENTATION_STATUS: numtests=4
+INSTRUMENTATION_STATUS: stream=.
+INSTRUMENTATION_STATUS: test=recordMemoryThroughRepeatedMixedAspectCandidateWritesAndReadback
+INSTRUMENTATION_STATUS_CODE: 0
+INSTRUMENTATION_STATUS: class=app.pristinepage.image.export.AlbumPdfExportTest
+INSTRUMENTATION_STATUS: current=3
+INSTRUMENTATION_STATUS: id=AndroidJUnitRunner
+INSTRUMENTATION_STATUS: numtests=4
+INSTRUMENTATION_STATUS: stream=
+INSTRUMENTATION_STATUS: test=candidatePlatformDocumentIsReadableInTheRequestedMixedAspectOrder
+INSTRUMENTATION_STATUS_CODE: 1
+INSTRUMENTATION_STATUS: class=app.pristinepage.image.export.AlbumPdfExportTest
+INSTRUMENTATION_STATUS: current=3
+INSTRUMENTATION_STATUS: id=AndroidJUnitRunner
+INSTRUMENTATION_STATUS: numtests=4
+INSTRUMENTATION_STATUS: stream=.
+INSTRUMENTATION_STATUS: test=candidatePlatformDocumentIsReadableInTheRequestedMixedAspectOrder
+INSTRUMENTATION_STATUS_CODE: 0
+INSTRUMENTATION_STATUS: class=app.pristinepage.image.export.AlbumPdfExportTest
+INSTRUMENTATION_STATUS: current=4
+INSTRUMENTATION_STATUS: id=AndroidJUnitRunner
+INSTRUMENTATION_STATUS: numtests=4
+INSTRUMENTATION_STATUS: stream=
+INSTRUMENTATION_STATUS: test=independentlyReadableSameSizePagesAreRejectedWhenReordered
+INSTRUMENTATION_STATUS_CODE: 1
+INSTRUMENTATION_STATUS: class=app.pristinepage.image.export.AlbumPdfExportTest
+INSTRUMENTATION_STATUS: current=4
+INSTRUMENTATION_STATUS: id=AndroidJUnitRunner
+INSTRUMENTATION_STATUS: numtests=4
+INSTRUMENTATION_STATUS: stream=.
+INSTRUMENTATION_STATUS: test=independentlyReadableSameSizePagesAreRejectedWhenReordered
+INSTRUMENTATION_STATUS_CODE: 0
+INSTRUMENTATION_RESULT: pristinepage_pdf_profile=sdk=27 abi=arm64-v8a memoryClass=48 capacity=67108864 charge=50266112 pages=[PixelSize(width=1024, height=1024), PixelSize(width=768, height=1360)] pixels=2093056
+baseline t=15ms peakRSS=112664 kB RSS=98916 kB PSS=44327kB nativeHeap=3246304B tracked=0B file=0B
+0 prepared t=1541ms peakRSS=112664 kB RSS=92088 kB PSS=35551kB nativeHeap=15834312B tracked=50266112B file=0B
+0 written t=2767ms peakRSS=112664 kB RSS=95760 kB PSS=39019kB nativeHeap=7583000B tracked=12582912B file=6282649B
+0 verified t=3067ms peakRSS=112664 kB RSS=95956 kB PSS=39231kB nativeHeap=7404216B tracked=12582912B file=6282649B
+0 closed t=3142ms peakRSS=112664 kB RSS=95956 kB PSS=39247kB nativeHeap=7404216B tracked=0B file=6282649B
+1 prepared t=5642ms peakRSS=112664 kB RSS=96432 kB PSS=39711kB nativeHeap=15796024B tracked=50266112B file=6282649B
+1 written t=6866ms peakRSS=112664 kB RSS=99864 kB PSS=43175kB nativeHeap=7619408B tracked=12582912B file=6282649B
+1 verified t=7098ms peakRSS=112664 kB RSS=95852 kB PSS=39207kB nativeHeap=7441440B tracked=12582912B file=6282649B
+1 closed t=7169ms peakRSS=112664 kB RSS=95852 kB PSS=39223kB nativeHeap=7441440B tracked=0B file=6282649B
+2 prepared t=8624ms peakRSS=112664 kB RSS=96380 kB PSS=39679kB nativeHeap=11583488B tracked=50266112B file=6282649B
+2 written t=10167ms peakRSS=112664 kB RSS=91668 kB PSS=34923kB nativeHeap=3517888B tracked=12582912B file=6282649B
+2 verified t=10475ms peakRSS=112664 kB RSS=91652 kB PSS=34999kB nativeHeap=3304000B tracked=12582912B file=6282649B
+2 closed t=10553ms peakRSS=112664 kB RSS=91656 kB PSS=35023kB nativeHeap=3304000B tracked=0B file=6282649B
+
+INSTRUMENTATION_RESULT: stream=
+
+Time: 19.084
+
+OK (4 tests)
+
+
+INSTRUMENTATION_CODE: -1

@@ -1,0 +1,6 @@
+serial=emulator-5560
+sdk=27
+abi=arm64-v8a
+boot_completed=1
+pm_path_android=package:/system/framework/framework-res.apk
+fingerprint=google/sdk_gphone_arm64/generic_arm64:8.1.0/OSM1.180201.044.D3/10734665:userdebug/dev-keys

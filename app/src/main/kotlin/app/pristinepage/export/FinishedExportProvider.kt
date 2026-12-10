@@ -53,7 +53,7 @@ class FinishedExportProvider : FileProvider() {
 
         internal fun safeFilename(name: String): Boolean = name.isNotBlank() && !name.startsWith('.') &&
             name.encodeToByteArray().size <= 255 && name.none { it.isISOControl() || it in "/\\:" } &&
-            name.substringAfterLast('.', "") in setOf("jpg", "pdf", "zip")
+            name.substringAfterLast('.', "") in setOf("jpg", "png", "pdf", "zip")
         internal fun isShareId(value: String): Boolean =
             value.length == 36 && runCatching { UUID.fromString(value).toString() == value }.getOrDefault(false)
     }

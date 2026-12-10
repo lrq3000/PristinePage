@@ -105,7 +105,7 @@ internal class AlbumExportViewModel(application: Application, private val servic
 
     fun format(value: ExportFormat) {
         val review = current.value.review ?: return
-        if (!mayEdit() || value !in listOf(ExportFormat.PDF, if (review.pages.size == 1) ExportFormat.JPEG else ExportFormat.IMAGE_ZIP)) return
+        if (!mayEdit() || !exportFormatAllowed(value, review.pages.size, android.os.Build.VERSION.SDK_INT)) return
         current.value = current.value.copy(format = value, error = null)
     }
 
@@ -114,7 +114,9 @@ internal class AlbumExportViewModel(application: Application, private val servic
     }
 
     fun quality(value: AlbumJpegQuality) {
-        if (mayEdit() && current.value.format != ExportFormat.PDF) current.value = current.value.copy(quality = value, error = null)
+        if (mayEdit() && (current.value.format == ExportFormat.JPEG || current.value.format == ExportFormat.IMAGE_ZIP)) {
+            current.value = current.value.copy(quality = value, error = null)
+        }
     }
 
     fun generate() {

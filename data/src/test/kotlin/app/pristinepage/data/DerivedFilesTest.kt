@@ -4,7 +4,10 @@ import app.pristinepage.data.files.DirectorySync
 import java.io.File
 import java.io.OutputStream
 import java.lang.reflect.InvocationTargetException
+import java.nio.channels.FileChannel
+import java.nio.file.AccessDeniedException
 import java.nio.file.Files
+import java.nio.file.Path
 import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Test
@@ -18,6 +21,8 @@ class DerivedFilesTest {
     }
     private fun type(name: String): Class<*> = try { Class.forName("app.pristinepage.data.files.$name") } catch (_: ClassNotFoundException) { throw AssertionError("Derived checkpoint file protocol is absent") }
     private fun call(value: Any, name: String, vararg args: Any?): Any? = try { value.javaClass.methods.single { it.name == name && it.parameterCount == args.size }.invoke(value,*args) } catch (error: InvocationTargetException) { throw error.targetException }
+    /** Internal Kotlin members carry a module suffix in their JVM name. */
+    private fun callInternal(value: Any, name: String, vararg args: Any?): Any? = try { value.javaClass.methods.single { it.name.substringBefore('$') == name && it.parameterCount == args.size }.invoke(value,*args) } catch (error: InvocationTargetException) { throw error.targetException }
     private fun store(root: File, sync: DirectorySync = DirectorySync { false }): Any = type("DerivedFiles").getConstructor(File::class.java,DirectorySync::class.java).newInstance(root,sync)
     private fun target(kind: String = "RENDER", objectId: String = UUID.randomUUID().toString(), snapshot: String? = null): Any {
         val enum = type("DerivedKind"); val value = checkNotNull(enum.enumConstants).single { it.toString() == kind }
@@ -55,6 +60,28 @@ class DerivedFilesTest {
         assertThrows(java.io.IOException::class.java) { escaped!!.write(99) }
         assertArrayEquals(bytes,File(root,"staging/$tx/derived.part").readBytes())
         val sealed = call(store,"seal",staged,byteArrayOf(10))!!; assertArrayEquals(bytes,(call(store,"move",sealed) as File).readBytes())
+    }
+
+    @Test fun linkRefusalFallsBackToCheckedAtomicRename() {
+        // API 26/27 SELinux can deny an app-private hard link. The exclusive
+        // move must still retire the sealed stage through the checked atomic
+        // rename and leave the verified final payload.
+        val root = root()
+        val link: (Path, Path) -> Unit = { _, _ -> throw AccessDeniedException("synthetic link denial") }
+        val force: (FileChannel) -> Unit = { it.force(true) }
+        val store = type("DerivedFiles").getConstructor(
+            File::class.java, DirectorySync::class.java,
+            Function1::class.java, Function2::class.java,
+        ).newInstance(root, DirectorySync { true }, force, link)
+        val tx = UUID.randomUUID().toString()
+        val id = UUID.randomUUID().toString()
+        val snapshot = UUID.randomUUID().toString()
+        val staged = stage(store, target("EXPORT", id, snapshot), tx)
+        val sealed = call(store, "seal", staged, byteArrayOf(10))!!
+        callInternal(store, "moveExclusive", sealed, {}, {})
+        val final = File(root, "exports/$snapshot/$id.bin")
+        assertArrayEquals(bytes, final.readBytes())
+        assertFalse(File(root, "staging/$tx/derived.part").exists())
     }
 
     @Test fun existingStageAndConflictingFinalAreNeverReplaced() {

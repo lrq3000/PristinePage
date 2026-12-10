@@ -39,6 +39,7 @@ internal class OrdinaryPngContainer(private val budget: ImageAllocationBudget) {
         var dataStarted = false
         var nonemptyData = false
         var chunks = 0
+        var colorType = 0
         while (true) {
             if (cursor.remaining < 12) structure()
             if (++chunks > 4096) pngRefuse(OperationErrorCode.RESOURCE_LIMIT, "export_png_chunk_limit")
@@ -72,6 +73,7 @@ internal class OrdinaryPngContainer(private val budget: ImageAllocationBudget) {
                     if (b[8] != 8.toByte() || (b[9] != 2.toByte() && b[9] != 6.toByte()) || (10..12).any { b[it] != 0.toByte() }) {
                         pngRefuse(OperationErrorCode.UNSUPPORTED_FORMAT, "export_png_methods")
                     }
+                    colorType = b.u8(9)
                 }
                 else -> {
                     val legalExtent = when (kind) {
@@ -79,11 +81,13 @@ internal class OrdinaryPngContainer(private val budget: ImageAllocationBudget) {
                         "gAMA" -> count == 4L
                         "cHRM" -> count == 32L
                         "pHYs" -> count == 9L
+                        "sBIT" -> count == (if (colorType == 2) 3L else 4L)
                         "PLTE" -> count in 3..768 && count % 3 == 0L
                         "eXIf" -> count == EXIF_LE.size.toLong()
                         else -> metadata()
                     }
-                    if (dataStarted || !singletons.add(kind) || (kind in COLOR_FIELDS && "PLTE" in singletons)) structure()
+                    if (dataStarted || !singletons.add(kind) || (kind in COLOR_FIELDS && "PLTE" in singletons) ||
+                        (kind == "sBIT" && "PLTE" in singletons)) structure()
                     if (!legalExtent) metadata()
                     val small = count.toInt()
                     cursor.read(small)
@@ -93,6 +97,11 @@ internal class OrdinaryPngContainer(private val budget: ImageAllocationBudget) {
                         "gAMA" -> if (b.u32(0) != 45455L) metadata()
                         "cHRM" -> if (SRGB_CHROMA.indices.any { b.u32(4 * it) != SRGB_CHROMA[it] }) metadata()
                         "pHYs" -> if (b.u8(8) > 1) metadata()
+                        // The platform PNG encoder may state the actual
+                        // significant bits of this opaque sRGB raster. Accept
+                        // only a bounded 1..8 declaration for the declared
+                        // channel count; pixels are still compared exactly.
+                        "sBIT" -> if ((0 until small).any { b.u8(it) !in 1..8 }) metadata()
                         "eXIf" -> if (!EXIF_LE.indices.all { b[it] == EXIF_LE[it] } &&
                             !EXIF_BE.indices.all { b[it] == EXIF_BE[it] }) metadata()
                     }

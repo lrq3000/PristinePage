@@ -5,6 +5,7 @@ import app.pristinepage.data.model.AlbumExportNames
 import app.pristinepage.data.model.AlbumExportScope
 import app.pristinepage.data.model.DocumentOverview
 import app.pristinepage.data.model.DocumentPage
+import app.pristinepage.data.model.ExportFormat
 import app.pristinepage.data.model.PageId
 import java.util.Collections
 
@@ -20,6 +21,7 @@ internal class AlbumExportReview private constructor(
 
     val pages: List<Page> = Collections.unmodifiableList(ArrayList(pages))
     val singleJpegName: String? get() = pages.singleOrNull()?.jpegName
+    val pngName: String = names.file(ExportFormat.PNG)
     val pdfName = names.pdf
     val zipName = names.zip
 

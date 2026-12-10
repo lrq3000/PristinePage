@@ -298,11 +298,11 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
                                 page.assetSetHash == OrdinaryExportProfile.uvDocGcAssetSetHash
                             if (hasUv) {
                                 // Capture validated the exact pin. Remove it only in this atomic retirement of its owner.
-                                if (frozen.settings.format !in setOf(ExportFormat.JPEG, ExportFormat.IMAGE_ZIP) || dao.releaseExportAssetPin(pageOwner,
+                                if (frozen.settings.format !in setOf(ExportFormat.JPEG, ExportFormat.IMAGE_ZIP, ExportFormat.PNG) || dao.releaseExportAssetPin(pageOwner,
                                         app.pristinepage.core.recipe.PaddleUvDoc.SHA256, app.pristinepage.core.recipe.PaddleUvDoc.ID, page.providers) != 1) integrity(id.value)
                             }
                             if (hasGc) {
-                                if (frozen.settings.format !in setOf(ExportFormat.JPEG, ExportFormat.IMAGE_ZIP) || dao.releaseExportAssetPin(pageOwner,
+                                if (frozen.settings.format !in setOf(ExportFormat.JPEG, ExportFormat.IMAGE_ZIP, ExportFormat.PNG) || dao.releaseExportAssetPin(pageOwner,
                                         app.pristinepage.core.recipe.GcdrNetGc.ASSET_SHA256, app.pristinepage.core.recipe.GcdrNetGc.PROVIDER_ID, page.providers) != 1) integrity(id.value)
                             }
                             if (!hasUv && !hasGc && page.assetSetHash != OrdinaryExportProfile.emptyAssetSetHash) integrity(id.value)
@@ -401,7 +401,7 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
             requireOpaqueId(artifactId)
             val path = "exports/$id/$artifactId.bin"
             val bytes = artifactPayload(frozen, artifactId)
-            val artifact = dao.namedReadyArtifact(artifactId, id, mime(frozen.settings.format), path, frozen.pages.size) ?: integrity(id)
+            val artifact = dao.namedReadyArtifact(artifactId, id, mime(frozen.settings), path, frozen.pages.size) ?: integrity(id)
             val owner = artifactOwner(ticket.jobId)
             if (dao.namedCommittedJournalCount(owner) != 1L) integrity(id)
             val journal = dao.namedReadyJournal(owner, job.attempt, path, bytes,
@@ -425,7 +425,7 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
     ): Ready =
         withContext(Dispatchers.IO) {
             storage(documentId.value) {
-                if (settings.albumScope == null || settings.format == ExportFormat.PNG) refuse(documentId.value, OperationErrorCode.INVALID_INPUT, "named_export_scope_required")
+                if (settings.albumScope == null) refuse(documentId.value, OperationErrorCode.INVALID_INPUT, "named_export_scope_required")
                 store.lifetime.retain(documentId.value) {
                     sourceLoan.use(store.sourceScope) {
                         // Serialize under the existing derived-file lane, from freeze through completion.
@@ -458,7 +458,7 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
         val stage = "staging/$tx/derived.part"
         val final = "exports/$snapshot/$artifactId.bin"
         val payload = artifactPayload(frozen, artifactId)
-        val mime = mime(frozen.settings.format)
+        val mime = mime(frozen.settings)
         return try {
             finish(frozen, acquired, encoder, context, tx, artifactId, owner, stage, final, payload, mime, target, ticket)
         } catch (failure: Throwable) {
@@ -673,11 +673,13 @@ class NamedAlbumExports internal constructor(private val store: PrivateImportSto
         private fun artifactPayload(snapshot: ExportSnapshot, artifact: String) =
             "pristinepage-named-album-v1\u0000${snapshot.snapshotHash}\u0000${snapshot.snapshotId.value}\u0000$artifact".encodeToByteArray()
 
-        private fun mime(format: ExportFormat): String = when (format) {
+        internal fun mime(settings: ExportSettings): String = when (settings.format) {
             ExportFormat.JPEG -> "image/jpeg"
             ExportFormat.IMAGE_ZIP -> "application/zip"
             ExportFormat.PDF -> "application/pdf"
-            ExportFormat.PNG -> error("Unexpected named PNG")
+            // A named PNG export is a direct image for one page and an ordered
+            // image set in the established ZIP container for multiple pages.
+            ExportFormat.PNG -> if (settings.pages.size == 1) "image/png" else "application/zip"
         }
 
         private fun sameJob(a: JobRow, b: JobRow): Boolean =

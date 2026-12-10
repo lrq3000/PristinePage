@@ -1,6 +1,7 @@
 package app.pristinepage.image
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import app.pristinepage.core.image.RgbImage
 import app.pristinepage.data.files.SourceInspector
@@ -24,7 +25,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Actual platform codec/owned-file evidence. Synthetic asymmetric pixels/EXIF are generated locally and every file is retained. No picker, provider, Room ingest, API26, ICC or physical-performance claim follows. */
+/** Actual platform codec/owned-file evidence. Synthetic asymmetric pixels/EXIF are generated locally and every file is retained. API 26/27 run the common legacy controls through BitmapFactory; the two strict ImageDecoder projection/corrupt-stream controls are API 28+ because BitmapFactory exposes no equivalent partial-image rejection. No picker, provider, Room ingest, ICC or physical-performance claim follows. */
 @RunWith(AndroidJUnit4::class)
 class OrientationDecodeTest {
     private fun inspector(budget: ImageAllocationBudget): SourceInspector {
@@ -97,6 +98,7 @@ class OrientationDecodeTest {
         assertEquals(0L, budget.usedBytes)
     }
 
+    @SdkSuppress(minSdkVersion = 28)
     @Test fun projectedCameraJpegPreservesValidRotationAndHasAnIndependentConversionIdentity() = runBlocking {
         val budget = ImageAllocationBudget(32L * 1024 * 1024)
         val service = inspector(budget)
@@ -162,6 +164,7 @@ class OrientationDecodeTest {
         }
     }
 
+    @SdkSuppress(minSdkVersion = 28)
     @Test fun completeContainerWithCorruptCompressedPixelsCannotReturnAnInspection() = runBlocking {
         val budget = ImageAllocationBudget(32L * 1024 * 1024); val service = inspector(budget)
         val bytes = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10) + chunk("IHDR", be(3) + be(2) + byteArrayOf(8, 2, 0, 0, 0)) + chunk("IDAT", byteArrayOf(1, 2, 3, 4)) + chunk("IEND", byteArrayOf())

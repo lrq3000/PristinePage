@@ -8,7 +8,9 @@ import app.pristinepage.data.model.PdfSettings
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.image.decode.ImageAllocationBudget
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AlbumPdfAdmissionTest {
@@ -57,6 +59,17 @@ class AlbumPdfAdmissionTest {
         val failure = assertThrows(RepositoryFailure::class.java) { writer.check(listOf(PixelSize(120, 80)), other) }
         assertEquals(OperationErrorCode.UNSUPPORTED_FORMAT, failure.error.code)
         assertEquals("export_pdf_profile_invalid", failure.error.safeMessageKey)
+        assertEquals(0L, ledger.usedBytes)
+    }
+
+    @Test fun pdfReadbackEvidenceGateIsExplicitAndIndependentlyTestable() {
+        val ledger = ImageAllocationBudget(64L * 1024 * 1024)
+        // PdfRenderer exists from API 21; the supported minimum is API 26 and
+        // the host-testable gate also rejects an older level.
+        assertFalse(AlbumPdf(ledger, { 25 }).readbackSupported)
+        assertTrue(AlbumPdf(ledger, { 26 }).readbackSupported)
+        assertTrue(AlbumPdf(ledger, { 27 }).readbackSupported)
+        assertTrue(AlbumPdf(ledger, { 28 }).readbackSupported)
         assertEquals(0L, ledger.usedBytes)
     }
 }

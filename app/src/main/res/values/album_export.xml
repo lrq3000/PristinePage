@@ -3,6 +3,7 @@
     <string name="album_export_selected">Export selected</string>
     <string name="album_export_count">Pages to export: %1$d</string>
     <string name="album_export_jpeg">JPEG image</string>
+    <string name="album_export_png">PNG image</string>
     <string name="album_export_zip">Image ZIP</string>
     <string name="album_export_pdf">PDF</string>
     <string name="album_export_generate">Create export</string>
@@ -24,6 +25,8 @@
     <string name="album_size_compact">Compact</string>
     <string name="album_size_small">Small</string>
     <string name="album_export_quality">JPEG quality</string>
+    <string name="album_export_png_lossless">PNG is lossless for the rendered page. The image is saved as opaque sRGB; transparency in the original is composited onto white during import.</string>
+    <string name="album_export_png_zip_note">Multiple pages are packaged as separate PNG files in one ZIP archive.</string>
     <string name="album_quality_maximum">Maximum</string>
     <string name="album_quality_balanced">Balanced</string>
     <string name="album_quality_smaller_file">Smaller file</string>

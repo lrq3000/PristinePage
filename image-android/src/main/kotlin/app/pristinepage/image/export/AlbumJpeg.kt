@@ -2,8 +2,8 @@ package app.pristinepage.image.export
 
 import android.annotation.TargetApi
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.ColorSpace
-import android.graphics.ImageDecoder
 import android.os.Build
 import app.pristinepage.core.image.RgbImage
 import app.pristinepage.core.pipeline.PixelSize
@@ -21,8 +21,14 @@ internal interface AlbumJpegCodec {
     fun verify(file: File, image: RgbImage, settings: JpegSettings, checkpoint: () -> Unit)
 }
 
-internal class AlbumJpeg(private val budget: ImageAllocationBudget) : AlbumJpegCodec {
-    override val readbackSupported: Boolean get() = Build.VERSION.SDK_INT >= 28
+internal class AlbumJpeg(
+    private val budget: ImageAllocationBudget,
+    private val sdkLevel: () -> Int = { Build.VERSION.SDK_INT },
+) : AlbumJpegCodec {
+    // API 26/27 have the same platform JPEG writer but no ImageDecoder. The
+    // legacy readback uses BitmapFactory with a full-file decode and the same
+    // bounded lossy-fidelity comparison; API 28+ keeps the strict decoder.
+    override val readbackSupported: Boolean get() = sdkLevel() >= 26
 
     override fun write(image: RgbImage, output: OutputStream, settings: JpegSettings, checkpoint: () -> Unit) {
         require(AlbumJpegQuality.supports(settings))
@@ -50,7 +56,7 @@ internal class AlbumJpeg(private val budget: ImageAllocationBudget) : AlbumJpegC
 
     override fun verify(file: File, image: RgbImage, settings: JpegSettings, checkpoint: () -> Unit) {
         require(AlbumJpegQuality.supports(settings))
-        if (Build.VERSION.SDK_INT < 28) refuse(OperationErrorCode.UNSUPPORTED_VERSION, "export_jpeg_readback_api")
+        if (!readbackSupported) refuse(OperationErrorCode.UNSUPPORTED_VERSION, "export_jpeg_readback_api")
         budget.reserve(pngNativeBytes(image, file.length())).use {
             val size = PixelSize(image.width, image.height)
             try { SourceContainer.verifyExportJpeg(file, size, settings.expectedSampling, checkpoint) }
@@ -62,7 +68,8 @@ internal class AlbumJpeg(private val budget: ImageAllocationBudget) : AlbumJpegC
             }
             val decoded = decode(file, size, checkpoint)
             try {
-                require(decoded.width == size.width && decoded.height == size.height && decoded.colorSpace?.isSrgb == true)
+                require(decoded.width == size.width && decoded.height == size.height)
+                require(if (sdkLevel() >= 28) decoded.colorSpace?.isSrgb == true else decoded.colorSpace?.isSrgb != false)
                 val row = IntArray(size.width)
                 var delta = 0L
                 for (y in 0 until size.height) {
@@ -81,17 +88,34 @@ internal class AlbumJpeg(private val budget: ImageAllocationBudget) : AlbumJpegC
         }
     }
 
-    @TargetApi(28)
     private fun decode(file: File, size: PixelSize, checkpoint: () -> Unit): Bitmap =
-        ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { reader, info, _ ->
+        if (sdkLevel() >= 28) AlbumJpegStrictDecoder.decode(file, size, checkpoint) else decodeLegacy(file, size, checkpoint)
+
+    @TargetApi(26)
+    private fun decodeLegacy(file: File, size: PixelSize, checkpoint: () -> Unit): Bitmap {
+        checkpoint()
+        val options = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inScaled = false
+            inPremultiplied = false
+            inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+        }
+        val bitmap = try { BitmapFactory.decodeFile(file.path, options) }
+        catch (_: IllegalArgumentException) { refuse(OperationErrorCode.INTEGRITY_FAILED, "export_jpeg_readback_mismatch") }
+            ?: refuse(OperationErrorCode.INTEGRITY_FAILED, "export_jpeg_readback_mismatch")
+        try {
             checkpoint()
-            if (info.isAnimated || info.mimeType != "image/jpeg" || info.size.width != size.width || info.size.height != size.height) {
+            if (bitmap.width != size.width || bitmap.height != size.height ||
+                bitmap.config != Bitmap.Config.ARGB_8888) {
                 refuse(OperationErrorCode.INTEGRITY_FAILED, "export_jpeg_readback_mismatch")
             }
-            reader.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-            reader.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
-            reader.setOnPartialImageListener { false }
+            bitmap.density = Bitmap.DENSITY_NONE
+            return bitmap
+        } catch (failure: Throwable) {
+            bitmap.recycle()
+            throw failure
         }
+    }
 
 }
 

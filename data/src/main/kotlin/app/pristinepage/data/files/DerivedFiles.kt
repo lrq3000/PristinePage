@@ -7,10 +7,12 @@ import java.io.IOException
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.file.AccessDeniedException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.NoSuchFileException
 import java.nio.file.OpenOption
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.READ
@@ -90,7 +92,11 @@ class DerivedFiles internal constructor(
     root: File,
     private val directorySync: DirectorySync,
     private val forceSeal: (FileChannel) -> Unit,
+    private val link: (Path, Path) -> Unit = { link, existing -> Files.createLink(link, existing) },
 ) {
+    constructor(root: File, directorySync: DirectorySync, forceSeal: (FileChannel) -> Unit) :
+        this(root, directorySync, forceSeal, { link, existing -> Files.createLink(link, existing) })
+
     @JvmOverloads
     constructor(root: File, directorySync: DirectorySync = PlatformDirectorySync) : this(root, directorySync, { it.force(true) })
 
@@ -319,7 +325,7 @@ class DerivedFiles internal constructor(
         val final = observed.target
         val stageParent = checkNotNull(stage.parentFile)
         val finalParent = checkNotNull(final.parentFile)
-        val key = attributes(stage)?.fileKey() ?: throw IOException("Derived file identity unavailable")
+        val key = attributes(stage)?.fileKey()
         authorize()
         paths.createDirectories(finalParent, ::requireDirectoryBarrier)
         requireDirectoryBarrier(stageParent)
@@ -332,16 +338,40 @@ class DerivedFiles internal constructor(
         require(attributes(stage)?.fileKey() == key) { "Derived stage identity changed" }
         authorize()
         checkpoint()
-        Files.createLink(final.toPath(), stage.toPath())
+        fun renameWithoutLink(refusal: Exception): Boolean {
+            // API 26/27 SELinux can deny a hard link even inside the app's own
+            // private directory. The caller holds the exclusive transaction
+            // lease and the final target was absent under that lease, so the
+            // checked same-filesystem atomic rename used by moveWithFence is
+            // the remaining primitive. The final identity is re-verified
+            // below before the journal may advance.
+            if (attributes(final) != null) throw IOException("Derived target appeared during exclusive move", refusal)
+            Files.move(stage.toPath(), final.toPath(), ATOMIC_MOVE)
+            return false
+        }
+        val linked = try {
+            link(final.toPath(), stage.toPath())
+            true
+        } catch (refusal: AccessDeniedException) {
+            renameWithoutLink(refusal)
+        } catch (refusal: UnsupportedOperationException) {
+            renameWithoutLink(refusal)
+        }
         requireDirectoryBarrier(finalParent)
         verifyPayload(final, attributes(final), staged, checkpoint)
-        require(attributes(stage)?.fileKey() == key && attributes(final)?.fileKey() == key) { "Derived link identity changed" }
-        authorize()
-        checkpoint()
-        Files.delete(stage.toPath())
-        requireDirectoryBarrier(stageParent)
+        if (linked) {
+            require(key != null && attributes(stage)?.fileKey() == key && attributes(final)?.fileKey() == key) { "Derived link identity changed" }
+            authorize()
+            checkpoint()
+            Files.delete(stage.toPath())
+            requireDirectoryBarrier(stageParent)
+        } else {
+            require(attributes(stage) == null && (key == null || attributes(final)?.fileKey() == key)) { "Derived move identity changed" }
+            authorize()
+            checkpoint()
+        }
         verifyPayload(final, attributes(final), staged, checkpoint)
-        require(attributes(stage) == null && attributes(final)?.fileKey() == key) { "Derived move identity changed" }
+        require(attributes(stage) == null && (key == null || attributes(final)?.fileKey() == key)) { "Derived move identity changed" }
         checkpoint()
     }
 

@@ -62,9 +62,13 @@ class ExportSettingsCodecTest {
         assertNotEquals(hash(request), hash(request("Réunion", listOf(2, 6))))
         assertThrows(IllegalArgumentException::class.java) { request("Réunion", listOf(5, 2)) }
         assertThrows(IllegalArgumentException::class.java) { request(" Réunion ", listOf(2, 5)) }
-        assertThrows(IllegalArgumentException::class.java) {
-            ExportSettings(ExportFormat.PNG, png.pages, null, null, emptyList(), AlbumExportScope("Réunion", listOf(2)))
-        }
+        // PNG is a named still-image format too: one page is a direct .png and
+        // multiple pages are an ordered image set in the established ZIP.
+        val namedPng = ExportSettings(ExportFormat.PNG, png.pages, null, null, emptyList(),
+            AlbumExportScope("Réunion", listOf(2)))
+        val savedPng = decode(encode(namedPng))
+        assertEquals(ExportFormat.PNG, savedPng.format)
+        assertEquals(listOf(2), savedPng.albumScope?.positions)
     }
 
     @Test fun acceptanceLookupOrderIsNotSemanticButPageOrderAlwaysIs() {

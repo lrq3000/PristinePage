@@ -5,15 +5,25 @@ import java.util.Locale
 /** Names are derived from frozen review metadata, never from the current album or a private path. */
 class AlbumExportNames(scope: AlbumExportScope) {
     private val stem = basename(scope.title)
-    val jpegs: List<String> = scope.positions.map { "${stem}_$it.jpg" }
+    private val positions = scope.positions
+    val jpegs: List<String> = positions.map { "${stem}_$it.jpg" }
+    val pngs: List<String> = positions.map { "${stem}_$it.png" }
     val pdf = "$stem.pdf"
     val zip = "$stem.zip"
 
+    /**
+     * A single PNG is one direct `.png` image. A multi-page PNG export is an
+     * ordered image set, so it uses the same `.zip` container convention as the
+     * JPEG image ZIP; the members remain `.png` and are never re-encoded as
+     * JPEG. The returned name states the container; the artifact MIME states
+     * `image/png` for one page or `application/zip` for an image set, and the
+     * export dialog states that the ZIP members are PNG.
+     */
     fun file(format: ExportFormat): String = when (format) {
         ExportFormat.JPEG -> jpegs.single()
         ExportFormat.IMAGE_ZIP -> zip
         ExportFormat.PDF -> pdf
-        ExportFormat.PNG -> error("Unnamed export format")
+        ExportFormat.PNG -> if (positions.size == 1) pngs.single() else zip
     }
 
     private companion object {
