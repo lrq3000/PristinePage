@@ -32,6 +32,7 @@ API 26 fingerprint: `google/sdk_gphone_arm64/generic_arm64:8.0.0/OSR1.180418.028
 | Legacy PNG opaque-sRGB writer/verifier control | PASS, `OK (2 tests)` | PASS, `OK (2 tests)` | `api26-LegacyPngReadbackTest.log`, `api27-LegacyPngReadbackTest.log` |
 | JPEG writer/readback control | PASS, `OK (2 tests)` | PASS, `OK (2 tests)` | `api26-AlbumJpegExportTest.log`, `api27-AlbumJpegExportTest.log` |
 | PDF writer/readback control | PASS, `OK (4 tests)` | PASS, `OK (4 tests)` | `api26-AlbumPdfExportTest.log`, `api27-AlbumPdfExportTest.log` |
+| Legacy source decode control (alpha, EXIF 1-8, invalid/profile refusal, accounting) | PASS, `OK (8 tests)` | PASS, `OK (8 tests)` | `api26-OrientationDecodeTest.log`, `api27-OrientationDecodeTest.log` |
 
 ## PDF artifacts
 
@@ -69,6 +70,12 @@ The following focused host checks passed on the reviewed code:
 ## Known limits
 
 - API 26/27 import admits only unprofiled SDR JPEG/PNG/WebP. Profiled and HDR inputs remain refused with `source_conversion_unavailable`; legacy profile conversion has not been measured.
+- Every source imported on API 26/27 carries the `android-bitmapfactory-v1` identity. It is intentionally non-portable to API 28+: `SourceDecoder` refuses the fingerprint change with `source_conversion_unavailable`, and an explicit re-import or re-decode migration is required. No automatic identity rewrite exists.
+- API 26/27 `BitmapFactory` cannot reject a container-valid PNG whose compressed stream is corrupt; the strict `ImageDecoder` control is API 28+ only. Container, CRC, dimension and declared-color checks still apply, and only unprofiled SDR input is admitted.
 - The system Save-as picker did not appear on these unaccelerated ARM AVDs; the app-side publication/readback and share chooser were not completed on API 26/27.
 - No release-quality, physical-device, thermal, OEM, performance or publication acceptance is claimed.
 - The PNG and PDF artifacts are app-owned synthetic evidence; they do not prove third-party source compatibility beyond the focused format controls.
+
+## Review
+
+Independent review of the API 26/27 slice returned **PASS WITH LIMITATIONS** (0 Critical, 2 Important, several Minor). Both Important conditions are resolved: the portable identity now carries the codec family, and the legacy non-portability wording plus the `OrientationDecodeTest` source control are recorded (`OK (8 tests)` on API 26 and 27; the two strict `ImageDecoder` controls are API 28+). See [review dispositions](../../reviews/t11-api26-27-readback-review-dispositions.md). The residual minors and the legacy corrupt-compressed-stream limitation are documented. No acceptance beyond the scoped slice follows.

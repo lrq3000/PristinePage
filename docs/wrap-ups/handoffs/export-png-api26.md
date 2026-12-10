@@ -16,13 +16,16 @@ Code tip `922c019a`, merged onto `main` `9b2f598f` at `46faffdc`. The earlier AP
 
 ### Evidence
 
-Primary receipt: [API 26/27 readback](../../../validation/export/api26-27-readback/receipt.md). PNG journeys: `OK (1 test)` on both APIs. PDF artifacts: 6,420 bytes / `8a3c574d...` on API 26 and 6,301 bytes / `728e5615...` on API 27, both two pages and independently read back with `PdfRenderer` before Save-as. Focused controls: legacy PNG 2/2, JPEG 2/2, PDF 4/4 on each API.
+Primary receipt: [API 26/27 readback](../../../validation/export/api26-27-readback/receipt.md). PNG journeys: `OK (1 test)` on both APIs. PDF artifacts: 6,420 bytes / `8a3c574d...` on API 26 and 6,301 bytes / `728e5615...` on API 27, both two pages and independently read back with `PdfRenderer` before Save-as. Focused controls: legacy PNG 2/2, JPEG 2/2, PDF 4/4 on each API. Legacy source control: `OrientationDecodeTest` `OK (8 tests)` on each API for alpha composition, EXIF 1-8, invalid/profile refusal, byte identity, accounting and low-bit PNG; the two strict `ImageDecoder` controls remain API 28+.
 
 ### Remaining limits
 
 - The system Save-as picker was not observed on API 26/27; the app-side publication/readback after the picker and the share chooser are not claimed there.
 - Profiled/HDR legacy import remains refused until legacy conversion is measured.
+- Every source imported on API 26/27 carries the `android-bitmapfactory-v1` identity and is intentionally non-portable to API 28+; `SourceDecoder` refuses the fingerprint change with `source_conversion_unavailable` and requires an explicit re-import/re-decode migration.
+- API 26/27 `BitmapFactory` cannot reject a container-valid PNG whose compressed stream is corrupt; the strict `ImageDecoder` control is API 28+ only. Container, CRC, dimension and declared-color checks still apply.
 - No release, publication, signing, physical-device, thermal or performance acceptance.
+- Independent review of this API 26/27 slice: **PASS WITH LIMITATIONS** (0 Critical, 2 Important, several Minor). Both Important conditions are fixed: the portable policy carries the codec family, and the legacy non-portability text plus the `OrientationDecodeTest` source control are recorded. See [review dispositions](../../../validation/reviews/t11-api26-27-readback-review-dispositions.md).
 
 ## Scope and verdict
 
