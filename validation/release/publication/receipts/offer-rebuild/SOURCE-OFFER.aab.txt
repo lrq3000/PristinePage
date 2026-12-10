@@ -1,0 +1,30 @@
+PristinePage corresponding-source offer
+=======================================
+
+PristinePage is licensed under the GNU Affero General Public License, version 3
+(AGPL-3.0). The complete license text is in LICENSE-AGPL-3.0.txt.
+
+This offer covers the PristinePage 0.19.0 release, Android version code 38.
+
+The corresponding source for this binary is the PristinePage source tree at the
+following public commit in the public repository:
+
+  Commit:     9b2f598fd2550eb44d105da1a4498b1d448b52f2
+  Repository: https://github.com/lrq3000/PristinePage
+
+The signed artifact was built from the metadata-only commit immediately following
+that source commit. The only difference between commit 9b2f598f and the build
+commit is this packaged SOURCE-OFFER.txt. Application code, build scripts,
+dependency locks and model pins are identical. The release record at
+validation/release/publication/RELEASE-IDENTITY.md names both commits, the build
+inputs and the exact signed artifact hashes.
+
+The repository includes build instructions, dependency locks, verification
+metadata and the scripts needed to rebuild the application. Model and signing
+secret material are intentionally not part of the source tree; the exact model
+files are identified by size and SHA-256 in the release record and are
+redistributed only inside the signed application artifact.
+
+This offer is made under AGPL-3.0 section 13. It does not alter any third-party
+license or grant rights to third-party weights beyond the terms recorded in this
+notice bundle.
