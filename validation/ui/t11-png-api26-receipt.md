@@ -43,6 +43,8 @@ The refusal under investigation was `AlbumPdf.readbackSupported` (SDK 28), an ev
 
 No serial reached `device`, no boot completion was observed, and no application test ran. The AVD was deleted and both system images were uninstalled. An x86_64 API 26/27 image cannot install the arm64-v8a application APK without ARM translation, and no physical device was used. The current `AlbumPdf.readbackSupported` gate therefore remains API 28 and the dialog does not offer PDF on API 26/27. This is a documented environment blocker, not a passed legacy-device result; no API 26/27 PDF claim is made.
 
+> 10 December 2026 continuation: this blocker is historical. The documented `-qemu -machine virt` launch fix booted the official ARM64 API 26/27 AVDs. The API 26/27 PNG journeys and the PDF generation plus `PdfRenderer` readback passed. The system Save-as picker did not appear on either AVD, so the system-picker Save-as/share journey is still not claimed. Current evidence: [API 26/27 readback](../export/api26-27-readback/receipt.md).
+
 ## Host checks
 
 Strict-offline, locked, dependency-verified host runs on this candidate:
@@ -61,8 +63,8 @@ The legitimate lesson is procedural: read the allocator record and its retiremen
 
 ## Limits
 
-- No API 26/27 PDF readback evidence; the format remains hidden and refused there.
-- PNG requires API 28 or later because the strict `ImageDecoder` pixel readback path is an API 28 facility. API 26/27 was not implemented or claimed.
+- The 10 December continuation supersedes the earlier API 26/27 PDF limit: PDF generation and `PdfRenderer` readback now have evidence on API 26 and 27; the system Save-as picker remains unavailable on those AVDs.
+- The 10 December continuation supersedes the earlier PNG API 28 limit: PNG has a BitmapFactory readback path on API 26/27 and the single/multi-page journeys pass; profiled/HDR legacy import remains refused.
 - PNG-specific Save as and FileProvider share/revocation were not separately exercised. The generic publication/provider paths are format-agnostic, the `.png` provider allowlist is host-tested, and the PDF journey exercises the same lease/readback path; the grouped T-11 summary is not per-format device evidence.
 - The PNG UI fixtures are opaque source images. Import-side alpha-to-white composition is covered by the existing decoder evidence, not re-exercised by this export journey; the export writer/verifier enforces opaque output and the 18 codec controls cover RGBA opacity refusal.
 - No representative document/photo fidelity, performance/thermal, TalkBack/large-font, real third-party destination, production signing, rights or publication acceptance.

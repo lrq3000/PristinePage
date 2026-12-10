@@ -2,6 +2,28 @@
 
 Date: 2026-12-10. Branch `feat/export-png-api26`. Code candidate `ddaf010cb14374f72b5196d8cbcff0852116195c` (tested initial code `62211e3e98c56e7e8c3d938d39d7962ff009bc01`; `ddaf010c` adds only the review's `sBIT`-before-`PLTE` strictness, its container tests and a comment correction), based on sanitized `main` `b8bcc94c4d40b4dbb4aecce655a13f42fde0352a` (0.18.0, code 37). This is a bounded local slice; no push, merge, tag, version bump or publication was performed.
 
+## 10 December 2026 continuation - API 26/27 AVD evidence
+
+Code tip `922c019a`, merged onto `main` `9b2f598f` at `46faffdc`. The earlier API 26/27 boot blocker is reopened and substantially cleared by the documented `-qemu -machine virt` fix. Both official ARM64 `google_apis` AVDs booted and reported the expected SDK, ABI, boot and package-manager properties. PNG single/multi-page journeys passed on API 26 and 27; PDF generation and `PdfRenderer` readback passed on both. The system `ACTION_CREATE_DOCUMENT` Save-as picker did not appear on either AVD, so no API 26/27 system-picker Save-as/share pass is claimed.
+
+### What changed
+
+- API 26/27 source import now has a bounded `BitmapFactory` path for unprofiled SDR JPEG/PNG/WebP with a distinct `android-bitmapfactory-v1` identity. Profiled and HDR sources remain refused.
+- Every API 28+ `ImageDecoder` reference moved out of classes loaded on API 26/27, so the app can start there.
+- PDF/PNG/JPEG format gates and readback paths now admit API 26/27 only where the real platform readback is tested.
+- `DerivedFiles.moveExclusive` falls back to a checked atomic rename when API 26/27 SELinux denies the app-private hard link; a host test proves the fallback.
+- The album export journeys use longer waits, chip-enable waits, and lightweight accessibility focus probes. The real system picker path is unchanged.
+
+### Evidence
+
+Primary receipt: [API 26/27 readback](../../../validation/export/api26-27-readback/receipt.md). PNG journeys: `OK (1 test)` on both APIs. PDF artifacts: 6,420 bytes / `8a3c574d...` on API 26 and 6,301 bytes / `728e5615...` on API 27, both two pages and independently read back with `PdfRenderer` before Save-as. Focused controls: legacy PNG 2/2, JPEG 2/2, PDF 4/4 on each API.
+
+### Remaining limits
+
+- The system Save-as picker was not observed on API 26/27; the app-side publication/readback after the picker and the share chooser are not claimed there.
+- Profiled/HDR legacy import remains refused until legacy conversion is measured.
+- No release, publication, signing, physical-device, thermal or performance acceptance.
+
 ## Scope and verdict
 
 PNG is now a first-class still-image format for the named album export path. A single reviewed page is a direct `.png`; multiple reviewed pages are an ordered ZIP of `.png` members. Names, MIME, frozen page order, reviewed metadata, the journal, Save as, FileProvider share/revocation and cancellation follow the existing JPEG/ZIP path. The final raster is opaque sRGB: source alpha is composited to white at import, and the closed PNG is independently decoded and compared exactly to the rendered RGB. The API 28 platform encoder's benign `sBIT` chunk is accepted only in its bounded 3/4-byte, 1..8 form; other unreviewed carriers stay refused.
