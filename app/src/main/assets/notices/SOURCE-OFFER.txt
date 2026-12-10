@@ -4,25 +4,20 @@ PristinePage corresponding-source offer
 PristinePage is licensed under the GNU Affero General Public License, version 3
 (AGPL-3.0). The complete license text is in LICENSE-AGPL-3.0.txt.
 
+This offer covers the PristinePage 0.19.0 release, Android version code 38.
+
 The corresponding source for this binary is the PristinePage source tree at the
-public commit that the release owner publishes for this exact release. The public
-repository is:
+following public commit in the public repository:
 
-  https://github.com/lrq3000/PristinePage
+  Commit:     9b2f598fd2550eb44d105da1a4498b1d448b52f2
+  Repository: https://github.com/lrq3000/PristinePage
 
-The release candidate was prepared on branch feat/release-models-signing from the
-public sanitized main commit b8bcc94c4d40b4dbb4aecce655a13f42fde0352a. The exact
-candidate and artifact hashes are recorded in
-validation/release/publication/RELEASE-IDENTITY.md.
-
-This packaged file is a template, not an upload-ready corresponding-source offer
-for the current AAB. Before any store submission, the release owner must publish
-the exact final public commit (or the release patch series) and substitute that
-commit here. Because this file is packaged in the application, the substitution
-requires a rebuild, re-sign, fresh artifact hash and receipts, and a fresh
-release-boundary review before upload. Do not upload the current AAB with this
-template still naming only the base commit. This file must not be used to claim
-that a later binary is covered by an earlier commit.
+The signed artifact was built from the metadata-only commit immediately following
+that source commit. The only difference between commit 9b2f598f and the build
+commit is this packaged SOURCE-OFFER.txt. Application code, build scripts,
+dependency locks and model pins are identical. The release record at
+validation/release/publication/RELEASE-IDENTITY.md names both commits, the build
+inputs and the exact signed artifact hashes.
 
 The repository includes build instructions, dependency locks, verification
 metadata and the scripts needed to rebuild the application. Model and signing
