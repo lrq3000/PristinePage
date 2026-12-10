@@ -1,23 +1,17 @@
-PristinePage signed release logcat excerpt
+PristinePage 0.19.0 release logcat excerpt
 Guest: agent-pristinepage-batch-94ebea5ddec3, index 1, serial emulator-5556, API 28
-Target: app.pristinepage, 0.18.0 / 37, SHA-256 ee101d9a12a76b77caf9c8b9efb5d1c25cff1d08459eb4b660f1c87f5940e658
-No private_store_open_failed or library-failed entry was found in the release run or test log.
+Target: app.pristinepage, 0.19.0 / 38, SHA-256 0ff755b449f81e71431fd5fc98cf3ef40183624d9fea96bd507416dbff7b018f
+App-only log: 59,668 bytes, PID 10056.
 
-Generic ONNX Runtime initialization/session close (00:53:34 and 01:02:42); this is not a GC-specific inference witness:
-12-10 00:53:34.864 V/libnb   ( 4730): enter native_bridge2_getTrampoline Java_ai_onnxruntime_OnnxRuntime_initialiseAPIBase, trampoline_addr 0x0
-12-10 00:53:34.864 V/libnb   ( 4730): enter native_bridge2_getTrampoline Java_ai_onnxruntime_OnnxRuntime_initialiseAPIBase__I, trampoline_addr 0x0
-12-10 00:53:34.865 V/libnb   ( 4730): enter native_bridge2_getTrampoline Java_ai_onnxruntime_OnnxRuntime_initialiseAPIBase, trampoline_addr 0x0
-12-10 00:53:34.865 V/libnb   ( 4730): enter native_bridge2_getTrampoline Java_ai_onnxruntime_OnnxRuntime_initialiseAPIBase__I, trampoline_addr 0x0
-12-10 01:02:42.588 V/libnb   ( 4730): enter native_bridge2_getTrampoline Java_ai_onnxruntime_OrtSession_closeSession__JJ, trampoline_addr 0x0
-12-10 01:02:42.590 V/libnb   ( 4730): enter native_bridge2_getTrampoline Java_ai_onnxruntime_OrtSession_closeSession, trampoline_addr 0x0
-12-10 01:02:42.590 V/libnb   ( 4730): enter native_bridge2_getTrampoline Java_ai_onnxruntime_OrtSession_closeSession__JJ, trampoline_addr 0x0
-12-10 01:02:42.590 V/libnb   ( 4730): enter native_bridge2_getTrampoline Java_ai_onnxruntime_OrtSession_closeSession, trampoline_addr 0x763912dbc5a0
+Negative checks:
+  private_store_open_failed: 0
+  library-failed: 0
+  atelier-save RESOURCE_LIMIT: 0
+  FATAL EXCEPTION: 0
 
-Release-targeted test process and result (01:21:25-27):
-12-10 01:21:26.974 I/AndroidJUnitRunner( 7303): newApplication app.pristinepage.PristinePageApplication
-12-10 01:21:27.079 I/TestRunner( 7303): started: appPrivateFilesDirectoryOpensInTheReleaseProcess(app.pristinepage.PrivateSourceScopeTest)
-12-10 01:21:27.227 I/TestRunner( 7303): finished: appPrivateFilesDirectoryOpensInTheReleaseProcess(app.pristinepage.PrivateSourceScopeTest)
+Neural runtime activity:
+  OrtSession_run entries: 5
 
-Negative searches:
-private_store_open_failed: 0 matches in release-logcat-full.txt and release-private-scope-test-logcat-full.txt
-library-failed: 0 matches in both logs
+The clean install opened the private library; the synthetic import/save/reopen, GC, UVDoc,
+DocQuad and JPEG export journey completed without a private-store or save-resource failure.
+The full logcat is in .local-evidence/release-0.19.0/logcat-full.txt and logcat-app.txt.

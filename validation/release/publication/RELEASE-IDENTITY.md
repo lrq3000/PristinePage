@@ -1,15 +1,15 @@
 # Release identity and artifact record
 
-This record describes the exact signed, model-inclusive publication candidate built for T-12 after the release private-store fix. It is a local build/inspection record and an internal-testing input, not a Play Console upload or a published release.
+This record describes the exact signed, model-inclusive 0.19.0 publication candidate built for T-12. It is a local build/inspection record and an internal-testing input, not a Play Console upload or a published release. The packaged corresponding-source offer is still a template, so this candidate is not upload-ready.
 
 ## Candidate and build
 
 | Item | Value |
 | --- | --- |
-| Source identity for the application artifact | the private release source; AAB SHA-256 `805dd165ad226ff29717eda21e36f7f36228307387290711831ad38c7d67601b` (exact local commit in the private evidence note) |
-| Branch / worktree | `feat/release-models-signing` / the isolated `release-models-signing` worktree |
-| Public base | `b8bcc94c4d40b4dbb4aecce655a13f42fde0352a` (`origin/main`) |
-| Version name / code | `0.18.0` / `37` |
+| Source commit for the application artifact | `9b2f598fd2550eb44d105da1a4498b1d448b52f2` (sanitized `main`) |
+| Branch / worktree | `integration/release-models-signing-clean` / the clean `release-integration` worktree |
+| Public base | `9b2f598fd2550eb44d105da1a4498b1d448b52f2` (`main`) |
+| Version name / code | `0.19.0` / `38` |
 | Application ID | `app.pristinepage` |
 | Namespace | `app.pristinepage` |
 | Compile SDK | 37 |
@@ -19,7 +19,7 @@ This record describes the exact signed, model-inclusive publication candidate bu
 | AGP / Gradle / Kotlin / KSP | 9.1.1 / 9.3.1 / 2.3.21 / 2.3.14 |
 | JDK | Android Studio JBR 21 |
 | Build tasks | `:app:bundleRelease`, `:app:assembleRelease` |
-| Build result | `BUILD SUCCESSFUL`; strict offline dependency verification; 4 workers |
+| Build result | `BUILD SUCCESSFUL in 11m 21s`; 139 tasks; strict offline dependency verification; 4 workers |
 
 Exact command shape, with `ANDROID_USER_HOME` set to a process-local ignored directory and `ANDROID_SDK_HOME` unset:
 
@@ -31,21 +31,18 @@ gradlew.bat --offline --no-daemon --console=plain --max-workers=4 --dependency-v
   :app:bundleRelease :app:assembleRelease
 ```
 
-The verified model directory contained exactly the four files listed below. The publication task re-hashes every file on every build and fails closed on absence, length or digest mismatch. The app was not modified between the build and this record; later documentation, receipt and androidTest-comment changes are test-only or documentation-only and do not change the release artifact bytes. The release-targeted `PrivateSourceScopeTest` test APK was built separately for evidence and is not part of the release artifact.
+The verified model directory contained exactly the four files listed below. The publication task re-hashes every file on every build and fails closed on absence, length or digest mismatch. The app was not modified between the build and this record. The later release-CI commit adds a notice verifier and a build task; it is a validation/build-check descendant of `9b2f598f` and does not change packaged application bytes. No new release-targeted test APK was built for 0.19.0; the prior 0.18.0 test APK is historical.
 
 ## Artifact hashes and sizes
 
 | Artifact | Retained path | Bytes | SHA-256 |
 | --- | --- | ---: | --- |
-| Signed release AAB | `dist/release-models-signing-publication/app-release.aab` | 289,373,190 | `805dd165ad226ff29717eda21e36f7f36228307387290711831ad38c7d67601b` |
-| Signed release APK | `dist/release-models-signing-publication/app-release.apk` | 303,553,941 | `ee101d9a12a76b77caf9c8b9efb5d1c25cff1d08459eb4b660f1c87f5940e658` |
-| Release-targeted test APK (evidence only) | `dist/release-models-signing-publication/app-release-androidTest.apk` | 859,448 | `7caae0c7079d006e0754f44bdf76ed769128569e170f422b8f26b305dd6efdd1` |
+| Signed release AAB | `dist/release-publication-9b2f598f/app-release.aab` | 289,373,105 | `6178337f3711300c0501d7837a4b3db79a86b14570ddfbe73b3fce17a334bb9d` |
+| Signed release APK | `dist/release-publication-9b2f598f/app-release.apk` | 303,553,841 | `0ff755b449f81e71431fd5fc98cf3ef40183624d9fea96bd507416dbff7b018f` |
 
-The AAB is the upload-shaped artifact; the APK is the local verification/install shape. Both were signed with the same publication upload key. Raw artifacts are retained outside Git in `dist/release-models-signing-publication/`; the committed receipts identify them by hash and size. The AAB and APK are the authoritative signed artifacts; the test APK is a disposable proof input.
+The AAB is the upload-shaped artifact; the APK is the local verification/install shape. Both were signed with the same publication upload key. Raw artifacts are retained outside Git in `dist/release-publication-9b2f598f/`; the committed receipts identify them by hash and size. AAB/APK and evidence are also recorded in the ignored `.local-evidence/release-0.19.0/` store.
 
-The previous default-release exclusion check produced `app-release-unsigned.apk`, 241,366,134 bytes, SHA-256 `e32969b285f430c64a4e49469f7567f25302c98c95bfcf92c0bd0bd9cc523bbc`; `apksigner` reports `DOES NOT VERIFY` (no signing config) and the APK contains no `assets/models/`, `.onnx` or `.ort` entry. That check and the debug APK check (255,419,256 bytes, SHA-256 `26ccc4a1a2555b2e7e00be9a6755029c5e4aff2413e94b482abcbbd47c4e0de2`) were captured for the earlier package and were not rerun for the private release source; the private release source change is in data-library Kotlin code and tests and does not touch publication model staging. Treat those two hashes as historical shape checks, not as hashes of the fixed candidate. Receipt: [`receipts/default-release-model-free.txt`](receipts/default-release-model-free.txt).
-
-AAB inventory: 727 entries; 289,232,074 compressed bytes; 536,562,607 uncompressed bytes; base module 275,362,812 compressed bytes and 499,913,179 uncompressed bytes. APK inventory: 719 entries; 303,362,317 compressed bytes; 500,214,865 uncompressed bytes. Full entry lists and per-entry SHA-256 values are in [`receipts/aab-entries.tsv`](receipts/aab-entries.tsv) and [`receipts/apk-entries.tsv`](receipts/apk-entries.tsv).
+AAB inventory: 727 entries; 289,231,989 compressed bytes; 536,562,222 uncompressed bytes; base module 275,362,736 compressed bytes and 499,912,794 uncompressed bytes. APK inventory: 719 entries; 303,362,217 compressed bytes; 500,214,480 uncompressed bytes. Full entry lists and per-entry SHA-256 values are in [`receipts/aab-entries.tsv`](receipts/aab-entries.tsv) and [`receipts/apk-entries.tsv`](receipts/apk-entries.tsv).
 
 The APK's `META-INF/version-control-info.textproto` may report `NO_VALID_GIT_FOUND`; the artifact does not carry a valid VCS commit stamp. Release identity is established by the recorded source commit, build record and exact artifact hashes, not by an artifact self-report.
 
@@ -67,7 +64,7 @@ The AAB carries `META-INF/PRISTINE.SF`, `META-INF/PRISTINE.RSA` and `META-INF/MA
 
 ## Merged manifest and permissions
 
-The merged release manifest is preserved at [`receipts/merged-release-manifest.xml`](receipts/merged-release-manifest.xml), SHA-256 `bac0bbcd21c39a91bbb63adfa5f24b284b0bf6d815ca2c6cba235abd04952e6e`. It is byte-identical to the previous publication manifest; the private release source fix changes data-library code and tests only. `aapt2` badging and permission dumps are in [`receipts/aapt2-badging.txt`](receipts/aapt2-badging.txt) and [`receipts/aapt2-permissions.txt`](receipts/aapt2-permissions.txt).
+The merged release manifest is preserved at [`receipts/merged-release-manifest.xml`](receipts/merged-release-manifest.xml), SHA-256 `d528bf6adaad540f6dfd84640492f43395b3b796aed08a7c88f21bf4d7fa95cf`. It declares package `app.pristinepage`, version 0.19.0 / code 38, minSdk 26 and targetSdk 36. `aapt2` badging and permission dumps are in [`receipts/aapt2-badging.txt`](receipts/aapt2-badging.txt) and [`receipts/aapt2-permissions.txt`](receipts/aapt2-permissions.txt).
 
 Declared permissions:
 
@@ -92,7 +89,7 @@ The manifest declares `<uses-feature android:name="android.hardware.camera.any" 
 | GC-Net | 1 | 5,958,076 | `assets/models/gcdrnet_gcnet_sim.onnx`; SHA-256 `403e576a9bdee9bb2c19de9933cd6476046264b87b5f700fac4805d7b2767dc3` |
 | DR-Net | 1 | 16,015,066 | `assets/models/gcdrnet_drnet_sim.onnx`; SHA-256 `98be60c14440ac7ea1a422de2e0b1edd9bb6b9a6060d57f22a96edaf19849b94` |
 | OCR traineddata | 124 | 344,846,851 | `tessdata_fast` 4.1.0; no `osd.traineddata`, no combined-script packs |
-| App notice bundle | 87 | 808,780 | `assets/notices/`; AGPL text, source offer, model notices and 73 dependency texts |
+| App notice bundle | 87 | 808,395 | `assets/notices/`; AGPL text, source offer, model notices and dependency texts |
 | OCR notices | 8 | 989,721 | `assets/ocr-local/notices/` |
 | Launcher/icon resources | — | — | Project-authored adaptive icon and monochrome/legacy resources |
 | Editor look samples | 5 | 22,577 | 37,253 bytes in source before AAPT optimization; generated from the repo-authored synthetic `F03-smooth` fixture |
@@ -112,34 +109,40 @@ Only `arm64-v8a` is packaged; `ndk.abiFilters += "arm64-v8a"` in [`app/build.gra
 | Guest | `agent-pristinepage-batch-94ebea5ddec3`, LDPlayer 9 index 1 |
 | Serial / API / ABI | `emulator-5556` / 28 / `x86_64,x86,arm64-v8a,armeabi-v7a,armeabi` |
 | ADB | Local-only per-instance debugging enabled for this owned guest (`basicSettings.adbDebug=1`) |
-| Installed package | `app.pristinepage`, version 0.18.0 / code 37, primary ABI `arm64-v8a` |
-| Installed base APK | `/data/app/app.pristinepage-CeUFYIB4Q0_H1nFiJI_Nog==/base.apk`, 303,553,941 bytes, SHA-256 `ee101d9a12a76b77caf9c8b9efb5d1c25cff1d08459eb4b660f1c87f5940e658` — current on-device hash/size in [`receipts/pull-installed-base.txt`](receipts/pull-installed-base.txt), matching the retained signed APK |
-| Launch | `am start -W` returned `Status: ok`, `Activity: app.pristinepage/.MainActivity`, total 797 ms |
-| Release runtime result | **PASS for the previously blocked private-library path**: the library opened with no `private_store_open_failed`/`library-failed`; synthetic import, save, reopen, UVDoc and DocQuad neural gates, GC illumination selection and export all ran in the release package |
-| Neural methods | UVDoc: “Selected: Neural curved correction (UVDoc)” and the recipe survived reopen. DocQuad: “Detect page (neural)” returned four corners and the accepted frame. GC: the Correction card exposed Medium and “Neural illumination selected at Medium strength.”; the GC evidence is the UI/provider-availability gate only. The persisted album recipe after the later save is UVDoc; no persisted-GC-fidelity claim. |
-| Export | JPEG `pristinepage_2026-12-10_00-57-41_1.jpg`, 34,665 bytes, SHA-256 `784c74b7f3c468f6399b6bbdc0b7bff1f24a2ef216454efe5e340b37fd42fc21`, 640×480; UI “The destination copy was saved and verified.” |
-| Release-targeted `PrivateSourceScopeTest` | `OK (1 test)`, Time 0,151, in the `app.pristinepage` process; `run-as app.pristinepage id` → `package not debuggable`; test APK 859,448 bytes / SHA-256 `7caae0c7079d006e0754f44bdf76ed769128569e170f422b8f26b305dd6efdd1`; receipt [`receipts/release-private-scope-test.txt`](receipts/release-private-scope-test.txt) |
+| Installed package | `app.pristinepage`, version 0.19.0 / code 38, primary ABI `arm64-v8a` |
+| Installed base APK | `/data/app/app.pristinepage-FjmMDdY7Z96i5Z3E07U39w==/base.apk`, 303,553,841 bytes, SHA-256 `0ff755b449f81e71431fd5fc98cf3ef40183624d9fea96bd507416dbff7b018f`; current on-device hash/size in [`receipts/pull-installed-base.txt`](receipts/pull-installed-base.txt), matching the retained signed APK |
+| Install shape | Clean first install after uninstalling the prior 0.18.0 package; no app data was retained from the prior proof |
+| Launch | First launch `Status: ok`, `TotalTime: 1823 ms`, `WaitTime: 1842 ms`; after force-stop/relaunch `TotalTime: 683 ms`, `WaitTime: 690 ms` |
+| Release runtime result | **PASS for the private-library path**: the library opened with no `private_store_open_failed`/`library-failed`; synthetic import, save, process-restart reopen, GC, UVDoc, DocQuad and JPEG export ran in the release package |
+| Neural methods | Page 1 persisted Neural medium (GC) and reopened with “Requested page preview: Neural medium”. Page 2 persisted “Selected: Neural curved correction (UVDoc)” after a process restart. Page 3 accepted and saved DocQuad four-corner detection. GC is the UI/provider gate; UVDoc is selection/persisted recipe; DocQuad is detection/frame. None is output-fidelity acceptance. |
+| Export | JPEG `pristinepage_2026-12-10_03-33-00_1.jpg`, 111,361 bytes, SHA-256 `1e478bd822f81561df70818f258c698967fe3e4793b869a4e8364e41a489e4e9`, 640×480; UI “The destination copy was saved and verified.” |
+| Logcat | App-only log 59,668 bytes: 0 `private_store_open_failed`, 0 `library-failed`, 0 `atelier-save RESOURCE_LIMIT`, 0 `FATAL EXCEPTION`, 5 `OrtSession_run` entries |
 | Network | No `INTERNET` or `ACCESS_NETWORK_STATE` in the installed package's requested permissions or `aapt2` dump |
-| Host tests | `:data:testDebugUnitTest` policy test `tests=2 failures=0 errors=0 skipped=0`; `:app:compileDebugAndroidTestKotlin` succeeded; no full unit/lint suite was rerun for the private release source |
-| Lint | Not rerun for the private release source; the previous package lint result is historical and is not claimed for this commit |
+| Guest shutdown | Stopped and released after evidence; `isrunning=stop`; player 82636 and VM 95920 exited; guest disk 5,621,837,820 bytes retained for operator cleanup; no `remove` performed |
+| Host tests | Focused release-asset tests 7/7; full `validation/release` suite 25 tests OK, 1 skipped; no full app unit/lint suite was rerun for 0.19.0, but the publication build ran `lintVitalRelease` successfully |
 
-The exact device journey, raw-capture names, UI dumps and logcat references are in [`receipts/device-evidence.txt`](receipts/device-evidence.txt). The raw captures are in the private release evidence store (outside Git). The release-targeted test APK and its source receipt are retained with this record; the test-harness build changes were local to the proof build and were reverted after the test. At operator direction, the LDPlayer guest remains running under its existing allocation claim; the operator will release the host-wide allocation lock and retire index 1 after the export worker's API 26/27 AVD retry finishes. Retirement is an open cleanup item, not a release-proof blocker.
+The exact device journey, raw-capture names, UI dumps and logcat references are in [`receipts/device-evidence.txt`](receipts/device-evidence.txt). The raw captures are in `.local-evidence/release-0.19.0/` (ignored). The 0.19.0 proof did not use a new release-targeted test APK; the prior 0.18.0 `PrivateSourceScopeTest` evidence is historical and is not claimed for this artifact.
+
+## Source offer
+
+The packaged `assets/notices/SOURCE-OFFER.txt` is 1,860 bytes with SHA-256 `e1319c9ca12ceffb63eba95ea57b282bd796001ebec59a3f2719785d1c150184`, identical in source, AAB and APK. It names the public repository `https://github.com/lrq3000/PristinePage`, the historical branch `feat/release-models-signing` and public base `b8bcc94c4d40b4dbb4aecce655a13f42fde0352a`. It does **not** name the 0.19.0 artifact source `9b2f598f` or a final release tag. It is a template, not an upload-ready corresponding-source offer. The required substitution is the exact final public commit (or exact release patch series) in `SOURCE-OFFER.txt`, followed by a rebuild, re-sign, fresh hashes and receipts, and a fresh release-boundary review. Detail: [`receipts/source-offer-state.md`](receipts/source-offer-state.md).
 
 ## Release defects and limits
 
 1. **No Play Console upload or app-signing enrollment.** The upload key exists locally; Google has not enrolled the app or issued an app signing certificate.
 2. **Legal review is deferred.** The notices are packaged and the provenance record is present, but no independent legal clearance is claimed.
-3. **API 26/27 export readback is refused.** T-11 records that PDF readback is refused on API 26/27 while `minSdk` is 26. The app therefore installs on API 26/27 but the export journey is not supported there. See [`validation/ui/t11-pdf-share-receipt.md`](../../ui/t11-pdf-share-receipt.md).
-4. **PNG export is absent.** The UI offers JPEG, image ZIP and PDF; T-11 acceptance covers those formats. PRD FR-12 names JPEG and PNG. Do not advertise PNG.
-5. **The camera feature is implicitly required for Play filtering** because of the `CAMERA` permission, despite `camera.any` being optional.
-6. **No in-app About/licenses screen.** The notice bundle is packaged as assets; it is not presented by a UI surface.
-7. **Physical performance, thermal, OEM, representative-page fidelity and release-quality claims are unperformed.** The device proof is one synthetic page set on one LDPlayer API 28 emulator.
-8. **The GC illumination proof is a release-UI/provider gate, not a persisted-GC-recipe or output-fidelity measurement.** The persisted album recipe after the later save is UVDoc.
-9. **`largeHeap="true"`** is declared for image processing. It is intentional and visible here; it is not a memory-safety proof or a performance measurement.
-10. **The release-targeted test harness is local evidence.** The app's ordinary androidTest suite is debug-oriented; the release-process test APK was built with a gated proof property and temporary source-set hold, and is not part of the release artifact.
-11. **Guest retirement is an open cleanup item.** The API 28 guest remains running under the existing allocation claim at operator direction; the operator will release the host-wide allocation lock and retire index 1 after the export worker's API 26/27 AVD retry finishes.
+3. **The packaged source offer is a template.** The final public corresponding-source commit substitution, rebuild, re-sign, fresh receipts and fresh review have not been completed for this artifact.
+4. **API 26/27 export readback is refused.** T-11 records that PDF readback is refused on API 26/27 while `minSdk` is 26. The app therefore installs on API 26/27 but the export journey is not supported there. See [`validation/ui/t11-pdf-share-receipt.md`](../../ui/t11-pdf-share-receipt.md).
+5. **PNG export is absent.** The UI offers JPEG, image ZIP and PDF; T-11 acceptance covers those formats. PRD FR-12 names JPEG and PNG. Do not advertise PNG.
+6. **The camera feature is implicitly required for Play filtering** because of the `CAMERA` permission, despite `camera.any` being optional.
+7. **No in-app About/licenses screen.** The notice bundle is packaged as assets; it is not presented by a UI surface.
+8. **Physical performance, thermal, OEM, representative-page fidelity and release-quality claims are unperformed.** The device proof is one synthetic page set on one LDPlayer API 28 emulator.
+9. **The GC, UVDoc and DocQuad proofs are functional gates, not quality measurements.** GC is UI/provider plus persisted Neural medium; UVDoc is selection plus persisted recipe; DocQuad is four-corner detection and accepted/saved frame. The verified export is a single-page 640×480 JPEG.
+10. **`largeHeap="true"`** is declared for image processing. It is intentional and visible here; it is not a memory-safety proof or a performance measurement.
+11. **No new 0.19.0 release-targeted test APK.** The prior 0.18.0 test evidence is historical; the 0.19.0 proof is the clean-install device journey above.
+12. **Guest storage is retained.** The guest is stopped and released; its 5,621,837,820-byte disk remains for operator cleanup. No remove was performed.
 
-The previously recorded API 28 `private_store_open_failed` release defect is closed by the private release source and the release-process test above. The fix keeps strict mount-ID ancestry for user-selected/provider and cross-root paths; only the OS-owned app-private `filesDir` anchor and its direct children use the private observation without `/proc/self/fdinfo`.
+The API 28 `private_store_open_failed` defect remains closed by the earlier release-private-store fix; the clean install opened the library on 0.19.0.
 
 ## Receipts
 
@@ -148,5 +151,5 @@ The previously recorded API 28 `private_store_open_failed` release defect is clo
 - [`receipts/aab-native-libs.tsv`](receipts/aab-native-libs.tsv), [`receipts/aab-ocr-assets.tsv`](receipts/aab-ocr-assets.tsv), [`receipts/aab-app-notices.tsv`](receipts/aab-app-notices.tsv), [`receipts/aab-ocr-notices.tsv`](receipts/aab-ocr-notices.tsv)
 - [`receipts/manifest-facts.tsv`](receipts/manifest-facts.tsv), [`receipts/permissions.txt`](receipts/permissions.txt), [`receipts/components.tsv`](receipts/components.tsv), [`receipts/features.txt`](receipts/features.txt)
 - [`receipts/aapt2-badging.txt`](receipts/aapt2-badging.txt), [`receipts/aapt2-permissions.txt`](receipts/aapt2-permissions.txt), [`receipts/zipalign-16k.txt`](receipts/zipalign-16k.txt)
-- [`receipts/device-evidence.txt`](receipts/device-evidence.txt), [`receipts/release-private-scope-test.txt`](receipts/release-private-scope-test.txt), [`receipts/release-private-scope-test.kt`](receipts/release-private-scope-test.kt), [`receipts/release-launch.txt`](receipts/release-launch.txt), [`receipts/installed-base-path.txt`](receipts/installed-base-path.txt), [`receipts/pull-installed-base.txt`](receipts/pull-installed-base.txt)
+- [`receipts/device-evidence.txt`](receipts/device-evidence.txt), [`receipts/source-offer-state.md`](receipts/source-offer-state.md), [`receipts/release-launch.txt`](receipts/release-launch.txt), [`receipts/installed-base-path.txt`](receipts/installed-base-path.txt), [`receipts/pull-installed-base.txt`](receipts/pull-installed-base.txt)
 - [`receipts/release-logcat-excerpt.txt`](receipts/release-logcat-excerpt.txt), [`receipts/aab-signature.txt`](receipts/aab-signature.txt), [`receipts/apk-signature.txt`](receipts/apk-signature.txt), [`receipts/apksigner-verify.txt`](receipts/apksigner-verify.txt), [`receipts/apksigner-verify-minsdk21.txt`](receipts/apksigner-verify-minsdk21.txt), [`receipts/jarsigner-verify-aab.txt`](receipts/jarsigner-verify-aab.txt)

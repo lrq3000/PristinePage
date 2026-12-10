@@ -1,105 +1,94 @@
-PristinePage signed release device evidence
-==========================================
+# PristinePage 0.19.0 final device proof
 
 Date: 2026-12-10
-Host: Windows, LDPlayer 9.5.39.0
-Guest: agent-pristinepage-batch-94ebea5ddec3, index 1
-Serial: emulator-5556
-API: 28
-ABI list: x86_64,x86,arm64-v8a,armeabi-v7a,armeabi
-ADB: local-only per-instance debugging for this owned guest
-Guest processes at evidence time: player dnplayer 82636 (start 2026-12-10T00:46:17+01:00),
-VM Ld9BoxHeadless 95920 (start 2026-12-10T00:46:21+01:00)
+Guest: agent-pristinepage-batch-94ebea5ddec3, index 1, serial emulator-5556
+API: 28; ABIs x86_64,x86,arm64-v8a,armeabi-v7a,armeabi
+Allocator claim generation: 8f2e2413-a953-42ee-80ec-d400a82ccf74
+Guest processes: dnplayer 82636, Ld9BoxHeadless 95920
 
-Signed release APK
-------------------
-Path: dist/release-models-signing-publication/app-release.apk
-Bytes: 303553941
-SHA-256: ee101d9a12a76b77caf9c8b9efb5d1c25cff1d08459eb4b660f1c87f5940e658
-Install: adb -s emulator-5556 install -r ... -> Success
-Installed base: /data/app/app.pristinepage-CeUFYIB4Q0_H1nFiJI_Nog==/base.apk
-Installed bytes: 303553941
-Installed SHA-256: ee101d9a12a76b77caf9c8b9efb5d1c25cff1d08459eb4b660f1c87f5940e658
-Receipt: pull-installed-base.txt (current on-device sha256sum and stat)
-Package: app.pristinepage, versionName 0.18.0, versionCode 37, primaryCpuAbi arm64-v8a
-Signer: PackageSignatures{3aaf7d6 version:3, signatures:[243f81bb], past signatures:[]}
+## Installed artifact
+
+Signed APK: dist/release-publication-9b2f598f/app-release.apk
+Bytes: 303553841
+SHA-256: 0ff755b449f81e71431fd5fc98cf3ef40183624d9fea96bd507416dbff7b018f
+Package: app.pristinepage; versionName 0.19.0; versionCode 38; primaryCpuAbi arm64-v8a
+Installed base: /data/app/app.pristinepage-FjmMDdY7Z96i5Z3E07U39w==/base.apk
+Installed bytes: 303553841
+Installed SHA-256: 0ff755b449f81e71431fd5fc98cf3ef40183624d9fea96bd507416dbff7b018f
+Signature: PackageSignatures{f0fad88 version:3, signatures:[243f81bb], past signatures:[]}
 Flags: HAS_CODE ALLOW_CLEAR_USER_DATA LARGE_HEAP (no DEBUGGABLE)
-Requested permissions: CAMERA, WAKE_LOCK, RECEIVE_BOOT_COMPLETED, FOREGROUND_SERVICE,
-  app.pristinepage.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION
-No INTERNET or ACCESS_NETWORK_STATE.
+run-as app.pristinepage id: "package not debuggable: app.pristinepage"
 
-Launch and private library
---------------------------
-adb -s emulator-5556 shell am start -W -n app.pristinepage/app.pristinepage.MainActivity
-  Status: ok
-  Activity: app.pristinepage/.MainActivity
-  TotalTime: 797 ms
-The UI opened on "My scans"; no private_store_open_failed or library-failed entry appears
-in the release logcat. The private library opened and remained usable for the journey below.
+The install was a clean first-run proof: the prior 0.18.0 app package was uninstalled,
+then the exact 0.19.0 APK was installed. The private library opened and the Home screen
+showed "No albums yet" without private_store_open_failed or library-failed.
 
-Import, save and reopen
------------------------
-Synthetic input 1: pp-release-small.jpg, 640x480, 35,454 bytes, imported into the release app.
-Synthetic input 2: pp-perspective.jpg, a 640x480 page with a deliberately skewed quadrilateral,
-434,728 bytes, imported for the DocQuad journey.
-Album: pristinepage_2026-12-10_00-57-41; Saved pages: 1; modified 2026-12-10 01:02.
-The album reopened and the page editor showed the stored UVDoc recipe.
+## Launch
 
-Neural provider gates
----------------------
-UVDoc: the Correction/Crop tool showed the "Neural curved correction" card; selecting it
-produced "Selected: Neural curved correction (UVDoc)" and the page editor reported
-"Requested page preview: No enhancement", "Page 1: 640 x 480 px". The recipe survived
-leaving and reopening the album (rw41.xml, rw45.xml).
-DocQuad: the Perspective step exposed "Detect page (neural)"; activating it returned four
-page corners and the accept choice ("Keep current frame" / "Use these corners"). The corners
-were accepted and the editor displayed the resulting quadrilateral
-(release-docquad-accepted.png, rw64.xml, rw65.xml).
-GC illumination: the Correction step exposed the "Neural illumination (candidate)" card;
-selecting Medium produced "Neural illumination selected at Medium strength." with the
-Medium choice checked (rw12.xml). This is a release-UI/provider-availability gate only.
-The generic ONNX Runtime log activity is not correlated with the GC selection, and the
-persisted album recipe after the later save is UVDoc; no persisted-GC-fidelity measurement
-is claimed.
+First launch: Status ok, MainActivity, TotalTime 1823 ms, WaitTime 1842 ms.
+After force-stop/relaunch: Status ok, TotalTime 683 ms, WaitTime 690 ms.
 
-Export
-------
-Export album -> JPEG image -> Standard size -> Maximum quality -> Create export.
-UI: "The export is ready. Save it to Files or choose an app to share it with."
-Save as -> Download -> ENREGISTRER.
-UI: "The destination copy was saved and verified."
-File: /sdcard/Download/pristinepage_2026-12-10_00-57-41_1.jpg
-Bytes: 34665
-SHA-256: 784c74b7f3c468f6399b6bbdc0b7bff1f24a2ef216454efe5e340b37fd42fc21
-Dimensions: 640 x 480
-Receipt captures: release-export-ready.png, release-export.png, rw55.xml, rw57.xml.
+## Journey
 
-Release-targeted private scope test
------------------------------------
-Test APK: dist/release-models-signing-publication/app-release-androidTest.apk
-Bytes: 859448; SHA-256: 7caae0c7079d006e0754f44bdf76ed769128569e170f422b8f26b305dd6efdd1
-Package: app.pristinepage.test; target: app.pristinepage
-Command: am instrument -w -e class app.pristinepage.PrivateSourceScopeTest \
-  app.pristinepage.test/androidx.test.runner.AndroidJUnitRunner
-Result: OK (1 test), Time 0,151
-run-as app.pristinepage id -> "package not debuggable: app.pristinepage"
-No private_store_open_failed or library-failed in the captured logcat.
-Detail: receipts/release-private-scope-test.txt.
+1. Clean install and launch; Home "No albums yet"; private library opened.
+2. Imported synthetic pp-019-proof.jpg (640x480) from /sdcard/Download through the
+   system Files picker. Imported: 1.
+3. Review pages -> Finish importing -> Step 1 Perspective (skip) -> Step 2 Rotation
+   (Next) -> Step 3 Correction. Selected the Neural illumination (candidate) Medium
+   control; UI showed "Neural illumination selected at Medium strength." Saved album
+   pristinepage_2026-12-10_03-33-00; Saved pages: 1.
+4. Force-stopped and relaunched; opened the album and page 1; the page editor showed
+   "Requested page preview: Neural medium", proving the GC recipe persisted across a
+   process restart.
+5. Exported the one-page album as a JPEG (Standard size, Maximum quality); UI reported
+   "The destination copy was saved and verified." The saved file was pulled:
+   pristinepage_2026-12-10_03-33-00_1.jpg, 111361 bytes,
+   SHA-256 1e478bd822f81561df70818f258c698967fe3e4793b869a4e8364e41a489e4e9,
+   640x480.
+6. Added a second page from pp-019-proof.jpg. Opened page 2, Crop tool, scrolled the
+   shape controls to the Neural curved correction button, selected it; UI showed
+   "Selected: Neural curved correction (UVDoc)" and "Unsaved recipe changes". Applied
+   the recipe; force-stopped/relaunched and reopened page 2; the UVDoc selection was
+   still displayed.
+7. Added a third page from pp-perspective.jpg. Step 1 Perspective -> selected the
+   Perspective shape -> "Detect page (neural)" -> four corners returned; accepted
+   "Use these corners" -> Next -> Next -> Save album. Saved pages: 3. Page 3's saved
+   perspective frame was reopened and captured.
+8. Final app process log (PID 10056): 59668 bytes; 0 private_store_open_failed, 0
+   library-failed, 0 atelier-save RESOURCE_LIMIT, 0 FATAL EXCEPTION; 5 OrtSession_run
+   entries. Full logcat is logcat-full.txt; app-only logcat is logcat-app.txt.
 
-Raw evidence
-------------
-Ignored worktree evidence directory: the private release evidence store (outside Git)
-Screenshots: release-home.png, release-docquad-editor.png, release-docquad-accepted.png,
-release-export-ready.png, release-export.png, rw25.png.
-UI dumps: rw1.xml-rw65.xml; full logcat: release-logcat-full.txt,
-release-private-scope-test-logcat-full.txt; exported JPEG: release-export.jpg.
+## Network and release-package checks
 
-Limits
-------
-One synthetic diagnostic page set on one LDPlayer API 28 emulator. No representative-page,
-physical-device, API 26/27, thermal, OEM or release-quality claim. The GC illumination
-selection is not claimed as a persisted-recipe inference-fidelity result. No Play Console
-upload or public distribution was performed. At operator direction the guest remains running
-under its existing allocation claim; the operator will release the host-wide allocation lock
-and retire index 1 after the export worker's API 26/27 AVD retry finishes. Retirement is an
-open cleanup item, not a proof blocker.
+Host aapt2 permissions: only CAMERA, WAKE_LOCK, RECEIVE_BOOT_COMPLETED,
+FOREGROUND_SERVICE and app.pristinepage.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION.
+No INTERNET or ACCESS_NETWORK_STATE. Installed dumpsys package network matches: 0.
+No INTERNET permission in the APK/AAB receipts.
+
+## Evidence files
+
+home-019.png, imp1.png, gc-selected.png, alb1-saved.png, export-ready.png,
+export-019.jpg, uvdoc-selected-019.png, docquad-result.png, docquad-accepted.png,
+page1-gc-reopen.png, page2-uvdoc-reopen.png, page3-docquad-reopen.png,
+logcat-full.txt, logcat-app.txt, dumpsys-package.txt,
+installed-base-path.txt, installed-base-sha256.txt, installed-base-size.txt,
+run-as.txt, launch-019.txt, relaunch-019.txt.
+
+## Shutdown and retention
+
+After evidence, `ldconsole quit --index 1` returned; `isrunning` reported `stop`; `list2` shows
+index 1 with Android-started 0; both original processes exited (dnplayer 82636 and
+Ld9BoxHeadless 95920). The allocator record is stopped-released with owner released,
+evidence_saved true and shutdown_verified true. The guest disk (5,621,837,820 bytes) was
+retained for operator cleanup; no remove was performed. The allocation lock is free.
+
+## Limits
+
+One synthetic page set (proof page and a synthetic perspective page) on one LDPlayer API
+28 emulator. The GC proof is the UI/provider gate plus persisted Neural medium recipe; it
+is not a representative-page fidelity or GC inference-quality measurement. UVDoc proof is
+selection plus persisted recipe state, not output-quality measurement. DocQuad proof is
+four-corner detection and accepted/saved frame, not detection quality across pages. The
+verified JPEG export is a single-page image at 640x480; no PNG/PDF/API26/27/representative
+page/performance/thermal/OEM claim. The packaged source offer remains a template and the
+artifact is not upload-ready. No push, merge, tag, upload or version bump occurred.

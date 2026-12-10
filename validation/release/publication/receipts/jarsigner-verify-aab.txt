@@ -127,7 +127,7 @@ sm       997 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/DocQuad-NOTICE.txt
       [certificate is valid from 09/12/2026 22:38 to 26/04/2054 23:38]
       [Invalid certificate chain: PKIX path building failed: sun.security.provider.certpath.SunCertPathBuilderException: unable to find valid certification path to requested target]
 
-sm      2674 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/GCDRNet-THIRD-PARTY-NOTICES.txt
+sm      2625 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/GCDRNet-THIRD-PARTY-NOTICES.txt
 
       >>> Signer
       X.509, CN=PristinePage Upload, O=PristinePage
@@ -191,7 +191,7 @@ sm      1860 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/SOURCE-OFFER.txt
       [certificate is valid from 09/12/2026 22:38 to 26/04/2054 23:38]
       [Invalid certificate chain: PKIX path building failed: sun.security.provider.certpath.SunCertPathBuilderException: unable to find valid certification path to requested target]
 
-sm      1104 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/Sdcb.SimdGcdrNet.Models.nuspec.txt
+sm      1085 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/Sdcb.SimdGcdrNet.Models.nuspec.txt
 
       >>> Signer
       X.509, CN=PristinePage Upload, O=PristinePage
@@ -263,7 +263,7 @@ sm      1171 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/dependency-texts/s
       [certificate is valid from 09/12/2026 22:38 to 26/04/2054 23:38]
       [Invalid certificate chain: PKIX path building failed: sun.security.provider.certpath.SunCertPathBuilderException: unable to find valid certification path to requested target]
 
-sm      1509 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/dependency-texts/sha256-1cde867cab5c8e842929da5391cef98b4017314822270e934e8e2eef3767c666.txt
+sm      1482 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/dependency-texts/sha256-1cde867cab5c8e842929da5391cef98b4017314822270e934e8e2eef3767c666.txt
 
       >>> Signer
       X.509, CN=PristinePage Upload, O=PristinePage
@@ -311,7 +311,7 @@ sm     11873 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/dependency-texts/s
       [certificate is valid from 09/12/2026 22:38 to 26/04/2054 23:38]
       [Invalid certificate chain: PKIX path building failed: sun.security.provider.certpath.SunCertPathBuilderException: unable to find valid certification path to requested target]
 
-sm     11560 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/dependency-texts/sha256-3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5.txt
+sm     11358 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/dependency-texts/sha256-3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5.txt
 
       >>> Signer
       X.509, CN=PristinePage Upload, O=PristinePage
@@ -439,7 +439,7 @@ sm       177 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/dependency-texts/s
       [certificate is valid from 09/12/2026 22:38 to 26/04/2054 23:38]
       [Invalid certificate chain: PKIX path building failed: sun.security.provider.certpath.SunCertPathBuilderException: unable to find valid certification path to requested target]
 
-sm       749 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/dependency-texts/sha256-791061c250425012443de2ebb80cfa6b4e7362bd3711a07f6d812bbfc0e43bd7.txt
+sm       732 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/dependency-texts/sha256-791061c250425012443de2ebb80cfa6b4e7362bd3711a07f6d812bbfc0e43bd7.txt
 
       >>> Signer
       X.509, CN=PristinePage Upload, O=PristinePage
@@ -543,7 +543,7 @@ sm      1074 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/dependency-texts/s
       [certificate is valid from 09/12/2026 22:38 to 26/04/2054 23:38]
       [Invalid certificate chain: PKIX path building failed: sun.security.provider.certpath.SunCertPathBuilderException: unable to find valid certification path to requested target]
 
-sm      2558 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/dependency-texts/sha256-9d3878b0a87ad1b2bafb729e8c9085b36b17bd0d30a813030113e13f99cced2c.txt
+sm      2504 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/dependency-texts/sha256-9d3878b0a87ad1b2bafb729e8c9085b36b17bd0d30a813030113e13f99cced2c.txt
 
       >>> Signer
       X.509, CN=PristinePage Upload, O=PristinePage
@@ -631,7 +631,7 @@ sm     12024 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/dependency-texts/s
       [certificate is valid from 09/12/2026 22:38 to 26/04/2054 23:38]
       [Invalid certificate chain: PKIX path building failed: sun.security.provider.certpath.SunCertPathBuilderException: unable to find valid certification path to requested target]
 
-sm       749 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/dependency-texts/sha256-bcb83645cb4d1a46e551f21a53477b3f8b7518471480e1b6afe04a5f9fc3af80.txt
+sm       732 Thu Jan 01 01:01:02 CET 1981 base/assets/notices/dependency-texts/sha256-bcb83645cb4d1a46e551f21a53477b3f8b7518471480e1b6afe04a5f9fc3af80.txt
 
       >>> Signer
       X.509, CN=PristinePage Upload, O=PristinePage
