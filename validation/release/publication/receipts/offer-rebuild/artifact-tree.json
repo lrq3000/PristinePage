@@ -1,5 +1,5 @@
 {
-  "head": "4b576d448a97f2e8b1af9f3e0fd8dbad7b79b9c0",
+  "head": "b9f571e60f9a9009a78603566bede3ad550bb9da",
   "buildCommit": "e99ad9468ec94def8e6a6416a4af8801bb288aba",
   "offeredSource": "9b2f598fd2550eb44d105da1a4498b1d448b52f2",
   "buildOffset": 1,
@@ -49,5 +49,5 @@
       "sha256": "26825b021b217fc1fda253a61e1fa4aa91a529f5b939c45ac24f2021a28a06f8"
     }
   },
-  "receiptCapture": "Captured at the integrated candidate merge; the pin and receipt commits change no artifact or application tree."
+  "receiptCapture": "Captured at the rewritten pin commit b9f571e60f9a9009a78603566bede3ad550bb9da; the receipt/review follow-up changes no artifact or application tree."
 }

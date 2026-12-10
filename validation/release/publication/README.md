@@ -30,7 +30,7 @@ The AAB is the upload-shaped artifact; the APK is only an inspection and local-i
 | [`TESTING-AND-ROLLOUT.md`](TESTING-AND-ROLLOUT.md) | Internal/closed/open testing and staged production rollout plan |
 | [`PUBLICATION-DECISION.md`](PUBLICATION-DECISION.md) | Decision record and operator-only actions |
 | [`EVIDENCE-MAP.md`](EVIDENCE-MAP.md) | Claim-to-owning-task evidence and coverage/gap matrix |
-| [`REVIEW.md`](REVIEW.md) | Independent release-boundary review records; the 0.18.0 PASS WITH LIMITATIONS is historical and the 0.19.0 review is recorded there |
+| [`REVIEW.md`](REVIEW.md) | Independent release-boundary review records; the 0.19.0 substituted-offer review is recorded there, including the initial findings, corrections and focused re-review |
 | [`store/`](store/) | Listing asset status, icon and captured draft screenshots |
 | [`receipts/`](receipts/) | Manifest, permission, component, AAB/APK inventory, model, notice, signature, alignment, device and source-offer receipts |
 | [`scripts/`](scripts/) | Reproducible receipt generator for the model-inclusive artifacts |
@@ -55,12 +55,12 @@ The AAB is the upload-shaped artifact; the APK is only an inspection and local-i
 | PNG export vs PRD FR-12 | **Open**; current UI offers JPEG, image ZIP and PDF only |
 | Store screenshots | **Partial draft**; five older captures, not refreshed for the 0.19.0 build |
 | Feature graphic | **Not produced**; required by Play and therefore a store-listing blocker |
-| Independent release-boundary review | **Historical PASS WITH LIMITATIONS for 0.18.0**; the 0.19.0 rebuild is under a fresh independent review. See [`REVIEW.md`](REVIEW.md) |
+| Independent release-boundary review | **PASS WITH LIMITATIONS for the clean 0.19.0 candidate**; no Critical finding. The 0.18.0 verdict is historical. See [`REVIEW.md`](REVIEW.md) |
 | Source offer | **Substituted; not upload-ready** — names `9b2f598f`, 0.19.0 and the public repository, and discloses the one-commit build offset; final public-commit decision, independent review and legal review remain open |
 
 ## Release blockers
 
-1. **The source offer now names `9b2f598f` and discloses the one-commit build offset, but upload is still blocked.** The artifact was built from the local metadata commit `e99ad946`; the release owner must publish that commit (or publish a final commit, substitute it and rebuild), complete the independent review and disposition the deferred legal review.
+1. **The source offer now names `9b2f598f` and discloses the one-commit build offset, but upload is still blocked.** The artifact was built from the local metadata commit `e99ad946`; the release owner must publish that commit (or publish a final commit, substitute it and rebuild), complete the independent review and disposition the deferred legal review. The packaged offer points at `RELEASE-IDENTITY.md`, so the updated record must be published before distribution; otherwise a rebuild with a corrected pointer is required.
 2. **The deferred legal review is not a clearance.** ONNX Runtime native notice correspondence, the Paddle UVDoc binary/terms, GCDRNet external checkpoint terms and the MakeACopy/Sheet/FairScan provenance remain deferred legal questions. See [`RIGHTS-AND-NOTICES.md`](RIGHTS-AND-NOTICES.md).
 3. **The supported OS range is narrower than the manifest claims for export.** T-11 refused PDF readback on API 26/27; `minSdk` remains 26. Either narrow distribution explicitly or add tested API 26/27 export support.
 4. **PNG export is absent.** The current UI and accepted T-11 evidence cover JPEG, image ZIP and PDF; PRD FR-12 names JPEG and PNG. Do not advertise PNG.
@@ -93,4 +93,4 @@ The receipts for this package are under [`receipts/`](receipts/). The rebuilt su
 
 ## Recommended next step
 
-The lead should review and push this integration branch, then complete the final public-commit decision (publish `e99ad946` and accept the disclosed offset, or substitute the final published commit and rebuild), obtain the independent release-boundary review, and disposition the deferred legal review, API 26/27/PNG scope, store assets and Play App Signing/privacy-policy/upload gates. Publication remains unauthorized.
+The lead should review and push only the clean candidate `integration/release-0.19.0-publication-clean` (or the final renamed clean ref) with an explicit refspec, then complete the final public-commit decision (publish `e99ad946` and accept the disclosed offset, or substitute the final published commit and rebuild), publish the updated release record so the packaged offer pointer resolves, and disposition the deferred legal review, API 26/27/PNG scope, store assets and Play App Signing/privacy-policy/upload gates. Do not push `integration/release-0.19.0-publication-unsanitized` or the original unsanitized CI/metadata branches. Publication remains unauthorized.

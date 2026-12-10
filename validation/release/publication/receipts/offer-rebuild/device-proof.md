@@ -51,12 +51,15 @@ observed states and hashes.
 ## Shutdown and limits
 
 The guest was stopped and released after the proof: `isrunning=stop`, both original
-processes exited, and the allocator record is stopped-released with evidence saved and
-shutdown verified. The pre-release shutdown receipt records the verified process exits
-and `usageReleased:false` because the usage release write follows that receipt; the raw
-allocator JSON in the ignored evidence store then records `owner:null`,
-`state:stopped-released`, `evidence_saved:true`, `shutdown_verified:true` and
-`reservedKiB:0`. The guest disk was retained; no remove was performed.
+processes exited, and the final allocator record is stopped-released with evidence saved
+and shutdown verified. The launch-time `claim.json` snapshot retains
+`evidence_saved:false` and `shutdown_verified:false` by design; the pre-release
+`shutdown.json` records the verified process exits and `usageReleased:false` because the
+usage release write follows that receipt. The separate final allocator record
+(`allocator-final.json` in the ignored evidence store) records `owner:null`,
+`state:stopped-released`, `evidence_saved:true`, `shutdown_verified:true`,
+`stopped:2026-12-10T03:35:27Z` and `reservedKiB:0`. The guest disk was retained; no
+remove was performed.
 
 The proof is one synthetic page set on one warm LDPlayer API 28 emulator. The GC proof is
 the provider/UI gate plus a persisted Neural medium recipe; UVDoc is selection plus a

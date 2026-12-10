@@ -9,7 +9,7 @@ This is the operator checklist for uploading the exact signed model-inclusive AA
 | Package | `app.pristinepage` |
 | Version name / code | `0.19.0` / `38` |
 | Source identity for the artifact | metadata build commit `e99ad9468ec94def8e6a6416a4af8801bb288aba` (one commit above public source `9b2f598f`; the only difference is the packaged `SOURCE-OFFER.txt`); AAB SHA-256 `601ef25f5079011981c1c910133cc3a9b7194a5b4957720557e7ced357274d68` |
-| Candidate | the integrated `integration/release-0.19.0-publication` history recorded in [`README.md`](README.md) and [`METADATA-OFFER-REBUILD.md`](METADATA-OFFER-REBUILD.md) |
+| Candidate | the clean integrated `integration/release-0.19.0-publication-clean` history recorded in [`README.md`](README.md) and [`METADATA-OFFER-REBUILD.md`](METADATA-OFFER-REBUILD.md); do not push the unsanitized draft branches |
 | AAB path (retained artifact) | `dist/release-publication-9b2f598f-offer-e99ad946/app-release.aab` |
 | AAB bytes / SHA-256 | 289,372,947 / `601ef25f5079011981c1c910133cc3a9b7194a5b4957720557e7ced357274d68` (the hash is the upload identity) |
 | Local signed APK | `dist/release-publication-9b2f598f-offer-e99ad946/app-release.apk`, 303,553,679 bytes / `c435300f78a07d23464583a257ce5ad6fca81f629e29fae3269a30cc661cab89` (inspection and emulator verification only; do not upload an APK) |
@@ -22,7 +22,7 @@ The AAB and APK are local artifacts. They are not in Git, `.local-evidence`, a p
 
 ## Before upload
 
-1. **Keep the offer synchronized with the final published commit.** The packaged `assets/notices/SOURCE-OFFER.txt` now names public source `9b2f598f` and discloses the metadata-only build commit `e99ad946`. Before upload, publish the exact build commit (or publish a final commit, substitute it and rebuild), then re-verify the four models/notices/signature, regenerate receipts and obtain a fresh release-boundary review. Do not upload a byte stream whose offer no longer matches the published source.
+1. **Keep the offer synchronized with the final published commit.** The packaged `assets/notices/SOURCE-OFFER.txt` now names public source `9b2f598f` and discloses the metadata-only build commit `e99ad946`. Before upload, publish the exact build commit (or publish a final commit, substitute it and rebuild), publish the updated `RELEASE-IDENTITY.md` record so the offer pointer resolves, then re-verify the four models/notices/signature, regenerate receipts and obtain a fresh release-boundary review. Do not upload a byte stream whose offer no longer matches the published source.
 2. Confirm the rebuilt AAB hash `601ef25f…` and the upload certificate fingerprint in [`METADATA-OFFER-REBUILD.md`](METADATA-OFFER-REBUILD.md) match the file about to be uploaded. Do not upload a rebuilt byte stream under the old receipt.
 3. Confirm version code `38` is unused in the Play Console for `app.pristinepage`. If the binary changes, use a higher code and a new receipt; never reuse a version code for different bytes.
 4. Confirm the operator has an offline recovery copy of the upload keystore and password. The workstation copy is not a backup.

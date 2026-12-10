@@ -13,6 +13,8 @@ test_release_trigger_rejects_source_tags_and_historical_version (test_release_ci
 test_archive_fails_when_model_is_missing (test_verify_publication_assets.PublicationBundleTest.test_archive_fails_when_model_is_missing) ... ok
 test_archive_fails_when_notice_is_missing_or_model_hash_differs (test_verify_publication_assets.PublicationBundleTest.test_archive_fails_when_notice_is_missing_or_model_hash_differs) ... ok
 test_archive_passes_with_exact_models_and_notices (test_verify_publication_assets.PublicationBundleTest.test_archive_passes_with_exact_models_and_notices) ... ok
+test_canonical_manifest_includes_mandatory_notices (test_verify_publication_assets.PublicationBundleTest.test_canonical_manifest_includes_mandatory_notices) ... ok
+test_manifest_refuses_coordinated_mandatory_notice_deletion (test_verify_publication_assets.PublicationBundleTest.test_manifest_refuses_coordinated_mandatory_notice_deletion) ... ok
 test_manifest_rejects_duplicate_paths_and_bad_shapes (test_verify_publication_assets.PublicationBundleTest.test_manifest_rejects_duplicate_paths_and_bad_shapes) ... ok
 test_source_notice_bundle_fails_on_wrong_hash_and_extra_file (test_verify_publication_assets.PublicationBundleTest.test_source_notice_bundle_fails_on_wrong_hash_and_extra_file) ... ok
 test_source_notice_bundle_fails_when_required_notice_is_missing (test_verify_publication_assets.PublicationBundleTest.test_source_notice_bundle_fails_when_required_notice_is_missing) ... ok
@@ -25,6 +27,6 @@ test_sdkmanager_install_steps_use_a_checked_path_under_android_home (test_workfl
 test_strict_verification_admits_linux_and_windows_aapt2_for_the_existing_agp (test_workflows.Workflows.test_strict_verification_admits_linux_and_windows_aapt2_for_the_existing_agp) ... ok
 
 ----------------------------------------------------------------------
-Ran 25 tests in 15.195s
+Ran 27 tests in 17.834s
 
 OK (skipped=1)

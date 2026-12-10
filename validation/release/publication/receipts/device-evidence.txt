@@ -1,4 +1,6 @@
-# PristinePage 0.19.0 final device proof
+# PristinePage 0.19.0 accepted-build device proof (pre-substitution)
+
+This receipt records the accepted `9b2f598f` build (APK `0ff755b4…`). The rebuilt substituted-offer clean-install proof is [`offer-rebuild/device-proof.md`](offer-rebuild/device-proof.md).
 
 Date: 2026-12-10
 Guest: agent-pristinepage-batch-94ebea5ddec3, index 1, serial emulator-5556

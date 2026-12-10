@@ -128,3 +128,43 @@ I-1: the current installed-base measurement is in `receipts/pull-installed-base.
 The re-check raised two minor receipt-hygiene items, both corrected after the re-check: M-4, the “docs/receipts-only” wording now names the test-only androidTest comment change; M-5, the debug `PublicationModelRuntimeTest` receipt now has a “Debug-package capability witness; not release evidence” header. The receipt generator was also hardened to validate/copy the explicit manifest before writing the summaries, removing the re-check's summary-before-validation limitation. The remaining new limitation is that the explicit manifest is operator-supplied and not cryptographically bound to the AAB, although its package/version are checked and its hash matches the documented manifest; this is a receipt control, not independent build provenance.
 
 The final release-boundary verdict is **PASS WITH LIMITATIONS**. Publication remains unauthorized; the honest limitations below remain.
+
+## 0.19.0 substituted-offer integration review (10 December 2026)
+
+A fresh general subagent performed two read-only rounds on the integrated 0.19.0 candidate: an initial boundary review and a focused re-review after corrections. It inspected the retained AAB/APK, the offer, the commit graph, the canonical pin and gate, the publication records and the ignored local evidence. It did not modify the repository or artifacts, rebuild, sign, install, use an emulator, push or access the network.
+
+### Initial verdict and findings
+
+The initial verdict was **FAIL for the publication package; PASS for the retained artifact integrity and the commit/byte-drift boundary**. No artifact-integrity defect was found. The blocking findings were:
+
+- **C-1 Important/Critical-class record defect:** the operator upload records still named the 0.18.0/37 artifact and a nonexistent `dist/release-models-signing-publication` path.
+- **C-2 public-history leakage:** an intermediate metadata commit contained the private allocator session ID `ses_da355…`; the tip also contained two `C:\git\...` receipt paths. The public-history guard did not cover those patterns.
+- **I-1:** the packaged offer pointed at `RELEASE-IDENTITY.md`, which did not contain the rebuilt hashes at the named source/build commit.
+- **I-2:** the documented merged-manifest hash did not match the cited receipt.
+- **I-3:** the notice gate was consistency-only; a coordinated manifest-and-file deletion of a mandatory notice could pass.
+- **I-4 to I-8:** rights, target-API, signing, rollout and internal-track records still carried 0.18.0 identity or an unproduced 0.19.0 test claim.
+
+### Corrections applied
+
+- The operator records were reconciled to the rebuilt 0.19.0/38 pair, the correct retained path and the rebuilt device proof; the 0.18.0 package and test evidence are explicitly historical.
+- The candidate history was rebuilt from sanitized equivalents of the CI and metadata branches. The private session ID and the two absolute receipt paths are absent from every commit reachable from the clean candidate; the original dirty branch and original CI/metadata branches remain local and must not be pushed.
+- The canonical pin now uses the 1,516-byte / `26825b02…` offer; the source, AAB and APK checks pass.
+- `RELEASE-IDENTITY.md` now contains the rebuilt artifact hashes, and the offer-pointer publication condition is an explicit upload gate.
+- The merged-manifest hash is corrected to `aec1ba7c…`.
+- The notice gate now requires `SOURCE-OFFER.txt`, `LICENSE-AGPL-3.0.txt` and `NOTICE-INDEX.txt` and has a coordinated-deletion regression test.
+- The documented test receipts now record 9 focused tests and 27 full tests (1 skipped), matching the clean candidate.
+
+### Focused re-review verdict
+
+**PASS WITH LIMITATIONS.** No Critical finding remains. The focused re-review confirmed the clean history, artifact hashes, offer identity, signature, four models, 87 notices, no network permission and 16 KiB alignment. It raised two Important receipt/process items, both corrected after the re-review: the committed canonical test receipts had the old 7/25 counts, and the push target/branch name was ambiguous. The clean candidate is `integration/release-0.19.0-publication-clean` at reviewed tip `b9f571e60f9a9009a78603566bede3ad550bb9da`; the follow-up receipt/review commit changes no artifact or application tree.
+
+The remaining Important release condition is **I-1**: the packaged offer's pointer to `RELEASE-IDENTITY.md` resolves only when the updated record is published. Publishing the updated record is part of the final public-commit decision; otherwise a rebuild with a corrected offer is required. This is an upload gate, not an artifact-integrity defect.
+
+### Honest limitations
+
+- The artifact was not rebuilt at the clean tip. `app/src` is identical between `e99ad946` and the tip, and the only `app/` difference is the CI gate task, so the retained bytes are consistent with the recorded build; the review is receipt-backed, not a tip rebuild.
+- No remote state was inspected; `origin/main` is `9b2f598f` locally and `e99ad946` has no remote ref. The "public commit" claim rests on local refs.
+- The signing keystore, Play Console, App Signing, legal review, privacy hosting and physical/representative performance evidence were not accessed.
+- The packaged `NOTICE-INDEX.txt` byte total and five `sha256-<H>.txt` filenames have documented discrepancies that require an artifact rebuild to correct; the rights record discloses them.
+- The unsanitized local refs still contain the earlier history. Only the clean candidate is safe to push, with an explicit refspec.
+- Publication remains unauthorized; no upload, legal clearance or release-quality claim is made.

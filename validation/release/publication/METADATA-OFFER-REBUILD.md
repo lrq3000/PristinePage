@@ -58,8 +58,9 @@ Raw UI dumps, screenshots, full logcat and the exported JPEG remain in the ignor
 ## Open gates
 
 1. The canonical publication-asset manifest pins the substituted offer at 1,516 bytes and `26825b02...`; the source and artifact checks pass. Keep that pin synchronized if the offer or build commit changes.
-2. The final public commit substitution decision remains with the release owner: this rebuild names `9b2f598f` and discloses the one-commit metadata offset; it does not name `e99ad946` or a release tag.
-3. No independent release-boundary verdict is recorded in this document yet; the integration boundary review is commissioned separately.
+2. The final public commit substitution decision remains with the release owner: this rebuild names `9b2f598f` and discloses the one-commit metadata offset; it does not name `e99ad946` or a release tag. The updated release record must be published so the packaged offer pointer resolves.
+3. The focused independent re-review verdict is **PASS WITH LIMITATIONS**, with no Critical finding; the remaining Important offer-pointer publication condition is recorded in [`REVIEW.md`](REVIEW.md).
 4. Legal review of model and ported-code provenance remains deferred; the packaged notices are not a clearance.
 5. Play Console upload, App Signing enrollment, store assets, privacy-policy hosting, API 26/27 export and PNG scope remain separate gates.
-6. No push, merge, tag, upload or version bump is included.
+6. Push only the clean `integration/release-0.19.0-publication-clean` ref (or the final renamed clean ref); the unsanitized draft and original CI/metadata branches must not be pushed.
+7. No push, merge, tag, upload or version bump is included.
