@@ -1,0 +1,47 @@
+{
+  "guest": "agent-pristinepage-batch-94ebea5ddec3",
+  "index": 1,
+  "serial": "emulator-5556",
+  "generation": "6895f565-9436-4e9a-a795-65cc02239017",
+  "api": 28,
+  "apk": {
+    "bytes": 303553679,
+    "sha256": "c435300f78a07d23464583a257ce5ad6fca81f629e29fae3269a30cc661cab89"
+  },
+  "installed": {
+    "path": "package:/data/app/app.pristinepage-9a7vRDe_56vH4YBXE_O6gw==/base.apk",
+    "base": "/data/app/app.pristinepage-9a7vRDe_56vH4YBXE_O6gw==/base.apk",
+    "bytes": 303553679,
+    "sha256": "c435300f78a07d23464583a257ce5ad6fca81f629e29fae3269a30cc661cab89",
+    "versionName": "0.19.0",
+    "versionCode": 38,
+    "debuggable": false
+  },
+  "album": "pristinepage_2026-12-10_04-25-13",
+  "export": {
+    "name": "pristinepage_2026-12-10_04-25-13_1.jpg",
+    "bytes": 54783,
+    "sha256": "a1161610fbe2475bbb7a1c55d4dba11830388c112ac35093b267d6a1f2aea984",
+    "width": 640,
+    "height": 480
+  },
+  "launchMs": {
+    "first": 874,
+    "relaunch": 564,
+    "afterUvdoc": 514
+  },
+  "negativeChecks": {
+    "private_store_open_failed": 0,
+    "library-failed": 0,
+    "atelier-save RESOURCE_LIMIT": 0,
+    "FATAL EXCEPTION": 0
+  },
+  "ortSessionRun": 5,
+  "networkPermissionMatches": 0,
+  "runAs": "run-as: package not debuggable: app.pristinepage",
+  "logBytes": {
+    "app": 63169,
+    "full": 509584
+  },
+  "driverResume": "The clean install, GC and export steps were captured by ui_proof.py; the UVDoc and DocQuad steps were completed by two evidence-preserving resumes after selector scroll-direction and summary-path mismatches."
+}
