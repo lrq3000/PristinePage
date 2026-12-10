@@ -1,11 +1,11 @@
 {
-  "artifact": "dist/release-models-signing-publication/app-release.aab",
+  "artifact": "dist/release-publication-9b2f598f/app-release.aab",
   "build_output": null,
-  "bytes": 289373190,
-  "sha256": "805dd165ad226ff29717eda21e36f7f36228307387290711831ad38c7d67601b",
+  "bytes": 289373105,
+  "sha256": "6178337f3711300c0501d7837a4b3db79a86b14570ddfbe73b3fce17a334bb9d",
   "entries": 727,
-  "compressed_total": 289232074,
-  "uncompressed_total": 536562607,
+  "compressed_total": 289231989,
+  "uncompressed_total": 536562222,
   "native_libs": [
     {
       "path": "base/lib/arm64-v8a/libandroidx.graphics.path.so",
@@ -66,7 +66,7 @@
   "ocr_asset_files": 124,
   "ocr_asset_bytes": 344846851,
   "app_notice_files": 87,
-  "app_notice_bytes": 808780,
+  "app_notice_bytes": 808395,
   "ocr_notice_files": 8,
   "ocr_notice_bytes": 989721,
   "model_files": 4,
@@ -105,8 +105,8 @@
   "abis": [
     "arm64-v8a"
   ],
-  "base_compressed": 275362812,
-  "base_uncompressed": 499913179,
+  "base_compressed": 275362736,
+  "base_uncompressed": 499912794,
   "modules": [
     "BUNDLE-METADATA",
     "BundleConfig.pb",

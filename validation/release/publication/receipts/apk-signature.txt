@@ -1,7 +1,7 @@
 APK: app-release.apk
-Bytes: 303553941
-SHA-256: ee101d9a12a76b77caf9c8b9efb5d1c25cff1d08459eb4b660f1c87f5940e658
-META-INF signature entries: CERT.SF, CERT.RSA, MANIFEST.MF
+Bytes: 303553841
+SHA-256: 0ff755b449f81e71431fd5fc98cf3ef40183624d9fea96bd507416dbff7b018f
+META-INF signature entries: CERT.SF (76535), CERT.RSA (1985), MANIFEST.MF (76458)
 apksigner verify: Verifies
 Schemes: v1 false at the declared minSdk 26, v2 true, v3 true, v3.1 false, v4 false.
 With --min-sdk-version 21, v1, v2 and v3 are all true (receipts/apksigner-verify-minsdk21.txt).

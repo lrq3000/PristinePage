@@ -1,6 +1,15 @@
+First launch:
 Starting: Intent { cmp=app.pristinepage/.MainActivity }
 Status: ok
 Activity: app.pristinepage/.MainActivity
-TotalTime: 797
-WaitTime: 818
+TotalTime: 1823
+WaitTime: 1842
+Complete
+
+After force-stop/relaunch:
+Starting: Intent { cmp=app.pristinepage/.MainActivity }
+Status: ok
+Activity: app.pristinepage/.MainActivity
+TotalTime: 683
+WaitTime: 690
 Complete

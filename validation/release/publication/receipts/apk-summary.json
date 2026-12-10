@@ -1,11 +1,11 @@
 {
-  "artifact": "dist/release-models-signing-publication/app-release.apk",
+  "artifact": "dist/release-publication-9b2f598f/app-release.apk",
   "build_output": null,
-  "bytes": 303553941,
-  "sha256": "ee101d9a12a76b77caf9c8b9efb5d1c25cff1d08459eb4b660f1c87f5940e658",
+  "bytes": 303553841,
+  "sha256": "0ff755b449f81e71431fd5fc98cf3ef40183624d9fea96bd507416dbff7b018f",
   "entries": 719,
-  "compressed_total": 303362317,
-  "uncompressed_total": 500214865,
+  "compressed_total": 303362217,
+  "uncompressed_total": 500214480,
   "native_libs": [
     {
       "path": "lib/arm64-v8a/libandroidx.graphics.path.so",
@@ -66,7 +66,7 @@
   "ocr_asset_files": 124,
   "ocr_asset_bytes": 344846851,
   "app_notice_files": 87,
-  "app_notice_bytes": 808780,
+  "app_notice_bytes": 808395,
   "ocr_notice_files": 8,
   "ocr_notice_bytes": 989721,
   "model_files": 4,

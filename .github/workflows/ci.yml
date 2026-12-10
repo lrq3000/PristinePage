@@ -218,3 +218,5 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -B -m unittest discover -s validation/release -v
+      - name: Verify publication notices
+        run: python -B validation/release/verify_publication_assets.py source app/src/main/assets
