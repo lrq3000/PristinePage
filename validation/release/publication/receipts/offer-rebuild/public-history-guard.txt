@@ -1,0 +1,6 @@
+PristinePage public-history guard
+Range: 9b2f598f..244fb71e338e2c682e7b090c809f39c01f34fdf4
+Command: python -B validation/git/check_public_history.py 244fb71e338e2c682e7b090c809f39c01f34fdf4
+Exit: 0
+Result: no non-public, non-outgoing commit reference.
+Note: 244fb71e is the artifact/receipt tip. The final record-only commit changes REVIEW.md, this receipt and SHA256SUMS only; it does not change the artifact or application tree.

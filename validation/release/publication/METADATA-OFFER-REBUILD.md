@@ -52,6 +52,7 @@ The proof is one synthetic page set on one LDPlayer API 28 emulator. It is funct
 - [`receipts/offer-rebuild/canonical-source-check.txt`](receipts/offer-rebuild/canonical-source-check.txt), [`canonical-aab-check.txt`](receipts/offer-rebuild/canonical-aab-check.txt) and [`canonical-apk-check.txt`](receipts/offer-rebuild/canonical-apk-check.txt) — canonical pin gate results.
 - [`receipts/offer-rebuild/canonical-focused-tests.txt`](receipts/offer-rebuild/canonical-focused-tests.txt) and [`canonical-full-tests.txt`](receipts/offer-rebuild/canonical-full-tests.txt) — 9 focused and 27 full tests (1 skipped).
 - [`receipts/offer-rebuild/artifact-tree.json`](receipts/offer-rebuild/artifact-tree.json) — build-commit ancestry, offer identity and artifact/tree comparison.
+- [`receipts/offer-rebuild/public-history-guard.txt`](receipts/offer-rebuild/public-history-guard.txt) — public-history guard exit 0 on the artifact/receipt tip.
 
 Raw UI dumps, screenshots, full logcat and the exported JPEG remain in the ignored `.local-evidence/release-0.19.0-substituted/` store.
 
