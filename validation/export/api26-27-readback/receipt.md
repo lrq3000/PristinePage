@@ -34,6 +34,10 @@ API 26 fingerprint: `google/sdk_gphone_arm64/generic_arm64:8.0.0/OSR1.180418.028
 | PDF writer/readback control | PASS, `OK (4 tests)` | PASS, `OK (4 tests)` | `api26-AlbumPdfExportTest.log`, `api27-AlbumPdfExportTest.log` |
 | Legacy source decode control (alpha, EXIF 1-8, invalid/profile refusal, accounting) | PASS, `OK (8 tests)` | PASS, `OK (8 tests)` | `api26-OrientationDecodeTest.log`, `api27-OrientationDecodeTest.log` |
 
+## Capture point
+
+The PNG/PDF journeys and the focused PNG/JPEG/PDF export controls were captured on the merged product code after `46faffdc`, before the review fix `6edbab4a`. That fix changes the portable source policy, the legacy non-portability comment and a stale verifier annotation; it does not change the PNG/PDF writer, readback or publication paths. The `OrientationDecodeTest` legacy source control was rerun on `6edbab4a` on both APIs and passed 8/8 each.
+
 ## PDF artifacts
 
 The app generated each PDF with its own `AlbumPdf` writer, verified the complete raster readback with `PdfRenderer` (two pages, 512x320 and 288x512, opaque page colors and a white off-center mark), and exposed the private artifact row as `READY` with verification `NAMED_ALBUM_READBACK_V1`. The exact private bytes were copied from the app's store:
