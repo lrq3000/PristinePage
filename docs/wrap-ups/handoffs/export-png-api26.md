@@ -30,6 +30,8 @@ PNG is now a first-class still-image format for the named album export path. A s
 
 The API 26/27 PDF readback row is **not closed**. The available ARM64 API 26/27 AVDs failed to boot on this x86_64 Windows host, LDPlayer 9.5.39.0 is API 28 only, and no physical device was used. `AlbumPdf.readbackSupported` therefore stays at API 28 and the dialog hides PDF on API 26/27. The legacy API-level gate is host-tested; the API 26/27 PDF writer, readback and share were not run and have no legacy-device evidence.
 
+> The 10 December continuation at the top of this handoff supersedes this blocker paragraph: the legacy AVDs booted, and the PNG journeys plus PDF generation/`PdfRenderer` readback passed. Only the system Save-as picker remains blocked.
+
 Receipt: [PNG/API 26-27 receipt](../../../validation/ui/t11-png-api26-receipt.md). Existing PDF receipt: [ordinary PDF/share](../../../validation/ui/t11-pdf-share-receipt.md).
 
 ## Journeys and evidence
