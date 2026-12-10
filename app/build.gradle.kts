@@ -2,6 +2,7 @@ import com.android.build.api.artifact.SingleArtifact
 import java.security.MessageDigest
 import java.util.Properties
 import org.gradle.api.GradleException
+import org.gradle.api.tasks.Exec
 import org.gradle.api.tasks.testing.Test
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -27,6 +28,21 @@ val publicationModelFiles = listOf(
     Triple("gcdrnet_drnet_sim.onnx", 16_015_066L, "98be60c14440ac7ea1a422de2e0b1edd9bb6b9a6060d57f22a96edaf19849b94"),
 )
 val publicationModelsAssets = layout.buildDirectory.dir("generated/publicationModels/assets")
+// The notice bundle is static source, but its exact inventory is a release identity: a
+// missing, changed or unpinned notice must stop the publication build just like a model.
+// The verifier is shared with CI and the post-build AAB/APK check; it never silently
+// accepts a partial bundle.
+val verifyPublicationNotices = tasks.register<Exec>("verifyPublicationNotices") {
+    group = "build"
+    description = "Fail closed when a required publication notice is missing or changed."
+    workingDir(rootDir)
+    commandLine("python", "-B", "validation/release/verify_publication_assets.py", "source",
+        layout.projectDirectory.dir("src/main/assets").asFile.absolutePath)
+    inputs.dir(layout.projectDirectory.dir("src/main/assets/notices"))
+    inputs.file(rootProject.layout.projectDirectory.file("validation/release/publication/required-publication-assets.json"))
+    // Always re-verify: a stale task result must not hide a changed or removed notice.
+    outputs.upToDateWhen { false }
+}
 val preparePublicationModels = tasks.register("preparePublicationModels") {
     group = "build"
     description = "Verify and stage the exact rights-approved models for a publication release build."
@@ -73,7 +89,7 @@ if (publicationBuild.get()) {
         it.name == "mergeReleaseAssets" ||
             it.name.startsWith("generateReleaseLint") ||
             it.name == "lintVitalAnalyzeRelease"
-    }.configureEach { dependsOn(preparePublicationModels) }
+    }.configureEach { dependsOn(preparePublicationModels, verifyPublicationNotices) }
 }
 
 val signingProperties: Properties? = providers.gradleProperty("pristinepageSigningProperties").orNull?.let { path ->
