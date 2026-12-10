@@ -1,4 +1,6 @@
-# Source offer state — 0.19.0 release candidate
+# Source offer state - 0.19.0 pre-substitution build
+
+Historical record for the accepted `9b2f598f` build. The integrated rebuilt artifact supersedes this offer with the 1,516-byte / `26825b02…` offer in [`offer-rebuild/`](offer-rebuild/).
 
 Source path: app/src/main/assets/notices/SOURCE-OFFER.txt
 Source bytes: 1860

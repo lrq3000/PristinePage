@@ -1,0 +1,53 @@
+{
+  "head": "4b576d448a97f2e8b1af9f3e0fd8dbad7b79b9c0",
+  "buildCommit": "e99ad9468ec94def8e6a6416a4af8801bb288aba",
+  "offeredSource": "9b2f598fd2550eb44d105da1a4498b1d448b52f2",
+  "buildOffset": 1,
+  "buildCommitIsAncestor": true,
+  "metadataDiffFiles": [
+    "app/src/main/assets/notices/SOURCE-OFFER.txt"
+  ],
+  "appTreeDiffFromBuild": [
+    "app/build.gradle.kts"
+  ],
+  "appSourceDiffFromBuild": [],
+  "aab": {
+    "bytes": 289372947,
+    "sha256": "601ef25f5079011981c1c910133cc3a9b7194a5b4957720557e7ced357274d68",
+    "entries": 727,
+    "models": [
+      "base/assets/models/docquadnet256_trained_opset17.ort",
+      "base/assets/models/gcdrnet_drnet_sim.onnx",
+      "base/assets/models/gcdrnet_gcnet_sim.onnx",
+      "base/assets/models/uvdoc-inference.onnx"
+    ],
+    "notices": 87
+  },
+  "apk": {
+    "bytes": 303553679,
+    "sha256": "c435300f78a07d23464583a257ce5ad6fca81f629e29fae3269a30cc661cab89",
+    "entries": 719,
+    "models": [
+      "assets/models/docquadnet256_trained_opset17.ort",
+      "assets/models/gcdrnet_drnet_sim.onnx",
+      "assets/models/gcdrnet_gcnet_sim.onnx",
+      "assets/models/uvdoc-inference.onnx"
+    ],
+    "notices": 87
+  },
+  "offer": {
+    "source": {
+      "bytes": 1516,
+      "sha256": "26825b021b217fc1fda253a61e1fa4aa91a529f5b939c45ac24f2021a28a06f8"
+    },
+    "aab": {
+      "bytes": 1516,
+      "sha256": "26825b021b217fc1fda253a61e1fa4aa91a529f5b939c45ac24f2021a28a06f8"
+    },
+    "apk": {
+      "bytes": 1516,
+      "sha256": "26825b021b217fc1fda253a61e1fa4aa91a529f5b939c45ac24f2021a28a06f8"
+    }
+  },
+  "receiptCapture": "Captured at the integrated candidate merge; the pin and receipt commits change no artifact or application tree."
+}

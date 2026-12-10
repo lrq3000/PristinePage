@@ -79,8 +79,9 @@ run-as.txt, launch-019.txt, relaunch-019.txt.
 After evidence, `ldconsole quit --index 1` returned; `isrunning` reported `stop`; `list2` shows
 index 1 with Android-started 0; both original processes exited (dnplayer 82636 and
 Ld9BoxHeadless 95920). The allocator record is stopped-released with owner released,
-evidence_saved true and shutdown_verified true. The guest disk (5,621,837,820 bytes) was
-retained for operator cleanup; no remove was performed. The allocation lock is free.
+evidence_saved true and shutdown_verified true. The guest disk was 5,621,837,820 bytes at
+this proof and is currently 6,909,750,452 bytes after the rebuilt proof; it is retained
+for operator cleanup; no remove was performed. The allocation lock is free.
 
 ## Limits
 

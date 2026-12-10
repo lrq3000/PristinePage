@@ -42,10 +42,7 @@ and relaunch: 564 ms. After applying UVDoc and relaunching: 514 ms.
 7. Added page 3 from synthetic `pp-perspective.jpg`, opened Perspective, used
    "Detect page (neural)", accepted "Use these corners", advanced through rotation and
    correction, saved the album with three pages, and reopened page 3 ("Page 3 of 3").
-8. App-only logcat was 63,169 bytes: 0 `private_store_open_failed`,
-   0 `library-failed`, 0 `atelier-save RESOURCE_LIMIT`, 0 `FATAL EXCEPTION`, and
-   5 `OrtSession_run` entries. The installed package's network
-   permission matches were 0.
+8. The retained app-only logcat is 63,541 bytes; the proof summary recorded 63,169 at capture and the retained file received a later append. Counts: 0 `private_store_open_failed`, 0 `library-failed`, 0 `atelier-save RESOURCE_LIMIT`, 0 `FATAL EXCEPTION`, and 5 `OrtSession_run` entries. The installed package's network permission matches were 0.
 
 Raw UI dumps, screenshots, logcat and the exported JPEG are retained in the ignored
 `.local-evidence/release-0.19.0-substituted/` store; the committed receipt records the
@@ -55,7 +52,11 @@ observed states and hashes.
 
 The guest was stopped and released after the proof: `isrunning=stop`, both original
 processes exited, and the allocator record is stopped-released with evidence saved and
-shutdown verified. The guest disk was retained; no remove was performed.
+shutdown verified. The pre-release shutdown receipt records the verified process exits
+and `usageReleased:false` because the usage release write follows that receipt; the raw
+allocator JSON in the ignored evidence store then records `owner:null`,
+`state:stopped-released`, `evidence_saved:true`, `shutdown_verified:true` and
+`reservedKiB:0`. The guest disk was retained; no remove was performed.
 
 The proof is one synthetic page set on one warm LDPlayer API 28 emulator. The GC proof is
 the provider/UI gate plus a persisted Neural medium recipe; UVDoc is selection plus a

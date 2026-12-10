@@ -7,13 +7,13 @@ This is the operator checklist for uploading the exact signed model-inclusive AA
 | Item | Value |
 | --- | --- |
 | Package | `app.pristinepage` |
-| Version name / code | `0.18.0` / `37` |
-| Source identity for the artifact | the private release source; AAB SHA-256 `805dd165ad226ff29717eda21e36f7f36228307387290711831ad38c7d67601b` (later docs/receipts-only commits do not change the packaged application bytes; exact local commit in the private evidence note) |
-| Candidate | the local `feat/release-models-signing` history recorded in [`RELEASE-IDENTITY.md`](RELEASE-IDENTITY.md) |
-| AAB path (retained private artifact) | `dist/release-models-signing-publication/app-release.aab` |
-| AAB bytes / SHA-256 | 289,373,190 / `805dd165ad226ff29717eda21e36f7f36228307387290711831ad38c7d67601b` (the hash is the upload identity) |
-| Local signed APK | `dist/release-models-signing-publication/app-release.apk` (inspection and emulator verification only; do not upload an APK) |
-| Release-targeted test APK (evidence only) | `dist/release-models-signing-publication/app-release-androidTest.apk`, 859,448 bytes / `7caae0c7079d006e0754f44bdf76ed769128569e170f422b8f26b305dd6efdd1`; `PrivateSourceScopeTest` `OK (1 test)` in the non-debuggable `app.pristinepage` process |
+| Version name / code | `0.19.0` / `38` |
+| Source identity for the artifact | metadata build commit `e99ad9468ec94def8e6a6416a4af8801bb288aba` (one commit above public source `9b2f598f`; the only difference is the packaged `SOURCE-OFFER.txt`); AAB SHA-256 `601ef25f5079011981c1c910133cc3a9b7194a5b4957720557e7ced357274d68` |
+| Candidate | the integrated `integration/release-0.19.0-publication` history recorded in [`README.md`](README.md) and [`METADATA-OFFER-REBUILD.md`](METADATA-OFFER-REBUILD.md) |
+| AAB path (retained artifact) | `dist/release-publication-9b2f598f-offer-e99ad946/app-release.aab` |
+| AAB bytes / SHA-256 | 289,372,947 / `601ef25f5079011981c1c910133cc3a9b7194a5b4957720557e7ced357274d68` (the hash is the upload identity) |
+| Local signed APK | `dist/release-publication-9b2f598f-offer-e99ad946/app-release.apk`, 303,553,679 bytes / `c435300f78a07d23464583a257ce5ad6fca81f629e29fae3269a30cc661cab89` (inspection and emulator verification only; do not upload an APK) |
+| Release-targeted test APK (evidence only) | **Not built for 0.19.0.** The prior 0.18.0 test APK `7caae0c7…` is historical and is not evidence for this artifact. |
 | Upload certificate SHA-256 | `DA:24:83:57:62:B5:EF:53:8A:E8:C5:06:4E:2C:9F:83:25:3E:7D:03:7F:DF:54:37:EB:E8:39:91:AD:2D:90:E1` |
 | Upload key alias | `pristinepage-upload` |
 | Signing model | Play App Signing: this is the upload key; Google holds the app signing key |
@@ -22,9 +22,9 @@ The AAB and APK are local artifacts. They are not in Git, `.local-evidence`, a p
 
 ## Before upload
 
-1. **Publish the exact corresponding source and rebuild before upload.** The packaged `assets/notices/SOURCE-OFFER.txt` currently names only the public base commit and is a template. Publish the exact final public commit (or the release patch series), substitute it in `SOURCE-OFFER.txt`, then rebuild the signed AAB/APK, re-verify the four models/notices/signature, regenerate the receipts and hash, and obtain a fresh release-boundary review. Do not upload the current AAB with the template offer or a substituted asset that was not rebuilt.
-2. Confirm the rebuilt AAB hash and the upload certificate fingerprint in [`RELEASE-IDENTITY.md`](RELEASE-IDENTITY.md) match the file about to be uploaded. Do not upload a rebuilt byte stream under the old receipt.
-3. Confirm the version code `37` is unused in the Play Console for `app.pristinepage`. If the binary changes, use a higher code and a new receipt; never reuse a version code for different bytes.
+1. **Keep the offer synchronized with the final published commit.** The packaged `assets/notices/SOURCE-OFFER.txt` now names public source `9b2f598f` and discloses the metadata-only build commit `e99ad946`. Before upload, publish the exact build commit (or publish a final commit, substitute it and rebuild), then re-verify the four models/notices/signature, regenerate receipts and obtain a fresh release-boundary review. Do not upload a byte stream whose offer no longer matches the published source.
+2. Confirm the rebuilt AAB hash `601ef25f…` and the upload certificate fingerprint in [`METADATA-OFFER-REBUILD.md`](METADATA-OFFER-REBUILD.md) match the file about to be uploaded. Do not upload a rebuilt byte stream under the old receipt.
+3. Confirm version code `38` is unused in the Play Console for `app.pristinepage`. If the binary changes, use a higher code and a new receipt; never reuse a version code for different bytes.
 4. Confirm the operator has an offline recovery copy of the upload keystore and password. The workstation copy is not a backup.
 5. Confirm the four models are present in the rebuilt AAB and the upload certificate is the publication key, not the debug key. The fresh release-boundary review records the checks.
 6. Read the release-package evidence and remaining limits below before promising testers the neural methods. The API 28 private-store defect is closed; API 26/27 export and the GC persisted-recipe limit remain open.
@@ -51,7 +51,7 @@ The AAB and APK are local artifacts. They are not in Git, `.local-evidence`, a p
 
 ## Release-package evidence and remaining limits
 
-The signed package installs and launches on the tested LDPlayer API 28 guest with no `INTERNET` permission and opens its private library without `private_store_open_failed`. On that release package, a synthetic page was imported, saved, reopened, edited with the UVDoc neural curved correction and the DocQuad neural page detection, the GC illumination card was exposed and Medium was selected, and a JPEG was exported with a verified destination copy. The release-targeted `PrivateSourceScopeTest` also passed `OK (1 test)` inside the non-debuggable `app.pristinepage` process. The API 28 private-store defect recorded in the standard-neural-UI handoff is closed by the private release source; detail is in [`RELEASE-IDENTITY.md`](RELEASE-IDENTITY.md) and [`receipts/device-evidence.txt`](receipts/device-evidence.txt).
+The rebuilt signed package installs and launches on the tested LDPlayer API 28 guest with no `INTERNET` permission and opens its private library without `private_store_open_failed`. On that release package, a synthetic page was imported, saved and reopened, GC Neural medium and UVDoc persisted across restarts, DocQuad four-corner detection was accepted and saved, and a JPEG was exported with a verified destination copy. No 0.19.0 release-targeted test APK was built; the prior `PrivateSourceScopeTest` evidence belongs to the historical 0.18.0 package and is not claimed here. The API 28 private-store defect recorded in the standard-neural-UI handoff is closed by the private release source; detail is in [`METADATA-OFFER-REBUILD.md`](METADATA-OFFER-REBUILD.md) and [`receipts/offer-rebuild/device-proof.md`](receipts/offer-rebuild/device-proof.md).
 
 This is not a general release-quality claim. The proof is one synthetic page set on one LDPlayer API 28 emulator. Do not claim GC persisted-recipe fidelity (the persisted album recipe after the later save is UVDoc), API 26/27 PDF readback, PNG export, representative-page fidelity, physical performance, thermal or OEM behavior. Testers on other supported APIs must record their own results and any API-specific failure.
 
@@ -72,7 +72,7 @@ The base module is above the 200 MB advisory threshold. Play may show a non-bloc
 - Internal testing does not imply a production rollout.
 - A closed-testing requirement for a new personal developer account may apply before production access; recheck the current Play Console requirement at submission.
 - Production rollout, staged percentages and any halt/rollback decision require a separate authorization and the current [`TESTING-AND-ROLLOUT.md`](TESTING-AND-ROLLOUT.md) gates.
-- Do not reuse version code 37 for a different binary; do not reuse this receipt after a rebuild.
+- Do not reuse version code 38 for a different binary; do not reuse this receipt after a rebuild.
 
 ## Open operator actions
 

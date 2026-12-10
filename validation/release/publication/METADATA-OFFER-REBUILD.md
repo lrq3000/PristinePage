@@ -1,6 +1,6 @@
 # 0.19.0 corresponding-source metadata rebuild
 
-Status: **local signed rebuild prepared; publication remains unauthorized and the candidate is not upload-ready.** This record covers the metadata-only rebuild that replaces the packaged source-offer template. It does not claim legal clearance, an independent release-boundary review, a Play Console upload or a published release.
+Status: **integrated local signed rebuild prepared; publication remains unauthorized and the candidate is not upload-ready.** This record covers the metadata-only rebuild that replaces the packaged source-offer template, now integrated with the release publication-asset gate. It does not claim legal clearance, an independent release-boundary verdict, a Play Console upload or a published release.
 
 ## Source offer and commit offset
 
@@ -22,7 +22,7 @@ The offer names the final public source commit and states that the signed artifa
 | Signed release AAB | `dist/release-publication-9b2f598f-offer-e99ad946/app-release.aab` | 289,372,947 | `601ef25f5079011981c1c910133cc3a9b7194a5b4957720557e7ced357274d68` |
 | Signed release APK | `dist/release-publication-9b2f598f-offer-e99ad946/app-release.apk` | 303,553,679 | `c435300f78a07d23464583a257ce5ad6fca81f629e29fae3269a30cc661cab89` |
 
-Both archives were built from `e99ad946` with the same four hash-pinned models, the retained OCR stage and the existing publication upload key. The AAB is the upload-shaped artifact; the APK is the local verification/install shape.
+Both archives were built from `e99ad946` with the same four hash-pinned models, the retained OCR stage and the existing publication upload key. The AAB is the upload-shaped artifact; the APK is the local verification/install shape. The later CI/docs/pin commits do not change the packaged application bytes; the only `app/` change is the gate's build-script verification task.
 
 ## Verification performed
 
@@ -32,7 +32,8 @@ Both archives were built from `e99ad946` with the same four hash-pinned models, 
 - 87 app notice files; no unexpected notice or model-like entry.
 - No `INTERNET` or `ACCESS_NETWORK_STATE` permission in the APK manifest or permission dump.
 - `zipalign -c -P 16 -v 4`: `Verification successful`.
-- The implemented publication-asset gate was exercised against a temporary manifest whose only delta is the substituted offer pin: source 87 notices; AAB and APK 4 models and 87 notices. The canonical `required-publication-assets.json` on `ci/release-publication-assets` still pins the pre-substitution offer, so that one pin must be updated when the branches are integrated. This is a validation-wiring follow-up, not an artifact defect.
+- The implemented publication-asset gate is exercised against the integrated canonical manifest: source 87 notices; AAB and APK 4 models and 87 notices. The canonical `required-publication-assets.json` pins the substituted offer at 1,516 bytes and `26825b02...`.
+- Entry-level comparison with the accepted `9b2f598f` pair: 723 AAB entries and 715 APK entries are unchanged; only the offer and the signature metadata differ.
 
 ## Clean-install API 28 proof
 
@@ -48,14 +49,17 @@ The proof is one synthetic page set on one LDPlayer API 28 emulator. It is funct
 - [`receipts/offer-rebuild/aab-summary.json`](receipts/offer-rebuild/aab-summary.json) and [`receipts/offer-rebuild/apk-summary.json`](receipts/offer-rebuild/apk-summary.json) — archive inventories, model and notice totals.
 - [`receipts/offer-rebuild/SOURCE-OFFER.source.txt`](receipts/offer-rebuild/SOURCE-OFFER.source.txt), [`.aab.txt`](receipts/offer-rebuild/SOURCE-OFFER.aab.txt) and [`.apk.txt`](receipts/offer-rebuild/SOURCE-OFFER.apk.txt) — byte-identical offer copies from source and both archives.
 - [`receipts/offer-rebuild/SHA256SUMS`](receipts/offer-rebuild/SHA256SUMS) — verified hashes for this receipt set.
+- [`receipts/offer-rebuild/canonical-source-check.txt`](receipts/offer-rebuild/canonical-source-check.txt), [`canonical-aab-check.txt`](receipts/offer-rebuild/canonical-aab-check.txt) and [`canonical-apk-check.txt`](receipts/offer-rebuild/canonical-apk-check.txt) — canonical pin gate results.
+- [`receipts/offer-rebuild/canonical-focused-tests.txt`](receipts/offer-rebuild/canonical-focused-tests.txt) and [`canonical-full-tests.txt`](receipts/offer-rebuild/canonical-full-tests.txt) — 9 focused and 27 full tests (1 skipped).
+- [`receipts/offer-rebuild/artifact-tree.json`](receipts/offer-rebuild/artifact-tree.json) — build-commit ancestry, offer identity and artifact/tree comparison.
 
 Raw UI dumps, screenshots, full logcat and the exported JPEG remain in the ignored `.local-evidence/release-0.19.0-substituted/` store.
 
 ## Open gates
 
-1. The canonical publication-asset manifest must replace the old offer pin with `26825b02...` after integration, then the final artifact check must be rerun.
+1. The canonical publication-asset manifest pins the substituted offer at 1,516 bytes and `26825b02...`; the source and artifact checks pass. Keep that pin synchronized if the offer or build commit changes.
 2. The final public commit substitution decision remains with the release owner: this rebuild names `9b2f598f` and discloses the one-commit metadata offset; it does not name `e99ad946` or a release tag.
-3. No independent release-boundary review of the 0.19.0 rebuild has been performed.
+3. No independent release-boundary verdict is recorded in this document yet; the integration boundary review is commissioned separately.
 4. Legal review of model and ported-code provenance remains deferred; the packaged notices are not a clearance.
 5. Play Console upload, App Signing enrollment, store assets, privacy-policy hosting, API 26/27 export and PNG scope remain separate gates.
 6. No push, merge, tag, upload or version bump is included.

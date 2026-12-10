@@ -1,0 +1,7 @@
+package: app.pristinepage
+uses-permission: name='android.permission.CAMERA'
+uses-permission: name='android.permission.WAKE_LOCK'
+uses-permission: name='android.permission.RECEIVE_BOOT_COMPLETED'
+uses-permission: name='android.permission.FOREGROUND_SERVICE'
+permission: app.pristinepage.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION
+uses-permission: name='app.pristinepage.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'

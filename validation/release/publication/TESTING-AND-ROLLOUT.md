@@ -22,7 +22,7 @@ A new personal Play developer account may be subject to a closed-testing require
 - [x] Sign the exact AAB/APK with the upload key; verify with `apksigner` and `jarsigner`; no debug signer.
 - [x] Prepare [`INTERNAL-TRACK.md`](INTERNAL-TRACK.md) with the exact artifact, tester setup, data-safety/content-rating reuse, privacy-policy hosting and app-size note.
 - [ ] Resolve or explicitly disposition the remaining release blockers in [`README.md`](README.md): the deferred legal review/final source commit, API 26/27 export and PNG scope. The API 28 release private-library defect is fixed by the private release source and release-tested; do not re-open it as a current blocker.
-- [ ] Upload to internal testing with a new version code only if the binary changes; do not reuse version code 37 for a different binary.
+- [ ] Upload to internal testing with a new version code only if the binary changes; do not reuse version code 38 for a different binary.
 - [ ] Complete App content: privacy policy URL, ads, app access, content rating, target audience, data safety, government/financial/health/news declarations.
 - [ ] Verify the store listing preview: title, short/full description, icon, screenshots, category, contact details.
 - [ ] Install from the internal track on a clean device/emulator and update over an older internal build. Confirm the application ID, version, signature and data behavior.
@@ -75,7 +75,7 @@ For every track action, record:
 
 ## Limits stated up front
 
-- The corrected signed T-12 APK (`ee101d9a…`) was installed on one LDPlayer API 28 guest; no Play Console upload or track run occurred. It launched in 797 ms, opened its private library without `private_store_open_failed`, ran a synthetic import/save/reopen journey, exercised UVDoc and DocQuad and the GC illumination UI gate, and exported a JPEG with a verified destination copy. The release-targeted `PrivateSourceScopeTest` passed `OK (1 test)` in the non-debuggable `app.pristinepage` process. This is one synthetic page set on one emulator; it is not a physical-performance, thermal, OEM or representative-page claim, and the persisted album recipe is UVDoc rather than a persisted-GC-fidelity claim.
+- The rebuilt signed T-12 APK (`c435300f…`, 303,553,679 bytes) was installed clean on one LDPlayer API 28 guest; no Play Console upload or track run occurred. It launched in 874 ms, opened its private library without `private_store_open_failed`, ran a synthetic import/save/reopen journey, persisted GC Neural medium and UVDoc across restarts, accepted and saved DocQuad four-corner detection, and exported a JPEG with a verified destination copy. No 0.19.0 release-targeted test APK was built; the prior 0.18.0 `PrivateSourceScopeTest` is historical. This is one synthetic page set on one emulator; it is not a physical-performance, thermal, OEM or representative-page claim.
 - Emulator/LDPlayer evidence is sufficient for feature validation under U-07, not for physical performance, thermal, OEM, representative-page fidelity or all-device compatibility.
 - The app has no telemetry, so production monitoring relies on Play Console vitals, system crash reporting and user reports; do not claim an in-app analytics dashboard.
 - The five draft screenshots are not a substitute for the final store asset review.

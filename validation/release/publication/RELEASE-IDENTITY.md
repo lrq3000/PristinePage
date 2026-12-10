@@ -1,6 +1,6 @@
 # Release identity and artifact record
 
-This record describes the exact signed, model-inclusive 0.19.0 publication candidate built for T-12. It is a local build/inspection record and an internal-testing input, not a Play Console upload or a published release. The packaged corresponding-source offer is still a template, so this candidate is not upload-ready.
+This record describes the exact signed, model-inclusive 0.19.0 publication candidate built for T-12. It is a local build/inspection record and an internal-testing input, not a Play Console upload or a published release. **This file records the accepted `9b2f598f` build. The integrated candidate's current artifact is the substituted-offer rebuild from `e99ad946`; its identity is in [`METADATA-OFFER-REBUILD.md`](METADATA-OFFER-REBUILD.md). In this `9b2f598f` build, the packaged corresponding-source offer was still a template, so this pre-substitution artifact is not upload-ready.**
 
 ## Candidate and build
 
@@ -31,7 +31,7 @@ gradlew.bat --offline --no-daemon --console=plain --max-workers=4 --dependency-v
   :app:bundleRelease :app:assembleRelease
 ```
 
-The verified model directory contained exactly the four files listed below. The publication task re-hashes every file on every build and fails closed on absence, length or digest mismatch. The app was not modified between the build and this record. The later release-CI commit adds a notice verifier and a build task; it is a validation/build-check descendant of `9b2f598f` and does not change packaged application bytes. No new release-targeted test APK was built for 0.19.0; the prior 0.18.0 test APK is historical.
+The verified model directory contained exactly the four files listed below. The publication task re-hashes every file on every build and fails closed on absence, length or digest mismatch. The app was not modified between the build and this record. The integrated CI/docs/pin commits add a notice verifier and a build-script dependency; they do not change the packaged application bytes of the `e99ad946` artifact. No new release-targeted test APK was built for 0.19.0; the prior 0.18.0 test APK is historical.
 
 ## Artifact hashes and sizes
 
@@ -41,6 +41,17 @@ The verified model directory contained exactly the four files listed below. The 
 | Signed release APK | `dist/release-publication-9b2f598f/app-release.apk` | 303,553,841 | `0ff755b449f81e71431fd5fc98cf3ef40183624d9fea96bd507416dbff7b018f` |
 
 The AAB is the upload-shaped artifact; the APK is the local verification/install shape. Both were signed with the same publication upload key. Raw artifacts are retained outside Git in `dist/release-publication-9b2f598f/`; the committed receipts identify them by hash and size. AAB/APK and evidence are also recorded in the ignored `.local-evidence/release-0.19.0/` store.
+
+### Integrated substituted-offer rebuild
+
+The integrated candidate's current artifact is the metadata-only rebuild from `e99ad946` (one commit above `9b2f598f`; the only difference is the packaged offer). Its exact identity is:
+
+| Artifact | Retained path | Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| Rebuilt AAB | `dist/release-publication-9b2f598f-offer-e99ad946/app-release.aab` | 289,372,947 | `601ef25f5079011981c1c910133cc3a9b7194a5b4957720557e7ced357274d68` |
+| Rebuilt APK | `dist/release-publication-9b2f598f-offer-e99ad946/app-release.apk` | 303,553,679 | `c435300f78a07d23464583a257ce5ad6fca81f629e29fae3269a30cc661cab89` |
+
+The rebuilt offer is 1,516 bytes / `26825b021b217fc1fda253a61e1fa4aa91a529f5b939c45ac24f2021a28a06f8`, byte-identical in source, AAB and APK. It names public source `9b2f598f`, repository `https://github.com/lrq3000/PristinePage`, version 0.19.0/38 and discloses the one-commit metadata offset. The full rebuild proof and open gates are in [`METADATA-OFFER-REBUILD.md`](METADATA-OFFER-REBUILD.md) and [`receipts/offer-rebuild/`](receipts/offer-rebuild/). The `9b2f598f` pair above remains the accepted pre-substitution build.
 
 AAB inventory: 727 entries; 289,231,989 compressed bytes; 536,562,222 uncompressed bytes; base module 275,362,736 compressed bytes and 499,912,794 uncompressed bytes. APK inventory: 719 entries; 303,362,217 compressed bytes; 500,214,480 uncompressed bytes. Full entry lists and per-entry SHA-256 values are in [`receipts/aab-entries.tsv`](receipts/aab-entries.tsv) and [`receipts/apk-entries.tsv`](receipts/apk-entries.tsv).
 
@@ -64,7 +75,7 @@ The AAB carries `META-INF/PRISTINE.SF`, `META-INF/PRISTINE.RSA` and `META-INF/MA
 
 ## Merged manifest and permissions
 
-The merged release manifest is preserved at [`receipts/merged-release-manifest.xml`](receipts/merged-release-manifest.xml), SHA-256 `d528bf6adaad540f6dfd84640492f43395b3b796aed08a7c88f21bf4d7fa95cf`. It declares package `app.pristinepage`, version 0.19.0 / code 38, minSdk 26 and targetSdk 36. `aapt2` badging and permission dumps are in [`receipts/aapt2-badging.txt`](receipts/aapt2-badging.txt) and [`receipts/aapt2-permissions.txt`](receipts/aapt2-permissions.txt).
+The merged release manifest is preserved at [`receipts/merged-release-manifest.xml`](receipts/merged-release-manifest.xml), SHA-256 `aec1ba7ca9861aeff3eabfc3d08bccf1ff6b1ffccf47c964227768054fd8deeb`. It declares package `app.pristinepage`, version 0.19.0 / code 38, minSdk 26 and targetSdk 36. `aapt2` badging and permission dumps are in [`receipts/aapt2-badging.txt`](receipts/aapt2-badging.txt) and [`receipts/aapt2-permissions.txt`](receipts/aapt2-permissions.txt).
 
 Declared permissions:
 
@@ -118,20 +129,22 @@ Only `arm64-v8a` is packaged; `ndk.abiFilters += "arm64-v8a"` in [`app/build.gra
 | Export | JPEG `pristinepage_2026-12-10_03-33-00_1.jpg`, 111,361 bytes, SHA-256 `1e478bd822f81561df70818f258c698967fe3e4793b869a4e8364e41a489e4e9`, 640×480; UI “The destination copy was saved and verified.” |
 | Logcat | App-only log 59,668 bytes: 0 `private_store_open_failed`, 0 `library-failed`, 0 `atelier-save RESOURCE_LIMIT`, 0 `FATAL EXCEPTION`, 5 `OrtSession_run` entries |
 | Network | No `INTERNET` or `ACCESS_NETWORK_STATE` in the installed package's requested permissions or `aapt2` dump |
-| Guest shutdown | Stopped and released after evidence; `isrunning=stop`; player 82636 and VM 95920 exited; guest disk 5,621,837,820 bytes retained for operator cleanup; no `remove` performed |
-| Host tests | Focused release-asset tests 7/7; full `validation/release` suite 25 tests OK, 1 skipped; no full app unit/lint suite was rerun for 0.19.0, but the publication build ran `lintVitalRelease` successfully |
+| Guest shutdown | Stopped and released after evidence; `isrunning=stop`; player 82636 and VM 95920 exited; guest disk grew from 5,621,837,820 bytes at this proof to 6,909,750,452 bytes after the rebuilt proof and is retained for operator cleanup; no `remove` performed |
+| Host tests | Integrated focused release-asset tests 9/9; full `validation/release` suite 27 tests OK, 1 skipped; no full app unit/lint suite was rerun for 0.19.0, but the publication build ran `lintVitalRelease` successfully |
 
 The exact device journey, raw-capture names, UI dumps and logcat references are in [`receipts/device-evidence.txt`](receipts/device-evidence.txt). The raw captures are in `.local-evidence/release-0.19.0/` (ignored). The 0.19.0 proof did not use a new release-targeted test APK; the prior 0.18.0 `PrivateSourceScopeTest` evidence is historical and is not claimed for this artifact.
 
 ## Source offer
 
-The packaged `assets/notices/SOURCE-OFFER.txt` is 1,860 bytes with SHA-256 `e1319c9ca12ceffb63eba95ea57b282bd796001ebec59a3f2719785d1c150184`, identical in source, AAB and APK. It names the public repository `https://github.com/lrq3000/PristinePage`, the historical branch `feat/release-models-signing` and public base `b8bcc94c4d40b4dbb4aecce655a13f42fde0352a`. It does **not** name the 0.19.0 artifact source `9b2f598f` or a final release tag. It is a template, not an upload-ready corresponding-source offer. The required substitution is the exact final public commit (or exact release patch series) in `SOURCE-OFFER.txt`, followed by a rebuild, re-sign, fresh hashes and receipts, and a fresh release-boundary review. Detail: [`receipts/source-offer-state.md`](receipts/source-offer-state.md).
+The packaged `assets/notices/SOURCE-OFFER.txt` in the `9b2f598f` build is 1,860 bytes with SHA-256 `e1319c9ca12ceffb63eba95ea57b282bd796001ebec59a3f2719785d1c150184`, identical in source, AAB and APK. It names the public repository `https://github.com/lrq3000/PristinePage`, the historical branch `feat/release-models-signing` and public base `b8bcc94c4d40b4dbb4aecce655a13f42fde0352a`. It does **not** name the 0.19.0 artifact source `9b2f598f` or a final release tag. It is a template, not an upload-ready corresponding-source offer. The required substitution is the exact final public commit (or exact release patch series) in `SOURCE-OFFER.txt`, followed by a rebuild, re-sign, fresh hashes and receipts, and a fresh release-boundary review. Detail: [`receipts/source-offer-state.md`](receipts/source-offer-state.md).
+
+The integrated candidate supersedes this offer section for the rebuilt artifact: `METADATA-OFFER-REBUILD.md` and `receipts/offer-rebuild/` record the `e99ad946` rebuild whose packaged offer is 1,516 bytes with SHA-256 `26825b021b217fc1fda253a61e1fa4aa91a529f5b939c45ac24f2021a28a06f8`. The historical `9b2f598f` copy remains exactly as described above.
 
 ## Release defects and limits
 
 1. **No Play Console upload or app-signing enrollment.** The upload key exists locally; Google has not enrolled the app or issued an app signing certificate.
 2. **Legal review is deferred.** The notices are packaged and the provenance record is present, but no independent legal clearance is claimed.
-3. **The packaged source offer is a template.** The final public corresponding-source commit substitution, rebuild, re-sign, fresh receipts and fresh review have not been completed for this artifact.
+3. **The packaged source offer is a template in this `9b2f598f` build.** The integrated rebuilt artifact supersedes it; the final public-commit decision and fresh boundary review remain open for the integrated candidate.
 4. **API 26/27 export readback is refused.** T-11 records that PDF readback is refused on API 26/27 while `minSdk` is 26. The app therefore installs on API 26/27 but the export journey is not supported there. See [`validation/ui/t11-pdf-share-receipt.md`](../../ui/t11-pdf-share-receipt.md).
 5. **PNG export is absent.** The UI offers JPEG, image ZIP and PDF; T-11 acceptance covers those formats. PRD FR-12 names JPEG and PNG. Do not advertise PNG.
 6. **The camera feature is implicitly required for Play filtering** because of the `CAMERA` permission, despite `camera.any` being optional.
@@ -140,7 +153,7 @@ The packaged `assets/notices/SOURCE-OFFER.txt` is 1,860 bytes with SHA-256 `e131
 9. **The GC, UVDoc and DocQuad proofs are functional gates, not quality measurements.** GC is UI/provider plus persisted Neural medium; UVDoc is selection plus persisted recipe; DocQuad is four-corner detection and accepted/saved frame. The verified export is a single-page 640×480 JPEG.
 10. **`largeHeap="true"`** is declared for image processing. It is intentional and visible here; it is not a memory-safety proof or a performance measurement.
 11. **No new 0.19.0 release-targeted test APK.** The prior 0.18.0 test evidence is historical; the 0.19.0 proof is the clean-install device journey above.
-12. **Guest storage is retained.** The guest is stopped and released; its 5,621,837,820-byte disk remains for operator cleanup. No remove was performed.
+12. **Guest storage is retained.** The guest is stopped and released; its current 6,909,750,452-byte disk remains for operator cleanup. No remove was performed.
 
 The API 28 `private_store_open_failed` defect remains closed by the earlier release-private-store fix; the clean install opened the library on 0.19.0.
 

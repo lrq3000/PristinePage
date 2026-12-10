@@ -6,13 +6,13 @@ This record ties the Play Console declarations to the exact merged release manif
 
 | Setting | Value | Exact reference |
 | --- | --- | --- |
-| Application ID | `app.pristinepage` | [`app/build.gradle.kts`](../../../app/build.gradle.kts), line 20 |
-| Namespace | `app.pristinepage` | [`app/build.gradle.kts`](../../../app/build.gradle.kts), line 16 |
-| Version name | `0.18.0` | [`gradle/libs.versions.toml`](../../../gradle/libs.versions.toml), line 9 |
-| Version code | `37` | [`gradle/libs.versions.toml`](../../../gradle/libs.versions.toml), line 10 |
-| Minimum SDK | 26 | [`gradle/libs.versions.toml`](../../../gradle/libs.versions.toml), line 5; applied at [`app/build.gradle.kts`](../../../app/build.gradle.kts), line 21 |
-| Target SDK | 36 | [`gradle/libs.versions.toml`](../../../gradle/libs.versions.toml), line 7; applied at line 22 |
-| Compile SDK | 37 | [`gradle/libs.versions.toml`](../../../gradle/libs.versions.toml), line 6; applied at line 17 |
+| Application ID | `app.pristinepage` | [`app/build.gradle.kts`](../../../app/build.gradle.kts), line 112 |
+| Namespace | `app.pristinepage` | [`app/build.gradle.kts`](../../../app/build.gradle.kts), line 108 |
+| Version name | `0.19.0` | [`gradle/libs.versions.toml`](../../../gradle/libs.versions.toml), line 9 |
+| Version code | `38` | [`gradle/libs.versions.toml`](../../../gradle/libs.versions.toml), line 10 |
+| Minimum SDK | 26 | [`gradle/libs.versions.toml`](../../../gradle/libs.versions.toml), line 5; applied at [`app/build.gradle.kts`](../../../app/build.gradle.kts), line 113 |
+| Target SDK | 36 | [`gradle/libs.versions.toml`](../../../gradle/libs.versions.toml), line 7; applied at line 114 |
+| Compile SDK | 37 | [`gradle/libs.versions.toml`](../../../gradle/libs.versions.toml), line 6; applied at line 109 |
 | Build Tools | 36.0.0 | [`gradle/libs.versions.toml`](../../../gradle/libs.versions.toml), line 8 |
 | AGP | 9.1.1 | [`gradle/libs.versions.toml`](../../../gradle/libs.versions.toml), line 2 |
 | Kotlin / KSP | 2.3.21 / 2.3.14 | [`gradle/libs.versions.toml`](../../../gradle/libs.versions.toml), lines 3–4 |

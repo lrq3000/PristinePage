@@ -43,12 +43,12 @@ The release build uses the upload key only. Play App Signing re-signs the distri
 Run after the build, with the build-tools and JDK already installed:
 
 ```text
-apksigner verify --print-certs dist/release-models-signing-publication/app-release.apk
-jarsigner -verify -verbose -certs dist/release-models-signing-publication/app-release.aab
+apksigner verify --print-certs dist/release-publication-9b2f598f-offer-e99ad946/app-release.apk
+jarsigner -verify -verbose -certs dist/release-publication-9b2f598f-offer-e99ad946/app-release.aab
 keytool -list -v -keystore <operator-secret-dir>/pristinepage-upload.p12 -alias pristinepage-upload
 ```
 
-The exact local commands, artifact hashes, certificate digest and signer count are recorded in [`RELEASE-IDENTITY.md`](RELEASE-IDENTITY.md) and [`receipts/`](receipts/). Passwords are supplied through `-storepass:env` or the untracked properties file, never on a logged command line.
+The exact local commands, artifact hashes, certificate digest and signer count are recorded in [`METADATA-OFFER-REBUILD.md`](METADATA-OFFER-REBUILD.md), [`RELEASE-IDENTITY.md`](RELEASE-IDENTITY.md) and [`receipts/`](receipts/). Passwords are supplied through `-storepass:env` or the untracked properties file, never on a logged command line.
 
 ## Separation rules
 
@@ -64,6 +64,6 @@ The exact local commands, artifact hashes, certificate digest and signer count a
 | --- | --- |
 | Production/upload key creation | **Done** — upload key created outside the repository |
 | Play Console app record and App Signing enrollment | **Not performed**; operator action at internal-track upload |
-| Signed upload AAB | **Done locally** — exact hash in `RELEASE-IDENTITY.md` |
+| Signed upload AAB | **Done locally** — the rebuilt upload-shaped AAB is 289,372,947 bytes / `601ef25f5079011981c1c910133cc3a9b7194a5b4957720557e7ced357274d68`; the accepted pre-substitution `6178337f…` build is historical |
 | Key custody and recovery plan | **Local restricted copy created**; offline operator backup still required |
 | Play Console upload and publication | **Not performed and not authorized** |

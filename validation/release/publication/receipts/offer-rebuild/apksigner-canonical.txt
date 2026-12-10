@@ -1,0 +1,14 @@
+Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): true
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Verified for SourceStamp: false
+Number of signers: 1
+Signer #1 certificate DN: CN=PristinePage Upload, O=PristinePage
+Signer #1 certificate SHA-256 digest: da24835762b5ef538ae8c5064e2c9f83253e7d037fdf5437ebe83991ad2d90e1
+Signer #1 certificate SHA-1 digest: 52e891cf374a9249ca47224234cdcd9c8b931d41
+Signer #1 certificate MD5 digest: 9b4fe71b7dac5c7cd3c69cd4f4953627
+Signer #1 key algorithm: RSA
+Signer #1 key size (bits): 4096

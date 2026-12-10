@@ -51,5 +51,12 @@
   },
   "alignment": "zipalign -c -P 16 -v 4: Verification successful",
   "networkPermissions": "none",
-  "dist": "dist/release-publication-9b2f598f-offer-e99ad946"
+  "dist": "dist/release-publication-9b2f598f-offer-e99ad946",
+  "canonicalGate": {
+    "source": "publication notice source verified: 87 notices",
+    "aab": "publication artifact verified: 4 models, 87 notices",
+    "apk": "publication artifact verified: 4 models, 87 notices",
+    "focused": "9 tests OK",
+    "full": "27 tests OK, 1 skipped"
+  }
 }

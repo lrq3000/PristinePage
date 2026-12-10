@@ -25,6 +25,14 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MANIFEST = ROOT / "validation/release/publication/required-publication-assets.json"
 DEFAULT_ASSETS = ROOT / "app/src/main/assets"
 MODEL_SUFFIXES = (".onnx", ".ort")
+# These files carry the application licence, the corresponding-source offer and the
+# notice index. A manifest that omits one of them must fail even if the source tree
+# and manifest were changed together; the exact-pin policy alone cannot detect that.
+MANDATORY_NOTICES = frozenset({
+    "assets/notices/SOURCE-OFFER.txt",
+    "assets/notices/LICENSE-AGPL-3.0.txt",
+    "assets/notices/NOTICE-INDEX.txt",
+})
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -79,6 +87,11 @@ def load_manifest(path=DEFAULT_MANIFEST):
         raise PublicationBundleError("a path is listed as both a model and a notice")
     if not models or not notices:
         raise PublicationBundleError("publication asset manifest must list models and notices")
+    notice_paths = {entry["path"] for entry in notices}
+    missing = MANDATORY_NOTICES - notice_paths
+    if missing:
+        raise PublicationBundleError(
+            f"mandatory notice missing from manifest: {', '.join(sorted(missing))}")
     return {"models": models, "notices": notices}
 
 

@@ -8,11 +8,18 @@ import unittest
 import zipfile
 
 from verify_publication_assets import (
+    DEFAULT_MANIFEST,
     PublicationBundleError,
     load_manifest,
     verify_archive,
     verify_source_notices,
 )
+
+MANDATORY_NOTICES = {
+    "assets/notices/SOURCE-OFFER.txt",
+    "assets/notices/LICENSE-AGPL-3.0.txt",
+    "assets/notices/NOTICE-INDEX.txt",
+}
 
 
 def pin(path, data):
@@ -112,6 +119,20 @@ class PublicationBundleTest(unittest.TestCase):
                 "notices": [pin("notices/a.txt", b"a")],
             }), encoding="utf-8")
             with self.assertRaisesRegex(PublicationBundleError, "path"):
+                load_manifest(path)
+
+    def test_canonical_manifest_includes_mandatory_notices(self):
+        paths = {entry["path"] for entry in load_manifest()["notices"]}
+        self.assertTrue(MANDATORY_NOTICES <= paths, MANDATORY_NOTICES - paths)
+
+    def test_manifest_refuses_coordinated_mandatory_notice_deletion(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "manifest.json"
+            data = json.loads(DEFAULT_MANIFEST.read_text(encoding="utf-8"))
+            data["notices"] = [entry for entry in data["notices"]
+                               if entry["path"] != "assets/notices/SOURCE-OFFER.txt"]
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaisesRegex(PublicationBundleError, "mandatory|SOURCE-OFFER"):
                 load_manifest(path)
 
 
