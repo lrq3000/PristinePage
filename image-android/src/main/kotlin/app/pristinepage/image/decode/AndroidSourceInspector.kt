@@ -215,8 +215,11 @@ internal object SourceDecodePolicy {
     /**
      * API 26/27 identity for the BitmapFactory fallback. It is deliberately a
      * distinct policy prefix: pixels produced by the legacy codec must never be
-     * mistaken for ImageDecoder output, and an upgrade to API 28 must re-decode
-     * rather than reuse the stored identity.
+     * mistaken for ImageDecoder output. On API 28+ the legacy identity is
+     * intentionally refused with `source_conversion_unavailable`; a source
+     * imported on API 26/27 requires an explicit re-import or re-decode
+     * migration before it can be used on a newer platform. No automatic
+     * identity rewrite exists.
      */
     fun legacyFingerprint(sdk: Int, build: String): String =
         "$LEGACY_BITMAPFACTORY/api$sdk/${buildPrefix(build)}/srgb-straight-white-exif-v1"

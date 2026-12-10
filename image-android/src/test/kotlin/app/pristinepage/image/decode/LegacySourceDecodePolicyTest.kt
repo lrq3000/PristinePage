@@ -59,6 +59,22 @@ class LegacySourceDecodePolicyTest {
         assertEquals("source_conversion_unavailable", failure.error.safeMessageKey)
     }
 
+    @Test fun portablePixelsRejectACrossCodecIdentityEvenWhenPixelsMatch() {
+        val pixels = ByteArray(3 * 2 * 3) { ((it * 5) and 255).toByte() }
+        RgbImage(3, 2, 9, pixels).use { image ->
+            val legacy = SourceDecodePolicy.legacyFingerprint(26, build)
+            val strict = SourceDecodePolicy.fingerprint(28, build)
+            val hash = CanonicalSourcePixels.hash(image, legacy) {}
+            val recorded = inspection(legacy, mime = "image/png").copy(sourcePixelHash = hash)
+            val observed = inspection(strict, mime = "image/png")
+            assertFalse(PortableSourcePixels.proves(recorded, observed, image))
+            // Same-codec build movement remains pixel-verified, not rejected by build identity alone.
+            val strictHash = CanonicalSourcePixels.hash(image, strict) {}
+            val strictRecorded = inspection(strict, mime = "image/png").copy(sourcePixelHash = strictHash)
+            assertTrue(PortableSourcePixels.proves(strictRecorded, observed, image))
+        }
+    }
+
     @Test fun portablePixelsAcceptTheLegacyIdentityButRejectAProjectionSuffixOrWrongRaster() {
         val pixels = ByteArray(3 * 2 * 3) { ((it * 7) and 255).toByte() }
         RgbImage(3, 2, 9, pixels).use { image ->

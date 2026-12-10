@@ -53,7 +53,6 @@ internal class OrdinaryPngVerifier(private val budget: ImageAllocationBudget) {
         }
     }
 
-    @TargetApi(28)
     private fun compare(file: File, expected: RgbImage, encodedBytes: Long, checkpoint: () -> Unit): OrdinaryRasterDigest {
         checkpoint()
         return try {

@@ -40,6 +40,10 @@ internal object PortableSourcePixels {
             SourceDecodePolicy.PROFILED_SRGB -> profiled && (jpeg || inspection.mime == "image/png")
             else -> false
         }
-        return suffix.takeIf { known }
+        // The codec family is part of the policy. A legacy-recorded source must
+        // not satisfy a strict ImageDecoder observation merely because both
+        // suffixes are empty; requireReproducible and SourceDecoder already
+        // refuse that cross-codec reuse.
+        return if (known) codec + suffix else null
     }
 }
