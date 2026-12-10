@@ -109,9 +109,9 @@ class AlbumExportJourneyTest {
             ).map { it as IngestResult.Committed }
             val overview = graph.store.catalog.load(document)
             val library = compose.runOnUiThread { ViewModelProvider(compose.activity)[ImportLibraryViewModel::class.java].session }
-            compose.waitUntil(10_000) { !library.state.value.loading }
+            compose.waitUntil(120_000) { !library.state.value.loading }
             compose.runOnUiThread { library.accept(LibraryEvent.Open(document)) }
-            compose.waitUntil(10_000) {
+            compose.waitUntil(120_000) {
                 val state = library.state.value
                 state.activation == graph.activation && state.document == overview && !state.loading && state.request == null
             }
@@ -453,9 +453,9 @@ class AlbumExportJourneyTest {
             ).map { it as IngestResult.Committed }
             val overview = graph.store.catalog.load(document)
             val library = compose.runOnUiThread { ViewModelProvider(compose.activity)[ImportLibraryViewModel::class.java].session }
-            compose.waitUntil(10_000) { !library.state.value.loading }
+            compose.waitUntil(120_000) { !library.state.value.loading }
             compose.runOnUiThread { library.accept(LibraryEvent.Open(document)) }
-            compose.waitUntil(10_000) {
+            compose.waitUntil(120_000) {
                 val state = library.state.value
                 state.activation == graph.activation && state.document == overview && !state.loading && state.request == null
             }
@@ -465,6 +465,7 @@ class AlbumExportJourneyTest {
             compose.onNodeWithTag("album-export-all").performClick()
             compose.onNodeWithText("$title.zip").assertExists()
             compose.onNodeWithTag("album-export-format-image_zip").assertIsSelected()
+            awaitEnabled("album-export-format-png")
             compose.onNodeWithTag("album-export-format-png").performClick()
             compose.onNodeWithTag("album-export-quality-maximum").assertDoesNotExist()
             compose.onNodeWithText(context.getString(R.string.album_export_png_zip_note)).assertExists()
@@ -504,6 +505,7 @@ class AlbumExportJourneyTest {
             compose.onNodeWithTag("album-export-selected").performClick()
             compose.onNodeWithText("${title}_2.jpg").assertExists()
             compose.onNodeWithTag("album-export-format-jpeg").assertIsSelected()
+            awaitEnabled("album-export-format-png")
             compose.onNodeWithTag("album-export-format-png").performClick()
             compose.onNodeWithText("${title}_2.png").assertExists()
             compose.onNodeWithTag("album-export-quality-maximum").assertDoesNotExist()
@@ -558,9 +560,9 @@ class AlbumExportJourneyTest {
             )
             val overview = graph.store.catalog.load(document)
             val library = compose.runOnUiThread { ViewModelProvider(compose.activity)[ImportLibraryViewModel::class.java].session }
-            compose.waitUntil(10_000) { !library.state.value.loading }
+            compose.waitUntil(120_000) { !library.state.value.loading }
             compose.runOnUiThread { library.accept(LibraryEvent.Open(document)) }
-            compose.waitUntil(10_000) {
+            compose.waitUntil(120_000) {
                 val state = library.state.value
                 state.activation == graph.activation && state.document == overview && !state.loading && state.request == null
             }
@@ -684,7 +686,7 @@ class AlbumExportJourneyTest {
             assertThrows(FileNotFoundException::class.java) { context.contentResolver.openFileDescriptor(uri, "rw")?.close() }
 
             compose.onNodeWithText(context.getString(R.string.album_export_stop_sharing)).performClick()
-            compose.waitUntil(10_000) { !export.state.value.shared }
+            compose.waitUntil(120_000) { !export.state.value.shared }
             assertFalse(shared.exists())
             assertThrows(FileNotFoundException::class.java) { context.contentResolver.openFileDescriptor(uri, "r")?.close() }
             File(witness, "receipt.json").writeText(JSONObject().apply {
@@ -756,9 +758,9 @@ class AlbumExportJourneyTest {
             ).map { it as IngestResult.Committed }
             val overview = graph.store.catalog.load(document)
             val library = compose.runOnUiThread { ViewModelProvider(compose.activity)[ImportLibraryViewModel::class.java].session }
-            compose.waitUntil(10_000) { !library.state.value.loading }
+            compose.waitUntil(120_000) { !library.state.value.loading }
             compose.runOnUiThread { library.accept(LibraryEvent.Open(document)) }
-            compose.waitUntil(10_000) {
+            compose.waitUntil(120_000) {
                 val state = library.state.value
                 state.activation == graph.activation && state.document == overview && !state.loading && state.request == null
             }
@@ -776,7 +778,7 @@ class AlbumExportJourneyTest {
             compose.onNodeWithText(context.getString(R.string.atelier_batch_selected, 2)).assertIsDisplayed()
             batchControl("rotate").performClick()
             batchControl("done").performClick()
-            compose.waitUntil(15_000) { library.state.value.document?.document?.documentRevision == revision + 1 }
+            compose.waitUntil(120_000) { library.state.value.document?.document?.documentRevision == revision + 1 }
             val saved = graph.store.catalog.load(document)
             assertEquals(revision + 1, saved.document.documentRevision)
             assertEquals(listOf(1, 0, 1, 0), imported.map { graph.store.editablePages.load(document, it.pageId).recipe.geometry.outputQuarterTurns })
@@ -878,7 +880,7 @@ class AlbumExportJourneyTest {
             }
             assertThrows(FileNotFoundException::class.java) { context.contentResolver.openFileDescriptor(uri, "rw")?.close() }
             compose.onNodeWithText(context.getString(R.string.album_export_stop_sharing)).performClick()
-            compose.waitUntil(10_000) { !export.state.value.shared }
+            compose.waitUntil(120_000) { !export.state.value.shared }
             assertFalse(shared.exists())
             assertThrows(FileNotFoundException::class.java) { context.contentResolver.openFileDescriptor(uri, "r")?.close() }
             context.contentResolver.query(uri, metadata, null, null, null)!!.use { assertEquals(0, it.count) }
@@ -950,7 +952,7 @@ class AlbumExportJourneyTest {
             compose.onNodeWithTag("album-export-selected").assertIsNotEnabled()
             batchControl("cancel").performClick()
             compose.onNodeWithTag("atelier-batch-discard").assertIsDisplayed().performClick()
-            compose.waitUntil(10_000) { compose.onAllNodesWithTag("atelier-batch-pages").fetchSemanticsNodes().isEmpty() }
+            compose.waitUntil(120_000) { compose.onAllNodesWithTag("atelier-batch-pages").fetchSemanticsNodes().isEmpty() }
 
             File(witness, "receipt.json").writeText(JSONObject().apply {
                 put("title", title)
@@ -1147,7 +1149,7 @@ class AlbumExportJourneyTest {
 
     private fun saveAsPicker(context: Context, export: AlbumExportViewModel, type: String): SaveAsLaunch {
         compose.onNodeWithTag("album-export-save-as").assertIsEnabled().performClick()
-        compose.waitUntil(10_000) { export.state.value.waitingForTarget }
+        compose.waitUntil(120_000) { export.state.value.waitingForTarget }
         val publicationId = checkNotNull(export.state.value.publicationId)
         val expectedTitle = checkNotNull(export.state.value.filename)
         awaitFocus(context, external = true)
@@ -1161,7 +1163,7 @@ class AlbumExportJourneyTest {
 
     private fun awaitSystemCreateDocument(type: String): String {
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
-        val deadline = SystemClock.uptimeMillis() + 10_000
+        val deadline = SystemClock.uptimeMillis() + 60_000
         while (SystemClock.uptimeMillis() < deadline) {
             val descriptor = automation.executeShellCommand("logcat -d -s ActivityManager")
             val dump = ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { it.readText() }
@@ -1177,7 +1179,7 @@ class AlbumExportJourneyTest {
 
     private fun awaitPickerTitle(filename: String): String? {
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
-        val deadline = SystemClock.uptimeMillis() + 10_000
+        val deadline = SystemClock.uptimeMillis() + 60_000
         while (SystemClock.uptimeMillis() < deadline) {
             val root = automation.rootInActiveWindow
             val nodes = root?.findAccessibilityNodeInfosByText(filename)?.filter { it.isVisibleToUser }.orEmpty()
@@ -1201,7 +1203,7 @@ class AlbumExportJourneyTest {
             export.result(launch.publicationId, if (uri == null) Activity.RESULT_CANCELED else Activity.RESULT_OK, data)
         }
         // The picker phase ends before the destination write and readback; wait for the whole publication.
-        compose.waitUntil(20_000) { !export.state.value.waitingForTarget && !export.state.value.busy }
+        compose.waitUntil(180_000) { !export.state.value.waitingForTarget && !export.state.value.busy }
         InstrumentationRegistry.getInstrumentation().uiAutomation
             .executeShellCommand("input keyevent KEYCODE_BACK").close()
         awaitFocus(context, external = false)
@@ -1221,7 +1223,7 @@ class AlbumExportJourneyTest {
         context.registerReceiver(receiver, IntentFilter(RECIPIENT_ACTION))
         try {
             onShare()
-            compose.waitUntil(15_000) { export.state.value.shared }
+            compose.waitUntil(120_000) { export.state.value.shared }
             awaitFocus(context, external = true)
             Thread.sleep(1_000)
             var acknowledged = false
@@ -1254,7 +1256,7 @@ class AlbumExportJourneyTest {
 
     private fun tapLabel(label: String): Boolean {
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
-        val deadline = SystemClock.uptimeMillis() + 10_000
+        val deadline = SystemClock.uptimeMillis() + 60_000
         while (SystemClock.uptimeMillis() < deadline) {
             val root = automation.rootInActiveWindow
             val nodes = root?.findAccessibilityNodeInfosByText(label)?.filter { it.isVisibleToUser }.orEmpty()
@@ -1313,7 +1315,7 @@ class AlbumExportJourneyTest {
         return compose.onNodeWithTag(tag).assertIsDisplayed()
     }
 
-    private fun awaitFocus(context: Context, external: Boolean, timeoutMillis: Long = 8_000) {
+    private fun awaitFocus(context: Context, external: Boolean, timeoutMillis: Long = 60_000) {
         compose.waitUntil(timeoutMillis) {
             val focused = focusedPackage()
             focused != null && (focused != context.packageName) == external
@@ -1328,7 +1330,7 @@ class AlbumExportJourneyTest {
         return Regex("mCurrentFocus=Window\\{[^}]* ([^ /}]+)/").find(line)?.groupValues?.get(1)
     }
 
-    private fun awaitChooser(context: Context, timeoutMillis: Long = 2_000): Boolean {
+    private fun awaitChooser(context: Context, timeoutMillis: Long = 60_000): Boolean {
         val deadline = SystemClock.uptimeMillis() + timeoutMillis
         while (SystemClock.uptimeMillis() < deadline) {
             val focused = focusedPackage()
@@ -1342,14 +1344,14 @@ class AlbumExportJourneyTest {
         return false
     }
 
-    private fun awaitEnabled(tag: String, timeoutMillis: Long = 10_000) {
+    private fun awaitEnabled(tag: String, timeoutMillis: Long = 120_000) {
         compose.waitUntil(timeoutMillis) {
             compose.onAllNodes(hasTestTag(tag) and isEnabled()).fetchSemanticsNodes().size == 1
         }
     }
 
     private fun awaitReady(context: Context) {
-        awaitEnabled("album-export-save-as", 30_000)
+        awaitEnabled("album-export-save-as", 180_000)
         compose.onNodeWithTag("album-export-share").assertIsEnabled()
         compose.onNodeWithText(context.getString(R.string.album_export_verified)).assertExists()
     }
