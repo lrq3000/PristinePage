@@ -1,0 +1,6 @@
+Starting: Intent { cmp=app.pristinepage/.MainActivity }
+Status: ok
+Activity: app.pristinepage/.MainActivity
+TotalTime: 797
+WaitTime: 818
+Complete

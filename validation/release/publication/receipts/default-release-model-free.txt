@@ -1,0 +1,9 @@
+Historical shape check for the earlier package; not rerun for the private release source proof commit.
+Default release build (no publication property, no signing properties)
+Artifact: app-release-unsigned.apk
+Bytes: 241366134
+SHA-256: e32969b285f430c64a4e49469f7567f25302c98c95bfcf92c0bd0bd9cc523bbc
+DOES NOT VERIFY
+ERROR: Missing META-INF/MANIFEST.MF
+assets/models entries: []
+.onnx/.ort entries: []

@@ -113,6 +113,52 @@ REVIEWED_EMAIL_FALSE_POSITIVES = {
      b"app/src/test/kotlin/app/pristinepage/ocr/SavedOcrSchedulingTest.kt",
      "e31547e90b861521714e34b5ab19bdac2b5962a85d211df0c5efbea58a7d64e5"):
         b"this@" + b"SavedOcrSchedulingTest.page",
+    # The publication notice bundle reproduces unchanged third-party license
+    # credits, including the upstream bzip2 and Aspell contact lines inside the
+    # Apache Commons NOTICE texts. They are public license addresses on exact
+    # imported lines, not private data, and the license bytes must not be edited.
+    # Entries bind the squashed public source and the merge commit that adds the
+    # same lines relative to main.
+    ("00819e6db993bf6aeb9b4637fa86d1990750cc5f",
+     b"app/src/main/assets/notices/dependency-texts/sha256-0e529f7dd092a0c4675485e14c3f79b0c2855fc84830a5b2d79564ba89f71ee6.txt",
+     "7c98052339bd6c0b1f7deedc7bbad3612a474b0b62629d6c919f19c77f0deef8"):
+        b"kevina" + b"@" + b"gnu.org",
+    ("00819e6db993bf6aeb9b4637fa86d1990750cc5f",
+     b"app/src/main/assets/notices/dependency-texts/sha256-4b23560a504770a90d629fd835f4a2b70d775f8364a20c74b96392feeb6ae043.txt",
+     "74afb4c1d35aeafd9553353189b0e2189f5dd5f9442a117af0b42f417c85076d"):
+        b"jseward" + b"@" + b"acm.org",
+    ("00819e6db993bf6aeb9b4637fa86d1990750cc5f",
+     b"app/src/main/assets/notices/dependency-texts/sha256-791061c250425012443de2ebb80cfa6b4e7362bd3711a07f6d812bbfc0e43bd7.txt",
+     "7c98052339bd6c0b1f7deedc7bbad3612a474b0b62629d6c919f19c77f0deef8"):
+        b"kevina" + b"@" + b"gnu.org",
+    ("00819e6db993bf6aeb9b4637fa86d1990750cc5f",
+     b"app/src/main/assets/notices/dependency-texts/sha256-8fd9818130aa4f195e6d12ab38143d75d8736ac168f572efa0db6d1beafcd682.txt",
+     "7c98052339bd6c0b1f7deedc7bbad3612a474b0b62629d6c919f19c77f0deef8"):
+        b"kevina" + b"@" + b"gnu.org",
+    ("00819e6db993bf6aeb9b4637fa86d1990750cc5f",
+     b"app/src/main/assets/notices/dependency-texts/sha256-bcb83645cb4d1a46e551f21a53477b3f8b7518471480e1b6afe04a5f9fc3af80.txt",
+     "7c98052339bd6c0b1f7deedc7bbad3612a474b0b62629d6c919f19c77f0deef8"):
+        b"kevina" + b"@" + b"gnu.org",
+    ("a56c067c29f798deb66c1009af1dc10d466a99e1",
+     b"app/src/main/assets/notices/dependency-texts/sha256-0e529f7dd092a0c4675485e14c3f79b0c2855fc84830a5b2d79564ba89f71ee6.txt",
+     "7c98052339bd6c0b1f7deedc7bbad3612a474b0b62629d6c919f19c77f0deef8"):
+        b"kevina" + b"@" + b"gnu.org",
+    ("a56c067c29f798deb66c1009af1dc10d466a99e1",
+     b"app/src/main/assets/notices/dependency-texts/sha256-4b23560a504770a90d629fd835f4a2b70d775f8364a20c74b96392feeb6ae043.txt",
+     "74afb4c1d35aeafd9553353189b0e2189f5dd5f9442a117af0b42f417c85076d"):
+        b"jseward" + b"@" + b"acm.org",
+    ("a56c067c29f798deb66c1009af1dc10d466a99e1",
+     b"app/src/main/assets/notices/dependency-texts/sha256-791061c250425012443de2ebb80cfa6b4e7362bd3711a07f6d812bbfc0e43bd7.txt",
+     "7c98052339bd6c0b1f7deedc7bbad3612a474b0b62629d6c919f19c77f0deef8"):
+        b"kevina" + b"@" + b"gnu.org",
+    ("a56c067c29f798deb66c1009af1dc10d466a99e1",
+     b"app/src/main/assets/notices/dependency-texts/sha256-8fd9818130aa4f195e6d12ab38143d75d8736ac168f572efa0db6d1beafcd682.txt",
+     "7c98052339bd6c0b1f7deedc7bbad3612a474b0b62629d6c919f19c77f0deef8"):
+        b"kevina" + b"@" + b"gnu.org",
+    ("a56c067c29f798deb66c1009af1dc10d466a99e1",
+     b"app/src/main/assets/notices/dependency-texts/sha256-bcb83645cb4d1a46e551f21a53477b3f8b7518471480e1b6afe04a5f9fc3af80.txt",
+     "7c98052339bd6c0b1f7deedc7bbad3612a474b0b62629d6c919f19c77f0deef8"):
+        b"kevina" + b"@" + b"gnu.org",
 }
 LOCAL_PATH = re.compile(rb"(?:[a-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+|/(?:home|Users)/)[^\\/ \t\r\n`]+", re.I)
 COMMIT_TOKEN = re.compile(rb"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])", re.I)

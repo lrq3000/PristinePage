@@ -1,0 +1,19 @@
+DocQuad document-detection graph
+================================
+
+The DocQuad detector and its exported inference graph are distributed by the
+MakeACopy project. The maintainer declares the code and the exported model
+Apache-2.0. The full Apache License 2.0 text is in Apache-2.0.txt.
+
+Upstream: https://github.com/egdels/makeacopy
+Pinned source commit: 1041932d2c9906d3e907a1bbae59022e845a7e25
+Graph source path: app/src/main/assets/docquad/
+Packaged file: docquadnet256_trained_opset17.ort
+Packaged size: 13,404,960 bytes
+Packaged SHA-256: f0f2f52d7d79ff02d346c8f9d0c9e903407366aeea1747cdcff160c401e3e72a
+Upstream Git blob (not a SHA-256): 1cfaaf7ff3fdc04c29749f62051e961fe60accdc
+
+The graph runs through ONNX Runtime Android 1.32.0 on the CPU provider with one
+intra-op and one inter-op thread; no delegate or network path is used. This notice
+records the publisher's declaration and exact shipped bytes. It does not
+independently establish the training-data or trademark rights of the model.

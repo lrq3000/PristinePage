@@ -32,7 +32,9 @@ open class PristinePageApplication : Application() {
      * The classical pipeline remains the default.
      */
     protected open fun appearanceFactory(): (android.content.Context, ImageAllocationBudget) -> ProviderAppearanceRuntime? =
-        { context, _ -> GcdrNetAppearanceCpu(context.noBackupFilesDir.toPath().resolve("appearance-models")) }
+        { context, _ ->
+            GcdrNetAppearanceCpu.withBundledModels(context, context.noBackupFilesDir.toPath().resolve("appearance-models"))
+        }
 
     open val services: ApplicationServices by lazy { ApplicationServices(this, appearanceFactory()) }
     internal val atelierPreferences by lazy { AtelierPreferences(this) }

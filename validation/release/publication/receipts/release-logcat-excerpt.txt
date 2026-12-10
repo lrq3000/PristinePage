@@ -1,0 +1,23 @@
+PristinePage signed release logcat excerpt
+Guest: agent-pristinepage-batch-94ebea5ddec3, index 1, serial emulator-5556, API 28
+Target: app.pristinepage, 0.18.0 / 37, SHA-256 ee101d9a12a76b77caf9c8b9efb5d1c25cff1d08459eb4b660f1c87f5940e658
+No private_store_open_failed or library-failed entry was found in the release run or test log.
+
+Generic ONNX Runtime initialization/session close (00:53:34 and 01:02:42); this is not a GC-specific inference witness:
+12-10 00:53:34.864 V/libnb   ( 4730): enter native_bridge2_getTrampoline Java_ai_onnxruntime_OnnxRuntime_initialiseAPIBase, trampoline_addr 0x0
+12-10 00:53:34.864 V/libnb   ( 4730): enter native_bridge2_getTrampoline Java_ai_onnxruntime_OnnxRuntime_initialiseAPIBase__I, trampoline_addr 0x0
+12-10 00:53:34.865 V/libnb   ( 4730): enter native_bridge2_getTrampoline Java_ai_onnxruntime_OnnxRuntime_initialiseAPIBase, trampoline_addr 0x0
+12-10 00:53:34.865 V/libnb   ( 4730): enter native_bridge2_getTrampoline Java_ai_onnxruntime_OnnxRuntime_initialiseAPIBase__I, trampoline_addr 0x0
+12-10 01:02:42.588 V/libnb   ( 4730): enter native_bridge2_getTrampoline Java_ai_onnxruntime_OrtSession_closeSession__JJ, trampoline_addr 0x0
+12-10 01:02:42.590 V/libnb   ( 4730): enter native_bridge2_getTrampoline Java_ai_onnxruntime_OrtSession_closeSession, trampoline_addr 0x0
+12-10 01:02:42.590 V/libnb   ( 4730): enter native_bridge2_getTrampoline Java_ai_onnxruntime_OrtSession_closeSession__JJ, trampoline_addr 0x0
+12-10 01:02:42.590 V/libnb   ( 4730): enter native_bridge2_getTrampoline Java_ai_onnxruntime_OrtSession_closeSession, trampoline_addr 0x763912dbc5a0
+
+Release-targeted test process and result (01:21:25-27):
+12-10 01:21:26.974 I/AndroidJUnitRunner( 7303): newApplication app.pristinepage.PristinePageApplication
+12-10 01:21:27.079 I/TestRunner( 7303): started: appPrivateFilesDirectoryOpensInTheReleaseProcess(app.pristinepage.PrivateSourceScopeTest)
+12-10 01:21:27.227 I/TestRunner( 7303): finished: appPrivateFilesDirectoryOpensInTheReleaseProcess(app.pristinepage.PrivateSourceScopeTest)
+
+Negative searches:
+private_store_open_failed: 0 matches in release-logcat-full.txt and release-private-scope-test-logcat-full.txt
+library-failed: 0 matches in both logs

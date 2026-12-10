@@ -19,7 +19,7 @@ android {
     }
     sourceSets.getByName("main").java.srcDir(bundledOcr.dir("catalog"))
     val localDevelopmentSigning = signingConfigs.create("localDevelopment") {
-        // Reuse the exact S-01/I-01 key/test package, like data's self-target test APK. Never generate a global key; only one module's test APK is installed at a time on the owned P-04 instance.
+        // Reuse the exact S-01/I-01 key/test package, like data's self-target test APK. Never generate a global key; only one module's test APK is installed at a time on the owned P-04 instance. The password is the public Android debug convention, not a production secret.
         storeFile = rootProject.file(".local-signing/debug.keystore")
         storeType = "PKCS12"
         storePassword = "android"

@@ -1,0 +1,23 @@
+Current installed-base measurement (supersedes the previous NyKi… install)
+Date: 2026-12-10
+Guest: agent-pristinepage-batch-94ebea5ddec3, index 1, serial emulator-5556, API 28
+Package: app.pristinepage, versionName 0.18.0, versionCode 37
+
+Source commands:
+  adb -s emulator-5556 shell pm path app.pristinepage
+  adb -s emulator-5556 shell sha256sum /data/app/app.pristinepage-CeUFYIB4Q0_H1nFiJI_Nog==/base.apk
+  adb -s emulator-5556 shell stat -c '%s' /data/app/app.pristinepage-CeUFYIB4Q0_H1nFiJI_Nog==/base.apk
+
+pm path:
+  package:/data/app/app.pristinepage-CeUFYIB4Q0_H1nFiJI_Nog==/base.apk
+
+sha256sum:
+  ee101d9a12a76b77caf9c8b9efb5d1c25cff1d08459eb4b660f1c87f5940e658  /data/app/app.pristinepage-CeUFYIB4Q0_H1nFiJI_Nog==/base.apk
+
+stat size:
+  303553941
+
+The current installed base APK is therefore 303,553,941 bytes with SHA-256
+ee101d9a12a76b77caf9c8b9efb5d1c25cff1d08459eb4b660f1c87f5940e658, matching the
+retained signed APK. The previous NyKiLfUSsQsNhctgyq4TWA== / 303,553,797-byte
+measurement belongs to the preceding install and is historical.

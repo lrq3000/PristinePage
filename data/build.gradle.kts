@@ -17,7 +17,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     val localDevelopmentSigning = signingConfigs.create("localDevelopment") {
-        // S-01/I-01 permits only the existing worktree key and this named test package; never generate a global debug key for library instrumentation.
+        // S-01/I-01 permits only the existing worktree key and this named test package; never generate a global debug key for library instrumentation. The password is the public Android debug convention, not a production secret.
         storeFile = rootProject.file(".local-signing/debug.keystore")
         storeType = "PKCS12"
         storePassword = "android"
