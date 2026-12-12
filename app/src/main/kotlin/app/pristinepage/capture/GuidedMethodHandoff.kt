@@ -2,11 +2,18 @@ package app.pristinepage.capture
 
 import app.pristinepage.ApplicationServices
 import app.pristinepage.batch.AutomaticRecipePreferences
+import app.pristinepage.batch.RecipeCheckpoint
+import app.pristinepage.core.pipeline.Recipe
+import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.model.DocumentId
 import app.pristinepage.data.model.DocumentPage
 import app.pristinepage.data.model.EditablePage
+import app.pristinepage.data.model.OperationError
+import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.PageId
+import app.pristinepage.data.model.RepositoryFailure
+import app.pristinepage.data.model.SaveRecipeResult
 import app.pristinepage.data.repository.AtelierDraftView
 import app.pristinepage.editor.EditorSession
 import app.pristinepage.editor.GuidedCorrectionCheckpoint
@@ -47,6 +54,36 @@ internal class GuidedMethodHandoff(
                 ?.forDefaultPage(page)
             override val initialGuidedShape = choices?.shape?.forDefaultPage(page)
         }
+    }
+
+    fun perspectiveSkip(activation: LibraryActivation, draft: AtelierDraftView, editor: EditorSession?, defaultLibrary: Boolean): GuidedPerspectiveSkip {
+        val owner = binding
+        if (!defaultLibrary || !draft.editing || draft.step != 0 || !owns(activation, draft)) {
+            return GuidedPerspectiveSkip(editor?.checkpointedGuidedCorrection())
+        }
+
+        val displayed = editor?.let { capture(draft, it) }
+        val updates = mutableMapOf<PageId, Choices?>()
+        if (displayed != null) updates[displayed.page.pageId] = displayed
+        return GuidedPerspectiveSkip(null, onCheckpoint = { item, before, recipe, receipt ->
+            val prior = if (displayed?.page?.pageId == item.pageId) displayed else byPage[item.pageId]
+            // Load is fresh: a preceding reset may have advanced the document revision without changing this page.
+            val correction = prior?.correction?.forDefaultPage(before)
+            val moved = if (item.pageId == before.pageId && item.sourceId == before.sourceId &&
+                receipt.recipeRevision == before.recipeRevision + 1
+            ) correction?.afterGeometryCheckpoint(before, recipe, receipt) else null
+            updates[item.pageId] = moved?.let {
+                Choices(before.copy(documentRevision = receipt.documentRevision, recipeRevision = receipt.recipeRevision,
+                    recipeHash = receipt.recipeHash, recipe = recipe), it, shape = null)
+            }
+        }, onFinished = { next ->
+            // A partial reset, conflicting response, or failed navigation cannot rebind the prior intent.
+            if (binding === owner && owns(activation, next) && next.step == 1 && next.selected == draft.selected && next.pending == null) {
+                for ((pageId, choices) in updates) {
+                    if (choices == null) byPage.remove(pageId) else store(choices, next)
+                }
+            }
+        })
     }
 
     suspend fun navigate(activation: LibraryActivation, draft: AtelierDraftView, editor: EditorSession,
@@ -127,5 +164,38 @@ internal class GuidedMethodHandoff(
 
     fun acknowledge(publication: GuidedDefaultMethodPublication?, document: DocumentId, pageIds: List<PageId>, savedIdFor: (PageId) -> PageId?) {
         publication?.acceptDefault(document, pageIds, savedIdFor)
+    }
+}
+
+/** Performs the existing ordered geometry checkpoints before the wizard can move to Rotation. */
+internal class GuidedPerspectiveSkip(
+    correction: GuidedCorrectionCheckpoint?,
+    private val onCheckpoint: (DocumentPage, EditablePage, Recipe, SaveRecipeResult.Saved) -> Unit = { _, _, _, _ -> },
+    private val onFinished: (AtelierDraftView) -> Unit = {},
+) {
+    var displayedCorrection = correction
+        private set
+
+    suspend fun run(
+        draft: AtelierDraftView, load: suspend (PageId) -> EditablePage, checkpoint: RecipeCheckpoint,
+        finish: suspend () -> AtelierDraftView,
+    ): AtelierDraftView {
+        for (item in draft.pages) {
+            val page = load(item.pageId)
+            val shape = page.recipe.geometry
+            val whole = GeometryRecipe.None(shape.source, outputQuarterTurns = shape.outputQuarterTurns)
+            if (whole == shape) continue
+            val recipe = page.recipe.copy(geometry = whole)
+            when (val result = checkpoint.checkpoint(page, recipe)) {
+                is SaveRecipeResult.Saved -> {
+                    displayedCorrection = displayedCorrection?.afterGeometryCheckpoint(page, recipe, result)
+                    onCheckpoint(item, page, recipe, result)
+                }
+                is SaveRecipeResult.Conflict -> throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT,
+                    false, "draft_checkpoint_conflict", page.pageId.value))
+                is SaveRecipeResult.Rejected -> throw RepositoryFailure(result.error)
+            }
+        }
+        return finish().also(onFinished)
     }
 }

@@ -32,7 +32,6 @@ import app.pristinepage.editor.EditorSession
 import app.pristinepage.editor.GuidedCorrectionCheckpoint
 import app.pristinepage.editor.GuidedEditorActions
 import app.pristinepage.editor.GuidedShapeCheckpoint
-import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.AutomaticRecipe
 import app.pristinepage.image.preview.RenderedPreviewBitmapLoader
 import app.pristinepage.library.ApplicationLibraryActions
@@ -453,7 +452,7 @@ internal class AtelierCaptureViewModel(
         val selected = draft.selected ?: return
         if (!draft.editing || draft.step != 0 || current.value.editor?.state?.value?.saving == true) return
         run { issuedAt ->
-            var correction = current.value.editor?.checkpointedGuidedCorrection()
+            val command = guidedMethods.perspectiveSkip(issuedAt, draft, current.value.editor, defaultLibrary = !current.value.selectedFolder)
             withSkipRecovery(recover = {
                 var restored = false
                 try {
@@ -462,7 +461,7 @@ internal class AtelierCaptureViewModel(
                     val livePage = latest.pages.singleOrNull { it.pageId == latest.selected }
                     if (latest.generation != draft.generation || latest.step != draft.step ||
                         livePage == null || editorPage?.pageId != livePage.pageId || editorPage.recipeRevision != livePage.recipeRevision) {
-                        show(issuedAt, latest, draft.bindCorrection(correction))
+                        show(issuedAt, latest, draft.bindCorrection(command.displayedCorrection))
                     } else current.value = current.value.copy(draft = latest)
                     restored = true
                 } finally {
@@ -473,20 +472,10 @@ internal class AtelierCaptureViewModel(
                     }
                 }
             }) {
-                for (item in draft.pages) {
-                    val page = loadDraftPage(issuedAt, draft, item.pageId)
-                    val shape = page.recipe.geometry
-                    val whole = GeometryRecipe.None(shape.source, outputQuarterTurns = shape.outputQuarterTurns)
-                    if (whole == shape) continue
-                    val recipe = page.recipe.copy(geometry = whole)
-                    when (val result = checkpointDraft(issuedAt, draft, page.pageId, page.recipeRevision, recipe)) {
-                        is SaveRecipeResult.Saved -> correction = correction?.afterGeometryCheckpoint(page, recipe, result)
-                        is SaveRecipeResult.Conflict -> throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT,
-                            false, "draft_checkpoint_conflict", page.pageId.value))
-                        is SaveRecipeResult.Rejected -> throw RepositoryFailure(result.error)
-                    }
-                }
-                show(issuedAt, navigateDraft(issuedAt, draft, selected, 1), draft.bindCorrection(correction))
+                val next = command.run(draft, { loadDraftPage(issuedAt, draft, it) }, RecipeCheckpoint { page, recipe ->
+                    checkpointDraft(issuedAt, draft, page.pageId, page.recipeRevision, recipe)
+                }) { navigateDraft(issuedAt, draft, selected, 1) }
+                show(issuedAt, next, draft.bindCorrection(command.displayedCorrection))
             }
         }
     }

@@ -418,6 +418,246 @@ class EditorAutomaticChoiceTest {
 
     private val shapeActivation = LibraryActivation("00000000-0000-4000-8000-000000000008", 1)
 
+    @Test fun defaultSkipKeepsEarlierGrayWhileItResetsEveryFramedPage() = runTest {
+        LiveCorrectionJourney(this).use { journey ->
+            journey.chooseForSkip(includeDisplayedChoice = true)
+            journey.skip()
+            assertTrue(journey.load(journey.a).recipe.geometry is GeometryRecipe.None)
+            assertTrue(journey.load(journey.b).recipe.geometry is GeometryRecipe.None)
+            assertEquals(BinaryRecipe.GrayscaleV1, journey.load(journey.b).recipe.binary)
+            journey.move(journey.a, 2)
+            journey.publish()
+            assertEquals("Skip perspective must keep the last deliberate Correction from the other page",
+                listOf("gray"), journey.file.correctionWrites)
+            assertTrue(journey.file.shapeWrites.isEmpty())
+        }
+    }
+
+    @Test fun defaultSkipKeepsDisplayedCorrectionAfterTheSiblingCheckpointAdvancesTheDocument() = runTest {
+        LiveCorrectionJourney(this).use { journey ->
+            journey.chooseForSkip(includeDisplayedChoice = true)
+            journey.skip()
+            assertEquals("The displayed page must keep its exact Correction after a sibling advances the document",
+                EditorLookCard.NATURAL, journey.editor.deliberateCorrectionForPublication())
+            assertNull(journey.editor.deliberateShapeForPublication())
+        }
+    }
+
+    @Test fun explicitSwitchBackToOriginalCorrectionWinsWithoutAnotherRecipeRevision() = runTest {
+        for (laterSettings in listOf(false, true)) {
+            LiveCorrectionJourney(this).use { journey ->
+                journey.chooseGrayThenMoveToB()
+                val before = journey.load(journey.b)
+                journey.switchBackToNone()
+                assertEquals(before.recipe, journey.editor.state.value.draft)
+                assertFalse(journey.editor.state.value.dirty)
+                if (laterSettings) assertTrue(CorrectionDefaultSettings(journey.preferences).select(EditorLookCard.NATURAL, neuralReady = false))
+                journey.publish()
+                assertEquals("Explicit No enhancement must beat the older Gray even when it equals the accepted recipe; a later setting still wins",
+                    listOf(if (laterSettings) "natural" else "none"), journey.file.correctionWrites)
+                assertEquals(before, journey.load(journey.b))
+            }
+        }
+    }
+
+    @Test fun sameRecipeCorrectionIntentEnablesDiscardWithoutMakingApplyDirty() = runTest {
+        LiveCorrectionJourney(this).use { journey ->
+            journey.chooseGrayThenMoveToB()
+            val before = journey.load(journey.b)
+            journey.switchBackToNone()
+            assertFalse(journey.editor.state.value.dirty)
+            assertTrue("An unconfirmed same-recipe Correction must enable Discard", journey.editor.state.value.canDiscardDraft)
+            journey.editor.discard()
+            assertFalse(journey.editor.state.value.canDiscardDraft)
+            journey.publish()
+            assertEquals(listOf("gray"), journey.file.correctionWrites)
+            assertEquals(before, journey.load(journey.b))
+        }
+    }
+
+    @Test fun undoSameCardTapAndManualTuningDoNotConfirmTheInheritedCorrection() = runTest {
+        for (change in listOf<(EditorSession) -> Unit>(
+            { editor -> editor.chooseLook("paper"); editor.undo() },
+            { editor -> editor.chooseLook("none") },
+            { editor -> editor.edit(checkNotNull(editor.state.value.draft).copy(
+                appearance = AppearanceRecipe.PaperGainV1(target = 241, strength = .4))) },
+        )) {
+            LiveCorrectionJourney(this).use { journey ->
+                journey.chooseGrayThenMoveToB()
+                change(journey.editor)
+                journey.publish()
+                assertEquals(listOf("gray"), journey.file.correctionWrites)
+            }
+        }
+    }
+
+    @Test fun failedOrReplayedSaveDoesNotConfirmTheExplicitSwitchBack() = runTest {
+        LiveCorrectionJourney(this).use { journey ->
+            journey.chooseGrayThenMoveToB()
+            journey.switchBackToNone()
+            journey.publish(commitHere = false, refusedPage = journey.b)
+            journey.publish(commitHere = false)
+            assertTrue(journey.file.correctionWrites.isEmpty())
+        }
+    }
+
+    @Test fun partialSkipOrForgedCheckpointReceiptDoesNotCarryTheChangedPagesChoice() = runTest {
+        for (partial in listOf(true, false)) {
+            LiveCorrectionJourney(this).use { journey ->
+                journey.chooseForSkip(includeDisplayedChoice = false)
+                if (partial) {
+                    val failure = runCatching { journey.skip(conflictOnDisplayed = true) }.exceptionOrNull() as RepositoryFailure
+                    assertEquals(OperationErrorCode.REVISION_CONFLICT, failure.error.code)
+                    journey.move(journey.a, 1)
+                } else journey.skip(wrongSiblingHash = true)
+                assertTrue(journey.load(journey.b).recipe.geometry is GeometryRecipe.None)
+                assertEquals(BinaryRecipe.GrayscaleV1, journey.load(journey.b).recipe.binary)
+                journey.move(journey.a, 2)
+                journey.publish()
+                assertTrue(journey.file.correctionWrites.isEmpty())
+                assertTrue(journey.file.shapeWrites.isEmpty())
+            }
+        }
+    }
+
+    private inner class LiveCorrectionJourney(private val scope: TestScope) : AutoCloseable {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        private val handoff = GuidedMethodHandoff(preferences) { true }
+        private val first = framedPage
+        private val second = framedPage.copy(pageId = PageId("00000000-0000-4000-8000-000000000022"),
+            sourceId = SourceId("00000000-0000-4000-8000-000000000023"))
+        val a = first.pageId
+        val b = second.pageId
+        // The repository resets in membership order. B's successful reset precedes the displayed A.
+        private val pages = linkedMapOf(b to GuidedPage(second), a to GuidedPage(first))
+        private var documentRevision = first.documentRevision
+        private val budget = ImageAllocationBudget(32L * 1024 * 1024)
+        private val renderer = object : RenderCoordinator {
+            override suspend fun render(request: RenderRequest): RenderResult {
+                val size = request.recipe.geometry.source.sourceSize
+                val raster = RgbImage(size.width, size.height, size.width * 3, ByteArray(size.width * size.height * 3) { it.toByte() })
+                val geometry = raster.use {
+                    GeometryEngine(budget).render(it, request.recipe.geometry.source, request.recipe.geometry, request.output, null, null) {}
+                }
+                val stage = geometry.stage
+                val appearance = geometry.use { AppearanceEngine(budget).render(it.image, request.recipe, null) {} }
+                return RenderResult(request, RenderStatus.OK, appearance.image, listOf(stage) + appearance.stages, emptyList(), appearance)
+            }
+        }
+        private var view = refresh(AtelierDraftView(document.value, 3, null, false, 0, a, null, emptyList()))
+        var editor: EditorSession
+            private set
+
+        init {
+            val finished = view.copy(generation = 4, editing = true)
+            handoff.finished(shapeActivation, view, finished)
+            view = finished
+            editor = open()
+        }
+
+        fun load(page: PageId): EditablePage = pages.getValue(page).page.copy(documentRevision = documentRevision)
+
+        private fun refresh(view: AtelierDraftView): AtelierDraftView = view.copy(pages = pages.keys.mapIndexed { index, id ->
+            val page = load(id)
+            DocumentPage(id, page.sourceId, page.recipeRevision, index)
+        })
+
+        private fun checkpoint(page: PageId, expected: Long, recipe: Recipe): SaveRecipeResult.Saved {
+            val owner = pages.getValue(page)
+            assertEquals(expected, owner.page.recipeRevision)
+            owner.page = load(page)
+            return owner.checkpoint(recipe).also { documentRevision = it.documentRevision }
+        }
+
+        private fun open(carried: GuidedCorrectionCheckpoint? = null): EditorSession {
+            val selected = checkNotNull(view.selected)
+            val actions = object : GuidedEditorActions {
+                override val retainGuidedCorrection = false
+                override val initialGuidedCorrection = carried
+                override suspend fun load(documentId: DocumentId, pageId: PageId) = load(pageId)
+                override suspend fun save(pageId: PageId, expectedRevision: Long, recipe: Recipe): SaveRecipeResult =
+                    checkpoint(pageId, expectedRevision, recipe)
+            }
+            return EditorSession(document.value, selected.value,
+                handoff.bindEditor(shapeActivation, view, load(selected), actions), renderer, scope).also { scope.advanceUntilIdle() }
+        }
+
+        suspend fun move(page: PageId, step: Int) {
+            scope.advanceUntilIdle()
+            assertTrue(editor.checkpointForNavigation())
+            view = handoff.navigate(shapeActivation, view, editor) { refresh(view.copy(selected = page, step = step)) }
+            editor.close()
+            editor = open()
+        }
+
+        suspend fun chooseGrayThenMoveToB() {
+            move(a, 1)
+            move(a, 2)
+            editor.chooseLook("gray")
+            move(b, 2)
+        }
+
+        fun switchBackToNone() {
+            editor.chooseLook("paper")
+            scope.advanceUntilIdle()
+            editor.chooseLook("none")
+            scope.advanceUntilIdle()
+            assertEquals(RenderStatus.OK, editor.preview.value.preview?.status)
+        }
+
+        suspend fun chooseForSkip(includeDisplayedChoice: Boolean) {
+            if (includeDisplayedChoice) editor.suggest()
+            move(a, 1)
+            move(a, 2)
+            if (includeDisplayedChoice) editor.chooseLook("natural")
+            move(b, 2)
+            editor.chooseLook("gray")
+            move(a, 2)
+            move(a, 1)
+            move(a, 0)
+        }
+
+        suspend fun skip(conflictOnDisplayed: Boolean = false, wrongSiblingHash: Boolean = false) {
+            val command = handoff.perspectiveSkip(shapeActivation, view, editor, defaultLibrary = true)
+            view = command.run(view, ::load, RecipeCheckpoint { before, recipe ->
+                if (before.pageId == a && conflictOnDisplayed) SaveRecipeResult.Conflict(before.recipeRevision)
+                else checkpoint(before.pageId, before.recipeRevision, recipe).let { saved ->
+                    if (before.pageId == b && wrongSiblingHash) saved.copy(recipeHash = "9".repeat(64)) else saved
+                }
+            }) { refresh(view.copy(step = 1)) }
+            editor.close()
+            editor = open(command.displayedCorrection)
+        }
+
+        suspend fun publish(commitHere: Boolean = true, refusedPage: PageId? = null) {
+            val pending = handoff.beginSave(shapeActivation, view, editor)
+            scope.advanceUntilIdle()
+            assertTrue(editor.checkpointForNavigation())
+            val input = freezeGuidedAtelierReview(shapeActivation, view, load(checkNotNull(view.selected)), load = ::load)
+            val proof = pending(input)
+            val deliveryRenderer = object : RenderCoordinator {
+                override suspend fun render(request: RenderRequest): RenderResult =
+                    if (request.pageId == refusedPage?.value)
+                        RenderResult(request, RenderStatus.INVALID_MAP, null, emptyList(), emptyList())
+                    else renderer.render(request)
+            }
+            val observing = proof?.observe(deliveryRenderer) ?: deliveryRenderer
+            for (page in input.reviewed) {
+                observing.render(publicationRequest(page).copy(generation = view.generation)).use {
+                    assertEquals(if (page.pageId == refusedPage) RenderStatus.INVALID_MAP else RenderStatus.OK, it.status)
+                }
+            }
+            if (commitHere) proof?.recordFreshDefaultPublication()
+            handoff.acknowledge(proof, document, input.reviewed.map { it.pageId }) { it }
+        }
+
+        override fun close() {
+            editor.close()
+            assertEquals(0L, budget.usedBytes)
+        }
+    }
+
     @Test fun liveGuidedAppendRemembersEarlierShapeAndTheLastDeliberateCorrectionAfterFreshSave() = runTest {
         verifyEarlierGuidedChoices(append = true)
     }

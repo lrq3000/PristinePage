@@ -405,6 +405,7 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         resultBeforeComparison = null
         current.value = previous.copy(draft = edits.current, dirty = edits.dirty, canUndo = edits.canUndo, canRedo = edits.canRedo,
             pendingGuidedShapeChange = edits.pendingGuidedShapeChange,
+            pendingGuidedCorrectionChange = edits.pendingGuidedCorrectionChange,
             error = previous.error.takeIf { previous.saveNeedsReopen }, confirmExit = false, view = EditorView.RESULT)
     }
 

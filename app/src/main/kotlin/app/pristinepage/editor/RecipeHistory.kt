@@ -20,7 +20,7 @@ class RecipeHistory(initial: Recipe, private val limit: Int = 20) {
     internal val correctionOrder get() = draft.correctionOrder
     internal val shapeOrder get() = draft.shapeOrder
     internal fun correctionForPublication(): EditorLookCard? =
-        correction?.takeIf { it == acceptedDraft.correction || !EditorLooks.isMethod(accepted, it) }
+        correction?.takeIf { correctionOrder != null || it == acceptedDraft.correction || !EditorLooks.isMethod(accepted, it) }
     private val undo = ArrayDeque<Draft>()
     private val redo = ArrayDeque<Draft>()
     private var gestureStart: Draft? = null
@@ -29,6 +29,7 @@ class RecipeHistory(initial: Recipe, private val limit: Int = 20) {
     val canRedo get() = !gestureChanged && redo.isNotEmpty()
     val dirty get() = current != accepted
     internal val pendingGuidedShapeChange get() = shape != acceptedDraft.shape || shapeOrder != acceptedDraft.shapeOrder
+    internal val pendingGuidedCorrectionChange get() = correctionOrder != null && correctionOrder != acceptedDraft.correctionOrder
 
     internal fun beginGesture() { check(gestureStart == null); gestureStart = draft }
 
