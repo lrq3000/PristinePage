@@ -19,6 +19,7 @@ import app.pristinepage.capture.GuidedAlbumPublication
 import app.pristinepage.capture.GuidedIntakeOwner
 import app.pristinepage.capture.GuidedMethodHandoff
 import app.pristinepage.capture.guidedShapePublicationMethod
+import app.pristinepage.capture.withSkipRecovery
 import app.pristinepage.core.image.ProtectionMask
 import app.pristinepage.core.image.RgbImage
 import app.pristinepage.core.pipeline.PixelSize
@@ -91,6 +92,7 @@ import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -520,7 +522,66 @@ class EditorAutomaticChoiceTest {
         }
     }
 
-    private inner class LiveCorrectionJourney(private val scope: TestScope) : AutoCloseable {
+    @Test fun failedMoveToRotationKeepsGrayAfterExactLiveSkipRecovery() = runTest {
+        for (laterSettings in listOf(false, true)) {
+            LiveCorrectionJourney(this, singlePage = true).use { journey ->
+                journey.prepareSinglePageSkip()
+                val before = journey.load(journey.a)
+                val failure = journey.failMoveAfterSkip(laterSettings = laterSettings)
+                assertEquals(1, journey.recoveryRefreshes)
+                assertEquals(1, journey.moveAttemptsDuringSkip)
+                assertEquals(0, journey.step)
+                assertSame(failure, journey.failureFromSkip)
+                val reset = journey.load(journey.a)
+                assertEquals(before.recipe.copy(geometry = GeometryRecipe.None(before.recipe.geometry.source)), reset.recipe)
+                assertEquals(before.recipeRevision + 1, reset.recipeRevision)
+                assertEquals(reset, journey.editor.state.value.page)
+                assertNull(journey.editor.deliberateShapeForPublication())
+                val beforeSave = if (laterSettings) listOf("natural") else emptyList()
+                assertEquals(beforeSave, journey.file.correctionWrites)
+                journey.move(journey.a, 1)
+                journey.move(journey.a, 2)
+                journey.publish(commitHere = false)
+                assertEquals(beforeSave, journey.file.correctionWrites)
+                journey.publish()
+                assertEquals("Fresh Save must remember Gray after exact live Skip recovery",
+                    listOf(if (laterSettings) "natural" else "gray"), journey.file.correctionWrites)
+                assertTrue(journey.file.shapeWrites.isEmpty())
+            }
+        }
+    }
+
+    @Test fun failedMoveToRotationCannotCarryGrayAcrossAnUnverifiedResetOrLostOwner() = runTest {
+        for (invalidRecovery in listOf("receipt", "recipe", "source", "revision", "owner", "conflict")) {
+            LiveCorrectionJourney(this, singlePage = true).use { journey ->
+                journey.prepareSinglePageSkip()
+                journey.failMoveAfterSkip(invalidRecovery = invalidRecovery)
+                assertEquals(1, journey.recoveryRefreshes)
+                assertTrue(journey.load(journey.a).recipe.geometry is GeometryRecipe.None)
+                assertTrue(journey.file.correctionWrites.isEmpty())
+                assertNull(journey.editor.deliberateCorrectionForPublication())
+                journey.move(journey.a, 1)
+                journey.move(journey.a, 2)
+                journey.publish()
+                assertTrue("Unverified $invalidRecovery must not teach Gray", journey.file.correctionWrites.isEmpty())
+                assertTrue(journey.file.shapeWrites.isEmpty())
+            }
+        }
+    }
+
+    @Test fun canceledMoveToRotationDoesNotOfferSkipRecovery() = runTest {
+        LiveCorrectionJourney(this, singlePage = true).use { journey ->
+            journey.prepareSinglePageSkip()
+            val canceled = CancellationException("test cancellation")
+            assertSame(canceled, runCatching { journey.skip(navigateFailure = canceled) }.exceptionOrNull())
+            assertEquals(1, journey.moveAttemptsDuringSkip)
+            assertEquals(0, journey.recoveryRefreshes)
+            assertTrue(journey.load(journey.a).recipe.geometry is GeometryRecipe.None)
+            assertTrue(journey.file.correctionWrites.isEmpty())
+        }
+    }
+
+    private inner class LiveCorrectionJourney(private val scope: TestScope, singlePage: Boolean = false) : AutoCloseable {
         val file = PreferenceFile()
         val preferences = file.reopen()
         private val handoff = GuidedMethodHandoff(preferences) { true }
@@ -530,7 +591,8 @@ class EditorAutomaticChoiceTest {
         val a = first.pageId
         val b = second.pageId
         // The repository resets in membership order. B's successful reset precedes the displayed A.
-        private val pages = linkedMapOf(b to GuidedPage(second), a to GuidedPage(first))
+        private val pages = if (singlePage) linkedMapOf(a to GuidedPage(first))
+            else linkedMapOf(b to GuidedPage(second), a to GuidedPage(first))
         private var documentRevision = first.documentRevision
         private val budget = ImageAllocationBudget(32L * 1024 * 1024)
         private val renderer = object : RenderCoordinator {
@@ -547,6 +609,13 @@ class EditorAutomaticChoiceTest {
         }
         private var view = refresh(AtelierDraftView(document.value, 3, null, false, 0, a, null, emptyList()))
         var editor: EditorSession
+            private set
+        val step get() = view.step
+        var recoveryRefreshes = 0
+            private set
+        var moveAttemptsDuringSkip = 0
+            private set
+        var failureFromSkip: Throwable? = null
             private set
 
         init {
@@ -618,16 +687,68 @@ class EditorAutomaticChoiceTest {
             move(a, 0)
         }
 
-        suspend fun skip(conflictOnDisplayed: Boolean = false, wrongSiblingHash: Boolean = false) {
+        suspend fun prepareSinglePageSkip() {
+            editor.suggest()
+            move(a, 1)
+            move(a, 2)
+            editor.chooseLook("gray")
+            move(a, 1)
+            move(a, 0)
+            assertEquals(BinaryRecipe.GrayscaleV1, load(a).recipe.binary)
+            assertTrue(load(a).recipe.geometry is GeometryRecipe.ManualCurveFourSides)
+        }
+
+        suspend fun failMoveAfterSkip(laterSettings: Boolean = false, invalidRecovery: String? = null): RepositoryFailure {
+            val code = if (invalidRecovery == "conflict") OperationErrorCode.REVISION_CONFLICT else OperationErrorCode.STORAGE_FAILED
+            val failure = RepositoryFailure(OperationError(code, code == OperationErrorCode.STORAGE_FAILED, "test_skip_navigation", a.value))
+            failureFromSkip = runCatching {
+                skip(navigateFailure = failure, invalidRecovery = invalidRecovery, laterSettings = laterSettings)
+            }.exceptionOrNull()
+            return failure
+        }
+
+        suspend fun skip(conflictOnDisplayed: Boolean = false, wrongSiblingHash: Boolean = false,
+            navigateFailure: Exception? = null, invalidRecovery: String? = null, laterSettings: Boolean = false,
+        ) {
+            val beforeSkip = view
             val command = handoff.perspectiveSkip(shapeActivation, view, editor, defaultLibrary = true)
-            view = command.run(view, ::load, RecipeCheckpoint { before, recipe ->
-                if (before.pageId == a && conflictOnDisplayed) SaveRecipeResult.Conflict(before.recipeRevision)
-                else checkpoint(before.pageId, before.recipeRevision, recipe).let { saved ->
-                    if (before.pageId == b && wrongSiblingHash) saved.copy(recipeHash = "9".repeat(64)) else saved
+            val reopen: suspend (AtelierDraftView, GuidedCorrectionCheckpoint?) -> Unit = { latest, carried ->
+                view = latest
+                editor.close()
+                editor = open(carried)
+            }
+            withSkipRecovery(recover = {
+                recoveryRefreshes++
+                if (invalidRecovery == "owner") handoff.reset()
+                val stored = pages.getValue(a)
+                val accepted = stored.page
+                stored.page = when (invalidRecovery) {
+                    "recipe" -> {
+                        val recipe = accepted.recipe.copy(geometry = accepted.recipe.geometry.withOutputQuarterTurns(1))
+                        accepted.copy(recipe = recipe, recipeHash = RecipeCodec.hash(recipe))
+                    }
+                    "source" -> accepted.copy(sourceId = second.sourceId)
+                    "revision" -> accepted.copy(recipeRevision = accepted.recipeRevision + 1)
+                    else -> accepted
                 }
-            }) { refresh(view.copy(step = 1)) }
-            editor.close()
-            editor = open(command.displayedCorrection)
+                command.restoreAfterFailure(beforeSkip, refresh(beforeSkip), editor.state.value.page,
+                    reopen = { latest, carried -> reopen(latest, carried()) }) { view = it }
+            }) {
+                val next = command.run(view, ::load, RecipeCheckpoint { before, recipe ->
+                    if (before.pageId == a && conflictOnDisplayed) SaveRecipeResult.Conflict(before.recipeRevision)
+                    else checkpoint(before.pageId, before.recipeRevision, recipe).let { saved ->
+                        if ((before.pageId == b && wrongSiblingHash) || invalidRecovery == "receipt")
+                            saved.copy(recipeHash = "9".repeat(64)) else saved
+                    }
+                }) {
+                    moveAttemptsDuringSkip++
+                    if (laterSettings)
+                        assertTrue(CorrectionDefaultSettings(preferences).select(EditorLookCard.NATURAL, neuralReady = false))
+                    navigateFailure?.let { throw it }
+                    refresh(view.copy(step = 1))
+                }
+                reopen(next, command.displayedCorrection)
+            }
         }
 
         suspend fun publish(commitHere: Boolean = true, refusedPage: PageId? = null) {

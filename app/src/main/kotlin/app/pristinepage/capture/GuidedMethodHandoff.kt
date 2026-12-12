@@ -77,12 +77,22 @@ internal class GuidedMethodHandoff(
                     recipeHash = receipt.recipeHash, recipe = recipe), it, shape = null)
             }
         }, onFinished = { next ->
-            // A partial reset, conflicting response, or failed navigation cannot rebind the prior intent.
+            // Only a completed move installs the batch of updated page choices.
             if (binding === owner && owns(activation, next) && next.step == 1 && next.selected == draft.selected && next.pending == null) {
                 for ((pageId, choices) in updates) {
                     if (choices == null) byPage.remove(pageId) else store(choices, next)
                 }
             }
+        }, onNavigationFailure = recover@{ latest ->
+            val previous = displayed?.page ?: return@recover null
+            val reset = updates[previous.pageId] ?: return@recover null
+            val original = draft.pages.singleOrNull() ?: return@recover null
+            if (binding !== owner || !owns(activation, latest) || draft.pending != null || latest.pending != null ||
+                latest.step != draft.step || latest.selected != previous.pageId ||
+                reset.page.recipeRevision <= previous.recipeRevision ||
+                latest.pages.singleOrNull() != original.copy(recipeRevision = reset.page.recipeRevision)) return@recover null
+            // The replacement editor must still load the exact receipt-bound recipe before it can restore this ticket.
+            reset.correction
         })
     }
 
@@ -172,9 +182,23 @@ internal class GuidedPerspectiveSkip(
     correction: GuidedCorrectionCheckpoint?,
     private val onCheckpoint: (DocumentPage, EditablePage, Recipe, SaveRecipeResult.Saved) -> Unit = { _, _, _, _ -> },
     private val onFinished: (AtelierDraftView) -> Unit = {},
+    private val onNavigationFailure: (AtelierDraftView) -> GuidedCorrectionCheckpoint? = { null },
 ) {
     var displayedCorrection = correction
         private set
+    private var navigationStorageFailed = false
+
+    suspend fun restoreAfterFailure(
+        draft: AtelierDraftView, latest: AtelierDraftView, editorPage: EditablePage?,
+        reopen: suspend (AtelierDraftView, () -> GuidedCorrectionCheckpoint?) -> Unit,
+        keepEditor: (AtelierDraftView) -> Unit,
+    ) {
+        val livePage = latest.pages.singleOrNull { it.pageId == latest.selected }
+        if (latest.generation != draft.generation || latest.step != draft.step ||
+            livePage == null || editorPage?.pageId != livePage.pageId || editorPage.recipeRevision != livePage.recipeRevision) {
+            reopen(latest) { displayedCorrection ?: if (navigationStorageFailed) onNavigationFailure(latest) else null }
+        } else keepEditor(latest)
+    }
 
     suspend fun run(
         draft: AtelierDraftView, load: suspend (PageId) -> EditablePage, checkpoint: RecipeCheckpoint,
@@ -196,6 +220,12 @@ internal class GuidedPerspectiveSkip(
                 is SaveRecipeResult.Rejected -> throw RepositoryFailure(result.error)
             }
         }
-        return finish().also(onFinished)
+        // A failure in a geometry checkpoint must never reach this recovery path.
+        val next = try { finish() }
+        catch (failure: RepositoryFailure) {
+            navigationStorageFailed = failure.error.code == OperationErrorCode.STORAGE_FAILED && failure.error.retryable
+            throw failure
+        }
+        return next.also(onFinished)
     }
 }

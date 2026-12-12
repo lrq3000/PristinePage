@@ -452,17 +452,22 @@ internal class AtelierCaptureViewModel(
         val selected = draft.selected ?: return
         if (!draft.editing || draft.step != 0 || current.value.editor?.state?.value?.saving == true) return
         run { issuedAt ->
-            val command = guidedMethods.perspectiveSkip(issuedAt, draft, current.value.editor, defaultLibrary = !current.value.selectedFolder)
+            val issuedEditor = current.value.editor
+            val selectedFolder = current.value.selectedFolder
+            val command = guidedMethods.perspectiveSkip(issuedAt, draft, issuedEditor, defaultLibrary = !selectedFolder)
             withSkipRecovery(recover = {
                 var restored = false
                 try {
                     val latest = refreshDraft(issuedAt, draft)
                     val editorPage = current.value.editor?.state?.value?.page
-                    val livePage = latest.pages.singleOrNull { it.pageId == latest.selected }
-                    if (latest.generation != draft.generation || latest.step != draft.step ||
-                        livePage == null || editorPage?.pageId != livePage.pageId || editorPage.recipeRevision != livePage.recipeRevision) {
-                        show(issuedAt, latest, draft.bindCorrection(command.displayedCorrection))
-                    } else current.value = current.value.copy(draft = latest)
+                    command.restoreAfterFailure(draft, latest, editorPage, reopen = { view, correction ->
+                        show(issuedAt, view, recoveredCorrection = {
+                            val state = current.value
+                            if (selectedFolder || (state.open && !state.selectedFolder && state.activation == issuedAt &&
+                                    state.draft == draft && state.editor === issuedEditor)) draft.bindCorrection(correction())
+                            else null
+                        })
+                    }) { current.value = current.value.copy(draft = it) }
                     restored = true
                 } finally {
                     // An unverifiable revision is not an editable snapshot. Resume refreshes the same opaque draft before enabling controls again.
@@ -716,6 +721,7 @@ internal class AtelierCaptureViewModel(
 
     private suspend fun show(
         issuedAt: LibraryActivation, view: AtelierDraftView, correction: CheckpointedCorrection? = null, shape: CheckpointedShape? = null,
+        recoveredCorrection: (() -> CheckpointedCorrection?)? = null,
     ) {
         val selected = view.selected
         val page = if (view.editing && selected != null) loadDraftPage(issuedAt, view, selected) else null
@@ -728,7 +734,7 @@ internal class AtelierCaptureViewModel(
             }
             val draftActions = object : GuidedEditorActions {
                 override val retainGuidedCorrection = canLearnGuidedMethods(view)
-                override val initialGuidedCorrection = correction?.takeIf {
+                override val initialGuidedCorrection = (correction ?: recoveredCorrection?.invoke())?.takeIf {
                     current.value.activation == issuedAt && it.draftId == view.id && it.generation == view.generation
                 }?.intent
                 override val allowAutomaticFrame = guidedIntake.frameGate(issuedAt, view)
