@@ -1,14 +1,30 @@
 package app.pristinepage
 
+import app.pristinepage.ApplicationServices.AtelierSave
 import app.pristinepage.capture.PhotoImportRequest
 import app.pristinepage.capture.PhotoImportKind
+import app.pristinepage.capture.AtelierCaptureState
+import app.pristinepage.capture.SelectedAtelierCompletion
+import app.pristinepage.capture.SelectedAtelierNotice
+import app.pristinepage.capture.afterAcknowledgingSave
+import app.pristinepage.capture.afterDismissingRecoveredSave
+import app.pristinepage.capture.forActivation
+import app.pristinepage.capture.routeSavedAlbum
+import app.pristinepage.capture.selectedNoticeFor
+import app.pristinepage.core.pipeline.PixelSize
+import app.pristinepage.core.pipeline.Recipe
+import app.pristinepage.core.recipe.GeometryRecipe
+import app.pristinepage.core.recipe.RecipeCodec
+import app.pristinepage.core.recipe.SourceBinding
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.model.*
+import app.pristinepage.data.repository.AtelierDraftView
 import app.pristinepage.library.*
 import java.lang.reflect.InvocationTargetException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -23,6 +39,74 @@ import org.junit.Test
 /** State/controller boundary only; the native consumer must keep Application/Room/controller/codec wiring real. The fixture mirrors complete metadata/results and substitutes the suspend IO calls, not the state transitions being asserted. */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class ImportLibrarySessionTest {
+    @Test fun recoveredSaveWarningSurvivesANewObserverDuringTheAdoptedReload() = runTest {
+        val f = Fixture()
+        val issuing = LibraryActivation(f.first.value, 1)
+        val adopted = issuing.copy(number = 2)
+        val reload = CompletableDeferred<Unit>()
+        var activation = issuing
+        val actions = object : LibraryActions by f {
+            override suspend fun openLibrary(): LibraryStartup {
+                if (activation == adopted) reload.await()
+                return LibraryStartup(f.startup(), activation, selectedFolder = true)
+            }
+        }
+        val library = ImportLibrarySession(actions, LibraryIdentity(), this)
+        runCurrent()
+        assertEquals(issuing, library.state.value.activation)
+
+        val page = PageId(f.first.value)
+        val source = SourceId(f.second.value)
+        val recipe = Recipe(geometry = GeometryRecipe.None(SourceBinding("a".repeat(64), PixelSize(100, 100), "fixture")))
+        val reviewed = EditablePage(f.first, 1, page, source, 1, RecipeCodec.hash(recipe), recipe)
+        val draft = AtelierDraftView(f.batch.value, 2, null, true, 2, page, null, listOf(DocumentPage(page, source, 1, 0)))
+        var writes = 0
+        var capture = SelectedAtelierCompletion().publish(AtelierSave(issuing, draft, listOf(reviewed)), recovered = true) {
+            writes++
+            SelectedAtelierCompletion.Receipt(adopted, f.second, listOf(page))
+        }.state
+        val expected = checkNotNull(capture.selectedNoticeFor(issuing))
+        assertTrue(expected.reviewRecoveredPages)
+        assertSame(capture, capture.afterAcknowledgingSave(null))
+        val wrongActivations = listOf(adopted.copy(number = 3), LibraryActivation(f.second.value, adopted.number))
+        for (wrong in wrongActivations) {
+            assertEquals(AtelierCaptureState(), capture.afterAcknowledgingSave(wrong))
+        }
+        activation = adopted
+        val replacement = CompletableDeferred<SelectedAtelierNotice?>()
+        try {
+            val visible = library.state.value
+            assertTrue(capture.routeSavedAlbum(library, visible))
+            capture = capture.afterAcknowledgingSave(visible.activation)
+            assertNull(capture.saved)
+            assertNull(library.state.value.activation)
+            assertTrue(library.state.value.restoringSelection)
+            assertNull(capture.recoveredSelectedNotice.forActivation(library.state.value.activation))
+            launch {
+                val next = library.state.first { it.activation != null }
+                replacement.complete(capture.recoveredSelectedNotice.forActivation(next.activation))
+            }
+            runCurrent()
+            assertFalse(replacement.isCompleted)
+        } finally {
+            reload.complete(Unit)
+            advanceUntilIdle()
+        }
+        assertEquals(adopted, library.state.value.activation)
+        assertEquals(f.second, library.state.value.document?.document?.documentId)
+        assertFalse(capture.routeSavedAlbum(library, library.state.value))
+        assertEquals(2, f.startups)
+        assertEquals(1, writes)
+        // A replacement observer has only the retained state, not the old composition's remembered notice.
+        assertEquals(expected, replacement.await())
+        assertNull(capture.recoveredSelectedNotice.forActivation(issuing))
+        wrongActivations.forEach { assertNull(capture.recoveredSelectedNotice.forActivation(it)) }
+        assertSame(capture, capture.afterDismissingRecoveredSave(expected.copy()))
+        capture = capture.afterDismissingRecoveredSave(expected)
+        assertEquals(AtelierCaptureState(), capture.afterAcknowledgingSave(adopted))
+        assertNull(capture.recoveredSelectedNotice.forActivation(adopted))
+    }
+
     @Test fun cameraHandoffAcknowledgesOnlyAnActiveBatchAndRejectsDuplicateStill() = runTest {
         val f = Fixture(); val session = session(f, LibraryIdentity(f.first), this); advanceUntilIdle()
         session.accept(LibraryEvent.BeginCapture); advanceUntilIdle()

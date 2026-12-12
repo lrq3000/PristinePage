@@ -6,12 +6,48 @@ import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.model.DocumentId
 import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.SourceId
+import app.pristinepage.library.ImportLibrarySession
+import app.pristinepage.library.LibraryEvent
+import app.pristinepage.library.LibraryIdentity
+import app.pristinepage.library.LibraryState
 
 internal data class SelectedAtelierNotice(
     val activation: LibraryActivation,
     val fallbacks: Set<BatchPageNote>,
     val reviewRecoveredPages: Boolean,
 )
+
+internal fun SelectedAtelierNotice?.forActivation(current: LibraryActivation?): SelectedAtelierNotice? =
+    this?.takeIf { it.activation == current }
+
+internal fun AtelierCaptureState.routeSavedAlbum(library: ImportLibrarySession, visible: LibraryState): Boolean {
+    val album = saved ?: return false
+    val issuing = publishedFrom
+    val adopted = activation
+    return when {
+        issuing != null && adopted != null && visible.activation == issuing -> {
+            library.reloadAfterLibraryChange(issuing, LibraryIdentity(album, selectedAt = adopted))
+            true
+        }
+        visible.activation == adopted -> {
+            library.accept(if (visible.selectedId == album) LibraryEvent.RefreshAlbum else LibraryEvent.Open(album))
+            true
+        }
+        else -> false
+    }
+}
+
+internal fun AtelierCaptureState.afterAcknowledgingSave(routedFrom: LibraryActivation?): AtelierCaptureState {
+    if (open || saved == null) return this
+    // A replacement observer can arrive while a library reload has no activation. Keep the pending handoff until
+    // it can be routed or rejected against a real activation.
+    if (routedFrom == null && recoveredSelectedNotice != null) return this
+    // The album route has been consumed. Keep only the presentation, bound to the exact adopted activation.
+    return AtelierCaptureState(recoveredSelectedNotice = recoveredSelectedNotice?.let { selectedNoticeFor(routedFrom) })
+}
+
+internal fun AtelierCaptureState.afterDismissingRecoveredSave(notice: SelectedAtelierNotice): AtelierCaptureState =
+    if (recoveredSelectedNotice === notice) copy(recoveredSelectedNotice = null) else this
 
 internal fun AtelierCaptureState.selectedNoticeFor(current: LibraryActivation?): SelectedAtelierNotice? {
     val adopted = activation ?: return null

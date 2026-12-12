@@ -7,6 +7,8 @@ import app.pristinepage.batch.SourceAnalysis
 import app.pristinepage.batch.SourceAnalyzer
 import app.pristinepage.capture.AtelierCaptureState
 import app.pristinepage.capture.SelectedAtelierCompletion
+import app.pristinepage.capture.afterAcknowledgingSave
+import app.pristinepage.capture.forActivation
 import app.pristinepage.capture.selectedNoticeFor
 import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.Recipe
@@ -69,6 +71,10 @@ class SelectedAtelierCompletionTest {
         assertEquals(notice, delivered.state.selectedNoticeFor(adopted))
         assertNull(delivered.state.selectedNoticeFor(issuing))
         assertNull(delivered.state.selectedNoticeFor(LibraryActivation(id(9), 3)))
+        val acknowledged = delivered.state.afterAcknowledgingSave(reopened)
+        assertNull(acknowledged.saved)
+        assertEquals(notice, acknowledged.recoveredSelectedNotice.forActivation(adopted))
+        assertNull(acknowledged.recoveredSelectedNotice.forActivation(reopened))
     }
 
     @Test fun recoveryWithoutTheExactBatchReviewUsesNeutralGuidance() = runTest {
@@ -89,11 +95,13 @@ class SelectedAtelierCompletionTest {
 
     @Test fun directBatchUsesItsNotesAndDirectGuidedSuccessHasNoNotice() = runTest {
         val completion = SelectedAtelierCompletion()
-        val directBatch = completion.publish(input(), batchNotes()) {
+        val direct = completion.publish(input(), batchNotes()) {
             SelectedAtelierCompletion.Receipt(adopted, target, listOf(destination))
-        }.state.selectedNoticeFor(issuing)
+        }.state
+        val directBatch = direct.selectedNoticeFor(issuing)
         assertEquals(setOf(BatchPageNote.RESOURCE_LIMIT), directBatch?.fallbacks)
         assertFalse(checkNotNull(directBatch).reviewRecoveredPages)
+        assertEquals(AtelierCaptureState(), direct.afterAcknowledgingSave(issuing))
         val guided = completion.publish(input()) {
             SelectedAtelierCompletion.Receipt(adopted, target, listOf(destination))
         }.state

@@ -39,9 +39,9 @@ import app.pristinepage.capture.PhotoImportRequest.Companion.saveActivation
 import app.pristinepage.capture.AtelierCaptureViewModel
 import app.pristinepage.capture.AtelierCaptureScreen
 import app.pristinepage.capture.BatchFallbackNotice
-import app.pristinepage.capture.SelectedAtelierNotice
 import app.pristinepage.capture.SelectedRecoveryNotice
-import app.pristinepage.capture.selectedNoticeFor
+import app.pristinepage.capture.forActivation
+import app.pristinepage.capture.routeSavedAlbum
 import app.pristinepage.batch.BatchPageNote
 import app.pristinepage.data.model.DocumentId
 import app.pristinepage.data.library.LibraryActivation
@@ -221,7 +221,6 @@ class MainActivity : ComponentActivity() {
             val libraryState = rememberSaveableStateHolder()
             var settingsPage by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
             var batchFallbacks by rememberSaveable { mutableStateOf(arrayListOf<BatchPageNote>()) }
-            var recoveredPagesNotice by remember { mutableStateOf<SelectedAtelierNotice?>(null) }
             val thumbnailPermit = remember { Semaphore(1) }
             val settings by app.atelierPreferences.settings.collectAsStateWithLifecycle()
             val host by editorOwner.state.collectAsStateWithLifecycle()
@@ -263,32 +262,18 @@ class MainActivity : ComponentActivity() {
                 val document = batch.savedDocument
                 if (issuing != null && document != null && batch.savedRevision != null) refreshBatchAlbum(issuing, document)
             }
-            LaunchedEffect(acquiring.saved, acquiring.activation, acquiring.publishedFrom, library.activation) {
-                acquiring.saved?.let { album ->
-                    val issuing = acquiring.publishedFrom
-                    val adopted = acquiring.activation
-                    val routed = when {
-                        issuing != null && adopted != null && library.activation == issuing -> {
-                            retained.reloadAfterLibraryChange(issuing, LibraryIdentity(album, selectedAt = adopted))
-                            true
-                        }
-                        library.activation == adopted -> {
-                            retained.accept(if (library.selectedId == album) LibraryEvent.RefreshAlbum else LibraryEvent.Open(album))
-                            true
-                        }
-                        else -> false
-                    }
-                    if (routed) {
-                        batchFallbacks = ArrayList(acquiring.completedBatchFallbacks)
-                        recoveredPagesNotice = acquiring.recoveredSelectedNotice?.let { acquiring.selectedNoticeFor(library.activation) }
-                    }
-                    acquisition.acknowledgeSave()
-                }
-            }
-            if (batchFallbacks.isNotEmpty()) BatchFallbackNotice(batchFallbacks) { batchFallbacks = arrayListOf() }
-            recoveredPagesNotice?.takeIf { it.activation == library.activation }?.let { notice ->
-                SelectedRecoveryNotice(notice) { recoveredPagesNotice = null }
-            }
+             LaunchedEffect(acquiring.saved, acquiring.activation, acquiring.publishedFrom, library.activation) {
+                 val pending = acquisition.state.value
+                 if (pending.saved != null) {
+                     val visible = retained.state.value
+                     if (pending.routeSavedAlbum(retained, visible)) batchFallbacks = ArrayList(pending.completedBatchFallbacks)
+                     acquisition.acknowledgeSave(visible.activation)
+                 }
+             }
+             if (batchFallbacks.isNotEmpty()) BatchFallbackNotice(batchFallbacks) { batchFallbacks = arrayListOf() }
+             if (acquiring.saved == null) acquiring.recoveredSelectedNotice.forActivation(library.activation)?.let { notice ->
+                 SelectedRecoveryNotice(notice) { acquisition.dismissRecoveredSave(notice) }
+             }
             if (acquiring.open) {
                 val draft = acquiring.draft
                 val issuing = checkNotNull(acquiring.activation)

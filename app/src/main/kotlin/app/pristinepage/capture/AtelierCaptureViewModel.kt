@@ -103,7 +103,13 @@ internal class AtelierCaptureViewModel(
     private var guidedDefaults: GuidedIntakeDefaults? = null
     private data class PendingDefaultSave(val input: ApplicationServices.AtelierSave, val batch: BatchRunResult? = null)
     private data class CheckpointedCorrection(val draftId: String, val generation: Long, val intent: GuidedCorrectionCheckpoint)
-    fun acknowledgeSave() { if (!current.value.open) current.value = AtelierCaptureState() }
+    fun acknowledgeSave(routedFrom: LibraryActivation?) {
+        current.value = current.value.afterAcknowledgingSave(routedFrom)
+    }
+
+    fun dismissRecoveredSave(notice: SelectedAtelierNotice) {
+        current.value = current.value.afterDismissingRecoveredSave(notice)
+    }
 
     fun open(issuedAt: LibraryActivation, title: String, target: DocumentSummary?, selectedFolder: Boolean = false) {
         if (current.value.open) return
