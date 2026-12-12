@@ -1,6 +1,8 @@
 package app.pristinepage.batch
 
 import app.pristinepage.core.image.RgbImage
+import app.pristinepage.core.image.SampleGrid
+import app.pristinepage.core.orientation.TextLineOrientation
 import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.PointPx
 import app.pristinepage.core.pipeline.QuadPx
@@ -10,6 +12,7 @@ import app.pristinepage.core.pipeline.RenderResult
 import app.pristinepage.core.pipeline.RenderStatus
 import app.pristinepage.core.recipe.AppearanceRecipe
 import app.pristinepage.core.recipe.AutomaticGeometryChoice
+import app.pristinepage.core.recipe.AutomaticOrientationChoice
 import app.pristinepage.core.recipe.AutomaticRecipe
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.RecipeCodec
@@ -133,6 +136,81 @@ class BatchPreviewAnalyzerTest {
         assertEquals(0, analysis!!.turns)
         assertTrue(analysis.orientationResolved)
         assertNull(analysis.orientationNote)
+    }
+
+    @Test fun wholeImageCanResolvePaperTextWithoutReturningAnOutputFrame() = runTest {
+        fun darkSurround(): RgbImage = upright().use { paper ->
+            val width = 400
+            val height = 400
+            val pixels = ByteArray(width * height * 3) { 40 }
+            for (y in 0 until paper.height) for (x in 0 until paper.width) {
+                val value = paper.getUnsigned(x, y, 0).toByte()
+                val i = ((y + 40) * width + x + 80) * 3
+                repeat(3) { pixels[i + it] = value }
+            }
+            RgbImage(width, height, width * 3, pixels)
+        }
+        val binding = SourceBinding("e".repeat(64), PixelSize(400, 400), "fixture-srgb-v1")
+        val recipe = Recipe(geometry = GeometryRecipe.None(binding))
+        val page = EditablePage(DocumentId("00000000-0000-4000-8000-000000000014"), 5, pageId, source,
+            1, RecipeCodec.hash(recipe), recipe)
+        val analyzer = BatchPreviewAnalyzer(
+            render = { _, request -> RenderResult(request, RenderStatus.OK, darkSurround(), emptyList(), emptyList()) },
+            neural = NeuralQuadProbe { throw AssertionError("Neither route needs neural outline") },
+        )
+        val text = AutomaticRecipe.DEFAULT.withOrientation(AutomaticOrientationChoice.EXIF_THEN_TEXT_LINES)
+        val framed = checkNotNull(analyzer.analyze(page, text.withGeometry(AutomaticGeometryChoice.CLASSICAL_EDGES)))
+        assertTrue("The same source with an interior crop must resolve", framed.orientationResolved)
+        darkSurround().use { raster ->
+            assertFalse(TextLineOrientation.detect(checkNotNull(SampleGrid.fromRgb(raster, 768))).confident)
+        }
+        val whole = text.withGeometry(AutomaticGeometryChoice.WHOLE_IMAGE)
+        val analysis = checkNotNull(analyzer.analyze(page, whole))
+        assertNull(analysis.classicalQuad)
+        assertNull(analysis.neuralQuad)
+        assertNull(analysis.curve)
+        assertNull(analysis.perspective(binding, whole.geometry))
+        assertEquals(0, analysis.turns)
+        assertTrue("Whole image must use the same interior orientation evidence", analysis.orientationResolved)
+    }
+
+    @Test fun wholeImageExifOnlyDoesNotDependOnAUsableTextSample() = runTest {
+        val binding = SourceBinding("e".repeat(64), PixelSize(16, 16), "fixture-srgb-v1")
+        val recipe = Recipe(geometry = GeometryRecipe.None(binding))
+        val page = EditablePage(DocumentId("00000000-0000-4000-8000-000000000014"), 5, pageId, source,
+            1, RecipeCodec.hash(recipe), recipe)
+        val analyzer = BatchPreviewAnalyzer(
+            render = { _, request ->
+                RenderResult(request, RenderStatus.OK, RgbImage(16, 16, 48, ByteArray(768)), emptyList(), emptyList())
+            },
+            neural = NeuralQuadProbe { throw AssertionError("EXIF-only Whole image does not need neural outline") },
+        )
+        val choices = AutomaticRecipe.DEFAULT.withGeometry(AutomaticGeometryChoice.WHOLE_IMAGE)
+            .withOrientation(AutomaticOrientationChoice.EXIF_ONLY)
+        assertEquals(SourceAnalysis(0, true), analyzer.analyze(page, choices))
+    }
+
+    @Test fun retainedOrientationSamplesTheAcceptedTurnWithoutRunningOutlineOrCorrection() = runTest {
+        val binding = SourceBinding("f".repeat(64), PixelSize(240, 320), "fixture-srgb-v1")
+        val recipe = Recipe(geometry = GeometryRecipe.None(binding, outputQuarterTurns = 2),
+            appearance = AppearanceRecipe.PaperShadowV1(.6))
+        val page = EditablePage(DocumentId("00000000-0000-4000-8000-000000000014"), 5, pageId, source,
+            2, RecipeCodec.hash(recipe), recipe)
+        val analyzer = BatchPreviewAnalyzer(
+            render = { _, request ->
+                assertEquals(Recipe(geometry = GeometryRecipe.None(binding, outputQuarterTurns = 2)), request.recipe)
+                assertEquals(page.recipeRevision, request.recipeRevision)
+                RenderResult(request, RenderStatus.OK, upright().use { half(it) }, emptyList(), emptyList())
+            },
+            neural = NeuralQuadProbe { throw AssertionError("Retained orientation does not need neural outline") },
+        )
+        val choices = AutomaticRecipe.DEFAULT.withGeometry(AutomaticGeometryChoice.NEURAL_DOC_QUAD)
+            .withOrientation(AutomaticOrientationChoice.EXIF_THEN_TEXT_LINES)
+        val checked = checkNotNull(analyzer.analyzeRetainedOrientation(page, choices))
+        assertFalse(checked.orientationResolved)
+        assertEquals(BatchPageNote.ORIENTATION_UPSIDE_DOWN, checked.orientationNote)
+        assertNull(checked.classicalQuad)
+        assertNull(checked.curve)
     }
 
     @Test fun upsideDownSyntheticPageIsUnresolvedWithoutATurn() = runTest {

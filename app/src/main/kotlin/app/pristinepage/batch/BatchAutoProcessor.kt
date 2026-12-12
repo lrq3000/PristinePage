@@ -134,6 +134,9 @@ internal class SourceAnalysisFailure(val note: BatchPageNote, cause: Throwable? 
 
 internal fun interface SourceAnalyzer {
     suspend fun analyze(page: EditablePage, choices: AutomaticRecipe): SourceAnalysis?
+
+    suspend fun analyzeRetainedOrientation(page: EditablePage, choices: AutomaticRecipe): SourceAnalysis? =
+        analyze(page, choices.withGeometry(AutomaticGeometryChoice.WHOLE_IMAGE))
 }
 
 internal fun interface RecipeCheckpoint {
@@ -155,6 +158,7 @@ internal class BatchAutoProcessor(
     private val report: (BatchPageProgress) -> Unit = {},
     private val correctionMethod: EditorLookCard? = null,
     private val shapeMethod: ShapeMethod = ShapeMethod.PERSPECTIVE,
+    private val reviewRetainedOrientation: Boolean = true,
 ) {
     suspend fun process(): BatchRunResult {
         val results = ArrayList<BatchPageResult>(pages.size)
@@ -175,17 +179,18 @@ internal class BatchAutoProcessor(
 
         val source = page.recipe.geometry.source
         val tryCurve = shapeMethod == ShapeMethod.CLASSICAL_CURVE
-        // Only the ingest baseline is fresh. A resumed or edited recipe must not be re-framed by the opt-in shape path.
-        if (tryCurve && (page.recipeRevision != 1L || page.recipe != Recipe(geometry = GeometryRecipe.None(source)))) {
-            val note = BatchPageNote.SHAPE_EDITED_PAGE_RETAINED
-            for (stage in BatchStage.entries) update(stage, BatchStageStatus.SKIPPED, note)
-            return BatchPageResult(page.pageId, ordinal, BatchPageOutcome.RETAINED, note = note, completionNotes = setOf(note))
+        // Only the ingest baseline is fresh. On Default, repeat the read-only text check before publishing a retained recipe: its checkpoint did not persist the previous OCR refusal.
+        val retained = tryCurve && (page.recipeRevision != 1L || page.recipe != Recipe(geometry = GeometryRecipe.None(source)))
+        val retainedNote = BatchPageNote.SHAPE_EDITED_PAGE_RETAINED
+        if (retained && (!reviewRetainedOrientation || choices.orientation == AutomaticOrientationChoice.EXIF_ONLY)) {
+            for (stage in BatchStage.entries) update(stage, BatchStageStatus.SKIPPED, retainedNote)
+            return BatchPageResult(page.pageId, ordinal, BatchPageOutcome.RETAINED, note = retainedNote, completionNotes = setOf(retainedNote))
         }
 
         update(BatchStage.ORIENTATION, BatchStageStatus.RUNNING)
         var analysisFailureNote = BatchPageNote.SOURCE_UNAVAILABLE
         val analysis = try {
-            analyzer.analyze(page, choices)
+            if (retained) analyzer.analyzeRetainedOrientation(page, choices) else analyzer.analyze(page, choices)
         } catch (canceled: kotlinx.coroutines.CancellationException) {
             throw canceled
         } catch (failure: SourceAnalysisFailure) {
@@ -199,8 +204,34 @@ internal class BatchAutoProcessor(
             update(BatchStage.GEOMETRY, BatchStageStatus.SKIPPED, analysisFailureNote)
             update(BatchStage.ILLUMINATION, BatchStageStatus.SKIPPED, analysisFailureNote)
             update(BatchStage.OCR, BatchStageStatus.SKIPPED, analysisFailureNote)
+            if (retained) {
+                // A failed check is not an orientation result. Keep the draft private rather than let backfill bypass a possible review stop.
+                val code = when (analysisFailureNote) {
+                    BatchPageNote.RESOURCE_LIMIT -> OperationErrorCode.RESOURCE_LIMIT
+                    BatchPageNote.STORAGE_FAILED -> OperationErrorCode.STORAGE_FAILED
+                    BatchPageNote.SOURCE_UNAVAILABLE -> OperationErrorCode.SOURCE_UNAVAILABLE
+                    else -> OperationErrorCode.PROCESSING_FAILED
+                }
+                throw RepositoryFailure(OperationError(code, true, "batch_processing_failed", page.pageId.value))
+            }
             return BatchPageResult(page.pageId, ordinal, BatchPageOutcome.FAILED, note = analysisFailureNote,
                 completionNotes = setOf(analysisFailureNote))
+        }
+        if (retained) {
+            // Evidence was sampled with the retained turn already applied. A suggestion to turn further is not confirmation.
+            val needsReview = !analysis.orientationResolved || analysis.turns != 0
+            val note = if (needsReview) BatchPageNote.OCR_NEEDS_REVIEW else analysis.orientationNote ?: retainedNote
+            update(BatchStage.ORIENTATION, when {
+                needsReview -> BatchStageStatus.UNRESOLVED
+                analysis.orientationNote != null -> BatchStageStatus.DEGRADED
+                else -> BatchStageStatus.DONE
+            }, note)
+            update(BatchStage.GEOMETRY, BatchStageStatus.SKIPPED)
+            update(BatchStage.ILLUMINATION, BatchStageStatus.SKIPPED)
+            update(BatchStage.OCR, if (needsReview) BatchStageStatus.PENDING else BatchStageStatus.SKIPPED)
+            return BatchPageResult(page.pageId, ordinal, BatchPageOutcome.RETAINED, note = note,
+                orientationNeedsReview = needsReview,
+                completionNotes = setOfNotNull(retainedNote, BatchPageNote.OCR_NEEDS_REVIEW.takeIf { needsReview }))
         }
         val orientationResolved = analysis.orientationResolved
         val orientationNote = analysis.orientationNote
@@ -263,11 +294,13 @@ internal class BatchAutoProcessor(
         currentCoroutineContext().ensureActive()
         var saved = attemptCheckpoint(page, attempted)
         val curveRejection = (saved as? SaveRecipeResult.Rejected)?.error?.takeIf { curve != null }
-        val appearanceOnlyRefusal = curveRejection?.isAppearancePreflightRefusal() == true
-        if (curveRejection != null && !appearanceOnlyRefusal &&
+        // The admitted curve/perspective are classical. A provider refusal during the checked render can also come from Correction after preflight succeeded.
+        val tryCorrectionOnCurve = curveRejection?.isAppearancePreflightRefusal() == true ||
+            (curveRejection?.code == OperationErrorCode.PROVIDER_UNAVAILABLE &&
+                curveRejection.safeMessageKey == "draft_render_failed" && full.appearance is AppearanceRecipe.ProviderAppearanceV1)
+        if (curveRejection != null && !tryCorrectionOnCurve &&
             (curveRejection.canTryBatchFallback() || curveRejection.isGeometryPreflightRefusal())) {
             // Before the ordinary outline/Correction alternatives, try the exact pre-Shape frame with unchanged Correction.
-            shapeNote = BatchPageNote.SHAPE_RENDER_REFUSED
             currentCoroutineContext().ensureActive()
             attempted = full
             saved = attemptCheckpoint(page, attempted)
@@ -287,8 +320,9 @@ internal class BatchAutoProcessor(
             } else listOf(otherCorrection, withoutFrame)
             // Legacy preferences may supply a second correction. If it also refuses, still give the framed
             // No enhancement recipe a chance before removing the outline.
-            // A known appearance-only refusal is independent of geometry. Try the valid proposal with the fallback Correction.
-            val curvedCorrection = if (appearanceOnlyRefusal) listOf(otherCorrection.copy(geometry = checkNotNull(curve))) else emptyList()
+            val curvedCorrection = if (tryCorrectionOnCurve && curve != null) {
+                listOf(otherCorrection.copy(geometry = curve), noEnhancement.copy(geometry = curve))
+            } else emptyList()
             val alternatives = (curvedCorrection + singleChanges + noEnhancement +
                 listOf(otherCorrection.copy(geometry = wholeImage), noEnhancement.copy(geometry = wholeImage))).distinct()
             var refusedGeometry: GeometryRecipe? = null
@@ -371,7 +405,8 @@ internal class BatchAutoProcessor(
         } catch (canceled: kotlinx.coroutines.CancellationException) {
             throw canceled
         } catch (failure: RepositoryFailure) {
-            SaveRecipeResult.Rejected(failure.error)
+            // A thrown scope/delivery failure is not the checkpoint's returned pre-commit refusal.
+            SaveRecipeResult.Rejected(failure.error.copy(safeMessageKey = "batch_checkpoint_failed"))
         } catch (_: Exception) {
             SaveRecipeResult.Rejected(OperationError(OperationErrorCode.PROCESSING_FAILED, false, "batch_checkpoint_failed", page.pageId.value))
         }

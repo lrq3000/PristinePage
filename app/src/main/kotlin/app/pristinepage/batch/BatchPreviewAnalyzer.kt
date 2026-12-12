@@ -83,9 +83,14 @@ internal class BatchPreviewAnalyzer(
     private val osdAvailable: Boolean = false,
     private val curveBudget: ImageAllocationBudget? = null,
 ) : SourceAnalyzer {
-    override suspend fun analyze(page: EditablePage, choices: AutomaticRecipe): SourceAnalysis? {
+    override suspend fun analyze(page: EditablePage, choices: AutomaticRecipe): SourceAnalysis? = analyze(page, choices, 0)
+
+    override suspend fun analyzeRetainedOrientation(page: EditablePage, choices: AutomaticRecipe): SourceAnalysis? =
+        analyze(page, choices.withGeometry(AutomaticGeometryChoice.WHOLE_IMAGE), page.recipe.geometry.outputQuarterTurns)
+
+    private suspend fun analyze(page: EditablePage, choices: AutomaticRecipe, sampleTurns: Int): SourceAnalysis? {
         val source = page.recipe.geometry.source
-        val base = Recipe(geometry = GeometryRecipe.None(source))
+        val base = Recipe(geometry = GeometryRecipe.None(source, outputQuarterTurns = sampleTurns))
         val output = try { GeometrySizing.output(base.geometry, RenderPurpose.PREVIEW, 1024) }
         catch (_: IllegalArgumentException) { return null }
         val request = RenderRequest(
@@ -131,18 +136,20 @@ internal class BatchPreviewAnalyzer(
     private suspend fun analyzePreview(page: EditablePage, choices: AutomaticRecipe, image: RgbImage): SourceAnalysis? {
         val context = currentCoroutineContext()
         val checkpoint = { context.ensureActive() }
-        // Detect at the bounded scale before inspecting the paper interior. Whole image deliberately has no frame search.
-        val detectedQuad = if (choices.geometry != AutomaticGeometryChoice.WHOLE_IMAGE) {
+        val wantsOutline = choices.geometry != AutomaticGeometryChoice.WHOLE_IMAGE
+        val usesTextLines = choices.orientation != AutomaticOrientationChoice.EXIF_ONLY
+        // The bounded paper cue is also useful for text-line analysis. Whole image never exposes it as output geometry.
+        val paperCue = if (wantsOutline || usesTextLines) {
             val geometryGrid = SampleGrid.fromRgb(image, GEOMETRY_SAMPLE_EDGE, checkpoint) ?: return null
             detectQuad(geometryGrid, checkpoint)
         } else null
-        // Orientation needs the finer scale to distinguish individual line ends.
-        val orientationGrid = SampleGrid.fromRgb(image, ORIENTATION_SAMPLE_EDGE, checkpoint) ?: return null
-        val orientationView = detectedQuad?.let { orientationGrid.cropped(it) } ?: orientationGrid
         val orientation = when (choices.orientation) {
             AutomaticOrientationChoice.EXIF_ONLY -> OrientationStep(0, true, null)
             AutomaticOrientationChoice.EXIF_THEN_TEXT_LINES,
             AutomaticOrientationChoice.OSD_IF_AVAILABLE -> {
+                // Orientation needs the finer scale to distinguish individual line ends.
+                val orientationGrid = SampleGrid.fromRgb(image, ORIENTATION_SAMPLE_EDGE, checkpoint) ?: return null
+                val orientationView = paperCue?.let { orientationGrid.cropped(it) } ?: orientationGrid
                 val evidence = TextLineOrientation.detect(orientationView, checkpoint)
                 val resolved = evidence.confident && evidence.reason == OrientationReason.TEXT_LINES
                 val note = when {
@@ -163,7 +170,7 @@ internal class BatchPreviewAnalyzer(
             turns = orientation.turns,
             orientationResolved = orientation.resolved,
             orientationNote = orientation.note,
-            classicalQuad = detectedQuad,
+            classicalQuad = paperCue.takeIf { wantsOutline },
             neuralQuad = probe?.quad,
             neuralUnavailable = choices.geometry == AutomaticGeometryChoice.NEURAL_DOC_QUAD && probe?.available != true,
         )

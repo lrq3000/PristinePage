@@ -306,7 +306,8 @@ internal class AtelierCaptureViewModel(
         }
         val result = BatchAutoProcessor(pages, choices, analyzer, checkpoint, report = { progress ->
             if (current.value.busy) current.value = current.value.copy(batch = current.value.batch?.update(progress))
-        }, correctionMethod = defaults.correction, shapeMethod = defaults.shape).process()
+        }, correctionMethod = defaults.correction, shapeMethod = defaults.shape,
+            reviewRetainedOrientation = !current.value.selectedFolder).process()
         if (!current.value.busy) return
         // The publication contract requires the wizard's final review step. Batch mode still edits every page's own
         // recipe, but it must advance the draft through steps 1 and 2 before the single guarded publish.
