@@ -708,7 +708,7 @@ internal class AtelierCaptureViewModel(
         val old = current.value.editor
         current.value = current.value.copy(draft = view, editor = editor,
             unavailableCorrection = guidedDefaults?.correction?.unavailableLook(selected),
-            correctionSeedRevision = guidedDefaults?.correction?.seededRevision(selected),
+            correctionSeedRevision = guidedIntake.correctionSeedRevision(issuedAt, view, page),
             outlineHint = guidedDefaults?.outlineHint(page))
         old?.close()
     }

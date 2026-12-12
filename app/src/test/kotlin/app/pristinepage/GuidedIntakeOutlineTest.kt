@@ -42,6 +42,7 @@ import app.pristinepage.image.decode.ImageAllocationBudget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
@@ -101,26 +102,33 @@ class GuidedIntakeOutlineTest {
         fun view(): AtelierDraftView = AtelierDraftView(id(51), generation, target, true, 0, pages.keys.first(), null,
             pages.values.mapIndexed { index, page -> DocumentPage(page.pageId, page.sourceId, page.recipeRevision, index) })
 
-        suspend fun finish(): AtelierDraftView =
-            owner.defaults?.finish(view(), pages::getValue, RecipeCheckpoint { old, recipe ->
-                assertEquals(pages.getValue(old.pageId), old)
-                checkpointed += old.pageId to recipe
-                checkpointResponse?.invoke(old, recipe)?.let { return@RecipeCheckpoint it }
-                val next = old.copy(recipe = recipe, recipeHash = RecipeCodec.hash(recipe),
-                    recipeRevision = old.recipeRevision + 1, documentRevision = old.documentRevision + 1)
-                add(next)
-                SaveRecipeResult.Saved(next.pageId, next.recipeRevision, next.documentRevision, next.recipeHash)
-            }, refresh = ::view, analyzer = analyzer) ?: view()
+        private fun checkpoint(old: EditablePage, recipe: Recipe): SaveRecipeResult {
+            assertEquals(pages.getValue(old.pageId), old)
+            checkpointed += old.pageId to recipe
+            checkpointResponse?.invoke(old, recipe)?.let { return it }
+            val next = old.copy(recipe = recipe, recipeHash = RecipeCodec.hash(recipe),
+                recipeRevision = old.recipeRevision + 1, documentRevision = old.documentRevision + 1)
+            add(next)
+            return SaveRecipeResult.Saved(next.pageId, next.recipeRevision, next.documentRevision, next.recipeHash)
+        }
 
-        fun TestScope.editor(id: PageId, draft: AtelierDraftView = view()): EditorSession {
+        suspend fun finish(): AtelierDraftView =
+            owner.defaults?.finish(view(), pages::getValue, RecipeCheckpoint { old, recipe -> checkpoint(old, recipe) },
+                refresh = ::view, analyzer = analyzer) ?: view()
+
+        fun TestScope.editor(id: PageId, draft: AtelierDraftView = view(), allowCheckpoint: Boolean = false): EditorSession {
             val page = pages.getValue(id)
             return EditorSession(page.documentId.value, id.value, object : GuidedEditorActions {
                 override val retainGuidedCorrection = owner.defaults != null && target == null && pages.size == 1
                 override val initialGuidedCorrection = null
                 override val allowAutomaticFrame = owner.frameGate(activation, draft)
                 override suspend fun load(documentId: DocumentId, pageId: PageId) = pages.getValue(pageId)
-                override suspend fun save(pageId: PageId, expectedRevision: Long, recipe: Recipe): SaveRecipeResult =
-                    error("Opening the editor must not publish")
+                override suspend fun save(pageId: PageId, expectedRevision: Long, recipe: Recipe): SaveRecipeResult {
+                    check(allowCheckpoint) { "Opening the editor must not checkpoint" }
+                    val old = pages.getValue(pageId)
+                    assertEquals(expectedRevision, old.recipeRevision)
+                    return checkpoint(old, recipe)
+                }
             }, object : RenderCoordinator {
                 override suspend fun render(request: app.pristinepage.core.pipeline.RenderRequest): RenderResult {
                     val size = request.output.size
@@ -130,11 +138,11 @@ class GuidedIntakeOutlineTest {
             }, this).also { runCurrent() }
         }
 
-        suspend fun seedAsEditor(session: EditorSession): GeometryRecipe {
+        suspend fun seedAsEditor(session: EditorSession, draft: AtelierDraftView = view()): GeometryRecipe {
             val state = session.state.value
             val page = checkNotNull(state.page)
             val frame = checkNotNull(state.draft).geometry
-            if (session.maySeedGuidedFrame(page, frame, owner.defaults?.correction?.seededRevision(page.pageId))) {
+            if (session.maySeedGuidedFrame(page, frame, owner.correctionSeedRevision(activation, draft, page))) {
                 val ticket = checkNotNull(session.beginFrameAnalysis(frame))
                 val quad = checkNotNull(analyzer.analyze(page, edgesOnly)?.classicalQuad)
                 assertTrue(session.useDetectedFrame(ticket, quad))
@@ -207,6 +215,69 @@ class GuidedIntakeOutlineTest {
             }
             assertEquals(if (original == null) listOf(first.sourceId, second.sourceId) else emptyList(), intake.sampled)
         }
+    }
+
+    @Test fun warmResumeOffersFirstFrameOnThePageCheckpointedByGrayscale() = runTest {
+        val file = PreferenceFile()
+        val intake = Intake(file)
+        assertTrue(CorrectionDefaultSettings(intake.preferences).select(EditorLookCard.GRAY, neuralReady = false))
+        assertNull(intake.preferences.outlineSetting.value)
+        val first = page(1)
+        val second = page(2)
+        intake.add(first)
+        intake.add(second)
+        val finished = intake.finish()
+        assertEquals(first.pageId, finished.selected)
+        val seeded = intake.pages.getValue(second.pageId)
+        val gray = second.recipe.copy(binary = BinaryRecipe.GrayscaleV1)
+        assertEquals(gray, seeded.recipe)
+        assertEquals(second.recipeRevision + 1, seeded.recipeRevision)
+        assertEquals(seeded.recipeRevision, finished.pages.single { it.pageId == second.pageId }.recipeRevision)
+        assertEquals(seeded.recipeRevision, intake.wizard.correction.seededRevision(second.pageId))
+        assertEquals(listOf(first.pageId, second.pageId), intake.checkpointed.map { it.first })
+        assertTrue(intake.sampled.isEmpty())
+
+        val acceptedFirst = with(intake) { editor(first.pageId, finished, allowCheckpoint = true) }.use { session ->
+            assertTrue(intake.seedAsEditor(session, finished) is GeometryRecipe.Perspective)
+            advanceUntilIdle()
+            assertTrue(session.checkpointForNavigation())
+            checkNotNull(session.state.value.page)
+        }
+        val kept = intake.view()
+        intake.owner.keep(activation, kept)
+        assertTrue(BatchMethodDefaultSettings(intake.preferences).selectOutline(OutlineMethod.WHOLE_IMAGE, neuralReady = false))
+        val settingsAfterChange = file.values.toMap()
+        intake.owner.resetActive()
+        val resumed = intake.owner.resume(activation) { kept }
+        assertNull(intake.owner.defaults)
+        with(intake) { editor(first.pageId, resumed) }.use { session ->
+            assertEquals(acceptedFirst.recipe.geometry, intake.seedAsEditor(session, resumed))
+        }
+        val next = resumed.copy(selected = second.pageId)
+        with(intake) { editor(second.pageId, next) }.use { session ->
+            assertEquals(seeded, session.state.value.page)
+            val frame = intake.seedAsEditor(session, next)
+            assertTrue("The original unset Outline must offer a frame on the Grayscale-checkpointed page", frame is GeometryRecipe.Perspective)
+            assertEquals(gray.copy(geometry = frame), session.state.value.draft)
+            assertNull(session.deliberateCorrectionForPublication())
+        }
+        assertEquals(listOf(first.sourceId, second.sourceId), intake.sampled)
+        assertEquals(listOf(first.pageId, second.pageId, first.pageId), intake.checkpointed.map { it.first })
+        assertEquals(listOf(EditorLookCard.GRAY.id), file.correctionWrites)
+        assertEquals(settingsAfterChange, file.values)
+
+        with(intake) { editor(second.pageId, next, allowCheckpoint = true) }.use { session ->
+            session.rotateClockwise()
+            assertTrue(session.checkpointForNavigation())
+        }
+        val revised = intake.view().copy(selected = second.pageId)
+        with(intake) { editor(second.pageId, revised) }.use { session ->
+            val accepted = checkNotNull(session.state.value.page)
+            assertEquals(seeded.recipeRevision + 1, accepted.recipeRevision)
+            assertEquals(gray.geometry.withOutputQuarterTurns(1), accepted.recipe.geometry)
+            assertEquals(accepted.recipe.geometry, intake.seedAsEditor(session, revised))
+        }
+        assertEquals(listOf(first.sourceId, second.sourceId), intake.sampled)
     }
 
     @Test fun keptRevisionOneWholeImageSurvivesOwnerlessResumeOnADetectablePage() = runTest {

@@ -12,6 +12,7 @@ import app.pristinepage.core.recipe.AutomaticRecipe
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.data.library.LibraryActivation
+import app.pristinepage.data.model.DocumentPage
 import app.pristinepage.data.model.EditablePage
 import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
@@ -35,10 +36,14 @@ internal class GuidedIntakeOwner(private val preferences: AutomaticRecipePrefere
 
     private data class RetainedFrames(
         val activation: LibraryActivation, val draftId: String, val generation: Long, val sources: Map<PageId, SourceId>,
-        val legacySources: Map<PageId, SourceId> = emptyMap(),
+        val legacyPages: Map<PageId, DocumentPage> = emptyMap(),
     ) {
         fun matches(activation: LibraryActivation, draft: AtelierDraftView): Boolean =
             this.activation == activation && draftId == draft.id && draft.editing && draft.generation >= generation
+
+        fun legacyPage(page: EditablePage): DocumentPage? = legacyPages[page.pageId]?.takeIf {
+            sources[page.pageId] == page.sourceId && it.sourceId == page.sourceId && it.recipeRevision == page.recipeRevision
+        }
     }
 
     fun startFresh() {
@@ -58,13 +63,14 @@ internal class GuidedIntakeOwner(private val preferences: AutomaticRecipePrefere
 
     fun keep(activation: LibraryActivation, draft: AtelierDraftView?) {
         keptFrames = draft?.takeIf { it.editing }?.let { view ->
-            if (defaults?.finishedWithLegacyFrame(view) == true) {
+            val legacyPages = defaults?.finishedLegacyPages(view)
+            if (legacyPages != null) {
                 val sources = view.pages.associate { it.pageId to it.sourceId }
-                RetainedFrames(activation, view.id, view.generation, sources, legacySources = sources)
+                RetainedFrames(activation, view.id, view.generation, sources, legacyPages)
             } else {
                 // Repeated Keep can retain the original permission, but never enroll newer pages in it.
                 val known = retainedFrames ?: keptFrames?.takeIf { it.generation == view.generation }
-                known?.takeIf { it.legacySources.isNotEmpty() && it.matches(activation, view) }?.copy(generation = view.generation)
+                known?.takeIf { it.legacyPages.isNotEmpty() && it.matches(activation, view) }?.copy(generation = view.generation)
             }
         }
         resetActive()
@@ -73,14 +79,14 @@ internal class GuidedIntakeOwner(private val preferences: AutomaticRecipePrefere
     suspend fun resume(activation: LibraryActivation, refresh: suspend (LibraryActivation) -> AtelierDraftView): AtelierDraftView {
         val resumed = refresh(activation)
         currentCoroutineContext().ensureActive()
-        val legacySources = keptFrames?.takeIf { it.matches(activation, resumed) && it.generation == resumed.generation }
-            ?.legacySources.orEmpty()
+        val legacyPages = keptFrames?.takeIf { it.matches(activation, resumed) && it.generation == resumed.generation }
+            ?.legacyPages.orEmpty()
         keptFrames = null
         // Only a verified editing snapshot proves which staged pages already passed Finish. Keep that membership if
         // the user adds more pages in this owner; an acquiring snapshot cannot distinguish old pages from additions.
         if (defaults == null && resumed.editing && retainedFrames == null) {
             retainedFrames = RetainedFrames(activation, resumed.id, resumed.generation,
-                resumed.pages.associate { it.pageId to it.sourceId }, legacySources)
+                resumed.pages.associate { it.pageId to it.sourceId }, legacyPages)
         }
         return resumed
     }
@@ -88,7 +94,13 @@ internal class GuidedIntakeOwner(private val preferences: AutomaticRecipePrefere
     fun frameGate(activation: LibraryActivation, draft: AtelierDraftView): ((EditablePage) -> Boolean)? {
         defaults?.let { return it::allowsAutomaticFrame }
         val known = retainedFrames?.takeIf { it.matches(activation, draft) } ?: return null
-        return { page -> known.sources[page.pageId] != page.sourceId || known.legacySources[page.pageId] == page.sourceId }
+        return { page -> known.sources[page.pageId] != page.sourceId || known.legacyPage(page) != null }
+    }
+
+    fun correctionSeedRevision(activation: LibraryActivation, draft: AtelierDraftView, page: EditablePage?): Long? {
+        if (page == null) return null
+        defaults?.let { return it.correction.seededRevision(page.pageId) }
+        return retainedFrames?.takeIf { it.matches(activation, draft) }?.legacyPage(page)?.recipeRevision?.takeUnless { it == 1L }
     }
 }
 
@@ -97,10 +109,11 @@ internal class GuidedIntakeDefaults(preferences: AutomaticRecipePreferences?) {
     val correction = GuidedCorrectionDefaults { preferences?.correction() }
     // Read the explicit ID at Finish, including unknown IDs. An old batch recipe does not select a guided method.
     private val outlineId by lazy { preferences?.outlineSetting?.value }
-    private var legacyFinish: Pair<String, Long>? = null
+    private var legacyFinish: LegacyFinish? = null
     private val attempted = mutableSetOf<PageId>()
     private val hints = mutableMapOf<PageId, OutlineHint>()
 
+    private data class LegacyFinish(val draftId: String, val generation: Long, val pages: Map<PageId, DocumentPage>)
     private data class OutlineHint(val source: SourceId, val revision: Long, val hint: GuidedOutlineHint)
 
     suspend fun finish(
@@ -114,7 +127,13 @@ internal class GuidedIntakeDefaults(preferences: AutomaticRecipePreferences?) {
         val savedId = outlineId
         val prepared = if (correction.seed(draft, load, checkpoint)) refresh() else draft
         if (savedId == null) {
-            legacyFinish = draft.id to draft.generation
+            // Freeze only the page identities eligible for framing, including an exact accepted Correction-only checkpoint.
+            val originalSources = draft.pages.associate { it.pageId to it.sourceId }
+            val pages = prepared.pages.filter { page ->
+                originalSources[page.pageId] == page.sourceId &&
+                    (page.recipeRevision == 1L || page.recipeRevision == correction.seededRevision(page.pageId))
+            }
+            legacyFinish = LegacyFinish(draft.id, draft.generation, pages.associateBy { it.pageId })
             return prepared
         }
         if (savedId == OutlineMethod.WHOLE_IMAGE.id) return prepared
@@ -182,7 +201,8 @@ internal class GuidedIntakeDefaults(preferences: AutomaticRecipePreferences?) {
     fun allowsAutomaticFrame(page: EditablePage): Boolean =
         outlineId == null && (page.recipeRevision == 1L || page.recipeRevision == correction.seededRevision(page.pageId))
 
-    fun finishedWithLegacyFrame(draft: AtelierDraftView): Boolean = legacyFinish == (draft.id to draft.generation)
+    fun finishedLegacyPages(draft: AtelierDraftView): Map<PageId, DocumentPage>? =
+        legacyFinish?.takeIf { it.draftId == draft.id && it.generation == draft.generation }?.pages
 
     fun outlineHint(page: EditablePage?): GuidedOutlineHint? =
         page?.let { hints[it.pageId]?.takeIf { hint -> hint.source == it.sourceId && hint.revision == it.recipeRevision }?.hint }

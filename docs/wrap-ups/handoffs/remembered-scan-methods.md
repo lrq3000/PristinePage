@@ -117,6 +117,12 @@ The recovery guard now preserves the original guided Finish permission for an un
 
 The prepared strict-offline JVM RED exited 1 with 11/12 passing; the Whole image control completed before the intended assertion failed on page 2 under original unset. The focused GREEN exited 0 with 86/86 passing across `GuidedIntakeOutlineTest`, `EditorAutomaticChoiceTest` and `EditorShapeTest`, with no errors or skips. The witness used the real intake owner, editor frame gate and classical detector with supplied source pixels and draft state. GREEN also covered a distinct cold owner, mismatched activation/draft/generation/source, and the exact pre-write provider refusal with page-2 continuation. The Android routes were traced in source; native UI, actual storage recovery and both held device assertions remain unrun. Independent review precedes integration.
 
+### A3 review correction — Grayscale checkpoint before Keep
+
+When Finish accepts a Grayscale-only checkpoint, the page has a new recipe revision and still has no frame. A warm Resume now carries that exact revision as frame eligibility for the original unset Outline. The production editor receives it through the same intake lookup exercised by the JVM witness. A later rotation checkpoint does not inherit that eligibility. Page 1's accepted frame stays intact, page 2 keeps its Grayscale recipe, and the saved method and deliberate learning state do not change. The retained permission contains page identity and revision only; it does not restore the live Correction owner or record anything durably.
+
+The prepared strict-offline JVM RED exited 1 with 13/14 passing, failing at the intended first-frame assertion after the real Grayscale seed and page-one editor checkpoint. GREEN exited 0 with 87/87 passing across the same three suites, with no errors or skips. Repository and renderer responses were supplied on the host. Whole image, cold recovery and provider refusal remain covered there; Android UI, actual storage recovery and the two held Android witnesses remain unrun.
+
 ## Confirmed defects and next evidence
 
 - Resume → Add more can miss seeding the newly delivered page, and reopened-editor Apply and leave can dispatch Next while its Result is pending. The frozen Android pair still needs to reproduce both intended assertions before either behavior is changed. The prior device admission stopped at a loopback TCP connect timeout; the shared ADB server owner must establish a responsive protocol-41 listener before a freshly authorized run.
