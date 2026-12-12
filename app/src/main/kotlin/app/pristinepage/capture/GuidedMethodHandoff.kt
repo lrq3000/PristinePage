@@ -62,8 +62,10 @@ internal class GuidedMethodHandoff(
             return GuidedPerspectiveSkip(editor?.checkpointedGuidedCorrection())
         }
 
+        val issuedPage = editor?.state?.value?.page
         val displayed = editor?.let { capture(draft, it) }
         val updates = mutableMapOf<PageId, Choices?>()
+        var resetOfIssuedPage: Choices? = null
         if (displayed != null) updates[displayed.page.pageId] = displayed
         return GuidedPerspectiveSkip(null, onCheckpoint = { item, before, recipe, receipt ->
             val prior = if (displayed?.page?.pageId == item.pageId) displayed else byPage[item.pageId]
@@ -72,10 +74,13 @@ internal class GuidedMethodHandoff(
             val moved = if (item.pageId == before.pageId && item.sourceId == before.sourceId &&
                 receipt.recipeRevision == before.recipeRevision + 1
             ) correction?.afterGeometryCheckpoint(before, recipe, receipt) else null
-            updates[item.pageId] = moved?.let {
+            val reset = moved?.let {
                 Choices(before.copy(documentRevision = receipt.documentRevision, recipeRevision = receipt.recipeRevision,
                     recipeHash = receipt.recipeHash, recipe = recipe), it, shape = null)
             }
+            updates[item.pageId] = reset
+            // A dirty frame is discarded by Skip; only the earlier accepted checkpoint can prove its reset.
+            if (before == issuedPage) resetOfIssuedPage = reset
         }, onFinished = { next ->
             // Only a completed move installs the batch of updated page choices.
             if (binding === owner && owns(activation, next) && next.step == 1 && next.selected == draft.selected && next.pending == null) {
@@ -84,12 +89,10 @@ internal class GuidedMethodHandoff(
                 }
             }
         }, onNavigationFailure = recover@{ latest ->
-            val previous = displayed?.page ?: return@recover null
-            val reset = updates[previous.pageId] ?: return@recover null
+            val reset = resetOfIssuedPage ?: return@recover null
             val original = draft.pages.singleOrNull() ?: return@recover null
             if (binding !== owner || !owns(activation, latest) || draft.pending != null || latest.pending != null ||
-                latest.step != draft.step || latest.selected != previous.pageId ||
-                reset.page.recipeRevision <= previous.recipeRevision ||
+                latest.step != draft.step || latest.selected != reset.page.pageId ||
                 latest.pages.singleOrNull() != original.copy(recipeRevision = reset.page.recipeRevision)) return@recover null
             // The replacement editor must still load the exact receipt-bound recipe before it can restore this ticket.
             reset.correction
@@ -119,10 +122,28 @@ internal class GuidedMethodHandoff(
     }
 
     fun finished(activation: LibraryActivation, before: AtelierDraftView, after: AtelierDraftView) {
-        // Only a zero-add round trip preserves earlier decisions; an unverified acquisition transition cannot carry them.
-        if (!owns(activation, before) || binding?.draft?.pages != before.pages || before.pages != after.pages) reset()
-        if (live() && !before.editing && after.editing && before.nextGenerationIs(after)) binding = Binding(activation, after)
-        else reset()
+        if (!live() || before.editing || !after.editing || !before.nextGenerationIs(after)) {
+            reset()
+            return
+        }
+        val retained = binding?.draft?.pages
+        if (!owns(activation, before) || retained == null || !keepsRetainedPrefix(retained, before.pages, after.pages)) reset()
+        binding = Binding(activation, after)
+    }
+
+    private fun keepsRetainedPrefix(
+        retained: List<DocumentPage>, acquiring: List<DocumentPage>, prepared: List<DocumentPage>,
+    ): Boolean {
+        // Add pages preserves the prefix; Finish can only seed recipes on the newly delivered suffix.
+        if (acquiring.take(retained.size) != retained || prepared.take(retained.size) != retained ||
+            acquiring.size != prepared.size || acquiring.map { it.pageId }.toSet().size != acquiring.size) return false
+        return acquiring.indices.all { index ->
+            val before = acquiring[index]
+            val after = prepared[index]
+            before.ordinal == index && (index < retained.size ||
+                (before.recipeRevision == 1L && after.recipeRevision >= before.recipeRevision &&
+                    after.copy(recipeRevision = before.recipeRevision) == before))
+        }
     }
 
     private fun AtelierDraftView.nextGenerationIs(next: AtelierDraftView): Boolean =
@@ -154,6 +175,7 @@ internal class GuidedMethodHandoff(
         return freeze@{ input ->
             if (binding !== owner || !owns(activation, draft) || input.issuedAt != activation || input.draft != draft) return@freeze null
             val active = capture(draft, editor) ?: return@freeze null
+            if (input.reviewed.any { it.documentId != active.page.documentId }) return@freeze null
             val methods = input.reviewed.mapNotNull { page ->
                 val choices = (if (page.pageId == active.page.pageId) active else byPage[page.pageId]) ?: return@mapNotNull null
                 val correction = choices.correction?.forDefaultPage(page)
