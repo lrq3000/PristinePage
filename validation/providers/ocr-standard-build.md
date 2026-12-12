@@ -43,7 +43,17 @@ python -B validation/providers/prepare_ocr_local_app.py validation/raw/providers
 python -B validation/providers/prepare_ocr_local_app.py validation/raw/providers/ocr-app-standard-r28c
 ```
 
-Reuse an already prepared stage only after the last command passes. The [r28c pins](tesseract4android-4.9.0-r28c-pins.tsv) authenticate the exact successor AAR and Android NDK notice independently of the 124-pack baseline. After the ordinary strict-offline Gradle build, use the same stage with `--apk <apk>` to check the packaged native libraries, pack and notice inventory. Keep the [patch](tesseract4android-4.9.0-diagnostics.patch), Python builder and [CMake link-evidence script](tesseract4android-link-evidence.cmake) with the corresponding-source records. See the [0.10.2 native handoff](ocr-diagnostic-runtime-0.10.2.md) for what the rebuild establishes about linkage and notices.
+Reuse an already prepared stage only after the last command passes. The [r28c pins](tesseract4android-4.9.0-r28c-pins.tsv) authenticate the exact successor AAR and Android NDK notice independently of the 124-pack baseline. Plain `--apk <apk>` checks the existing OCR-only payload profile; select the profile below for a standard debug build with the pinned inference runtime. Keep the [patch](tesseract4android-4.9.0-diagnostics.patch), Python builder and [CMake link-evidence script](tesseract4android-link-evidence.cmake) with the corresponding-source records. See the [0.10.2 native handoff](ocr-diagnostic-runtime-0.10.2.md) for what the rebuild establishes about linkage and notices.
+
+For the standard r28c debug APK that also packages the pinned Android inference runtime, select its exact inventory explicitly:
+
+```text
+python -B validation/providers/prepare_ocr_local_app.py validation/raw/providers/ocr-app-standard-r28c --apk <debug-apk> --apk-profile standard-debug-r28c
+```
+
+In a linked `.worktrees/` checkout, this profile can also read the canonical checkout's `validation/raw/providers/ocr-app-standard-r28c` in place when supplied as an absolute stage path. The whole stage is independently authenticated in either location. Preparation, stage-only verification, plain `--apk`, `--default-debug`, `--without-ocr`, and the guest helper keep their existing rules.
+
+The debug profile requires the same OCR payload plus exactly two ARM64 runtime members. Their sizes and SHA-256 values are pinned in the verifier from `llvm-strip --strip-unneeded` with NDK r28c applied to the two ARM64 JNI members of the 59,335,382-byte `onnxruntime-android-1.32.0.aar` authenticated by [dependency verification metadata](../../gradle/verification-metadata.xml). The verifier does not infer a profile from the candidate APK. It checks the complete OCR/probe/language-pack/native ZIP scope, but it does not verify package/version, signer, alignment, DEX or other assets, grant model permission, or authorize installation. The existing `--baseline-apk` check is separate from inventory verification.
 
 The candidate pins apply to the retained AAR. A fresh build in another directory can produce different GNU build IDs even when the stripped native code and data match. To reproduce the tested app inputs, use the exact retained AAR; the stager will refuse a different archive hash. To assemble an independent source build, verify the newly built libraries and linker evidence, record that AAR's length and SHA-256 in the pin file in your separate build checkout, then stage and verify that build as a separate candidate. Its APK does not inherit the original artifact's runtime evidence.
 
