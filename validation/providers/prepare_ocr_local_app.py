@@ -5,6 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 import re
 import shutil
+import subprocess
 from zipfile import ZipFile
 
 from prepare_ocr_android_probe import AAR, NOTICES, RAW, pack_pins, read_pins, verify_file, verify_stage, verify_stream
@@ -17,6 +18,12 @@ BASE_DEBUG_NATIVE = {
     "lib/arm64-v8a/libandroidx.graphics.path.so": (10_096, "41e9a793c43a0f4fddb19e33f346bace464f30f888ba7b9eaf96294ea115bfb6"),
     "lib/arm64-v8a/libimage_processing_util_jni.so": (32_528, "0292b063fafccf734472cbb59588e756c2dbca907c72021ba6fbf126385508a2"),
     "lib/arm64-v8a/libsurface_util_jni.so": (4_896, "a5c9d1928ea92ec7a94dff8cf666e7739cd734198b9f0ae1d4e28ea3c86516ba"),
+}
+STANDARD_DEBUG_R28C = "standard-debug-r28c"
+# These are the ARM64 APK member pins after NDK r28c llvm-strip --strip-unneeded of the independently verified onnxruntime-android-1.32.0.aar (59,335,382 bytes, SHA-256 8e8dbb412ed4939675a157702f0c1e3621b436a645af7f7244536ac20bfad628).
+STANDARD_DEBUG_R28C_NATIVE = {
+    "lib/arm64-v8a/libonnxruntime.so": (36_307_776, "580c8a2e25cde963e753dac1d0d3f52467016b7f4a52ce11a5d2800a0a1a3150"),
+    "lib/arm64-v8a/libonnxruntime4j_jni.so": (91_808, "8b3d9427a9013a265987668b36332fa69967a761e90295c7bdca9a41c97c56bd"),
 }
 ASSET_PREFIX = "ocr-local/"
 FULL_STAGE = "ocr-app-standard-full"
@@ -140,13 +147,30 @@ def local_assets(pins=None, rebuilt=False):
     return expected
 
 
-def stage_location(stage):
-    if stage.parent != RAW or stage.resolve() != stage or not re.fullmatch(r"ocr-app-[a-z0-9-]+", stage.name):
+def canonical_raw():
+    checkout = RAW.parents[2]
+    if checkout.parent.name != ".worktrees":
+        return RAW
+    result = subprocess.run(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cwd=checkout, capture_output=True, check=True, encoding="utf-8", timeout=5,
+    )
+    common = Path(result.stdout.rstrip("\r\n"))
+    if common != checkout.parent.parent / ".git":
+        raise ValueError("Cannot identify the canonical OCR storage for this worktree")
+    return common.parent / "validation/raw/providers"
+
+
+def stage_location(stage, *, canonical_read=False):
+    allowed_root = RAW
+    if stage.parent != RAW and canonical_read and stage.name == REBUILT_STAGE:
+        allowed_root = canonical_raw()
+    if stage.parent != allowed_root or stage.resolve() != stage or not re.fullmatch(r"ocr-app-[a-z0-9-]+", stage.name):
         raise ValueError("Use a nonredirected ocr-app-* directory under ignored validation storage")
 
 
-def stage_inventory(stage):
-    stage_location(stage)
+def stage_inventory(stage, *, canonical_read=False):
+    stage_location(stage, canonical_read=canonical_read)
     return read_stage_inventory(stage)
 
 
@@ -245,13 +269,20 @@ def verify_expansion_size(baseline, expanded):
     return growth
 
 
-def verify_candidate(stage, apk):
-    require_exact_tree(stage, stage_inventory(stage))
+def verify_candidate(stage, apk, *, apk_profile=None):
+    if apk_profile not in (None, STANDARD_DEBUG_R28C):
+        raise ValueError("Unknown APK inventory profile")
+    standard_debug = apk_profile == STANDARD_DEBUG_R28C
+    if standard_debug and stage.name != REBUILT_STAGE:
+        raise ValueError("The standard debug profile requires the exact r28c OCR stage")
+    require_exact_tree(stage, stage_inventory(stage, canonical_read=standard_debug))
     pins = expanded_pins(stage / "pins.tsv") if stage.name in (FULL_STAGE, REBUILT_STAGE) else None
     expected = {**local_assets(pins, stage.name == REBUILT_STAGE), **BASE_DEBUG_NATIVE}
     with ZipFile(stage / AAR[0]) as aar:
         for name in NATIVE:
             expected[f"lib/arm64-v8a/{name}"] = identity(aar.read(f"jni/arm64-v8a/{name}"))
+    if standard_debug:
+        expected.update(STANDARD_DEBUG_R28C_NATIVE)
     with ZipFile(apk) as packaged:
         verify_ocr_members(packaged, expected)
 
@@ -273,7 +304,11 @@ def main():
     parser.add_argument("--toolchain-notice", type=lambda p: Path(p).absolute())
     parser.add_argument("--language-inputs", type=lambda p: Path(p).absolute())
     parser.add_argument("--baseline-apk", type=Path)
+    parser.add_argument("--apk-profile", choices=(STANDARD_DEBUG_R28C,),
+                        help="verify the standard r28c debug native inventory (requires --apk)")
     args = parser.parse_args()
+    if args.apk_profile and not args.apk:
+        parser.error("--apk-profile requires --apk")
     if args.from_probe:
         if not args.probe_receipt or not args.clang_notice:
             parser.error("Preparation needs the independently recorded probe receipt and notice")
@@ -291,7 +326,7 @@ def main():
             parser.error("Preparation needs the exact rebuilt AAR and NDK NOTICE.toolchain")
         prepare_rebuilt(args.stage, args.from_rebuilt, args.rebuilt_aar, args.toolchain_notice)
     elif args.apk:
-        verify_candidate(args.stage, args.apk)
+        verify_candidate(args.stage, args.apk, apk_profile=args.apk_profile)
         if args.baseline_apk:
             if args.stage.name in (FULL_STAGE, REBUILT_STAGE):
                 verify_file(args.baseline_apk.absolute(), *CAPTURE_BASELINE)

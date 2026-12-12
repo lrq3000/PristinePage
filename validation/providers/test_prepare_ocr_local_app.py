@@ -1,12 +1,15 @@
 from hashlib import sha256
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
+import re
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
-import re
+import warnings
 from zipfile import ZipFile
 
+import prepare_ocr_local_app as preparer
 from prepare_ocr_local_app import MAXIMUM_APK_GROWTH, prepare_from_publisher, require_exact_tree, verify_expansion_size, verify_ocr_members, verify_standard_manifest
 
 
@@ -138,3 +141,132 @@ class OcrLocalAppIsolationTest(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         verify_ocr_members(apk, expected)
+
+
+class StandardDebugApkTest(unittest.TestCase):
+    profile = ("--apk-profile", "standard-debug-r28c")
+    runtime = {
+        "lib/arm64-v8a/libonnxruntime.so": b"runtime",
+        "lib/arm64-v8a/libonnxruntime4j_jni.so": b"bridge",
+    }
+
+    def setUp(self):
+        scratch = TemporaryDirectory(prefix="ocr-debug-apk-")
+        self.root = Path(scratch.name).resolve()
+
+        def cleanup():
+            scratch.cleanup()
+            self.assertFalse(self.root.exists())
+
+        self.addCleanup(cleanup)
+        self.stage = self.root / "ocr-app-standard-r28c"
+        self.stage.mkdir()
+        self.app = self.root / "app.apk"
+        self.pack = "assets/ocr-local/tessdata/eng.traineddata"
+        notice = "assets/ocr-local/notices/ndk-r28c-NOTICE.toolchain.txt"
+        stage_assets = {self.pack: b"pack", notice: b"notice",
+                        "assets/ocr-local/notices/clang-r522817c-NOTICE.txt": b"clang"}
+        self.native = {"lib/arm64-v8a/libtesseract.so": b"ocr"}
+        self.base = {"lib/arm64-v8a/libbase.so": b"base"}
+        self.ocr_only = stage_assets | self.native | self.base
+        self.combined = self.ocr_only | self.runtime
+        with ZipFile(self.stage / "tesseract4android.aar", "w") as aar:
+            aar.writestr("classes.jar", b"jar")
+            aar.writestr("jni/arm64-v8a/libtesseract.so", b"ocr")
+        pins = {"eng": preparer.identity(b"pack")}
+        for name, data in (stage_assets | {
+                "classes.jar": b"jar",
+                "catalog/LocalOcrCatalog.kt": preparer.catalog_bytes(pins),
+                "pins.tsv": b"receipt"}).items():
+            path = self.stage / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        rebuilt = {"tesseract4android.aar": preparer.identity((self.stage / "tesseract4android.aar").read_bytes()),
+                   notice: preparer.identity(b"notice")}
+        for name, value in {
+            "RAW": self.root,
+            "NOTICES": {},
+            "NATIVE": ("libtesseract.so",),
+            "CLANG_NOTICE": preparer.identity(b"clang"),
+            "FULL_PINS": preparer.identity(b"receipt"),
+            "BASE_DEBUG_NATIVE": self.pins(self.base),
+        }.items():
+            self.enterContext(patch.object(preparer, name, value))
+        self.enterContext(patch.object(preparer, "rebuilt_pins", return_value=rebuilt))
+        self.enterContext(patch.object(preparer, "expanded_pins", return_value=pins))
+        self.enterContext(patch.object(preparer, "STANDARD_DEBUG_R28C_NATIVE", self.pins(self.runtime), create=True))
+
+    @staticmethod
+    def pins(contents):
+        return {name: (len(data), sha256(data).hexdigest()) for name, data in contents.items()}
+
+    def write_apk(self, files, duplicate=None):
+        with ZipFile(self.app, "w") as writer:
+            for name, data in files.items():
+                writer.writestr(name, data)
+            if duplicate:
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", message="Duplicate name:", category=UserWarning)
+                    writer.writestr(duplicate, files[duplicate])
+
+    def run_cli(self, *args, stage=None):
+        with patch.object(sys, "argv", ["prepare_ocr_local_app.py", str(stage or self.stage), *map(str, args)]), \
+                patch("sys.stdout", new_callable=StringIO):
+            try:
+                preparer.main()
+            except SystemExit as exc:
+                self.fail(f"Inventory CLI exited during argument parsing: {exc.code}")
+
+    def test_explicit_debug_profile_verifies_the_combined_inventory(self):
+        self.write_apk(self.combined | {"classes.dex": b"app code"})
+        self.run_cli("--apk", self.app, *self.profile)
+
+    def test_debug_profile_requires_exact_members_and_unique_zip_names(self):
+        library = "lib/arm64-v8a/libonnxruntime.so"
+        for files, duplicate, error in (
+            ({name: data for name, data in self.combined.items() if name != library}, None, "packaged OCR payload"),
+            (self.combined | {"lib/arm64-v8a/libextra.so": b"extra"}, None, "packaged OCR payload"),
+            (self.combined | {library: b"too long"}, None, "packaged OCR extent"),
+            (self.combined | {library: b"altered"}, None, "SHA-256"),
+            (self.combined | {"classes.dex": b"app code"}, "classes.dex", "Duplicate APK ZIP entries"),
+            (self.combined | {"assets/elsewhere/extra.traineddata": b"pack"}, None, "packaged OCR payload"),
+        ):
+            with self.subTest(error=error, duplicate=duplicate):
+                self.write_apk(files, duplicate)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.run_cli("--apk", self.app, *self.profile)
+
+    def test_historical_modes_still_reject_the_combined_inventory(self):
+        for args, accepted in (
+            (("--apk", self.app), self.ocr_only),
+            (("--default-debug", self.app), self.base),
+            (("--without-ocr", self.app), {}),
+        ):
+            with self.subTest(mode=args[0]):
+                self.write_apk(accepted)
+                self.run_cli(*args)
+                self.write_apk(self.combined)
+                with self.assertRaisesRegex(ValueError, "packaged OCR payload"):
+                    self.run_cli(*args)
+
+    def test_debug_profile_refuses_wrong_stage(self):
+        self.write_apk(self.combined)
+        with self.assertRaisesRegex(ValueError, "requires the exact r28c OCR stage"):
+            self.run_cli("--apk", self.app, *self.profile, stage=self.root / "ocr-app-standard-full")
+
+    def test_only_the_explicit_profile_can_read_the_canonical_stage(self):
+        elsewhere = self.root / "other" / self.stage.name
+        self.write_apk(self.combined)
+        with patch.object(preparer, "RAW", self.root / "worker"), \
+                patch.object(preparer, "canonical_raw", return_value=self.root):
+            self.run_cli("--apk", self.app, *self.profile)
+            with self.assertRaisesRegex(ValueError, "under ignored validation storage"):
+                self.run_cli("--apk", self.app, *self.profile, stage=elsewhere)
+            with self.assertRaisesRegex(ValueError, "under ignored validation storage"):
+                self.run_cli("--apk", self.app)
+
+    def test_debug_profile_still_authenticates_the_stage(self):
+        self.write_apk(self.combined)
+        (self.stage / self.pack).write_bytes(b"hack")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            self.run_cli("--apk", self.app, *self.profile)
