@@ -161,7 +161,7 @@ class EditorAutomaticChoiceTest {
             ) else SaveRecipeResult.Saved(current.pageId, current.recipeRevision + 1, 6, RecipeCodec.hash(candidate))
         }
         val result = BatchAutoProcessor(listOf(fresh), defaults.recipe, analyzer, checkpoint,
-            correctionMethod = defaults.correction, outlineMethod = defaults.outline, report = progress).process()
+            correctionMethod = defaults.correction, report = progress).process()
         return result to attempts
     }
 

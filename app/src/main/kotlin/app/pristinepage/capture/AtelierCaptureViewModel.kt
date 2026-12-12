@@ -10,6 +10,7 @@ import app.pristinepage.batch.BatchAutoProcessor
 import app.pristinepage.batch.BatchPageNote
 import app.pristinepage.batch.BatchPageProgress
 import app.pristinepage.batch.BatchPreviewAnalyzer
+import app.pristinepage.batch.BatchRunResult
 import app.pristinepage.batch.BatchRunState
 import app.pristinepage.batch.BatchStageStatus
 import app.pristinepage.batch.NeuralProbe
@@ -92,10 +93,11 @@ internal class AtelierCaptureViewModel(
     private val current = MutableStateFlow(AtelierCaptureState())
     val state = current.asStateFlow()
     private var dispatched: PhotoImportRequest? = null
-    private var unconfirmedSave: ApplicationServices.AtelierSave? = null
+    private var unconfirmedSave: PendingDefaultSave? = null
     private var frozenSelectedSave: ApplicationServices.AtelierSave? = null
     private var batchJob: Job? = null
     private var guidedCorrection: GuidedCorrectionDefaults? = null
+    private data class PendingDefaultSave(val input: ApplicationServices.AtelierSave, val batch: BatchRunResult? = null)
     private data class CheckpointedCorrection(val draftId: String, val generation: Long, val intent: GuidedCorrectionCheckpoint)
     fun acknowledgeSave() { if (!current.value.open) current.value = AtelierCaptureState() }
 
@@ -300,9 +302,8 @@ internal class AtelierCaptureViewModel(
         }
         val result = BatchAutoProcessor(pages, choices, analyzer, checkpoint, report = { progress ->
             if (current.value.busy) current.value = current.value.copy(batch = current.value.batch?.update(progress))
-        }, correctionMethod = defaults.correction, outlineMethod = defaults.outline).process()
+        }, correctionMethod = defaults.correction).process()
         if (!current.value.busy) return
-        val fallbacks = current.value.batch?.pages.orEmpty().flatMap { it.fallbackNotes }.toSet()
         // The publication contract requires the wizard's final review step. Batch mode still edits every page's own
         // recipe, but it must advance the draft through steps 1 and 2 before the single guarded publish.
         val lastPage = finished.pages.last().pageId
@@ -320,7 +321,7 @@ internal class AtelierCaptureViewModel(
         if (current.value.selectedFolder) {
             markOcr(result.pages.map { it.pageId }, BatchStageStatus.SKIPPED, BatchPageNote.OCR_UNAVAILABLE)
             try {
-                publishBatchSelected(input, fallbacks)
+                publishBatchSelected(input, result.completionNotes)
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (failure: Exception) {
@@ -333,14 +334,14 @@ internal class AtelierCaptureViewModel(
                 throw failure
             }
         } else {
-            unconfirmedSave = input
+            unconfirmedSave = PendingDefaultSave(input, result)
             try {
                 val saved = services.saveDefaultAtelier(input)
                 // A saved page whose orientation is unresolved is not an OCR input. Say refused for that page and
                 // never send it through the ordinary committed-page hint as if its orientation were trusted.
                 markOcr(result.ocrEligiblePageIds, BatchStageStatus.QUEUED, BatchPageNote.OCR_QUEUED)
                 markOcr(result.ocrRefusedPageIds, BatchStageStatus.REFUSED, BatchPageNote.OCR_NEEDS_REVIEW)
-                acceptSave(issuedAt, saved, result.ocrRefusedPageIds, fallbacks)
+                acceptSave(issuedAt, saved, result)
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (failure: Exception) {
@@ -498,7 +499,7 @@ internal class AtelierCaptureViewModel(
                 return@afterCheckpoint
             }
             val input = services.freezeDefaultAtelierSave(issuedAt, draft, page)
-            unconfirmedSave = input
+            unconfirmedSave = PendingDefaultSave(input)
             current.value = current.value.copy(saveNeedsCheck = true)
             val saved = try { services.saveDefaultAtelier(input, correction) }
             catch (failure: RepositoryFailure) {
@@ -526,10 +527,10 @@ internal class AtelierCaptureViewModel(
     }
 
     fun checkSave() {
-        val input = unconfirmedSave ?: return
+        val (input, batch) = unconfirmedSave ?: return
         run {
             val saved = services.recoverDefaultAtelierSave(input)
-            if (saved != null) acceptSave(input.issuedAt, saved)
+            if (saved != null) acceptSave(input.issuedAt, saved, batch)
             else {
                 clearSaveCheck()
                 current.value = current.value.copy(error = OperationError(OperationErrorCode.STORAGE_FAILED, false, "atelier_save_not_found", null))
@@ -611,16 +612,15 @@ internal class AtelierCaptureViewModel(
             selectedFolder = true, publishedFrom = input.issuedAt)
     }
 
-    private fun acceptSave(issuedAt: LibraryActivation, saved: AtelierSavedPages,
-        refusedOcrPageIds: List<PageId> = emptyList(), fallbacks: Set<BatchPageNote> = emptySet()) {
+    private fun acceptSave(issuedAt: LibraryActivation, saved: AtelierSavedPages, batch: BatchRunResult? = null) {
         unconfirmedSave = null
         current.value.editor?.close()
-        current.value = AtelierCaptureState(activation = issuedAt, saved = saved.document, completedBatchFallbacks = fallbacks)
+        current.value = AtelierCaptureState(activation = issuedAt, saved = saved.document,
+            completedBatchFallbacks = batch?.completionNotes.orEmpty())
         // Append publication creates new durable page IDs. The refusal set and the eligible set must both use those
         // destination IDs; the draft IDs are valid only for the batch progress rows still shown to the user.
-        val refusedSaved = refusedOcrPageIds.mapNotNull(saved::savedIdFor)
-        val refused = refusedSaved.toSet()
-        val eligible = saved.pageIds.filterNot { it in refused }
+        val (eligible, refusedSaved) = batch?.publishedOcrPages(saved.pageIds, saved::savedIdFor)
+            ?: (saved.pageIds to emptyList())
         val withRefusals = onPagesSavedWithRefusals
         if (withRefusals != null) {
             sendCommittedOcrHintWithRefusals(saved.document, eligible, refusedSaved) { album, pages, refusedPages ->

@@ -442,7 +442,7 @@ import kotlinx.coroutines.withTimeoutOrNull
         onDismissRequest = dismiss,
         title = { Text(stringResource(R.string.batch_fallback_title)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 notes.forEach { Text(batchNoteLabel(it)) }
             }
         },

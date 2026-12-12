@@ -71,8 +71,9 @@ internal data class BatchPageResult(
     val outcome: BatchPageOutcome,
     val recipeRevision: Long? = null,
     val note: BatchPageNote? = null,
-    /** The page was saved, but its orientation is not proven and it must not be enrolled for text recognition. */
+    /** The orientation check explicitly left this page unresolved, even if a later stage could not checkpoint. */
     val orientationNeedsReview: Boolean = false,
+    val completionNotes: Set<BatchPageNote> = emptySet(),
 )
 
 /** Main-confined presentation snapshot. It owns no raster, page recipe or source reference. */
@@ -84,13 +85,19 @@ internal data class BatchRunState(val pages: List<BatchPageProgress>, val saving
 internal data class BatchRunResult(val pages: List<BatchPageResult>) {
     val savedPageIds: List<PageId> = pages.filter { it.outcome != BatchPageOutcome.FAILED }.map { it.pageId }
     val failedPageIds: List<PageId> = pages.filter { it.outcome == BatchPageOutcome.FAILED }.map { it.pageId }
-    /** Saved pages whose orientation is unresolved. They must not be enrolled for recognition as if the result were trusted. */
-    val ocrRefusedPageIds: List<PageId> = pages
-        .filter { it.outcome != BatchPageOutcome.FAILED && it.orientationNeedsReview }
-        .map { it.pageId }
+    /** Publish the review stop with the retained recipe when a later failure left the page unedited. */
+    val ocrRefusedPageIds: List<PageId> = pages.filter { it.orientationNeedsReview }.map { it.pageId }
     val ocrEligiblePageIds: List<PageId> = pages
         .filter { it.outcome != BatchPageOutcome.FAILED && !it.orientationNeedsReview }
         .map { it.pageId }
+    val completionNotes: Set<BatchPageNote> = pages.flatMap { it.completionNotes }.toSet()
+
+    fun publishedOcrPages(savedPages: List<PageId>, savedIdFor: (PageId) -> PageId?): Pair<List<PageId>, List<PageId>> {
+        val published = savedPages.toSet()
+        val refused = ocrRefusedPageIds.mapNotNull(savedIdFor).filter { it in published }.toSet()
+        val eligible = ocrEligiblePageIds.mapNotNull(savedIdFor).filter { it in published && it !in refused }
+        return eligible to refused.toList()
+    }
 }
 
 /** Detached evidence from the preview raster. The analyzer owns and closes the source pixels before returning. */
@@ -130,7 +137,6 @@ internal class BatchAutoProcessor(
     private val checkpoint: RecipeCheckpoint,
     private val report: (BatchPageProgress) -> Unit = {},
     private val correctionMethod: EditorLookCard? = null,
-    private val outlineMethod: OutlineMethod? = null,
 ) {
     suspend fun process(): BatchRunResult {
         val results = ArrayList<BatchPageResult>(pages.size)
@@ -166,7 +172,8 @@ internal class BatchAutoProcessor(
             update(BatchStage.GEOMETRY, BatchStageStatus.SKIPPED, analysisFailureNote)
             update(BatchStage.ILLUMINATION, BatchStageStatus.SKIPPED, analysisFailureNote)
             update(BatchStage.OCR, BatchStageStatus.SKIPPED, analysisFailureNote)
-            return BatchPageResult(page.pageId, ordinal, BatchPageOutcome.FAILED, note = analysisFailureNote)
+            return BatchPageResult(page.pageId, ordinal, BatchPageOutcome.FAILED, note = analysisFailureNote,
+                completionNotes = setOf(analysisFailureNote))
         }
         val orientationResolved = analysis.orientationResolved
         val orientationNote = analysis.orientationNote
@@ -223,103 +230,90 @@ internal class BatchAutoProcessor(
             val preset = EditorLooks.select(Recipe(geometry = geometry), canonical.id)
             AutomaticAppearance(preset.appearance, denoise = preset.denoise, detail = preset.detail, binary = preset.binary)
         } ?: choices.appearance
-        val enhancementFallback = if (correctionMethod == null) BatchPageNote.APPEARANCE_FALLBACK
-            else BatchPageNote.NO_ENHANCEMENT_FALLBACK
         val full = Recipe(geometry = geometry, appearance = appearance.selected, denoise = appearance.denoise,
             detail = appearance.detail, binary = appearance.binary)
+        var attempted = full
         var saved = attemptCheckpoint(page, full)
-        var usedFallback = false
-        var appearanceFallback = false
-        var appearanceFallbackTried = false
-        // A missing provider is not evidence that the detected frame is wrong. Keep the geometry when the first
-        // failure is specifically a provider/version refusal and a classical appearance fallback is available.
-        if (saved is SaveRecipeResult.Rejected && appearance.selected.needsFallback() && providerFailure(saved.error.code)) {
-            val classical = appearance.fallback ?: AppearanceRecipe.NoneV1
-            appearanceFallbackTried = true
-            appearanceFallback = true
-            usedFallback = true
-            appearanceNote = enhancementFallback
-            update(BatchStage.ILLUMINATION, BatchStageStatus.RUNNING, displayNote())
-            saved = attemptCheckpoint(page, full.copy(appearance = classical))
-        }
-        if (saved is SaveRecipeResult.Rejected && geometry is GeometryRecipe.Perspective && fallbackEligible(saved.error.code)) {
-            usedFallback = true
-            // This attempt keeps the selected appearance; only a later appearance fallback should degrade that stage.
-            appearanceFallback = false
-            geometryNote = BatchPageNote.GEOMETRY_FALLBACK
-            update(BatchStage.GEOMETRY, BatchStageStatus.DEGRADED, pageNote ?: geometryNote)
-            update(BatchStage.ILLUMINATION, BatchStageStatus.RUNNING, displayNote())
-            saved = attemptCheckpoint(page, full.copy(geometry = GeometryRecipe.None(source, outputQuarterTurns = analysis.turns)))
-        }
-        if (saved is SaveRecipeResult.Rejected && appearance.selected.needsFallback() && !appearanceFallbackTried && fallbackEligible(saved.error.code)) {
-            val classical = appearance.fallback ?: AppearanceRecipe.NoneV1
-            appearanceFallbackTried = true
-            appearanceFallback = true
-            usedFallback = true
-            appearanceNote = enhancementFallback
-            update(BatchStage.ILLUMINATION, BatchStageStatus.RUNNING, displayNote())
-            saved = attemptCheckpoint(page, Recipe(
-                geometry = GeometryRecipe.None(source, outputQuarterTurns = analysis.turns),
-                appearance = classical,
-                denoise = appearance.denoise,
-                detail = appearance.detail,
-                binary = appearance.binary,
-            ))
-        }
-        if (saved is SaveRecipeResult.Rejected && correctionMethod != EditorLookCard.NONE && fallbackEligible(saved.error.code)) {
-            usedFallback = true
-            appearanceFallback = true
-            appearanceNote = enhancementFallback
-            update(BatchStage.ILLUMINATION, BatchStageStatus.RUNNING, displayNote())
-            saved = attemptCheckpoint(page, Recipe(geometry = GeometryRecipe.None(source, outputQuarterTurns = analysis.turns)))
+        if (saved is SaveRecipeResult.Rejected && saved.error.canTryBatchFallback()) {
+            val wholeImage = GeometryRecipe.None(source, outputQuarterTurns = analysis.turns)
+            val withoutFrame = full.copy(geometry = wholeImage)
+            val noEnhancement = Recipe(geometry = geometry)
+            val otherCorrection = if (correctionMethod == null && appearance.selected.needsFallback()) {
+                val classical = appearance.fallback?.takeUnless { it.needsFallback() } ?: AppearanceRecipe.NoneV1
+                full.copy(appearance = classical)
+            } else noEnhancement
+            // Try independent substitutions before dropping both. A coarse processing refusal does not establish
+            // which stage failed. Prefer the detected frame in that case, and report only what actually checkpoints.
+            val singleChanges = if (saved.error.code == OperationErrorCode.INVALID_MAP) {
+                listOf(withoutFrame, otherCorrection)
+            } else listOf(otherCorrection, withoutFrame)
+            // Legacy preferences may supply a second correction. If it also refuses, still give the framed
+            // No enhancement recipe a chance before removing the outline.
+            val alternatives = (singleChanges + noEnhancement +
+                listOf(otherCorrection.copy(geometry = wholeImage), noEnhancement.copy(geometry = wholeImage))).distinct()
+            var refusedGeometry: GeometryRecipe? = null
+            var refusedAppearance: AppearanceRecipe? = null
+            for (candidate in alternatives) {
+                val refusal = (saved as? SaveRecipeResult.Rejected)?.error ?: break
+                if (!refusal.canTryBatchFallback()) break
+                // These specific preflight refusals are independent of the other half of the recipe.
+                if (refusal.safeMessageKey == "draft_render_size_invalid") refusedGeometry = attempted.geometry
+                if (refusal.isAppearancePreflightRefusal()) refusedAppearance = attempted.appearance
+                if (candidate == full || candidate.geometry == refusedGeometry || candidate.appearance == refusedAppearance) continue
+                currentCoroutineContext().ensureActive()
+                attempted = candidate
+                saved = attemptCheckpoint(page, candidate)
+            }
         }
         when (saved) {
             is SaveRecipeResult.Saved -> {
-                val degraded = usedFallback || orientationNote != null || analysis.neuralUnavailable ||
-                    geometryNote == BatchPageNote.NEURAL_UNAVAILABLE || geometryNote == BatchPageNote.NEURAL_NO_PROPOSAL ||
-                    geometry is GeometryRecipe.None && choices.geometry != AutomaticGeometryChoice.WHOLE_IMAGE
+                if (attempted.geometry != geometry) {
+                    geometryNote = BatchPageNote.GEOMETRY_FALLBACK
+                    update(BatchStage.GEOMETRY, BatchStageStatus.DEGRADED, displayNote())
+                }
+                if (attempted != full.copy(geometry = attempted.geometry)) {
+                    appearanceNote = if (attempted == Recipe(geometry = attempted.geometry)) {
+                        BatchPageNote.NO_ENHANCEMENT_FALLBACK
+                    } else BatchPageNote.APPEARANCE_FALLBACK
+                }
+                val degraded = orientationNote != null || geometryNote != null || appearanceNote != null
                 val outcome = when {
                     !orientationResolved -> BatchPageOutcome.NEEDS_REVIEW
                     degraded -> BatchPageOutcome.DEGRADED
                     else -> BatchPageOutcome.SAVED
                 }
-                val outlineFallback = if (outlineMethod == null || geometryNote == null) null else when (geometryNote) {
+                val outlineFallback = when (geometryNote) {
                     BatchPageNote.NEURAL_UNAVAILABLE, BatchPageNote.NEURAL_NO_PROPOSAL ->
-                        if (geometry is GeometryRecipe.Perspective) BatchPageNote.OUTLINE_CLASSICAL_FALLBACK
+                        if (attempted.geometry is GeometryRecipe.Perspective) BatchPageNote.OUTLINE_CLASSICAL_FALLBACK
                         else BatchPageNote.OUTLINE_WHOLE_IMAGE_FALLBACK
                     BatchPageNote.NO_PAGE_BOUNDARY, BatchPageNote.GEOMETRY_FALLBACK -> geometryNote
                     else -> null
                 }
-                progress = progress.copy(fallbackNotes = setOfNotNull(outlineFallback,
-                    appearanceNote.takeIf { appearanceFallback && it == BatchPageNote.NO_ENHANCEMENT_FALLBACK }))
+                progress = progress.copy(fallbackNotes = setOfNotNull(outlineFallback, appearanceNote))
                 // Orientation or geometry degradation does not mean the selected color/light method failed.
-                update(BatchStage.ILLUMINATION, if (appearanceFallback) BatchStageStatus.DEGRADED else BatchStageStatus.DONE, displayNote())
+                update(BatchStage.ILLUMINATION, if (appearanceNote != null) BatchStageStatus.DEGRADED else BatchStageStatus.DONE, displayNote())
                 // Pre-publish, no OCR decision is durable yet. A resolved page is waiting for its post-publish
                 // enrollment; an unresolved page is waiting for the atomic review marker plus the publish. The
                 // ViewModel marks Refused only after saveDefaultAtelier returned the durable marker.
                 update(BatchStage.OCR, BatchStageStatus.PENDING, displayNote())
                 return BatchPageResult(page.pageId, ordinal, outcome, saved.recipeRevision, displayNote(),
-                    orientationNeedsReview = !orientationResolved)
+                    orientationNeedsReview = !orientationResolved, completionNotes = progress.fallbackNotes)
             }
-            is SaveRecipeResult.Conflict -> {
-                update(BatchStage.ILLUMINATION, BatchStageStatus.FAILED, BatchPageNote.CONFLICT)
-                update(BatchStage.OCR, BatchStageStatus.SKIPPED, BatchPageNote.CONFLICT)
-                return BatchPageResult(page.pageId, ordinal, BatchPageOutcome.FAILED, note = BatchPageNote.CONFLICT)
-            }
-            is SaveRecipeResult.Rejected -> {
-                val failure = when (saved.error.code) {
-                    OperationErrorCode.RESOURCE_LIMIT -> BatchPageNote.RESOURCE_LIMIT
-                    OperationErrorCode.STORAGE_FAILED, OperationErrorCode.INTEGRITY_FAILED,
-                    OperationErrorCode.PERMISSION_LOST, OperationErrorCode.SOURCE_UNAVAILABLE,
-                    OperationErrorCode.SESSION_EXPIRED -> BatchPageNote.STORAGE_FAILED
-                    else -> BatchPageNote.PROCESSING_FAILED
-                }
-                update(BatchStage.ILLUMINATION, BatchStageStatus.FAILED, failure)
-                update(BatchStage.OCR, BatchStageStatus.SKIPPED, failure)
-                return BatchPageResult(page.pageId, ordinal, BatchPageOutcome.FAILED, note = failure)
-            }
+            else -> Unit
         }
-        error("Unreachable save result")
+        val failure = when ((saved as? SaveRecipeResult.Rejected)?.error?.code) {
+            null, OperationErrorCode.REVISION_CONFLICT -> BatchPageNote.CONFLICT
+            OperationErrorCode.RESOURCE_LIMIT -> BatchPageNote.RESOURCE_LIMIT
+            OperationErrorCode.STORAGE_FAILED, OperationErrorCode.INTEGRITY_FAILED,
+            OperationErrorCode.PERMISSION_LOST, OperationErrorCode.SOURCE_UNAVAILABLE,
+            OperationErrorCode.SESSION_EXPIRED -> BatchPageNote.STORAGE_FAILED
+            else -> BatchPageNote.PROCESSING_FAILED
+        }
+        update(BatchStage.ILLUMINATION, BatchStageStatus.FAILED, failure)
+        update(BatchStage.OCR, BatchStageStatus.SKIPPED, failure)
+        return BatchPageResult(page.pageId, ordinal, BatchPageOutcome.FAILED, note = failure,
+            orientationNeedsReview = !orientationResolved,
+            completionNotes = setOfNotNull(failure, orientationNote.takeUnless { orientationResolved }))
     }
 
     /**
@@ -342,16 +336,18 @@ internal class BatchAutoProcessor(
         return result
     }
 
-    private fun providerFailure(code: OperationErrorCode): Boolean =
-        code == OperationErrorCode.PROVIDER_UNAVAILABLE || code == OperationErrorCode.UNSUPPORTED_VERSION
+    /** These checkpoint rejections are issued before the recipe-write transaction in both libraries. */
+    private fun OperationError.canTryBatchFallback(): Boolean = when (safeMessageKey) {
+        "draft_render_failed" -> code == OperationErrorCode.INVALID_MAP ||
+            code == OperationErrorCode.PROCESSING_FAILED || code == OperationErrorCode.PROVIDER_UNAVAILABLE
+        "draft_render_size_invalid" -> code == OperationErrorCode.INVALID_MAP
+        else -> isAppearancePreflightRefusal()
+    }
 
-    /** Only an attempted method or map failure may degrade to a safer recipe. Resource/storage/cancel are not retried. */
-    private fun fallbackEligible(code: OperationErrorCode): Boolean = code in setOf(
-        OperationErrorCode.INVALID_MAP,
-        OperationErrorCode.PROCESSING_FAILED,
-        OperationErrorCode.PROVIDER_UNAVAILABLE,
-        OperationErrorCode.UNSUPPORTED_VERSION,
-    )
+    private fun OperationError.isAppearancePreflightRefusal(): Boolean =
+        code == OperationErrorCode.PROVIDER_UNAVAILABLE && safeMessageKey in setOf(
+            "gcdr_model_unavailable", "gcdr_profile_unsupported", "appearance_method_not_implemented",
+        )
 
     private fun AppearanceRecipe.needsFallback(): Boolean = when (this) {
         AppearanceRecipe.NoneV1,
