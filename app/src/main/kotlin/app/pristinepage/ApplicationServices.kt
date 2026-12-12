@@ -775,13 +775,12 @@ class ApplicationServices internal constructor(context: Context, internal val bu
         val reviewed: List<EditablePage> = java.util.Collections.unmodifiableList(reviewed.toList())
         val ocrReviewPageIds: Set<PageId> = java.util.Collections.unmodifiableSet(ocrReviewPageIds.toSet())
 
-        fun publishedGuidedOcrPages(savedPages: List<PageId>, savedIdFor: (PageId) -> PageId?): Pair<List<PageId>, List<PageId>> {
+        fun publishedGuidedOcrPages(savedPages: List<PageId>, savedIdFor: (PageId) -> PageId?): List<PageId> {
             val published = savedPages.toSet()
-            val mapped = reviewed.mapNotNull { page ->
-                savedIdFor(page.pageId)?.takeIf { it in published }?.let { page.pageId to it }
-            }
-            val refused = mapped.filter { (draftPage, _) -> draftPage in ocrReviewPageIds }.map { it.second }.toSet()
-            return mapped.map { it.second }.distinct().filterNot { it in refused } to refused.toList()
+            val blocked = ocrReviewPageIds.mapNotNullTo(mutableSetOf(), savedIdFor)
+            return reviewed.mapNotNull { page ->
+                savedIdFor(page.pageId)?.takeIf { it in published && it !in blocked }
+            }.distinct()
         }
     }
 

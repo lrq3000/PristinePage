@@ -6,6 +6,7 @@ import app.pristinepage.batch.OrientationMethod
 import app.pristinepage.batch.OutlineMethod
 import app.pristinepage.batch.RecipeCheckpoint
 import app.pristinepage.core.image.RgbImage
+import app.pristinepage.core.ocr.OcrError
 import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.PointPx
 import app.pristinepage.core.pipeline.QuadPx
@@ -34,14 +35,19 @@ import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.model.SaveRecipeResult
 import app.pristinepage.data.model.SourceId
 import app.pristinepage.data.repository.AtelierDraftView
+import app.pristinepage.data.repository.SavedOcrWork
 import app.pristinepage.design.BatchMethodDefaultSettings
 import app.pristinepage.design.CorrectionDefaultSettings
 import app.pristinepage.editor.EditorLookCard
 import app.pristinepage.editor.EditorSession
 import app.pristinepage.editor.GuidedEditorActions
 import app.pristinepage.image.decode.ImageAllocationBudget
+import app.pristinepage.ocr.SavedOcrScheduling
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -128,8 +134,8 @@ class GuidedIntakeOutlineTest {
             return SaveRecipeResult.Saved(next.pageId, next.recipeRevision, next.documentRevision, next.recipeHash)
         }
 
-        suspend fun finish(): AtelierDraftView =
-            owner.finish(activation, view(), pages::getValue, RecipeCheckpoint { old, recipe -> checkpoint(old, recipe) },
+        suspend fun finish(load: suspend (PageId) -> EditablePage = { pages.getValue(it) }): AtelierDraftView =
+            owner.finish(activation, view(), load, RecipeCheckpoint { old, recipe -> checkpoint(old, recipe) },
                 refresh = ::view, analyzer = analyzer)
 
         fun TestScope.editor(id: PageId, draft: AtelierDraftView = view(), allowCheckpoint: Boolean = false): EditorSession {
@@ -222,11 +228,13 @@ class GuidedIntakeOutlineTest {
         val savedUpright = PageId(id(63))
         val saved = listOf(savedPrevious, savedSideways, savedUpright)
         val mapping = mapOf(previous.pageId to savedPrevious, sideways.pageId to savedSideways, upright.pageId to savedUpright)
-        assertEquals(listOf(savedPrevious, savedUpright) to listOf(savedSideways), input.publishedGuidedOcrPages(saved, mapping::get))
-        assertEquals(listOf(savedPrevious, savedUpright) to listOf(savedSideways),
+        assertEquals(listOf(savedPrevious, savedUpright), input.publishedGuidedOcrPages(saved, mapping::get))
+        assertEquals(listOf(savedPrevious, savedUpright),
             input.publishedGuidedOcrPages(saved + priorAlbumPage, mapping::get))
-        assertEquals(listOf(savedUpright) to listOf(savedSideways),
+        assertEquals(listOf(savedUpright),
             input.publishedGuidedOcrPages(saved, (mapping + (previous.pageId to priorAlbumPage))::get))
+        assertEquals(listOf(savedUpright),
+            input.publishedGuidedOcrPages(saved, (mapping + (previous.pageId to savedSideways))::get))
         val selected = freezeGuidedAtelierReview(activation, save, sideways, load = intake.pages::getValue)
         assertTrue(selected.ocrReviewPageIds.isEmpty())
 
@@ -270,6 +278,136 @@ class GuidedIntakeOutlineTest {
         assertFalse(cold.owner.needsOrientationReview(activation, resumed, first))
         cold.finish()
         assertTrue(cold.sampled.isEmpty())
+    }
+
+    @Test fun directGuidedSaveDoesNotSendALateRefusalAfterRotation() = runTest {
+        verifyDelayedGuidedOcrDelivery(recovered = false)
+    }
+
+    @Test fun recoveredGuidedSaveDoesNotSendALateRefusalAfterRotation() = runTest {
+        verifyDelayedGuidedOcrDelivery(recovered = true)
+    }
+
+    private suspend fun TestScope.verifyDelayedGuidedOcrDelivery(recovered: Boolean) {
+        val target = if (recovered) DocumentId(id(54)) else null
+        val intake = Intake(PreferenceFile(), target = target)
+        val settings = BatchMethodDefaultSettings(intake.preferences)
+        assertTrue(settings.selectOrientation(OrientationMethod.TEXT_LINES))
+        assertTrue(settings.selectOutline(OutlineMethod.WHOLE_IMAGE, neuralReady = false))
+        val sideways = page(2, sourceSize = PixelSize(400, 320))
+        val upright = page(3)
+        intake.add(sideways)
+        intake.add(upright)
+        intake.sourceRaster = { textPageOnDarkTable(sideways = it.pageId == sideways.pageId) }
+        val review = intake.finish().copy(step = 2)
+        val input = freezeGuidedAtelierReview(activation, review, sideways,
+            { intake.owner.needsOrientationReview(activation, review, it) }, intake.pages::getValue)
+        assertEquals(setOf(sideways.pageId), input.ocrReviewPageIds)
+        assertEquals(0, input.reviewed.first().recipe.geometry.outputQuarterTurns)
+
+        // Supply the publication/inspection receipt. Append assigns new destination IDs, just as the real receipt does.
+        val document = target ?: sideways.documentId
+        val savedSideways = if (recovered) PageId(id(62)) else sideways.pageId
+        val savedUpright = if (recovered) PageId(id(63)) else upright.pageId
+        val saved = listOf(savedSideways, savedUpright)
+        val mapping = mapOf(sideways.pageId to savedSideways, upright.pageId to savedUpright)
+        intake.add(sideways.copy(documentId = document, pageId = savedSideways))
+        val reconcile = mutableListOf<PageId>()
+        val refusalTurns = mutableListOf<Int>()
+        val startDelivery = CompletableDeferred<Unit>()
+        val scheduler = SavedOcrScheduling(resolve = {
+            startDelivery.await()
+            object : SavedOcrScheduling.QualifiedSession {
+                override val activation = input.issuedAt
+                override val canCreateJobs = true
+                override suspend fun reconcilePage(document: DocumentId, page: PageId): SavedOcrWork.Target? {
+                    reconcile += page
+                    return null
+                }
+                override suspend fun refusePage(document: DocumentId, page: PageId, error: OcrError): Boolean {
+                    assertEquals(OcrError.ORIENTATION_UNRESOLVED, error)
+                    // This is the supplied Room port boundary; the scheduler has only an ID and requests a refusal
+                    // against the recipe visible now, which the real SavedOcrWork resolves on delivery.
+                    refusalTurns += intake.pages.getValue(page).recipe.geometry.outputQuarterTurns
+                    return true
+                }
+                override fun pendingPages(): Flow<SavedOcrWork.Target> = error("Save must not run a library scan")
+            }
+        }) { error("The controlled port supplied no job to enroll") }
+        suspend fun rotateSavedPage() {
+            val editor = with(intake) { editor(savedSideways, allowCheckpoint = true) }
+            try {
+                editor.rotateClockwise()
+                advanceUntilIdle()
+                assertTrue(editor.checkpointForNavigation())
+                assertEquals(1, intake.pages.getValue(savedSideways).recipe.geometry.outputQuarterTurns)
+            } finally { editor.close() }
+        }
+
+        // The recovered receipt can arrive after Apply. In direct Save the queued notification may instead wait.
+        if (recovered) rotateSavedPage()
+        val eligible = input.publishedGuidedOcrPages(saved, mapping::get)
+        val delivery = async { scheduler.onPagesSaved(input.issuedAt, document, eligible) }
+        runCurrent()
+        if (!recovered) rotateSavedPage()
+        startDelivery.complete(Unit)
+        assertTrue(delivery.await())
+        assertEquals(listOf(savedUpright), reconcile)
+        assertTrue("An old guided Save must never refuse the already-rotated saved recipe; refusal turns: $refusalTurns",
+            refusalTurns.isEmpty())
+    }
+
+    @Test fun interruptedGuidedFinishKeepsUncheckedFreshPagesInOrientationReviewOnSameLiveResume() = runTest {
+        val file = PreferenceFile()
+        val intake = Intake(file)
+        val settings = BatchMethodDefaultSettings(intake.preferences)
+        assertTrue(settings.selectOrientation(OrientationMethod.TEXT_LINES))
+        assertTrue(settings.selectOutline(OutlineMethod.WHOLE_IMAGE, neuralReady = false))
+        val first = page(1)
+        val second = page(2, sourceSize = PixelSize(400, 320))
+        val third = page(3)
+        listOf(first, second, third).forEach(intake::add)
+        intake.sourceRaster = { textPageOnDarkTable(sideways = it.pageId == second.pageId) }
+        val offline = RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "draft_fixture_read_failed", second.pageId.value))
+        val loaded = mutableListOf<PageId>()
+        val failure = runCatching {
+            intake.finish { id ->
+                loaded += id
+                if (id == second.pageId && loaded.count { it == id } == 1) throw offline
+                intake.pages.getValue(id)
+            }
+        }.exceptionOrNull()
+        assertSame(offline, failure)
+        assertEquals(listOf(first.pageId, second.pageId), loaded)
+        assertEquals(listOf(first.sourceId), intake.sampled)
+
+        assertTrue(settings.selectOrientation(OrientationMethod.PHOTO_ONLY))
+        val afterSettings = file.values.toMap()
+        val resumed = intake.owner.resume(activation) { intake.view() }
+        val review = resumed.copy(step = 2)
+        val input = freezeGuidedAtelierReview(activation, review, first,
+            { intake.owner.needsOrientationReview(activation, review, it) }, intake.pages::getValue)
+        assertEquals("Resume must freeze orientation review for both unchecked fresh pages",
+            setOf(second.pageId, third.pageId), input.ocrReviewPageIds)
+        assertFalse(intake.owner.needsOrientationReview(activation, resumed, first))
+        assertTrue(intake.owner.needsOrientationReview(activation, resumed, second))
+        assertTrue(intake.owner.needsOrientationReview(activation, resumed, third))
+        assertEquals(listOf(first, second, third), input.reviewed)
+        assertEquals(listOf(first.pageId), input.publishedGuidedOcrPages(input.reviewed.map { it.pageId }) { it })
+        assertTrue(intake.checkpointed.isEmpty())
+        assertEquals(listOf(first.sourceId), intake.sampled)
+
+        val gray = second.recipe.copy(binary = BinaryRecipe.GrayscaleV1)
+        val appearanceEdit = second.copy(recipe = gray, recipeRevision = second.recipeRevision + 1, recipeHash = RecipeCodec.hash(gray))
+        intake.add(appearanceEdit)
+        intake.owner.keep(activation, intake.view())
+        val reopened = intake.owner.resume(activation) { intake.view() }
+        assertTrue(intake.owner.needsOrientationReview(activation, reopened, appearanceEdit))
+        assertTrue(intake.owner.needsOrientationReview(activation, reopened, third))
+        assertFalse(intake.owner.needsOrientationReview(activation, reopened, first))
+        assertFalse(intake.owner.needsOrientationReview(activation, reopened, third.copy(sourceId = first.sourceId)))
+        assertEquals(appearanceEdit, intake.pages.getValue(second.pageId))
+        assertEquals(afterSettings, file.values)
     }
 
     @Test fun guidedOrientationDoesNotTrustAStaleUprightPreview() = runTest {

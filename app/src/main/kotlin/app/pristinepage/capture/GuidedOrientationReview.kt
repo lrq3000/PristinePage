@@ -25,9 +25,14 @@ internal class GuidedOrientationReview(
 ) {
     private val draftId = draft.id
     private val firstGeneration = draft.generation
-    private val checks = mutableMapOf<PageId, Check>()
 
-    private data class Check(val source: SourceId, val verifiedUpright: Boolean)
+    private enum class Status { UNCHECKED, VERIFIED_UPRIGHT, NEEDS_REVIEW }
+    private data class Check(val source: SourceId, val status: Status)
+
+    // Freeze first-Finish candidates before any source load can fail. Resume may expose the editing draft even if
+    // Finish did not reach later pages; an unchecked source cannot silently become an eligible OCR input.
+    private val checks = draft.pages.filter { enabled && it.recipeRevision == 1L }
+        .associateTo(mutableMapOf<PageId, Check>()) { it.pageId to Check(it.sourceId, Status.UNCHECKED) }
 
     fun matches(issuedAt: LibraryActivation, draft: AtelierDraftView): Boolean =
         activation == issuedAt && draftId == draft.id && draft.generation >= firstGeneration
@@ -35,14 +40,18 @@ internal class GuidedOrientationReview(
     suspend fun check(draft: AtelierDraftView, load: suspend (PageId) -> EditablePage, analyzer: SourceAnalyzer) {
         if (!enabled) return
         for (item in draft.pages) {
-            if (item.recipeRevision != 1L || checks[item.pageId]?.source == item.sourceId) continue
+            val prior = checks[item.pageId]?.takeIf { it.source == item.sourceId }
+            if (item.recipeRevision != 1L || prior != null && prior.status != Status.UNCHECKED) continue
             val page = load(item.pageId)
             if (page.pageId != item.pageId || page.sourceId != item.sourceId || page.recipeRevision != item.recipeRevision) {
                 throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT, false, "draft_preview_changed", item.pageId.value))
             }
-            if (page.recipe != Recipe(geometry = GeometryRecipe.None(page.recipe.geometry.source))) continue
+            if (page.recipe != Recipe(geometry = GeometryRecipe.None(page.recipe.geometry.source))) {
+                if (prior?.status == Status.UNCHECKED) checks.remove(page.pageId)
+                continue
+            }
             // A failed check is not positive orientation evidence. A valid user turn can still settle the review.
-            checks[page.pageId] = Check(page.sourceId, verifiedUpright = false)
+            checks[page.pageId] = Check(page.sourceId, Status.NEEDS_REVIEW)
             val evidence = try { analyzer.analyze(page, methods) }
             catch (failure: SourceAnalysisFailure) {
                 if (failure.note == BatchPageNote.STORAGE_FAILED || failure.note == BatchPageNote.SOURCE_UNAVAILABLE) {
@@ -52,12 +61,14 @@ internal class GuidedOrientationReview(
             }
             currentCoroutineContext().ensureActive()
             // Text-line evidence proves upright or asks for review; the internal paper cue never alters the recipe.
-            checks[page.pageId] = Check(page.sourceId, evidence?.orientationResolved == true && evidence.turns == 0)
+            if (evidence?.orientationResolved == true && evidence.turns == 0) {
+                checks[page.pageId] = Check(page.sourceId, Status.VERIFIED_UPRIGHT)
+            }
         }
     }
 
     fun unverified(page: EditablePage): Boolean = checks[page.pageId]?.let {
-        it.source == page.sourceId && !it.verifiedUpright
+        it.source == page.sourceId && it.status != Status.VERIFIED_UPRIGHT
     } == true
 
     private companion object {

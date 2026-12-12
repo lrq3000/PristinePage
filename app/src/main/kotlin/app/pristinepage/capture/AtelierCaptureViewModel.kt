@@ -661,10 +661,16 @@ internal class AtelierCaptureViewModel(
         current.value.editor?.close()
         current.value = AtelierCaptureState(activation = issuedAt, saved = saved.document,
             completedBatchFallbacks = batch?.completionNotes.orEmpty())
+        if (batch == null) {
+            // Guided publication commits the exact review marker with the page. A late ID-only refusal could reload an
+            // already-rotated revision and cancel that corrected input. Direct Save and Check save only hint eligible IDs.
+            val eligible = input.publishedGuidedOcrPages(saved.pageIds, saved::savedIdFor)
+            sendCommittedOcrHint(saved.document, eligible) { album, pages -> onPagesSaved(issuedAt, album, pages) }
+            return
+        }
         // Append publication creates new durable page IDs. The refusal set and the eligible set must both use those
         // destination IDs; the draft IDs are valid only for the batch progress rows still shown to the user.
-        val (eligible, refusedSaved) = batch?.publishedOcrPages(saved.pageIds, saved::savedIdFor)
-            ?: input.publishedGuidedOcrPages(saved.pageIds, saved::savedIdFor)
+        val (eligible, refusedSaved) = batch.publishedOcrPages(saved.pageIds, saved::savedIdFor)
         val withRefusals = onPagesSavedWithRefusals
         if (withRefusals != null) {
             sendCommittedOcrHintWithRefusals(saved.document, eligible, refusedSaved) { album, pages, refusedPages ->
