@@ -130,9 +130,12 @@ internal class BatchPreviewAnalyzer(
                     image.width != output.size.width || image.height != output.size.height)) {
                 throw SourceAnalysisFailure(BatchPageNote.PROCESSING_FAILED)
             }
-            // The retained render already owns the RGB charge. Reserve the detector and packed sampling grid together.
+            // The result owns RGB. Text-line analysis may also hold a full grid, its paper crop, and the ink mask.
+            val orientationWorkspace = if (choices.orientation == AutomaticOrientationChoice.EXIF_ONLY) 0L
+                else ORIENTATION_SAMPLE_EDGE * ORIENTATION_SAMPLE_EDGE * 9L + 128 * 1024L
             val permit = try {
-                guidedFrameBudget?.reserve(AtelierEdgeDetector.workspaceBytes() + GEOMETRY_SAMPLE_EDGE * GEOMETRY_SAMPLE_EDGE * 4L)
+                guidedFrameBudget?.reserve(AtelierEdgeDetector.workspaceBytes() + GEOMETRY_SAMPLE_EDGE * GEOMETRY_SAMPLE_EDGE * 4L +
+                    orientationWorkspace)
             } catch (failure: RepositoryFailure) {
                 throw SourceAnalysisFailure(noteFor(failure.error.code), failure)
             }

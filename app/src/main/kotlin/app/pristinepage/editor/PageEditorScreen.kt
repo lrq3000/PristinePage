@@ -69,6 +69,7 @@ class PageEditorScreen(
     private val guidedCorrectionSeedRevision: Long? = null,
     private val guidedOutlineMessage: Int? = null,
     private val guidedNeuralOutline: Boolean = false,
+    private val guidedRotationMessage: Int? = null,
 ) : EditorContent {
     @Composable override fun Content(session: EditorSession, onExit: () -> Unit) {
         val modelPicker = rememberNeuralModelPicker()
@@ -359,6 +360,9 @@ class PageEditorScreen(
             }
             if (panel == "rotate") {
                 val canRotate = state.draft?.geometry !is GeometryRecipe.RoughCropDewarp
+                if (guidedRotationMessage != null && state.draft?.geometry?.outputQuarterTurns == 0) {
+                    Text(stringResource(guidedRotationMessage), style = MaterialTheme.typography.bodySmall)
+                }
                 if (!canRotate) Text(stringResource(R.string.neural_curve_rotation))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
                     OutlinedIconButton(onClick = session::rotateCounterclockwise, enabled = editable && canRotate, modifier = Modifier.size(48.dp).testTag("editor-rotate-left")) {

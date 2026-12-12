@@ -427,6 +427,8 @@
     <string name="atelier_close">Close</string>
     <string name="atelier_back_to_album">Back</string>
     <string name="atelier_rotation">Rotation</string>
+    <string name="atelier_rotation_review">Orientation could not be verified. Use the rotation controls if the page is sideways or upside down.</string>
+    <string name="atelier_rotation_review_ocr">Orientation could not be verified. Rotate the page if needed. If left unchanged, automatic text recognition waits for review.</string>
     <string name="atelier_left">Rotate 90° left</string>
     <string name="atelier_right">Rotate 90° right</string>
     <string name="carnet_rotation_angle">%1$d°</string>

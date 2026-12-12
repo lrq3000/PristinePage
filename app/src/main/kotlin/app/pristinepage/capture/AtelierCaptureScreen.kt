@@ -145,7 +145,10 @@ import kotlinx.coroutines.withTimeoutOrNull
                             GuidedOutlineHint.UNKNOWN -> R.string.atelier_remembered_outline_unknown
                             null -> null
                         },
-                        guidedNeuralOutline = state.outlineHint == GuidedOutlineHint.NEURAL_REVIEW)
+                         guidedNeuralOutline = state.outlineHint == GuidedOutlineHint.NEURAL_REVIEW,
+                         guidedRotationMessage = if (!state.unverifiedOrientation) null
+                             else if (state.selectedFolder) R.string.atelier_rotation_review
+                             else R.string.atelier_rotation_review_ocr)
                         .Content(editor, ::askBeforeLeaving)
                 }
             }

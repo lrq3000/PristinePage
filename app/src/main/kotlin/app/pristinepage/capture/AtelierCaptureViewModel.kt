@@ -70,6 +70,7 @@ internal data class AtelierCaptureState(
     val unavailableCorrection: EditorLookCard? = null,
     val correctionSeedRevision: Long? = null,
     val outlineHint: GuidedOutlineHint? = null,
+    val unverifiedOrientation: Boolean = false,
 ) {
     fun withImportResults(batch: ImportSessionId, results: List<IngestResult>): AtelierCaptureState =
         copy(importIssues = results.mapIndexedNotNull { index, result ->
@@ -354,7 +355,7 @@ internal class AtelierCaptureViewModel(
                 // never send it through the ordinary committed-page hint as if its orientation were trusted.
                 markOcr(result.ocrEligiblePageIds, BatchStageStatus.QUEUED, BatchPageNote.OCR_QUEUED)
                 markOcr(result.ocrRefusedPageIds, BatchStageStatus.REFUSED, BatchPageNote.OCR_NEEDS_REVIEW)
-                acceptSave(issuedAt, saved, result)
+                acceptSave(input, saved, result)
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (failure: Exception) {
@@ -428,7 +429,7 @@ internal class AtelierCaptureViewModel(
             withSkipRecovery(recover = {
                 current.value = current.value.copy(resumeChoice = true)
             }) {
-                val prepared = guidedDefaults?.finish(finished, load = { loadDraftPage(issuedAt, finished, it) },
+                val prepared = guidedIntake.finish(issuedAt, finished, load = { loadDraftPage(issuedAt, finished, it) },
                     checkpoint = RecipeCheckpoint { page, recipe ->
                         checkpointDraft(issuedAt, finished, page.pageId, page.recipeRevision, recipe)
                     }, refresh = { refreshDraft(issuedAt, finished) },
@@ -436,7 +437,7 @@ internal class AtelierCaptureViewModel(
                         render = { _, request -> renderBatchPreview(issuedAt, finished, request) },
                         guidedFrameBudget = services.budget,
                     ))
-                show(issuedAt, prepared ?: finished)
+                show(issuedAt, prepared)
             }
         }
     }
@@ -515,7 +516,9 @@ internal class AtelierCaptureViewModel(
                 publishSelected(input, correction, editor)
                 return@afterCheckpoint
             }
-            val input = services.freezeDefaultAtelierSave(issuedAt, draft, page)
+            val input = services.freezeDefaultAtelierSave(issuedAt, draft, page) {
+                guidedIntake.needsOrientationReview(issuedAt, draft, it)
+            }
             unconfirmedSave = PendingDefaultSave(input)
             current.value = current.value.copy(saveNeedsCheck = true)
             val saved = try { services.saveDefaultAtelier(input, correction) }
@@ -525,7 +528,7 @@ internal class AtelierCaptureViewModel(
                 throw failure
             }
             if (correction != null && isCurrentGuidedPublication(input, editor)) correction.acceptDefault(saved.document, saved.pageIds)
-            acceptSave(issuedAt, saved)
+            acceptSave(input, saved)
         }
     }
 
@@ -547,7 +550,7 @@ internal class AtelierCaptureViewModel(
         val (input, batch) = unconfirmedSave ?: return
         run {
             val saved = services.recoverDefaultAtelierSave(input)
-            if (saved != null) acceptSave(input.issuedAt, saved, batch)
+            if (saved != null) acceptSave(input, saved, batch)
             else {
                 clearSaveCheck()
                 current.value = current.value.copy(error = OperationError(OperationErrorCode.STORAGE_FAILED, false, "atelier_save_not_found", null))
@@ -641,7 +644,8 @@ internal class AtelierCaptureViewModel(
         return SelectedAtelierCompletion.Receipt(saved.activation, saved.saved.document, saved.saved.pages)
     }
 
-    private fun acceptSave(issuedAt: LibraryActivation, saved: AtelierSavedPages, batch: BatchRunResult? = null) {
+    private fun acceptSave(input: ApplicationServices.AtelierSave, saved: AtelierSavedPages, batch: BatchRunResult? = null) {
+        val issuedAt = input.issuedAt
         unconfirmedSave = null
         current.value.editor?.close()
         current.value = AtelierCaptureState(activation = issuedAt, saved = saved.document,
@@ -649,7 +653,7 @@ internal class AtelierCaptureViewModel(
         // Append publication creates new durable page IDs. The refusal set and the eligible set must both use those
         // destination IDs; the draft IDs are valid only for the batch progress rows still shown to the user.
         val (eligible, refusedSaved) = batch?.publishedOcrPages(saved.pageIds, saved::savedIdFor)
-            ?: (saved.pageIds to emptyList())
+            ?: input.publishedGuidedOcrPages(saved.pageIds, saved::savedIdFor)
         val withRefusals = onPagesSavedWithRefusals
         if (withRefusals != null) {
             sendCommittedOcrHintWithRefusals(saved.document, eligible, refusedSaved) { album, pages, refusedPages ->
@@ -709,7 +713,8 @@ internal class AtelierCaptureViewModel(
         current.value = current.value.copy(draft = view, editor = editor,
             unavailableCorrection = guidedDefaults?.correction?.unavailableLook(selected),
             correctionSeedRevision = guidedIntake.correctionSeedRevision(issuedAt, view, page),
-            outlineHint = guidedDefaults?.outlineHint(page))
+            outlineHint = guidedDefaults?.outlineHint(page),
+            unverifiedOrientation = page?.let { guidedIntake.unverifiedOrientation(issuedAt, view, it) } == true)
         old?.close()
     }
 

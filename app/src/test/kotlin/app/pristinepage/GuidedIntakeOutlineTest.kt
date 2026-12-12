@@ -2,6 +2,7 @@ package app.pristinepage
 
 import app.pristinepage.EditorAutomaticChoiceTest.PreferenceFile
 import app.pristinepage.batch.BatchPreviewAnalyzer
+import app.pristinepage.batch.OrientationMethod
 import app.pristinepage.batch.OutlineMethod
 import app.pristinepage.batch.RecipeCheckpoint
 import app.pristinepage.core.image.RgbImage
@@ -53,8 +54,8 @@ class GuidedIntakeOutlineTest {
     private val size = PixelSize(320, 400)
     private fun id(number: Int) = "00000000-0000-4000-8000-${number.toString().padStart(12, '0')}"
     private val activation = LibraryActivation(id(52), 7)
-    private fun page(number: Int, turns: Int = 0): EditablePage {
-        val source = SourceBinding(number.toString().repeat(64), size, "guided-outline-fixture")
+    private fun page(number: Int, turns: Int = 0, sourceSize: PixelSize = size): EditablePage {
+        val source = SourceBinding(number.toString().repeat(64), sourceSize, "guided-outline-fixture")
         val recipe = Recipe(geometry = GeometryRecipe.None(source, outputQuarterTurns = turns))
         return EditablePage(DocumentId(id(50)), 10, PageId(id(number)), SourceId(id(number + 20)), 1, RecipeCodec.hash(recipe), recipe)
     }
@@ -73,6 +74,19 @@ class GuidedIntakeOutlineTest {
         return RgbImage(size.width, size.height, size.width * 3, pixels)
     }
 
+    private fun textPageOnDarkTable(sideways: Boolean): RgbImage {
+        val width = if (sideways) 400 else 320
+        val height = if (sideways) 320 else 400
+        val pixels = ByteArray(width * height * 3) { 40 }
+        for (y in 0 until 320) for (x in 0 until 240) {
+            val line = (y - 40) / 28
+            val ink = y in 40 until 300 && (y - 40) % 28 < 12 + (x / 3) % 3 && x in 60 until 210 - (line % 3) * 20
+            val i = if (sideways) ((x + 40) * width + 359 - y) * 3 else ((y + 40) * width + x + 40) * 3
+            repeat(3) { pixels[i + it] = if (ink) 0 else 255.toByte() }
+        }
+        return RgbImage(width, height, width * 3, pixels)
+    }
+
     private inner class Intake(
         file: PreferenceFile, val target: DocumentId? = null, budgetBytes: Long = 32L * 1024 * 1024, fresh: Boolean = true,
     ) {
@@ -85,6 +99,7 @@ class GuidedIntakeOutlineTest {
         val budget = ImageAllocationBudget(budgetBytes)
         var stalePreview = false
         var renderStatus = RenderStatus.OK
+        var sourceRaster: ((EditablePage) -> RgbImage)? = null
         var checkpointResponse: ((EditablePage, Recipe) -> SaveRecipeResult?)? = null
         var generation = 2L
         val analyzer = BatchPreviewAnalyzer(render = { current, request ->
@@ -94,7 +109,8 @@ class GuidedIntakeOutlineTest {
             sampled += current.sourceId
             val left = when (current.sourceId) { SourceId(id(21)) -> 28; SourceId(id(22)) -> 68; else -> null }
             RenderResult(if (stalePreview) request.copy(generation = request.generation + 1) else request,
-                renderStatus, paperRaster(left).takeIf { renderStatus == RenderStatus.OK }, emptyList(), emptyList())
+                renderStatus, if (renderStatus == RenderStatus.OK) sourceRaster?.invoke(current) ?: paperRaster(left) else null,
+                emptyList(), emptyList())
         }, guidedFrameBudget = budget)
 
         fun add(page: EditablePage) { pages[page.pageId] = page }
@@ -113,8 +129,8 @@ class GuidedIntakeOutlineTest {
         }
 
         suspend fun finish(): AtelierDraftView =
-            owner.defaults?.finish(view(), pages::getValue, RecipeCheckpoint { old, recipe -> checkpoint(old, recipe) },
-                refresh = ::view, analyzer = analyzer) ?: view()
+            owner.finish(activation, view(), pages::getValue, RecipeCheckpoint { old, recipe -> checkpoint(old, recipe) },
+                refresh = ::view, analyzer = analyzer)
 
         fun TestScope.editor(id: PageId, draft: AtelierDraftView = view(), allowCheckpoint: Boolean = false): EditorSession {
             val page = pages.getValue(id)
@@ -149,6 +165,126 @@ class GuidedIntakeOutlineTest {
             }
             return checkNotNull(session.state.value.draft).geometry
         }
+    }
+
+    @Test fun guidedAppendChecksEachFreshPageWithoutCroppingOrGuessingATurn() = runTest {
+        val file = PreferenceFile()
+        val intake = Intake(file, target = DocumentId(id(54)))
+        val settings = BatchMethodDefaultSettings(intake.preferences)
+        assertTrue(settings.selectOrientation(OrientationMethod.TEXT_LINES))
+        assertTrue(settings.selectOutline(OutlineMethod.WHOLE_IMAGE, neuralReady = false))
+        val before = file.values.toMap()
+        val previous = page(1, turns = 1).copy(recipeRevision = 3)
+        val sideways = page(2, sourceSize = PixelSize(400, 320))
+        val upright = page(3, sourceSize = PixelSize(320, 400))
+        intake.add(previous)
+        intake.add(sideways)
+        intake.add(upright)
+        intake.sourceRaster = { source ->
+            when (source.pageId) {
+                sideways.pageId -> textPageOnDarkTable(sideways = true)
+                upright.pageId -> textPageOnDarkTable(sideways = false)
+                else -> error("Finish must not analyze a previously edited page")
+            }
+        }
+        val finished = intake.finish()
+        assertEquals("Finish must check each fresh page under explicit text-line orientation",
+            listOf(sideways.sourceId, upright.sourceId), intake.sampled)
+        assertEquals(listOf(previous.pageId, sideways.pageId, upright.pageId), finished.pages.map { it.pageId })
+        assertEquals(previous, intake.pages.getValue(previous.pageId))
+        assertEquals(sideways, intake.pages.getValue(sideways.pageId))
+        assertEquals(upright, intake.pages.getValue(upright.pageId))
+        assertTrue(intake.checkpointed.isEmpty())
+        assertEquals(before, file.values)
+
+        assertTrue(intake.owner.needsOrientationReview(activation, finished, sideways))
+        assertFalse(intake.owner.needsOrientationReview(activation, finished, upright))
+        assertFalse(intake.owner.needsOrientationReview(activation, finished, previous))
+        assertFalse(intake.owner.needsOrientationReview(activation.copy(number = activation.number + 1), finished, sideways))
+        assertFalse(intake.owner.needsOrientationReview(activation, finished, sideways.copy(sourceId = upright.sourceId)))
+
+        intake.owner.keep(activation, finished)
+        assertTrue(settings.selectOrientation(OrientationMethod.PHOTO_ONLY))
+        val changedSettings = file.values.toMap()
+        intake.owner.resetActive()
+        val resumed = intake.owner.resume(activation) { finished }
+        assertNull(intake.owner.defaults)
+        assertTrue(intake.owner.needsOrientationReview(activation, resumed, sideways))
+        val save = resumed.copy(step = 2, selected = sideways.pageId)
+        val input = freezeGuidedAtelierReview(activation, save, sideways,
+            { intake.owner.needsOrientationReview(activation, save, it) }, intake.pages::getValue)
+        assertEquals(setOf(sideways.pageId), input.ocrReviewPageIds)
+        assertEquals(listOf(previous, sideways, upright), input.reviewed)
+
+        val priorAlbumPage = PageId(id(60))
+        val savedPrevious = PageId(id(61))
+        val savedSideways = PageId(id(62))
+        val savedUpright = PageId(id(63))
+        val saved = listOf(savedPrevious, savedSideways, savedUpright)
+        val mapping = mapOf(previous.pageId to savedPrevious, sideways.pageId to savedSideways, upright.pageId to savedUpright)
+        assertEquals(listOf(savedPrevious, savedUpright) to listOf(savedSideways), input.publishedGuidedOcrPages(saved, mapping::get))
+        assertEquals(listOf(savedPrevious, savedUpright) to listOf(savedSideways),
+            input.publishedGuidedOcrPages(saved + priorAlbumPage, mapping::get))
+        assertEquals(listOf(savedUpright) to listOf(savedSideways),
+            input.publishedGuidedOcrPages(saved, (mapping + (previous.pageId to priorAlbumPage))::get))
+        val selected = freezeGuidedAtelierReview(activation, save, sideways, load = intake.pages::getValue)
+        assertTrue(selected.ocrReviewPageIds.isEmpty())
+
+        // A later accepted crop or Correction never supplies a turn; an exact accepted rotation does.
+        val gray = sideways.recipe.copy(binary = BinaryRecipe.GrayscaleV1)
+        val appearanceEdit = sideways.copy(recipe = gray, recipeRevision = 2, recipeHash = RecipeCodec.hash(gray))
+        val rotatedRecipe = gray.copy(geometry = gray.geometry.withOutputQuarterTurns(1))
+        val rotated = appearanceEdit.copy(recipe = rotatedRecipe, recipeRevision = 3, recipeHash = RecipeCodec.hash(rotatedRecipe))
+        intake.add(appearanceEdit)
+        val edited = freezeGuidedAtelierReview(activation, save, appearanceEdit,
+            { intake.owner.needsOrientationReview(activation, save, it) }, intake.pages::getValue)
+        assertEquals(setOf(sideways.pageId), edited.ocrReviewPageIds)
+        intake.add(rotated)
+        val corrected = freezeGuidedAtelierReview(activation, save, rotated,
+            { intake.owner.needsOrientationReview(activation, save, it) }, intake.pages::getValue)
+        assertTrue(corrected.ocrReviewPageIds.isEmpty())
+        assertEquals(setOf(sideways.pageId), input.ocrReviewPageIds)
+        assertEquals(changedSettings, file.values)
+        assertEquals(listOf(sideways.sourceId, upright.sourceId), intake.sampled)
+    }
+
+    @Test fun guidedExifOnlyAndUnsetDoNotReadOrientationOrInferColdIntent() = runTest {
+        for (explicit in listOf(null, OrientationMethod.PHOTO_ONLY)) {
+            val intake = Intake(PreferenceFile())
+            val settings = BatchMethodDefaultSettings(intake.preferences)
+            assertTrue(settings.selectOrientation(explicit))
+            assertTrue(settings.selectOutline(OutlineMethod.WHOLE_IMAGE, neuralReady = false))
+            val first = page(1)
+            intake.add(first)
+            val finished = intake.finish()
+            assertFalse(intake.owner.needsOrientationReview(activation, finished, first))
+            assertTrue(intake.sampled.isEmpty())
+        }
+
+        val file = PreferenceFile()
+        val cold = Intake(file, fresh = false)
+        assertTrue(BatchMethodDefaultSettings(cold.preferences).selectOrientation(OrientationMethod.TEXT_LINES))
+        val first = page(1)
+        cold.add(first)
+        val resumed = cold.owner.resume(activation) { cold.view() }
+        assertFalse(cold.owner.needsOrientationReview(activation, resumed, first))
+        cold.finish()
+        assertTrue(cold.sampled.isEmpty())
+    }
+
+    @Test fun guidedOrientationDoesNotTrustAStaleUprightPreview() = runTest {
+        val intake = Intake(PreferenceFile())
+        val settings = BatchMethodDefaultSettings(intake.preferences)
+        assertTrue(settings.selectOrientation(OrientationMethod.TEXT_LINES))
+        assertTrue(settings.selectOutline(OutlineMethod.WHOLE_IMAGE, neuralReady = false))
+        val page = page(1)
+        intake.add(page)
+        intake.stalePreview = true
+        intake.sourceRaster = { textPageOnDarkTable(sideways = false) }
+        val finished = intake.finish()
+        assertTrue(intake.owner.needsOrientationReview(activation, finished, page))
+        assertEquals(page, intake.pages.getValue(page.pageId))
+        assertTrue(intake.checkpointed.isEmpty())
     }
 
     @Test fun explicitWholeImageSuppressesTheDetectableRevisionOneSeedWhileUnsetKeepsIt() = runTest {

@@ -2,6 +2,7 @@ package app.pristinepage.capture
 
 import app.pristinepage.batch.AutomaticRecipePreferences
 import app.pristinepage.batch.BatchPageNote
+import app.pristinepage.batch.OrientationMethod
 import app.pristinepage.batch.OutlineMethod
 import app.pristinepage.batch.RecipeCheckpoint
 import app.pristinepage.batch.SourceAnalysisFailure
@@ -33,6 +34,7 @@ internal class GuidedIntakeOwner(private val preferences: AutomaticRecipePrefere
         private set
     private var retainedFrames: RetainedFrames? = null
     private var keptFrames: RetainedFrames? = null
+    private var orientationReview: GuidedOrientationReview? = null
 
     private data class RetainedFrames(
         val activation: LibraryActivation, val draftId: String, val generation: Long, val sources: Map<PageId, SourceId>,
@@ -54,6 +56,7 @@ internal class GuidedIntakeOwner(private val preferences: AutomaticRecipePrefere
     fun clear() {
         resetActive()
         keptFrames = null
+        orientationReview = null
     }
 
     fun resetActive() {
@@ -62,6 +65,7 @@ internal class GuidedIntakeOwner(private val preferences: AutomaticRecipePrefere
     }
 
     fun keep(activation: LibraryActivation, draft: AtelierDraftView?) {
+        orientationReview = draft?.let { orientationFor(activation, it) }
         keptFrames = draft?.takeIf { it.editing }?.let { view ->
             val legacyPages = defaults?.finishedLegacyPages(view)
             if (legacyPages != null) {
@@ -79,6 +83,7 @@ internal class GuidedIntakeOwner(private val preferences: AutomaticRecipePrefere
     suspend fun resume(activation: LibraryActivation, refresh: suspend (LibraryActivation) -> AtelierDraftView): AtelierDraftView {
         val resumed = refresh(activation)
         currentCoroutineContext().ensureActive()
+        orientationReview = orientationFor(activation, resumed)
         val legacyPages = keptFrames?.takeIf { it.matches(activation, resumed) && it.generation == resumed.generation }
             ?.legacyPages.orEmpty()
         keptFrames = null
@@ -90,6 +95,28 @@ internal class GuidedIntakeOwner(private val preferences: AutomaticRecipePrefere
         }
         return resumed
     }
+
+    suspend fun finish(
+        activation: LibraryActivation, draft: AtelierDraftView, load: suspend (PageId) -> EditablePage,
+        checkpoint: RecipeCheckpoint, refresh: suspend () -> AtelierDraftView, analyzer: SourceAnalyzer,
+    ): AtelierDraftView {
+        if (!draft.editing) return draft
+        if (defaults != null && orientationReview == null) {
+            orientationReview = GuidedOrientationReview(activation, draft,
+                preferences?.orientationSetting?.value == OrientationMethod.TEXT_LINES.id)
+        }
+        orientationFor(activation, draft)?.check(draft, load, analyzer)
+        return defaults?.finish(draft, load, checkpoint, refresh, analyzer) ?: draft
+    }
+
+    fun unverifiedOrientation(activation: LibraryActivation, draft: AtelierDraftView, page: EditablePage): Boolean =
+        draft.editing && orientationFor(activation, draft)?.unverified(page) == true
+
+    fun needsOrientationReview(activation: LibraryActivation, draft: AtelierDraftView, page: EditablePage): Boolean =
+        page.recipe.geometry.outputQuarterTurns == 0 && unverifiedOrientation(activation, draft, page)
+
+    private fun orientationFor(activation: LibraryActivation, draft: AtelierDraftView): GuidedOrientationReview? =
+        orientationReview?.takeIf { it.matches(activation, draft) }
 
     fun frameGate(activation: LibraryActivation, draft: AtelierDraftView): ((EditablePage) -> Boolean)? {
         defaults?.let { return it::allowsAutomaticFrame }

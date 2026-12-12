@@ -1,0 +1,67 @@
+package app.pristinepage.capture
+
+import app.pristinepage.batch.BatchPageNote
+import app.pristinepage.batch.SourceAnalysisFailure
+import app.pristinepage.batch.SourceAnalyzer
+import app.pristinepage.core.pipeline.Recipe
+import app.pristinepage.core.recipe.AutomaticGeometryChoice
+import app.pristinepage.core.recipe.AutomaticOrientationChoice
+import app.pristinepage.core.recipe.AutomaticRecipe
+import app.pristinepage.core.recipe.GeometryRecipe
+import app.pristinepage.data.library.LibraryActivation
+import app.pristinepage.data.model.EditablePage
+import app.pristinepage.data.model.OperationError
+import app.pristinepage.data.model.OperationErrorCode
+import app.pristinepage.data.model.PageId
+import app.pristinepage.data.model.RepositoryFailure
+import app.pristinepage.data.model.SourceId
+import app.pristinepage.data.repository.AtelierDraftView
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+
+/** Read-only evidence for the fresh, EXIF-normalized pages of one live guided acquisition. */
+internal class GuidedOrientationReview(
+    private val activation: LibraryActivation, draft: AtelierDraftView, private val enabled: Boolean,
+) {
+    private val draftId = draft.id
+    private val firstGeneration = draft.generation
+    private val checks = mutableMapOf<PageId, Check>()
+
+    private data class Check(val source: SourceId, val verifiedUpright: Boolean)
+
+    fun matches(issuedAt: LibraryActivation, draft: AtelierDraftView): Boolean =
+        activation == issuedAt && draftId == draft.id && draft.generation >= firstGeneration
+
+    suspend fun check(draft: AtelierDraftView, load: suspend (PageId) -> EditablePage, analyzer: SourceAnalyzer) {
+        if (!enabled) return
+        for (item in draft.pages) {
+            if (item.recipeRevision != 1L || checks[item.pageId]?.source == item.sourceId) continue
+            val page = load(item.pageId)
+            if (page.pageId != item.pageId || page.sourceId != item.sourceId || page.recipeRevision != item.recipeRevision) {
+                throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT, false, "draft_preview_changed", item.pageId.value))
+            }
+            if (page.recipe != Recipe(geometry = GeometryRecipe.None(page.recipe.geometry.source))) continue
+            // A failed check is not positive orientation evidence. A valid user turn can still settle the review.
+            checks[page.pageId] = Check(page.sourceId, verifiedUpright = false)
+            val evidence = try { analyzer.analyze(page, methods) }
+            catch (failure: SourceAnalysisFailure) {
+                if (failure.note == BatchPageNote.STORAGE_FAILED || failure.note == BatchPageNote.SOURCE_UNAVAILABLE) {
+                    (failure.cause as? RepositoryFailure)?.let { throw it }
+                }
+                null
+            }
+            currentCoroutineContext().ensureActive()
+            // Text-line evidence proves upright or asks for review; the internal paper cue never alters the recipe.
+            checks[page.pageId] = Check(page.sourceId, evidence?.orientationResolved == true && evidence.turns == 0)
+        }
+    }
+
+    fun unverified(page: EditablePage): Boolean = checks[page.pageId]?.let {
+        it.source == page.sourceId && !it.verifiedUpright
+    } == true
+
+    private companion object {
+        val methods = AutomaticRecipe.DEFAULT.withGeometry(AutomaticGeometryChoice.WHOLE_IMAGE)
+            .withOrientation(AutomaticOrientationChoice.EXIF_THEN_TEXT_LINES)
+    }
+}
