@@ -17,6 +17,7 @@ import app.pristinepage.capture.GuidedCorrectionDefaults
 import app.pristinepage.capture.GuidedCorrectionPublication
 import app.pristinepage.capture.GuidedAlbumPublication
 import app.pristinepage.capture.GuidedIntakeOwner
+import app.pristinepage.capture.GuidedMethodHandoff
 import app.pristinepage.capture.guidedShapePublicationMethod
 import app.pristinepage.core.image.ProtectionMask
 import app.pristinepage.core.image.RgbImage
@@ -416,6 +417,174 @@ class EditorAutomaticChoiceTest {
     }
 
     private val shapeActivation = LibraryActivation("00000000-0000-4000-8000-000000000008", 1)
+
+    @Test fun liveGuidedAppendRemembersEarlierShapeAndTheLastDeliberateCorrectionAfterFreshSave() = runTest {
+        verifyEarlierGuidedChoices(append = true)
+    }
+
+    @Test fun aLaterCorrectionSettingWinsIndependentlyInTheLiveDefaultWizard() = runTest {
+        verifyEarlierGuidedChoices(append = false, changeCorrectionSetting = true)
+    }
+
+    @Test fun aShapeSettingMadeWhileSuggestionRunsWinsOverItsLaterDelivery() = runTest {
+        verifyEarlierGuidedChoices(append = true, changeShapeSettingDuringSuggestion = true)
+    }
+
+    @Test fun anUnownedEarlierRevisionCannotTeachEvenWhenItsRecipeStillLooksIdentical() = runTest {
+        verifyEarlierGuidedChoices(append = true, replaceEarlierRevision = true)
+    }
+
+    private suspend fun TestScope.verifyEarlierGuidedChoices(
+        append: Boolean,
+        changeCorrectionSetting: Boolean = false,
+        changeShapeSettingDuringSuggestion: Boolean = false,
+        replaceEarlierRevision: Boolean = false,
+    ) {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val handoff = GuidedMethodHandoff(preferences) { true }
+        fun id(number: Int) = "00000000-0000-4000-8000-${number.toString().padStart(12, '0')}"
+        val oldAlbum = DocumentId(id(20))
+        val oldPage = PageId(id(21))
+        val a = framedPage
+        val b = a.copy(pageId = PageId(id(22)), sourceId = SourceId(id(23)))
+        val c = a.copy(pageId = PageId(id(24)), sourceId = SourceId(id(25)))
+        val staged = listOf(b, a, c) // Freeze and render B before A even though the user chooses the Looks in A→B order.
+        val pages = staged.associate { it.pageId to GuidedPage(it) }
+        val checkpoints = mutableListOf<PageId>()
+        fun loaded(id: PageId): EditablePage = pages.getValue(id).page
+        fun refresh(view: AtelierDraftView): AtelierDraftView {
+            val revision = pages.values.maxOf { it.page.documentRevision }
+            pages.values.forEach { it.page = it.page.copy(documentRevision = revision) }
+            return view.copy(pages = staged.mapIndexed { index, original ->
+                val page = loaded(original.pageId)
+                DocumentPage(page.pageId, page.sourceId, page.recipeRevision, index)
+            })
+        }
+        val target = oldAlbum.takeIf { append }
+        val budget = ImageAllocationBudget(32L * 1024 * 1024)
+        val renderer = object : RenderCoordinator {
+            override suspend fun render(request: RenderRequest): RenderResult {
+                val size = request.recipe.geometry.source.sourceSize
+                val source = RgbImage(size.width, size.height, size.width * 3, ByteArray(size.width * size.height * 3) { it.toByte() })
+                val geometry = source.use {
+                    GeometryEngine(budget).render(it, request.recipe.geometry.source, request.recipe.geometry, request.output, null, null) {}
+                }
+                val stage = geometry.stage
+                val appearance = geometry.use { AppearanceEngine(budget).render(it.image, request.recipe, null) {} }
+                return RenderResult(request, RenderStatus.OK, appearance.image, listOf(stage) + appearance.stages, emptyList(), appearance)
+            }
+        }
+        var view = refresh(AtelierDraftView(document.value, 3, target, false, 0, a.pageId, null, emptyList()))
+        fun finish() {
+            val before = view
+            view = refresh(view.copy(generation = view.generation + 1, editing = true, step = 0))
+            handoff.finished(shapeActivation, before, view)
+        }
+        fun open(): EditorSession {
+            val selected = checkNotNull(view.selected)
+            val record = pages.getValue(selected)
+            val storage = object : GuidedEditorActions {
+                override val retainGuidedCorrection = false
+                override val initialGuidedCorrection = null
+                override suspend fun load(documentId: DocumentId, pageId: PageId) = loaded(pageId)
+                override suspend fun save(pageId: PageId, expectedRevision: Long, recipe: Recipe): SaveRecipeResult {
+                    assertEquals(selected, pageId)
+                    assertEquals(record.page.recipeRevision, expectedRevision)
+                    checkpoints += pageId
+                    return record.checkpoint(recipe)
+                }
+            }
+            return EditorSession(document.value, selected.value,
+                handoff.bindEditor(shapeActivation, view, record.page, storage), renderer, this).also { advanceUntilIdle() }
+        }
+        finish()
+        var editor = open()
+        suspend fun move(page: PageId, step: Int) {
+            advanceUntilIdle()
+            assertTrue(editor.checkpointForNavigation())
+            view = handoff.navigate(shapeActivation, view, editor) { refresh(view.copy(selected = page, step = step)) }
+            editor.close()
+            editor = open()
+        }
+        try {
+            val analysis = checkNotNull(editor.beginCurveAnalysis(checkNotNull(editor.preview.value.request)))
+            if (changeShapeSettingDuringSuggestion) assertTrue(BatchMethodDefaultSettings(preferences).selectShape(ShapeMethod.PERSPECTIVE))
+            assertTrue(editor.useDetectedCurve(analysis, suggestedCurve))
+            advanceUntilIdle()
+            assertTrue(editor.checkpointForNavigation())
+            view = handoff.addMore(shapeActivation, view, editor) {
+                refresh(view.copy(editing = false, generation = view.generation + 1, step = 0))
+            }
+            editor.close()
+            assertEquals(suggestedCurve, loaded(a.pageId).recipe.geometry)
+            finish()
+            editor = open()
+            val curveSurvivedReopen = editor.deliberateShapeForPublication()
+            move(a.pageId, 1)
+            move(a.pageId, 2)
+            editor.chooseLook("natural")
+            move(b.pageId, 2)
+            editor.chooseLook("gray")
+            move(a.pageId, 2)
+            if (changeCorrectionSetting) assertTrue(CorrectionDefaultSettings(preferences).select(EditorLookCard.PAPER, neuralReady = false))
+            move(a.pageId, 1)
+            editor.rotateClockwise()
+            move(a.pageId, 2)
+            move(c.pageId, 2)
+            assertEquals(listOf(a.pageId, a.pageId, b.pageId, a.pageId), checkpoints)
+            assertEquals(1, loaded(a.pageId).recipe.geometry.outputQuarterTurns)
+            assertEquals(c.recipeHash, loaded(c.pageId).recipeHash)
+            if (replaceEarlierRevision) {
+                val aRecord = pages.getValue(a.pageId)
+                aRecord.page = aRecord.page.copy(recipeRevision = aRecord.page.recipeRevision + 1)
+                view = refresh(view)
+            }
+            val pending = handoff.beginSave(shapeActivation, view, editor)
+            assertTrue(editor.checkpointForNavigation())
+            val input = freezeGuidedAtelierReview(shapeActivation, view, loaded(c.pageId), load = ::loaded)
+            assertEquals(staged.map { it.pageId }, input.reviewed.map { it.pageId })
+            assertNull(handoff.beginSave(shapeActivation.copy(number = shapeActivation.number + 1), view, editor)(input))
+            val publication = pending(input)
+            val recording = publication?.observe(renderer) ?: renderer
+            for (reviewed in input.reviewed) {
+                recording.render(publicationRequest(reviewed).copy(generation = view.generation)).use {
+                    assertEquals(RenderStatus.OK, it.status)
+                    if (reviewed.pageId == a.pageId) assertTrue(it.stages.any { stage -> stage.stageId == "manual_four_sides_v1" && stage.outcome == "OK" })
+                    if (reviewed.pageId == b.pageId) assertTrue(it.stages.any { stage -> stage.stageId == "grayscale_v1" && stage.outcome == "OK" })
+                }
+            }
+            val destinationIds = if (append) (31..33).map { PageId(id(it)) } else staged.map { it.pageId }
+            val mapping = staged.map { it.pageId }.zip(destinationIds).toMap()
+            val destination = target ?: document
+            val destinationPages = if (append) listOf(oldPage) + destinationIds else destinationIds
+            val existingBefore = if (append) mapOf(oldPage to "retained original recipe") else emptyMap()
+            assertEquals(destinationIds, input.publishedGuidedOcrPages(destinationPages, mapping::get))
+            val settingsWrites = if (changeCorrectionSetting) listOf("paper") else emptyList()
+            val priorShapeWrites = if (changeShapeSettingDuringSuggestion) listOf("perspective") else emptyList()
+            handoff.acknowledge(publication, destination, destinationIds, mapping::get)
+            assertEquals(settingsWrites, file.correctionWrites)
+            assertEquals(priorShapeWrites, file.shapeWrites)
+            publication?.recordFreshDefaultPublication()
+            handoff.acknowledge(publication, destination, destinationIds) { stagedId ->
+                if (stagedId == a.pageId) mapping[b.pageId] else mapping[stagedId]
+            }
+            assertEquals(settingsWrites, file.correctionWrites)
+            assertEquals(priorShapeWrites, file.shapeWrites)
+            handoff.acknowledge(publication, destination, destinationIds, mapping::get)
+            val expectedShape = if (changeShapeSettingDuringSuggestion || replaceEarlierRevision) priorShapeWrites else listOf("classical-curve")
+            val expectedCorrection = if (changeCorrectionSetting) settingsWrites else listOf("gray")
+            assertEquals("Fresh Save on untouched C must remember the exact earlier Shape and winning Correction",
+                listOf(expectedShape, expectedCorrection), listOf(file.shapeWrites, file.correctionWrites))
+            assertEquals(ShapeMethod.CLASSICAL_CURVE, curveSurvivedReopen)
+            handoff.acknowledge(publication, destination, destinationIds, mapping::get)
+            assertEquals(expectedShape, file.shapeWrites)
+            assertEquals(expectedCorrection, file.correctionWrites)
+            assertEquals(existingBefore.keys, (destinationPages - mapping.values.toSet()).toSet())
+            assertFalse(oldPage in checkpoints)
+        } finally { editor.close() }
+        assertEquals(0L, budget.usedBytes)
+    }
 
     private fun rememberedCurveGate(preferences: AutomaticRecipePreferences, fresh: EditablePage): (EditablePage) -> Boolean {
         val intake = GuidedIntakeOwner(preferences).also { it.startFresh() }

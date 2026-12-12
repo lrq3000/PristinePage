@@ -69,8 +69,9 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
                     rejectLoad(OperationError(OperationErrorCode.INTEGRITY_FAILED, false, "editor_page_identity_mismatch", selected.value)); return@launch
                 }
                 history = RecipeHistory(page.recipe).also { edits ->
-                    edits.restoreGuidedChoices(guidedActions?.initialGuidedCorrection?.lookFor(page),
-                        guidedEditor?.takeIf { it.retainGuidedShape }?.initialGuidedShape?.methodFor(page))
+                    val correction = guidedActions?.initialGuidedCorrection
+                    val shape = guidedEditor?.takeIf { it.retainGuidedShape }?.initialGuidedShape
+                    edits.restoreGuidedChoices(correction?.lookFor(page), shape?.methodFor(page), correction?.order, shape?.order)
                 }
                 current.value = EditorState(page = page, draft = page.recipe, loading = false)
                 renderDraft()
@@ -98,9 +99,10 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
 
     private fun replaceDraft(
         edits: RecipeHistory, recipe: Recipe, correction: EditorLookCard? = edits.correction, shape: ShapeMethod? = edits.shape,
+        correctionOrder: Long? = edits.correctionOrder, shapeOrder: Long? = edits.shapeOrder,
     ) {
         cancelGeometryAnalysis()
-        if (!edits.replace(recipe, correction, shape)) {
+        if (!edits.replace(recipe, correction, shape, correctionOrder, shapeOrder)) {
             // Choosing an already-selected recipe while looking at a reference still returns to its Result, without inventing another history entry or a dirty draft.
             if (current.value.view != EditorView.RESULT) { current.value = current.value.copy(view = EditorView.RESULT); renderDraft() }
             return
@@ -134,17 +136,20 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         val next = EditorLooks.select(before, id)
         val look = EditorLookCard.entries.first { it.id == id }
         endGestures()
-        val correction = if (EditorLooks.isMethod(before, look)) edits.correction else look
-        replaceDraft(edits, next, correction)
+        val changedMethod = !EditorLooks.isMethod(before, look)
+        val correction = if (changedMethod) look else edits.correction
+        val order = if (changedMethod) guidedActions?.guidedMethodPreferences?.beginCorrectionConfirmation() else edits.correctionOrder
+        replaceDraft(edits, next, correction, correctionOrder = order)
     }
     internal fun resetShape() = editShape(EditorShapes::reset)
     internal fun selectPerspective() {
         val edits = editable() ?: return
         val before = edits.current
-        val method = if (guidedEditor?.retainGuidedShape == true && ShapeMethod.CLASSICAL_CURVE.matches(before.geometry))
-            ShapeMethod.PERSPECTIVE else edits.shape
+        val deliberate = guidedEditor?.retainGuidedShape == true && ShapeMethod.CLASSICAL_CURVE.matches(before.geometry)
+        val method = if (deliberate) ShapeMethod.PERSPECTIVE else edits.shape
+        val order = if (deliberate) guidedEditor?.guidedMethodPreferences?.beginShapeConfirmation() else edits.shapeOrder
         endGestures()
-        replaceDraft(edits, before.copy(geometry = EditorShapes.perspective(before.geometry)), shape = method)
+        replaceDraft(edits, before.copy(geometry = EditorShapes.perspective(before.geometry)), shape = method, shapeOrder = order)
     }
     internal fun selectManualCurve() = editShape(EditorShapes::manualCurve)
     internal fun selectBezier() = editShape(EditorShapes::bezier)
@@ -269,12 +274,13 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
     internal fun reserveFrameAnalysis(bitmapBytes: Int): AutoCloseable =
         reserveGeometryAnalysis(AtelierEdgeDetector.workspaceBytes(), bitmapBytes)
 
-    internal class CurveAnalysis(val request: RenderRequest, internal val job: Job?, internal val remembered: Boolean)
+    internal class CurveAnalysis(val request: RenderRequest, internal val job: Job?, internal val remembered: Boolean, internal val shapeOrder: Long?)
 
     internal fun beginCurveAnalysis(expected: RenderRequest, job: Job? = null, remembered: Boolean = false): CurveAnalysis? {
         if (!mayUseCurveRequest(expected) || curveAnalysis != null || frameAnalysis != null) return null
         if (remembered && !claimRememberedCurve(expected)) return null
-        return CurveAnalysis(expected, job, remembered).also { curveAnalysis = it }
+        val order = if (!remembered) guidedEditor?.guidedMethodPreferences?.beginShapeConfirmation() else null
+        return CurveAnalysis(expected, job, remembered, order).also { curveAnalysis = it }
     }
 
     private fun claimRememberedCurve(expected: RenderRequest): Boolean {
@@ -338,7 +344,7 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
             renderDraft(rememberedCurve = recipe)
         } else {
             val method = ShapeMethod.CLASSICAL_CURVE.takeIf { guidedEditor?.retainGuidedShape == true }
-            replaceDraft(edits, recipe, shape = method)
+            replaceDraft(edits, recipe, shape = method, shapeOrder = analysis.shapeOrder)
         }
         return true
     }
@@ -549,14 +555,14 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         val page = current.value.page ?: return null
         val edits = editable()?.takeUnless { it.dirty } ?: return null
         val method = edits.shape ?: return null
-        return GuidedShapeCheckpoint(page, method)
+        return GuidedShapeCheckpoint(page, method, edits.shapeOrder)
     }
 
     internal fun checkpointedGuidedCorrection(): GuidedCorrectionCheckpoint? {
         if (guidedActions == null || current.value.saveNeedsReopen) return null
         val page = current.value.page ?: return null
         val look = deliberateCorrectionForPublication()?.takeIf { EditorLooks.isMethod(page.recipe, it) } ?: return null
-        return GuidedCorrectionCheckpoint(page, look)
+        return GuidedCorrectionCheckpoint(page, look, editable()?.correctionOrder)
     }
 
     /** A wizard move can consume only the exact draft accepted by the ordinary save path, never a pending or failed write. */

@@ -1,5 +1,6 @@
 package app.pristinepage.capture
 
+import app.pristinepage.ApplicationServices
 import app.pristinepage.batch.AutomaticRecipePreferences
 import app.pristinepage.batch.ShapeMethod
 import app.pristinepage.core.pipeline.FallbackPolicy
@@ -22,7 +23,7 @@ internal open class GuidedAlbumPublication(
     private val generation: Long,
     private val methods: List<Method>,
 ) {
-    class Method(val proves: (RenderRequest, RenderResult) -> Boolean, val remember: () -> Unit)
+    class Method(val proves: (RenderRequest, RenderResult) -> Boolean, val order: Long, val remember: () -> Unit)
 
     fun with(method: Method) = GuidedAlbumPublication(page, generation, methods + method)
 
@@ -38,7 +39,7 @@ internal open class GuidedAlbumPublication(
     fun observe(renderer: RenderCoordinator): RenderCoordinator = object : RenderCoordinator {
         override suspend fun render(request: RenderRequest): RenderResult =
             renderer.render(request).also { result ->
-                rendered.set(if (matchesReview(request, result)) methods.filter { it.proves(request, result) } else emptyList())
+                rendered.set(if (matchesReview(page, generation, request, result)) methods.filter { it.proves(request, result) } else emptyList())
             }
     }
 
@@ -47,21 +48,59 @@ internal open class GuidedAlbumPublication(
             rendered.getAndSet(emptyList()).forEach { it.remember() }
     }
 
-    private fun matchesReview(request: RenderRequest, result: RenderResult): Boolean {
-        // The repository checks the exact sizing, raster liveness and immutable recipe again before committing.
-        return result.request == request && result.status == RenderStatus.OK && request.fallback == FallbackPolicy.FAIL &&
-            request.generation == generation && request.output.purpose == RenderPurpose.PREVIEW &&
-            request.pageId == page.pageId.value && request.sourceId == page.sourceId.value &&
-            request.sourcePixelHash == page.recipe.geometry.source.sourcePixelHash &&
-            request.recipeRevision == page.recipeRevision && request.recipe == page.recipe
+}
+
+/** Default publication uses the actual ordered receipt projection, which need not preserve staging page IDs. */
+internal class GuidedDefaultMethodPublication(
+    private val input: ApplicationServices.AtelierSave,
+    private val methods: Map<PageId, List<GuidedAlbumPublication.Method>>,
+) {
+    private val reviewed = input.reviewed.associateBy { it.pageId.value }
+    private val proven = java.util.concurrent.atomic.AtomicReference<Map<PageId, List<GuidedAlbumPublication.Method>>>(emptyMap())
+    private val fresh = AtomicBoolean(false)
+
+    fun recordFreshDefaultPublication() { fresh.set(true) }
+
+    fun observe(renderer: RenderCoordinator): RenderCoordinator = object : RenderCoordinator {
+        override suspend fun render(request: RenderRequest): RenderResult = renderer.render(request).also { result ->
+            val page = reviewed[request.pageId] ?: return@also
+            val choices = methods[page.pageId] ?: return@also
+            val passing = if (matchesReview(page, input.draft.generation, request, result))
+                choices.filter { it.proves(request, result) } else emptyList()
+            proven.updateAndGet { it + (page.pageId to passing) }
+        }
     }
+
+    fun acceptDefault(document: DocumentId, pageIds: List<PageId>, savedIdFor: (PageId) -> PageId?) {
+        if (!fresh.get() || document != (input.draft.target ?: input.reviewed.firstOrNull()?.documentId)) return
+        val staged = input.reviewed.map { it.pageId }
+        val projected = staged.mapNotNull(savedIdFor)
+        if (staged.isEmpty() || projected.size != staged.size || projected.toSet().size != staged.size || projected != pageIds) return
+        if (input.draft.target == null && projected != staged) return
+        if (input.draft.target != null && projected.any { it in staged }) return
+        if (!fresh.compareAndSet(true, false)) return
+        // The existing per-field Settings counters accept at most one surviving choice each, with the newest action first.
+        proven.getAndSet(emptyMap()).values.flatten().sortedByDescending { it.order }.forEach { it.remember() }
+    }
+}
+
+private fun matchesReview(page: EditablePage, generation: Long, request: RenderRequest, result: RenderResult): Boolean {
+    // The repository checks the exact sizing, raster liveness and immutable recipe again before committing.
+    return result.request == request && result.status == RenderStatus.OK && request.fallback == FallbackPolicy.FAIL &&
+        request.generation == generation && request.output.purpose == RenderPurpose.PREVIEW &&
+        request.pageId == page.pageId.value && request.sourceId == page.sourceId.value &&
+        request.sourcePixelHash == page.recipe.geometry.source.sourcePixelHash &&
+        request.recipeRevision == page.recipeRevision && request.recipe == page.recipe
 }
 
 internal class GuidedCorrectionPublication(
     preferences: AutomaticRecipePreferences, look: EditorLookCard, page: EditablePage, generation: Long, confirmation: Long,
-) : GuidedAlbumPublication(page, generation, listOf(GuidedAlbumPublication.Method({ request, result -> provesCorrection(look, request, result) }) {
+) : GuidedAlbumPublication(page, generation, listOf(guidedCorrectionPublicationMethod(preferences, look, confirmation)))
+
+internal fun guidedCorrectionPublicationMethod(preferences: AutomaticRecipePreferences, look: EditorLookCard, confirmation: Long) =
+    GuidedAlbumPublication.Method({ request, result -> provesCorrection(look, request, result) }, confirmation) {
     preferences.rememberCorrection(confirmation, look)
-}))
+}
 
 private fun provesCorrection(look: EditorLookCard, request: RenderRequest, result: RenderResult): Boolean {
     if (!EditorLooks.isMethod(request.recipe, look)) return false
@@ -104,4 +143,4 @@ internal fun guidedShapePublicationMethod(
             ShapeMethod.PERSPECTIVE -> stage.outcome == "OK" || stage.outcome == "EXACT_PERMUTATION"
             ShapeMethod.CLASSICAL_CURVE -> stage.outcome == "OK" && "MANUAL_STRAIGHT_PERSPECTIVE" !in stage.warningCodes
         }
-}) { preferences.rememberShape(confirmation, method) }
+}, confirmation) { preferences.rememberShape(confirmation, method) }

@@ -10,6 +10,7 @@ import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderRequest
 import app.pristinepage.core.pipeline.RenderResult
 import app.pristinepage.capture.GuidedAlbumPublication
+import app.pristinepage.capture.GuidedDefaultMethodPublication
 import app.pristinepage.capture.PhotoImportController
 import app.pristinepage.capture.PhotoImportKind
 import app.pristinepage.capture.PhotoImportRequest
@@ -815,7 +816,7 @@ class ApplicationServices internal constructor(context: Context, internal val bu
             AtelierSave(issuedAt, live, live.pages.map { load(issuedAt, live, it.pageId) })
         }
 
-    internal suspend fun saveDefaultAtelier(input: AtelierSave, publication: GuidedAlbumPublication? = null): AtelierSavedPages =
+    internal suspend fun saveDefaultAtelier(input: AtelierSave, publication: GuidedDefaultMethodPublication? = null): AtelierSavedPages =
         useDefaultAtelier(input.issuedAt) { atelier, renderer ->
             if (publication == null) atelier.save(input.draft, input.reviewed, renderer, input.ocrReviewPageIds)
             else atelier.saveNotifyingFreshPublication(input.draft, input.reviewed, publication.observe(renderer),

@@ -1,6 +1,7 @@
 package app.pristinepage.editor
 
 import app.pristinepage.batch.ShapeMethod
+import app.pristinepage.batch.AutomaticRecipePreferences
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderStatus
 import app.pristinepage.core.recipe.RecipeCodec
@@ -18,15 +19,20 @@ internal interface GuidedEditorActions : EditorActions {
     val retainGuidedShape: Boolean get() = false
     val initialGuidedShape: GuidedShapeCheckpoint? get() = null
     val claimGuidedCurveSeed: ((EditablePage) -> Boolean)? get() = null
+    val guidedMethodPreferences: AutomaticRecipePreferences? get() = null
 }
 
-internal class GuidedShapeCheckpoint(private val page: EditablePage, private val method: ShapeMethod) {
+internal class GuidedShapeCheckpoint(private val page: EditablePage, private val method: ShapeMethod, val order: Long? = null) {
     fun methodFor(loaded: EditablePage): ShapeMethod? = method.takeIf { page == loaded }
+    fun forDefaultPage(loaded: EditablePage): GuidedShapeCheckpoint? =
+        if (page.samePrivateRecipeAs(loaded)) GuidedShapeCheckpoint(loaded, method, order) else null
 }
 
 /** A live wizard may hand this to its replacement editor only for the exact privately accepted page. */
-internal class GuidedCorrectionCheckpoint(private val page: EditablePage, private val look: EditorLookCard) {
+internal class GuidedCorrectionCheckpoint(private val page: EditablePage, private val look: EditorLookCard, val order: Long? = null) {
     fun lookFor(loaded: EditablePage): EditorLookCard? = look.takeIf { page == loaded }
+    fun forDefaultPage(loaded: EditablePage): GuidedCorrectionCheckpoint? =
+        if (page.samePrivateRecipeAs(loaded)) GuidedCorrectionCheckpoint(loaded, look, order) else null
 
     fun afterGeometryCheckpoint(before: EditablePage, recipe: Recipe, result: SaveRecipeResult.Saved): GuidedCorrectionCheckpoint? {
         if (before != page || recipe.geometry.source != page.recipe.geometry.source ||
@@ -35,9 +41,13 @@ internal class GuidedCorrectionCheckpoint(private val page: EditablePage, privat
             result.documentRevision <= page.documentRevision || result.recipeHash != RecipeCodec.hash(recipe)) return null
         val accepted = page.copy(documentRevision = result.documentRevision, recipeRevision = result.recipeRevision,
             recipe = recipe, recipeHash = result.recipeHash)
-        return GuidedCorrectionCheckpoint(accepted, look)
+        return GuidedCorrectionCheckpoint(accepted, look, order)
     }
 }
+
+// Other pages in the same live draft can checkpoint without changing this page's accepted recipe or source.
+private fun EditablePage.samePrivateRecipeAs(loaded: EditablePage): Boolean =
+    loaded.documentRevision >= documentRevision && copy(documentRevision = loaded.documentRevision) == loaded
 
 /** Foreground editor for a folder whose private activation changes when a new accepted generation is saved. */
 internal interface SelectedEditorActions : EditorActions {
