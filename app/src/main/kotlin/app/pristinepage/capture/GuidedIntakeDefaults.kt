@@ -11,6 +11,7 @@ import app.pristinepage.core.recipe.AutomaticOrientationChoice
 import app.pristinepage.core.recipe.AutomaticRecipe
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.RecipeCodec
+import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.model.EditablePage
 import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
@@ -24,6 +25,44 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
 internal enum class GuidedOutlineHint { NO_EDGES, UNAVAILABLE, NEURAL_REVIEW, UNKNOWN }
+
+/** Keeps live defaults and verified recovered frame ownership within one acquisition. */
+internal class GuidedIntakeOwner(private val preferences: AutomaticRecipePreferences?) {
+    var defaults: GuidedIntakeDefaults? = null
+        private set
+    private var retainedFrames: RetainedFrames? = null
+
+    private data class RetainedFrames(
+        val activation: LibraryActivation, val draftId: String, val generation: Long, val sources: Map<PageId, SourceId>,
+    )
+
+    fun startFresh() { defaults = GuidedIntakeDefaults(preferences) }
+
+    fun clear() {
+        defaults = null
+        retainedFrames = null
+    }
+
+    suspend fun resume(activation: LibraryActivation, refresh: suspend (LibraryActivation) -> AtelierDraftView): AtelierDraftView {
+        val resumed = refresh(activation)
+        currentCoroutineContext().ensureActive()
+        // Only a verified editing snapshot proves which staged pages already passed Finish. Keep that membership if
+        // the user adds more pages in this owner; an acquiring snapshot cannot distinguish old pages from additions.
+        if (defaults == null && resumed.editing && retainedFrames == null) {
+            retainedFrames = RetainedFrames(activation, resumed.id, resumed.generation,
+                resumed.pages.associate { it.pageId to it.sourceId })
+        }
+        return resumed
+    }
+
+    fun frameGate(activation: LibraryActivation, draft: AtelierDraftView): ((EditablePage) -> Boolean)? {
+        defaults?.let { return it::allowsAutomaticFrame }
+        val known = retainedFrames?.takeIf {
+            it.activation == activation && it.draftId == draft.id && draft.editing && draft.generation >= it.generation
+        } ?: return null
+        return { page -> known.sources[page.pageId] != page.sourceId }
+    }
+}
 
 /** Settings for one live acquisition, separate from a recovered private draft. */
 internal class GuidedIntakeDefaults(preferences: AutomaticRecipePreferences?) {
@@ -94,8 +133,13 @@ internal class GuidedIntakeDefaults(preferences: AutomaticRecipePreferences?) {
             is SaveRecipeResult.Rejected -> {
                 val error = result.error
                 if (error.code == OperationErrorCode.CANCELED) throw CancellationException("guided outline canceled")
-                if (!error.retryable && (error.safeMessageKey == "draft_render_size_invalid" && error.code == OperationErrorCode.INVALID_MAP ||
-                        error.safeMessageKey == "draft_render_failed" && error.code in placementRefusals)) {
+                val exactPage = error.affectedId == page.pageId.value
+                // A provider can accept Correction on the whole image and then refuse the cropped render before the write.
+                val providerRefusal = error.code == OperationErrorCode.PROVIDER_UNAVAILABLE && exactPage
+                val renderRefusal = error.safeMessageKey == "draft_render_failed" &&
+                    (error.code in placementRefusals || providerRefusal)
+                val sizeRefusal = error.safeMessageKey == "draft_render_size_invalid" && error.code == OperationErrorCode.INVALID_MAP
+                if (!error.retryable && (error.affectedId == null || exactPage) && (renderRefusal || sizeRefusal)) {
                     GuidedOutlineHint.UNAVAILABLE
                 } else throw RepositoryFailure(error)
             }

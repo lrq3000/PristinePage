@@ -15,16 +15,21 @@ import app.pristinepage.core.pipeline.RenderStatus
 import app.pristinepage.core.recipe.AutomaticGeometryChoice
 import app.pristinepage.core.recipe.AutomaticOrientationChoice
 import app.pristinepage.core.recipe.AutomaticRecipe
+import app.pristinepage.core.recipe.AppearanceRecipe
 import app.pristinepage.core.recipe.BinaryRecipe
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.core.recipe.SourceBinding
-import app.pristinepage.capture.GuidedIntakeDefaults
+import app.pristinepage.capture.GuidedIntakeOwner
 import app.pristinepage.capture.GuidedOutlineHint
+import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.model.DocumentId
 import app.pristinepage.data.model.DocumentPage
 import app.pristinepage.data.model.EditablePage
+import app.pristinepage.data.model.OperationError
+import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.PageId
+import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.model.SaveRecipeResult
 import app.pristinepage.data.model.SourceId
 import app.pristinepage.data.repository.AtelierDraftView
@@ -46,6 +51,7 @@ import org.junit.Test
 class GuidedIntakeOutlineTest {
     private val size = PixelSize(320, 400)
     private fun id(number: Int) = "00000000-0000-4000-8000-${number.toString().padStart(12, '0')}"
+    private val activation = LibraryActivation(id(52), 7)
     private fun page(number: Int, turns: Int = 0): EditablePage {
         val source = SourceBinding(number.toString().repeat(64), size, "guided-outline-fixture")
         val recipe = Recipe(geometry = GeometryRecipe.None(source, outputQuarterTurns = turns))
@@ -68,13 +74,15 @@ class GuidedIntakeOutlineTest {
 
     private inner class Intake(file: PreferenceFile, val target: DocumentId? = null, budgetBytes: Long = 32L * 1024 * 1024) {
         val preferences = file.reopen()
-        val wizard = GuidedIntakeDefaults(preferences)
+        val owner = GuidedIntakeOwner(preferences).also { it.startFresh() }
+        val wizard get() = checkNotNull(owner.defaults)
         val pages = linkedMapOf<PageId, EditablePage>()
         val sampled = mutableListOf<SourceId>()
         val checkpointed = mutableListOf<Pair<PageId, Recipe>>()
         val budget = ImageAllocationBudget(budgetBytes)
         var stalePreview = false
         var renderStatus = RenderStatus.OK
+        var checkpointResponse: ((EditablePage, Recipe) -> SaveRecipeResult?)? = null
         var generation = 2L
         val analyzer = BatchPreviewAnalyzer(render = { current, request ->
             assertEquals(current.sourceId.value, request.sourceId)
@@ -92,21 +100,22 @@ class GuidedIntakeOutlineTest {
             pages.values.mapIndexed { index, page -> DocumentPage(page.pageId, page.sourceId, page.recipeRevision, index) })
 
         suspend fun finish(): AtelierDraftView =
-            wizard.finish(view(), pages::getValue, RecipeCheckpoint { old, recipe ->
+            owner.defaults?.finish(view(), pages::getValue, RecipeCheckpoint { old, recipe ->
                 assertEquals(pages.getValue(old.pageId), old)
                 checkpointed += old.pageId to recipe
+                checkpointResponse?.invoke(old, recipe)?.let { return@RecipeCheckpoint it }
                 val next = old.copy(recipe = recipe, recipeHash = RecipeCodec.hash(recipe),
                     recipeRevision = old.recipeRevision + 1, documentRevision = old.documentRevision + 1)
                 add(next)
                 SaveRecipeResult.Saved(next.pageId, next.recipeRevision, next.documentRevision, next.recipeHash)
-            }, refresh = ::view, analyzer = analyzer)
+            }, refresh = ::view, analyzer = analyzer) ?: view()
 
-        fun TestScope.editor(id: PageId): EditorSession {
+        fun TestScope.editor(id: PageId, draft: AtelierDraftView = view()): EditorSession {
             val page = pages.getValue(id)
             return EditorSession(page.documentId.value, id.value, object : GuidedEditorActions {
-                override val retainGuidedCorrection = target == null && pages.size == 1
+                override val retainGuidedCorrection = owner.defaults != null && target == null && pages.size == 1
                 override val initialGuidedCorrection = null
-                override val allowAutomaticFrame = wizard::allowsAutomaticFrame
+                override val allowAutomaticFrame = owner.frameGate(activation, draft)
                 override suspend fun load(documentId: DocumentId, pageId: PageId) = pages.getValue(pageId)
                 override suspend fun save(pageId: PageId, expectedRevision: Long, recipe: Recipe): SaveRecipeResult =
                     error("Opening the editor must not publish")
@@ -123,7 +132,7 @@ class GuidedIntakeOutlineTest {
             val state = session.state.value
             val page = checkNotNull(state.page)
             val frame = checkNotNull(state.draft).geometry
-            if (session.maySeedGuidedFrame(page, frame, wizard.correction.seededRevision(page.pageId))) {
+            if (session.maySeedGuidedFrame(page, frame, owner.defaults?.correction?.seededRevision(page.pageId))) {
                 val ticket = checkNotNull(session.beginFrameAnalysis(frame))
                 val quad = checkNotNull(analyzer.analyze(page, edgesOnly)?.classicalQuad)
                 assertTrue(session.useDetectedFrame(ticket, quad))
@@ -152,6 +161,167 @@ class GuidedIntakeOutlineTest {
             }
             assertEquals(if (explicit) emptyList() else listOf(fresh.sourceId), intake.sampled)
             assertTrue(intake.checkpointed.isEmpty())
+            assertEquals(before, file.values)
+        }
+    }
+
+    @Test fun keptRevisionOneWholeImageSurvivesOwnerlessResumeOnADetectablePage() = runTest {
+        val file = PreferenceFile()
+        val intake = Intake(file)
+        assertTrue(BatchMethodDefaultSettings(intake.preferences).selectOutline(OutlineMethod.WHOLE_IMAGE, neuralReady = false))
+        val first = page(1)
+        intake.add(first)
+        val finished = intake.finish()
+        with(intake) { editor(first.pageId) }.use { session ->
+            assertEquals(first.recipe.geometry, intake.seedAsEditor(session))
+        }
+        assertEquals(1L, finished.pages.single().recipeRevision)
+        assertTrue(intake.checkpointed.isEmpty())
+
+        // Keep drops live ownership. The reopened wizard receives only the verified private draft and page.
+        intake.owner.clear()
+        assertTrue(BatchMethodDefaultSettings(intake.preferences).selectOutline(OutlineMethod.CLASSICAL_EDGES, neuralReady = false))
+        assertNull(intake.owner.defaults)
+        assertEquals(finished, intake.owner.resume(activation) { issued ->
+            assertEquals(activation, issued)
+            intake.view()
+        })
+        with(intake) { editor(first.pageId) }.use { session ->
+            assertEquals(first.recipe.geometry, intake.seedAsEditor(session))
+            assertFalse(session.state.value.dirty)
+            session.selectPerspective()
+            assertTrue(session.state.value.draft?.geometry is GeometryRecipe.Perspective)
+        }
+        assertTrue(intake.sampled.isEmpty())
+        assertEquals(first, intake.pages[first.pageId])
+    }
+
+    @Test fun recoveredEditingMembershipSurvivesNavigationAndFinishWithoutEnrollingNewPages() = runTest {
+        val intake = Intake(PreferenceFile())
+        val first = page(1)
+        val retained = page(2)
+        intake.add(first)
+        intake.add(retained)
+        intake.owner.clear()
+        val resumed = intake.owner.resume(activation) { intake.view() }
+        val next = resumed.copy(selected = retained.pageId)
+        with(intake) { editor(retained.pageId, next) }.use { session ->
+            assertEquals(retained.recipe.geometry, intake.seedAsEditor(session))
+        }
+        assertNull(intake.owner.frameGate(activation.copy(number = activation.number + 1), resumed))
+        assertNull(intake.owner.frameGate(activation, resumed.copy(id = id(91))))
+        assertNull(intake.owner.frameGate(activation, resumed.copy(generation = resumed.generation - 1)))
+        assertTrue(checkNotNull(intake.owner.frameGate(activation, resumed))(first.copy(sourceId = retained.sourceId)))
+
+        // This synthetic new page deliberately shares a detectable source fixture with the first page.
+        val appended = first.copy(pageId = PageId(id(3)))
+        intake.add(appended)
+        intake.generation += 2
+        val finished = intake.finish()
+        with(intake) { editor(first.pageId, finished) }.use { session ->
+            assertEquals(first.recipe.geometry, intake.seedAsEditor(session))
+        }
+        with(intake) { editor(appended.pageId, finished) }.use { session ->
+            assertTrue(intake.seedAsEditor(session) is GeometryRecipe.Perspective)
+        }
+        assertEquals(listOf(appended.sourceId), intake.sampled)
+        assertNull(intake.owner.defaults)
+        assertTrue(intake.checkpointed.isEmpty())
+        intake.owner.clear()
+        assertNull(intake.owner.frameGate(activation, finished))
+    }
+
+    @Test fun ownerlessAcquiringMembershipDoesNotPretendToKnowWhichPagesWereAlreadyEdited() = runTest {
+        val intake = Intake(PreferenceFile())
+        val first = page(1)
+        intake.add(first)
+        intake.owner.clear()
+        val acquiring = intake.view().copy(editing = false)
+        assertEquals(acquiring, intake.owner.resume(activation) { acquiring })
+        intake.generation++
+        val firstEntry = intake.finish()
+        with(intake) { editor(first.pageId, firstEntry) }.use { session ->
+            assertTrue(intake.seedAsEditor(session) is GeometryRecipe.Perspective)
+        }
+        assertNull(intake.owner.defaults)
+    }
+
+    @Test fun exactPrewriteProviderRefusalKeepsNeuralCorrectionAndContinuesToTheNextOutline() = runTest {
+        val file = PreferenceFile()
+        val intake = Intake(file)
+        assertTrue(BatchMethodDefaultSettings(intake.preferences).selectOutline(OutlineMethod.CLASSICAL_EDGES, neuralReady = false))
+        assertTrue(CorrectionDefaultSettings(intake.preferences).select(EditorLookCard.NEURAL_MEDIUM, neuralReady = true))
+        val before = file.values.toMap()
+        val first = page(1, turns = 1)
+        val second = page(2)
+        intake.add(first)
+        intake.add(second)
+        intake.checkpointResponse = { old, candidate ->
+            if (old.pageId == first.pageId && candidate.geometry is GeometryRecipe.Perspective) {
+                assertTrue(old.recipe.appearance is AppearanceRecipe.ProviderAppearanceV1)
+                assertEquals(old.recipe.appearance, candidate.appearance)
+                SaveRecipeResult.Rejected(OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, "draft_render_failed", old.pageId.value))
+            } else null
+        }
+
+        val finished = intake.finish()
+        assertEquals(listOf(2L, 3L), finished.pages.map { it.recipeRevision })
+        val retained = intake.pages.getValue(first.pageId)
+        val placed = intake.pages.getValue(second.pageId)
+        assertEquals(first.recipe.geometry, retained.recipe.geometry)
+        assertTrue(retained.recipe.appearance is AppearanceRecipe.ProviderAppearanceV1)
+        assertEquals(retained.recipe.appearance, placed.recipe.appearance)
+        assertTrue(placed.recipe.geometry is GeometryRecipe.Perspective)
+        assertEquals(GuidedOutlineHint.UNAVAILABLE, intake.wizard.outlineHint(retained))
+        assertNull(intake.wizard.outlineHint(placed))
+        assertEquals(listOf(first.sourceId, second.sourceId), intake.sampled)
+        assertEquals(listOf(first.pageId, second.pageId, first.pageId, second.pageId), intake.checkpointed.map { it.first })
+        assertEquals(before, file.values)
+        val attemptCount = intake.checkpointed.size
+        intake.generation += 2
+        assertEquals(finished.pages, intake.finish().pages)
+        assertEquals(listOf(first.sourceId, second.sourceId), intake.sampled)
+        assertEquals(attemptCount, intake.checkpointed.size)
+    }
+
+    @Test fun unprovenOutlineCheckpointOutcomesDoNotApplyFallbackOrTryTheNextPage() = runTest {
+        val first = page(1)
+        val second = page(2)
+        val provider = OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, "draft_render_failed", first.pageId.value)
+        val failures = listOf(
+            SaveRecipeResult.Rejected(provider.copy(retryable = true)),
+            SaveRecipeResult.Rejected(provider.copy(affectedId = second.pageId.value)),
+            SaveRecipeResult.Rejected(provider.copy(affectedId = null)),
+            SaveRecipeResult.Rejected(provider.copy(safeMessageKey = "unconfirmed_checkpoint")),
+            SaveRecipeResult.Rejected(provider.copy(code = OperationErrorCode.STORAGE_FAILED)),
+            SaveRecipeResult.Rejected(provider.copy(code = OperationErrorCode.INTEGRITY_FAILED)),
+            SaveRecipeResult.Rejected(provider.copy(code = OperationErrorCode.CANCELED)),
+            SaveRecipeResult.Conflict(5),
+            SaveRecipeResult.Saved(second.pageId, 3, 12, first.recipeHash),
+        )
+        for (outcome in failures) {
+            val file = PreferenceFile()
+            val intake = Intake(file)
+            assertTrue(BatchMethodDefaultSettings(intake.preferences).selectOutline(OutlineMethod.CLASSICAL_EDGES, neuralReady = false))
+            assertTrue(CorrectionDefaultSettings(intake.preferences).select(EditorLookCard.NEURAL_MEDIUM, neuralReady = true))
+            val before = file.values.toMap()
+            intake.add(first)
+            intake.add(second)
+            intake.checkpointResponse = { _, candidate -> outcome.takeIf { candidate.geometry is GeometryRecipe.Perspective } }
+
+            val failure = runCatching { intake.finish() }.exceptionOrNull()
+            when (outcome) {
+                is SaveRecipeResult.Rejected -> if (outcome.error.code == OperationErrorCode.CANCELED) {
+                    assertTrue(failure is CancellationException)
+                } else assertEquals(outcome.error, (failure as? RepositoryFailure)?.error)
+                is SaveRecipeResult.Conflict -> assertEquals(OperationErrorCode.REVISION_CONFLICT, (failure as? RepositoryFailure)?.error?.code)
+                is SaveRecipeResult.Saved -> assertEquals(OperationErrorCode.INTEGRITY_FAILED, (failure as? RepositoryFailure)?.error?.code)
+            }
+            assertEquals(listOf(first.sourceId), intake.sampled)
+            assertEquals(listOf(first.pageId, second.pageId, first.pageId), intake.checkpointed.map { it.first })
+            assertTrue(intake.pages.values.all { it.recipeRevision == 2L && it.recipe.geometry is GeometryRecipe.None &&
+                it.recipe.appearance is AppearanceRecipe.ProviderAppearanceV1 })
+            assertNull(intake.wizard.outlineHint(intake.pages.getValue(first.pageId)))
             assertEquals(before, file.values)
         }
     }

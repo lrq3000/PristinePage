@@ -100,7 +100,8 @@ internal class AtelierCaptureViewModel(
     private var frozenSelectedSave: ApplicationServices.AtelierSave? = null
     private val selectedCompletion = SelectedAtelierCompletion()
     private var batchJob: Job? = null
-    private var guidedDefaults: GuidedIntakeDefaults? = null
+    private val guidedIntake = GuidedIntakeOwner(automaticRecipes)
+    private val guidedDefaults get() = guidedIntake.defaults
     private data class PendingDefaultSave(val input: ApplicationServices.AtelierSave, val batch: BatchRunResult? = null)
     private data class CheckpointedCorrection(val draftId: String, val generation: Long, val intent: GuidedCorrectionCheckpoint)
     fun acknowledgeSave(routedFrom: LibraryActivation?) {
@@ -113,13 +114,13 @@ internal class AtelierCaptureViewModel(
 
     fun open(issuedAt: LibraryActivation, title: String, target: DocumentSummary?, selectedFolder: Boolean = false) {
         if (current.value.open) return
-        guidedDefaults = null
+        guidedIntake.clear()
         current.value = AtelierCaptureState(open = true, activation = issuedAt, selectedFolder = selectedFolder)
         run {
             val opened = if (selectedFolder) services.openSelectedAtelier(issuedAt, title, target)
                 else services.openDefaultAtelier(issuedAt, title, target)
             // Without the issuing in-process acquisition, a retained draft does not prove which choices were automatic.
-            if (!opened.needsResume) guidedDefaults = GuidedIntakeDefaults(automaticRecipes)
+            if (!opened.needsResume) guidedIntake.startFresh()
             val frozen = opened.frozen
             if (frozen != null) {
                 frozenSelectedSave = if (frozen.canOfferSave) ApplicationServices.AtelierSave(issuedAt, frozen.draft, frozen.reviewed) else null
@@ -132,7 +133,7 @@ internal class AtelierCaptureViewModel(
     fun resumeChoice() {
         val existing = current.value.draft ?: return
         run { issuedAt ->
-            show(issuedAt, refreshDraft(issuedAt, existing))
+            show(issuedAt, guidedIntake.resume(issuedAt) { refreshDraft(it, existing) })
             current.value = current.value.copy(resumeChoice = false)
         }
     }
@@ -676,7 +677,7 @@ internal class AtelierCaptureViewModel(
             unconfirmedSave = null
             frozenSelectedSave = null
             dispatched = null
-            guidedDefaults = null
+            guidedIntake.clear()
             current.value = AtelierCaptureState()
         }
     }
@@ -696,7 +697,7 @@ internal class AtelierCaptureViewModel(
                 override val initialGuidedCorrection = correction?.takeIf {
                     current.value.activation == issuedAt && it.draftId == view.id && it.generation == view.generation
                 }?.intent
-                override val allowAutomaticFrame = guidedDefaults?.let { it::allowsAutomaticFrame }
+                override val allowAutomaticFrame = guidedIntake.frameGate(issuedAt, view)
 
                 override suspend fun load(documentId: DocumentId, pageId: PageId) =
                     loadDraftPage(issuedAt, view, pageId, selectedFolder)

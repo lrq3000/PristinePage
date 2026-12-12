@@ -103,6 +103,14 @@ The retained acquisition owner now keeps the recovered warning after acknowledgi
 
 The focused strict-offline JVM RED exited 1 with 48/49 passing. The actual library controller reopened the intended adopted album once, but a fresh observer read no warning after acknowledgment. GREEN exited 0 with 49/49 passing and a successful source-scope guard. The replacement observer starts while the adopted load is suspended; the tests also check dismissal, wrong library and activation identities, exact and neutral guidance, and direct-save acknowledgment. Library startup and publication I/O are supplied. Native Activity recreation was not run; the retained state is in memory only. The two held Android witnesses and three APK blobs were preserved byte-for-byte.
 
+## REMEMBER-METHODS-03-A2 — Preserve staged outlines through recovery
+
+After **Keep draft → Resume**, a successfully refreshed editing draft keeps the existing frame for each retained page, including uncropped Whole image at revision 1. The guard follows the exact activation, draft and page/source pair through navigation and another Finish in the same live session. Manual framing and fresh-page placement remain available. A resumed acquiring draft provides no history to distinguish earlier pages from newly added pages, so it retains the existing first-entry behavior. Resume does not recreate the live Correction owner.
+
+A nonretryable outline render refusal matching the current page and the repository's pre-write provider-unavailable result leaves that page's accepted whole-image recipe, Correction and turns intact, shows the page's Outline fallback, and continues placing other pages. It never retries the refused page. Conflict, cancellation, storage, integrity, unknown or mismatched results still stop that Finish rather than being presented as this fallback.
+
+The strict-offline JVM RED exited 1 with 79/81 passing: a real detector replaced a recovered Whole image, and the exact returned provider refusal interrupted Finish before the second outline. GREEN exited 0 with 84/84 passing. Both harness exits were 0. The witnesses exercise the real intake owner, editor gate, classical detector and recipe/checkpoint orchestration, with refreshed draft views, source pixels and repository receipts supplied. The actual storage routes were traced in source; Android restoration and native provider inference were not run. The two held Android regression files and three APK blobs remained byte-identical.
+
 ## Confirmed defects and next evidence
 
 - Resume → Add more can miss seeding the newly delivered page, and reopened-editor Apply and leave can dispatch Next while its Result is pending. The frozen Android pair still needs to reproduce both intended assertions before either behavior is changed. The prior device admission stopped at a loopback TCP connect timeout; the shared ADB server owner must establish a responsive protocol-41 listener before a freshly authorized run.
