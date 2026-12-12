@@ -5,6 +5,7 @@ import app.pristinepage.batch.BatchPageNote
 import app.pristinepage.batch.OrientationMethod
 import app.pristinepage.batch.OutlineMethod
 import app.pristinepage.batch.RecipeCheckpoint
+import app.pristinepage.batch.ShapeMethod
 import app.pristinepage.batch.SourceAnalysisFailure
 import app.pristinepage.batch.SourceAnalyzer
 import app.pristinepage.core.recipe.AutomaticGeometryChoice
@@ -105,8 +106,12 @@ internal class GuidedIntakeOwner(private val preferences: AutomaticRecipePrefere
             orientationReview = GuidedOrientationReview(activation, draft,
                 preferences?.orientationSetting?.value == OrientationMethod.TEXT_LINES.id)
         }
+        val active = defaults
+        val curveCandidate = active?.beginCurveSeed(draft)
         orientationFor(activation, draft)?.check(draft, load, analyzer)
-        return defaults?.finish(draft, load, checkpoint, refresh, analyzer) ?: draft
+        val prepared = active?.finish(draft, load, checkpoint, refresh, analyzer) ?: draft
+        if (curveCandidate != null) active.bindCurveSeed(activation, prepared, curveCandidate)
+        return prepared
     }
 
     fun unverifiedOrientation(activation: LibraryActivation, draft: AtelierDraftView, page: EditablePage): Boolean =
@@ -136,12 +141,42 @@ internal class GuidedIntakeDefaults(preferences: AutomaticRecipePreferences?) {
     val correction = GuidedCorrectionDefaults { preferences?.correction() }
     // Read the explicit ID at Finish, including unknown IDs. An old batch recipe does not select a guided method.
     private val outlineId by lazy { preferences?.outlineSetting?.value }
+    private val shapeId by lazy { preferences?.shapeSetting?.value }
+    private var firstShapeFinish = true
+    private var curveSeed: CurveSeed? = null
     private var legacyFinish: LegacyFinish? = null
     private val attempted = mutableSetOf<PageId>()
     private val hints = mutableMapOf<PageId, OutlineHint>()
 
     private data class LegacyFinish(val draftId: String, val generation: Long, val pages: Map<PageId, DocumentPage>)
     private data class OutlineHint(val source: SourceId, val revision: Long, val hint: GuidedOutlineHint)
+    private data class CurveSeed(val activation: LibraryActivation, val draftId: String, val generation: Long, val page: DocumentPage)
+
+    fun beginCurveSeed(draft: AtelierDraftView): DocumentPage? {
+        if (!firstShapeFinish) return null
+        firstShapeFinish = false
+        if (draft.target != null || shapeId != ShapeMethod.CLASSICAL_CURVE.id ||
+            (outlineId != null && outlineId != OutlineMethod.CLASSICAL_EDGES.id)) return null
+        return draft.pages.singleOrNull()?.takeIf { it.recipeRevision == 1L }
+    }
+
+    fun bindCurveSeed(activation: LibraryActivation, draft: AtelierDraftView, original: DocumentPage) {
+        val page = draft.pages.singleOrNull()?.takeIf { it.pageId == original.pageId && it.sourceId == original.sourceId } ?: return
+        curveSeed = CurveSeed(activation, draft.id, draft.generation, page)
+    }
+
+    fun curveSeedGate(activation: LibraryActivation, draft: AtelierDraftView): ((EditablePage) -> Boolean)? {
+        val seed = curveSeed?.takeIf {
+            draft.step == 0 && draft.editing && draft.target == null && draft.pages.singleOrNull() == it.page &&
+                draft.id == it.draftId && draft.generation == it.generation && activation == it.activation
+        } ?: return null
+        return { page ->
+            val matches = curveSeed === seed && page.pageId == seed.page.pageId && page.sourceId == seed.page.sourceId &&
+                page.recipeRevision == seed.page.recipeRevision
+            if (matches) curveSeed = null
+            matches
+        }
+    }
 
     suspend fun finish(
         draft: AtelierDraftView,

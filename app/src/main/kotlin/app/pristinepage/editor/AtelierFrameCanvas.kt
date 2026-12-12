@@ -311,34 +311,39 @@ import kotlin.math.roundToInt
         Text(stringResource(if (finding) R.string.atelier_finding_edges else R.string.atelier_find_edges))
     }
     if (modelPicker != null) key(image, geometry, session) { NeuralFrameAction(modelPicker, image, geometry, session, enabled && !finding && !findingCurve) }
-    if (session.supportsCurveAnalysis) Button(enabled = enabled && !finding && !findingCurve && curveRequest != null, onClick = {
-        val request = curveRequest ?: return@Button
-        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@Button
+    suspend fun findCurve(request: RenderRequest, remembered: Boolean) {
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        val analysis = session.beginCurveAnalysis(request, currentCoroutineContext()[Job], remembered) ?: return
         findingCurve = true
         feedback = null
-        // Register the ticket in this click before a later navigation or gesture can run on Main.
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            val analysis = session.beginCurveAnalysis(request, coroutineContext[Job])
-            try {
-                if (analysis == null) return@launch
-                val bitmap = image.bitmap
-                val result = session.reserveCurveAnalysis(bitmap.allocationByteCount).use {
-                    withAtelierLuma(bitmap, geometry.source.sourceSize) { w, h, checkpoint, luma ->
-                        AtelierCurveProposal.detect(geometry, w, h, checkpoint, luma)
-                    }
+        try {
+            val bitmap = image.bitmap
+            val result = session.reserveCurveAnalysis(bitmap.allocationByteCount).use {
+                withAtelierLuma(bitmap, geometry.source.sourceSize) { w, h, checkpoint, luma ->
+                    AtelierCurveProposal.detect(geometry, w, h, checkpoint, luma)
                 }
-                feedback = when {
-                    result == null -> R.string.atelier_curve_not_found
-                    original === image && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && session.useDetectedCurve(analysis, result) -> null
-                    else -> R.string.atelier_curve_not_replaced
-                }
-            } catch (canceled: CancellationException) { throw canceled }
-            catch (failure: RepositoryFailure) {
-                feedback = if (failure.error.code == OperationErrorCode.RESOURCE_LIMIT) R.string.atelier_curve_resources else R.string.atelier_curve_not_found
             }
-            catch (_: Exception) { feedback = R.string.atelier_curve_not_found }
-            finally { analysis?.let(session::endCurveAnalysis); findingCurve = false }
+            feedback = when {
+                result == null -> R.string.atelier_curve_not_found
+                original === image && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && session.useDetectedCurve(analysis, result) -> null
+                else -> R.string.atelier_curve_not_replaced
+            }
+        } catch (canceled: CancellationException) { throw canceled }
+        catch (failure: RepositoryFailure) {
+            feedback = if (failure.error.code == OperationErrorCode.RESOURCE_LIMIT) R.string.atelier_curve_resources else R.string.atelier_curve_not_found
         }
+        catch (_: Exception) { feedback = R.string.atelier_curve_not_found }
+        finally { session.endCurveAnalysis(analysis); findingCurve = false }
+    }
+    if (session.supportsCurveAnalysis && session.hasRememberedCurveSeed) {
+        LaunchedEffect(session, image, enabled, curveRequest) {
+            if (enabled && !finding) curveRequest?.let { findCurve(it, remembered = true) }
+        }
+    }
+    if (session.supportsCurveAnalysis) Button(enabled = enabled && !finding && !findingCurve && curveRequest != null, onClick = {
+        val request = curveRequest ?: return@Button
+        // Register the ticket in this click before a later navigation or gesture can run on Main.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { findCurve(request, remembered = false) }
     }, modifier = Modifier.heightIn(min = 48.dp).testTag("atelier-detect-curve")) {
         Text(stringResource(if (findingCurve) R.string.atelier_finding_curve else R.string.atelier_find_curve))
     }

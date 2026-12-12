@@ -97,6 +97,7 @@ class EditorAutomaticChoiceTest {
     internal class PreferenceFile(val values: MutableMap<String, String> = mutableMapOf()) {
         var refuseWrites = false
         val correctionWrites = mutableListOf<String>()
+        val shapeWrites = mutableListOf<String>()
 
         fun reopen(): AutomaticRecipePreferences {
             val storage = Proxy.newProxyInstance(SharedPreferences::class.java.classLoader,
@@ -116,6 +117,7 @@ class EditorAutomaticChoiceTest {
                                     removed.forEach(values::remove)
                                     values.putAll(staged)
                                     staged["confirmed-correction-v1"]?.let(correctionWrites::add)
+                                    staged["confirmed-shape-v1"]?.let(shapeWrites::add)
                                 }
                                 else -> error("Unexpected preference write: ${call.name}")
                             }

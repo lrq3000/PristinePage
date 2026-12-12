@@ -1,20 +1,25 @@
 package app.pristinepage.editor
 
+import app.pristinepage.batch.ShapeMethod
 import app.pristinepage.core.pipeline.Recipe
 
 /** Main-confined immutable draft snapshots. Undo/Redo never processes pixels or writes revisions; accept is called ONLY after the matching repository CAS is confirmed saved. The accepted baseline survives draft eviction so Discard always restores the last confirmed recipe. */
 class RecipeHistory(initial: Recipe, private val limit: Int = 20) {
-    private data class Draft(val recipe: Recipe, val correction: EditorLookCard? = null)
+    private data class Draft(val recipe: Recipe, val correction: EditorLookCard? = null, val shape: ShapeMethod? = null)
 
     init { require(limit in 1..100) { "Draft history must be bounded" } }
     var accepted: Recipe = initial
         private set
     private var acceptedCorrection: EditorLookCard? = null
+    private var acceptedShape: ShapeMethod? = null
     private var draft = Draft(initial)
     val current get() = draft.recipe
     internal val correction get() = draft.correction
+    internal val shape get() = draft.shape
     internal fun correctionForPublication(): EditorLookCard? =
         correction?.takeIf { it == acceptedCorrection || !EditorLooks.isMethod(accepted, it) }
+    internal fun shapeForPublication(): ShapeMethod? =
+        shape?.takeIf { it == acceptedShape || !it.matches(accepted.geometry) }
     private val undo = ArrayDeque<Draft>()
     private val redo = ArrayDeque<Draft>()
     private var gestureStart: Draft? = null
@@ -42,11 +47,12 @@ class RecipeHistory(initial: Recipe, private val limit: Int = 20) {
 
     fun replace(recipe: Recipe): Boolean = replace(recipe, correction)
 
-    internal fun replace(recipe: Recipe, deliberateCorrection: EditorLookCard?): Boolean {
+    internal fun replace(recipe: Recipe, deliberateCorrection: EditorLookCard?, deliberateShape: ShapeMethod? = shape): Boolean {
         require(recipe.geometry.source == accepted.geometry.source) { "A page draft cannot rebind its source" }
         if (recipe == current) return false
         if (gestureStart == null) recordUndo(draft)
-        draft = Draft(recipe, deliberateCorrection?.takeIf { EditorLooks.isMethod(recipe, it) })
+        draft = Draft(recipe, deliberateCorrection?.takeIf { EditorLooks.isMethod(recipe, it) },
+            deliberateShape?.takeIf { it.matches(recipe.geometry) })
         return true
     }
 
@@ -65,33 +71,35 @@ class RecipeHistory(initial: Recipe, private val limit: Int = 20) {
     /** Keep history after Apply: Undo may create a new unsaved draft of an earlier recipe, never decrement the persisted revision. */
     fun accept() = accept(retainGuidedCorrection = false)
 
-    internal fun accept(retainGuidedCorrection: Boolean) {
+    internal fun accept(retainGuidedCorrection: Boolean, retainGuidedShape: Boolean = false) {
         endGesture()
         val pending = if (retainGuidedCorrection) correctionForPublication() else null
+        val pendingShape = if (retainGuidedShape) shapeForPublication() else null
         accepted = current
         // A private guided checkpoint has not published the album. Only its current deliberate choice stays pending.
-        restoreGuidedCorrection(pending)
-        clearCorrection(undo)
-        clearCorrection(redo)
+        restoreGuidedChoices(pending, pendingShape)
+        clearChoices(undo)
+        clearChoices(redo)
     }
 
-    internal fun restoreGuidedCorrection(look: EditorLookCard?) {
+    internal fun restoreGuidedChoices(look: EditorLookCard?, shape: ShapeMethod?) {
         acceptedCorrection = look?.takeIf { EditorLooks.isMethod(accepted, it) }
-        draft = Draft(accepted, acceptedCorrection)
+        acceptedShape = shape?.takeIf { it.matches(accepted.geometry) }
+        draft = Draft(accepted, acceptedCorrection, acceptedShape)
     }
 
     fun discard() {
         gestureStart = null
         // Discard the working choice together with its recipe; an accepted guided checkpoint is still pending publication.
-        draft = Draft(accepted, acceptedCorrection)
+        draft = Draft(accepted, acceptedCorrection, acceptedShape)
         undo.clear()
         redo.clear()
     }
 
-    private fun clearCorrection(history: ArrayDeque<Draft>) {
+    private fun clearChoices(history: ArrayDeque<Draft>) {
         for (index in history.indices) {
             val entry = history[index]
-            if (entry.correction != null) history[index] = entry.copy(correction = null)
+            if (entry.correction != null || entry.shape != null) history[index] = entry.copy(correction = null, shape = null)
         }
     }
 

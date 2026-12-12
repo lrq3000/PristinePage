@@ -7,6 +7,7 @@ import app.pristinepage.core.recipe.AutomaticGeometryChoice
 import app.pristinepage.core.recipe.AutomaticOrientationChoice
 import app.pristinepage.core.recipe.AutomaticRecipe
 import app.pristinepage.core.recipe.AutomaticRecipeCodec
+import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.editor.EditorLookCard
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,7 +25,12 @@ internal enum class OutlineMethod(val id: String, val choice: AutomaticGeometryC
 
 internal enum class ShapeMethod(val id: String) {
     PERSPECTIVE("perspective"),
-    CLASSICAL_CURVE("classical-curve"),
+    CLASSICAL_CURVE("classical-curve");
+
+    fun matches(geometry: GeometryRecipe): Boolean = when (this) {
+        PERSPECTIVE -> geometry is GeometryRecipe.Perspective
+        CLASSICAL_CURVE -> geometry is GeometryRecipe.ManualCurveFourSides && !geometry.straight
+    }
 }
 
 internal data class BatchMethodSnapshot(
@@ -56,6 +62,8 @@ class AutomaticRecipePreferences internal constructor(private val storage: Share
     internal val shapeSetting = currentShape.asStateFlow()
     private var nextCorrectionConfirmation = 0L
     private var lastAcceptedCorrectionConfirmation = 0L
+    private var nextShapeConfirmation = 0L
+    private var lastAcceptedShapeConfirmation = 0L
 
     fun load(): AutomaticRecipe = current.value
 
@@ -77,7 +85,20 @@ class AutomaticRecipePreferences internal constructor(private val storage: Share
     internal fun setOutlineFromSettings(method: OutlineMethod?): Boolean =
         writeMethod(OUTLINE_KEY, method?.id, currentOutline)
 
-    internal fun setShapeFromSettings(method: ShapeMethod): Boolean = writeMethod(SHAPE_KEY, method.id, currentShape)
+    @Synchronized internal fun setShapeFromSettings(method: ShapeMethod): Boolean =
+        recordShape(++nextShapeConfirmation, method)
+
+    @Synchronized internal fun beginShapeConfirmation(): Long = ++nextShapeConfirmation
+
+    @Synchronized internal fun rememberShape(confirmation: Long, method: ShapeMethod) {
+        recordShape(confirmation, method)
+    }
+
+    private fun recordShape(confirmation: Long, method: ShapeMethod): Boolean {
+        if (confirmation <= lastAcceptedShapeConfirmation || confirmation > nextShapeConfirmation) return false
+        lastAcceptedShapeConfirmation = confirmation
+        return writeMethod(SHAPE_KEY, method.id, currentShape)
+    }
 
     @Synchronized private fun writeMethod(key: String, id: String?, state: MutableStateFlow<String?>): Boolean {
         try { storage.edit { if (id == null) remove(key) else putString(key, id) } }

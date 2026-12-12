@@ -295,7 +295,7 @@ class PageEditorScreen(
                                 try {
                                     val quad = session.reserveFrameAnalysis(bitmap.allocationByteCount).use { detectAtelierFrame(bitmap) }
                                     if (session.state.value.draft?.geometry == frame) {
-                                        seedFeedback = if (quad != null && session.useDetectedFrame(analysis, quad)) null else R.string.atelier_frame_no_edges
+                                        seedFeedback = if (quad != null && session.useDetectedFrame(analysis, quad, automatic = true)) null else R.string.atelier_frame_no_edges
                                         // Switching the seed branch off before suspension completes would dispose its own canvas.
                                         seedAttempted = true
                                     }

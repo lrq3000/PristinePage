@@ -9,7 +9,7 @@ import app.pristinepage.core.ocr.OcrError
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderRequest
 import app.pristinepage.core.pipeline.RenderResult
-import app.pristinepage.capture.GuidedCorrectionPublication
+import app.pristinepage.capture.GuidedAlbumPublication
 import app.pristinepage.capture.PhotoImportController
 import app.pristinepage.capture.PhotoImportKind
 import app.pristinepage.capture.PhotoImportRequest
@@ -816,18 +816,18 @@ class ApplicationServices internal constructor(context: Context, internal val bu
             AtelierSave(issuedAt, live, live.pages.map { load(issuedAt, live, it.pageId) })
         }
 
-    internal suspend fun saveDefaultAtelier(input: AtelierSave, correction: GuidedCorrectionPublication? = null): AtelierSavedPages =
+    internal suspend fun saveDefaultAtelier(input: AtelierSave, publication: GuidedAlbumPublication? = null): AtelierSavedPages =
         useDefaultAtelier(input.issuedAt) { atelier, renderer ->
-            if (correction == null) atelier.save(input.draft, input.reviewed, renderer, input.ocrReviewPageIds)
-            else atelier.saveNotifyingFreshPublication(input.draft, input.reviewed, correction.observe(renderer),
-                input.ocrReviewPageIds, correction::recordFreshDefaultPublication)
+            if (publication == null) atelier.save(input.draft, input.reviewed, renderer, input.ocrReviewPageIds)
+            else atelier.saveNotifyingFreshPublication(input.draft, input.reviewed, publication.observe(renderer),
+                input.ocrReviewPageIds, publication::recordFreshDefaultPublication)
         }
 
     internal suspend fun recoverDefaultAtelierSave(input: AtelierSave): AtelierSavedPages? =
         useDefaultAtelier(input.issuedAt) { atelier, _ -> EditorValue(atelier.inspectSaved(input.draft, input.reviewed)) }.value
 
     internal suspend fun saveSelectedAtelier(
-        input: AtelierSave, correction: GuidedCorrectionPublication? = null, onSpent: () -> Unit,
+        input: AtelierSave, publication: GuidedAlbumPublication? = null, onSpent: () -> Unit,
     ): AndroidLibraryStartup.SelectedAtelierSave =
         withSelectedLibraryLane {
             selectedAtelier.publicationTarget(input.issuedAt, input.draft)?.let { target ->
@@ -839,7 +839,7 @@ class ApplicationServices internal constructor(context: Context, internal val bu
                 libraryStartup.advanceSelectedAtelierSave(scratch, input.issuedAt, selectedDrafts, input.draft, input.reviewed,
                     { originals ->
                         val renderer = selectedRenderer(SourceDecoder(originals, AndroidSourceInspector(budget), budget))
-                        correction?.observe(renderer) ?: renderer
+                        publication?.observe(renderer) ?: renderer
                     }, onSpent, {})
             } catch (_: CatalogRevisionSpendUnconfirmed) {
                 onSpent()

@@ -31,6 +31,7 @@ import app.pristinepage.data.repository.AtelierSavedPages
 import app.pristinepage.editor.EditorSession
 import app.pristinepage.editor.GuidedCorrectionCheckpoint
 import app.pristinepage.editor.GuidedEditorActions
+import app.pristinepage.editor.GuidedShapeCheckpoint
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.AutomaticRecipe
 import app.pristinepage.image.preview.RenderedPreviewBitmapLoader
@@ -105,6 +106,7 @@ internal class AtelierCaptureViewModel(
     private val guidedDefaults get() = guidedIntake.defaults
     private data class PendingDefaultSave(val input: ApplicationServices.AtelierSave, val batch: BatchRunResult? = null)
     private data class CheckpointedCorrection(val draftId: String, val generation: Long, val intent: GuidedCorrectionCheckpoint)
+    private data class CheckpointedShape(val draftId: String, val generation: Long, val intent: GuidedShapeCheckpoint)
     fun acknowledgeSave(routedFrom: LibraryActivation?) {
         current.value = current.value.afterAcknowledgingSave(routedFrom)
     }
@@ -491,7 +493,8 @@ internal class AtelierCaptureViewModel(
         val editor = current.value.editor ?: return
         afterCheckpoint { issuedAt ->
             val correction = draft.bindCorrection(editor.checkpointedGuidedCorrection())
-            show(issuedAt, navigateDraft(issuedAt, draft, page, step), correction)
+            val shape = editor.checkpointedGuidedShape()?.let { CheckpointedShape(draft.id, draft.generation, it) }
+            show(issuedAt, navigateDraft(issuedAt, draft, page, step), correction, shape)
         }
     }
 
@@ -504,16 +507,24 @@ internal class AtelierCaptureViewModel(
         if (current.value.busy || current.value.saveNeedsCheck) return
         val draft = current.value.draft ?: return
         val editor = current.value.editor ?: return
-        val look = if (canLearnGuidedCorrection(draft)) editor.deliberateCorrectionForPublication() else null
+        val canLearn = canLearnGuidedMethods(draft)
+        val look = if (canLearn) editor.deliberateCorrectionForPublication() else null
         val confirmation = look?.let { automaticRecipes?.beginCorrectionConfirmation() }
+        val shape = if (canLearn) editor.deliberateShapeForPublication() else null
+        val shapeConfirmation = shape?.let { automaticRecipes?.beginShapeConfirmation() }
         afterCheckpoint { issuedAt ->
             val page = checkNotNull(editor.state.value.page)
             val correction = if (look != null && confirmation != null && automaticRecipes != null) {
                 GuidedCorrectionPublication(automaticRecipes, look, page, draft.generation, confirmation)
             } else null
+            val shapeMethod = if (shape != null && shapeConfirmation != null && automaticRecipes != null) {
+                guidedShapePublicationMethod(automaticRecipes, shape, shapeConfirmation)
+            } else null
+            val publication = if (shapeMethod == null) correction else
+                correction?.with(shapeMethod) ?: GuidedAlbumPublication(page, draft.generation, listOf(shapeMethod))
             if (current.value.selectedFolder) {
                 val input = services.freezeSelectedAtelierSave(issuedAt, draft, page)
-                publishSelected(input, correction, editor)
+                publishSelected(input, publication, editor)
                 return@afterCheckpoint
             }
             val input = services.freezeDefaultAtelierSave(issuedAt, draft, page) {
@@ -521,19 +532,19 @@ internal class AtelierCaptureViewModel(
             }
             unconfirmedSave = PendingDefaultSave(input)
             current.value = current.value.copy(saveNeedsCheck = true)
-            val saved = try { services.saveDefaultAtelier(input, correction) }
+            val saved = try { services.saveDefaultAtelier(input, publication) }
             catch (failure: RepositoryFailure) {
                 // The repository CAS returns these errors before publication. Other failures need receipt inspection before retrying.
                 if (failure.error.code == OperationErrorCode.REVISION_CONFLICT) clearSaveCheck()
                 throw failure
             }
-            if (correction != null && isCurrentGuidedPublication(input, editor)) correction.acceptDefault(saved.document, saved.pageIds)
+            if (publication != null && isCurrentGuidedPublication(input, editor)) publication.acceptDefault(saved.document, saved.pageIds)
             acceptSave(input, saved)
         }
     }
 
     // One new page gives a single unambiguous method. A recovered draft does not carry in-process choice ownership.
-    private fun canLearnGuidedCorrection(draft: AtelierDraftView): Boolean =
+    private fun canLearnGuidedMethods(draft: AtelierDraftView): Boolean =
         guidedDefaults != null && draft.target == null && draft.pages.size == 1
 
     private fun AtelierDraftView.bindCorrection(intent: GuidedCorrectionCheckpoint?): CheckpointedCorrection? =
@@ -605,7 +616,7 @@ internal class AtelierCaptureViewModel(
     }
 
     private suspend fun publishSelected(
-        input: ApplicationServices.AtelierSave, correction: GuidedCorrectionPublication? = null, editor: EditorSession? = null,
+        input: ApplicationServices.AtelierSave, publication: GuidedAlbumPublication? = null, editor: EditorSession? = null,
         recovered: Boolean = false,
     ) {
         val spent = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -617,7 +628,7 @@ internal class AtelierCaptureViewModel(
         }
         val saved = try {
             selectedCompletion.publish(input, recovered = recovered) {
-                writeSelected(input, correction) { spent.set(true) }
+                writeSelected(input, publication) { spent.set(true) }
             }
         } catch (canceled: CancellationException) {
             if (spent.get()) fence()
@@ -629,8 +640,8 @@ internal class AtelierCaptureViewModel(
             }
             throw failure
         }
-        if (correction != null && editor != null && isCurrentGuidedPublication(input, editor)) {
-            correction.accept(saved.receipt.document, saved.receipt.pages)
+        if (publication != null && editor != null && isCurrentGuidedPublication(input, editor)) {
+            publication.accept(saved.receipt.document, saved.receipt.pages)
         }
         frozenSelectedSave = null
         current.value.editor?.close()
@@ -638,9 +649,9 @@ internal class AtelierCaptureViewModel(
     }
 
     private suspend fun writeSelected(
-        input: ApplicationServices.AtelierSave, correction: GuidedCorrectionPublication?, onSpent: () -> Unit,
+        input: ApplicationServices.AtelierSave, publication: GuidedAlbumPublication?, onSpent: () -> Unit,
     ): SelectedAtelierCompletion.Receipt {
-        val saved = services.saveSelectedAtelier(input, correction, onSpent)
+        val saved = services.saveSelectedAtelier(input, publication, onSpent)
         return SelectedAtelierCompletion.Receipt(saved.activation, saved.saved.document, saved.saved.pages)
     }
 
@@ -686,7 +697,9 @@ internal class AtelierCaptureViewModel(
         }
     }
 
-    private suspend fun show(issuedAt: LibraryActivation, view: AtelierDraftView, correction: CheckpointedCorrection? = null) {
+    private suspend fun show(
+        issuedAt: LibraryActivation, view: AtelierDraftView, correction: CheckpointedCorrection? = null, shape: CheckpointedShape? = null,
+    ) {
         val selected = view.selected
         val page = if (view.editing && selected != null) loadDraftPage(issuedAt, view, selected) else null
         val editor = if (page != null) {
@@ -697,11 +710,16 @@ internal class AtelierCaptureViewModel(
                 } else services.renderDefaultAtelier(issuedAt, view, request)
             }
             EditorSession(page.documentId.value, page.pageId.value, object : GuidedEditorActions {
-                override val retainGuidedCorrection = canLearnGuidedCorrection(view)
+                override val retainGuidedCorrection = canLearnGuidedMethods(view)
                 override val initialGuidedCorrection = correction?.takeIf {
                     current.value.activation == issuedAt && it.draftId == view.id && it.generation == view.generation
                 }?.intent
                 override val allowAutomaticFrame = guidedIntake.frameGate(issuedAt, view)
+                override val retainGuidedShape = canLearnGuidedMethods(view)
+                override val initialGuidedShape = shape?.takeIf {
+                    current.value.activation == issuedAt && it.draftId == view.id && it.generation == view.generation
+                }?.intent
+                override val claimGuidedCurveSeed = guidedDefaults?.curveSeedGate(issuedAt, view)
 
                 override suspend fun load(documentId: DocumentId, pageId: PageId) =
                     loadDraftPage(issuedAt, view, pageId, selectedFolder)

@@ -2,15 +2,23 @@ package app.pristinepage.batch
 
 import app.pristinepage.ApplicationServices
 import app.pristinepage.EditorAutomaticChoiceTest.PreferenceFile
+import app.pristinepage.capture.GuidedCorrectionPublication
+import app.pristinepage.capture.GuidedAlbumPublication
+import app.pristinepage.capture.GuidedIntakeOwner
+import app.pristinepage.capture.guidedShapePublicationMethod
+import app.pristinepage.freezeGuidedAtelierReview
 import app.pristinepage.core.geometry.AtelierCurveProposal
 import app.pristinepage.core.geometry.GeometrySizing
 import app.pristinepage.core.image.ProtectionMask
 import app.pristinepage.core.image.RgbImage
 import app.pristinepage.core.pipeline.PixelSize
+import app.pristinepage.core.pipeline.FallbackPolicy
 import app.pristinepage.core.pipeline.PointPx
 import app.pristinepage.core.pipeline.QuadPx
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderPurpose
+import app.pristinepage.core.pipeline.RenderCoordinator
+import app.pristinepage.core.pipeline.RenderRequest
 import app.pristinepage.core.pipeline.RenderResult
 import app.pristinepage.core.pipeline.RenderStatus
 import app.pristinepage.core.recipe.AutomaticGeometryChoice
@@ -36,6 +44,8 @@ import app.pristinepage.data.repository.AtelierDraftView
 import app.pristinepage.design.BatchMethodDefaultSettings
 import app.pristinepage.design.CorrectionDefaultSettings
 import app.pristinepage.editor.EditorLookCard
+import app.pristinepage.editor.EditorSession
+import app.pristinepage.editor.GuidedEditorActions
 import app.pristinepage.image.decode.ImageAllocationBudget
 import app.pristinepage.image.provider.ProviderAppearanceRuntime
 import app.pristinepage.image.render.AppearanceEngine
@@ -43,11 +53,14 @@ import app.pristinepage.image.render.GeometryEngine
 import java.io.IOException
 import java.io.InputStream
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 import kotlin.math.abs
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class BatchShapeTest {
     private val size = PixelSize(176, 144)
     private fun point(x: Int, y: Int) = PointPx(x.toDouble() / (size.width - 1), y.toDouble() / (size.height - 1))
@@ -65,11 +78,11 @@ class BatchShapeTest {
     }
 
     // Independent fixture: x is unchanged; the paper and printed lines are vertically translated at each column.
-    private fun image(sag: Double, clipped: Boolean = false): RgbImage {
+    private fun image(sag: Double, clipped: Boolean = false, inset: Int = 0): RgbImage {
         val pixels = ByteArray(rasterBytes.toInt())
         val lines = listOf(36, 48, 60, 72, 84, 96, 108)
         for (x in 0 until size.width) {
-            val t = (x - 20.0) / 134
+            val t = (x - 20.0 - inset) / (134 - 2 * inset)
             val displacement = sag * 4 * t * (1 - t)
             for (y in 0 until size.height) {
                 val value = when {
@@ -92,6 +105,211 @@ class BatchShapeTest {
 
     private fun refused(code: OperationErrorCode) =
         SaveRecipeResult.Rejected(OperationError(code, false, "draft_render_failed", null))
+
+    @Test fun deliberateGuidedCurveTeachesOnlyAfterTheVerifiedAlbumPublication() = runTest {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val initial = page(2)
+        val frame = GeometryRecipe.Perspective(initial.recipe.geometry.source, quad)
+        val recipe = initial.recipe.copy(geometry = frame)
+        var reviewed = initial.copy(recipe = recipe, recipeHash = RecipeCodec.hash(recipe))
+        val budget = ImageAllocationBudget(64L * 1024 * 1024)
+        val activation = LibraryActivation("00000000-0000-4000-8000-000000000008", 1)
+        val generation = 3L
+        image(9.0).use { pixels ->
+            val renderer = object : RenderCoordinator {
+                override suspend fun render(request: RenderRequest): RenderResult {
+                    val geometry = GeometryEngine(budget).render(pixels, frame.source, request.recipe.geometry, request.output, null, null) {}
+                    val stage = geometry.stage
+                    val appearance = geometry.use { AppearanceEngine(budget).render(it.image, request.recipe, null) {} }
+                    return RenderResult(request, RenderStatus.OK, appearance.image, listOf(stage) + appearance.stages, emptyList(), appearance)
+                }
+            }
+            val actions = object : GuidedEditorActions {
+                override val retainGuidedCorrection = true
+                override val retainGuidedShape = true
+                override val initialGuidedCorrection = null
+                override suspend fun load(documentId: DocumentId, pageId: PageId) = reviewed
+                override suspend fun save(pageId: PageId, expectedRevision: Long, recipe: Recipe): SaveRecipeResult.Saved {
+                    assertEquals(reviewed.pageId, pageId)
+                    assertEquals(reviewed.recipeRevision, expectedRevision)
+                    val receipt = saved(reviewed, recipe)
+                    reviewed = reviewed.copy(recipe = recipe, recipeHash = receipt.recipeHash,
+                        recipeRevision = receipt.recipeRevision, documentRevision = receipt.documentRevision)
+                    return receipt
+                }
+            }
+            val editor = EditorSession(reviewed.documentId.value, reviewed.pageId.value, actions, renderer, this, imageBudget = budget)
+            try {
+                advanceUntilIdle()
+                editor.selectManualCurve()
+                assertNull(editor.deliberateShapeForPublication())
+                editor.undo()
+                advanceUntilIdle()
+                val proposal = checkNotNull(analyzeBatchCurve(frame, pixels, budget) {}.proposal)
+                val stale = checkNotNull(editor.beginCurveAnalysis(checkNotNull(editor.preview.value.request)))
+                editor.cancelGeometryAnalysis()
+                assertFalse(editor.useDetectedCurve(stale, proposal))
+                assertNull(editor.deliberateShapeForPublication())
+                val ticket = checkNotNull(editor.beginCurveAnalysis(checkNotNull(editor.preview.value.request)))
+                assertTrue(editor.useDetectedCurve(ticket, proposal))
+                editor.chooseLook("gray")
+                advanceUntilIdle()
+                assertTrue(editor.checkpointForNavigation())
+                assertEquals(proposal, reviewed.recipe.geometry)
+                assertNull(preferences.shapeSetting.value)
+                val draft = AtelierDraftView(reviewed.documentId.value, generation, null, true, 2, reviewed.pageId, null,
+                    listOf(DocumentPage(reviewed.pageId, reviewed.sourceId, reviewed.recipeRevision, 0)))
+                val input = freezeGuidedAtelierReview(activation, draft, reviewed) { reviewed }
+                assertEquals(listOf(reviewed), input.reviewed)
+                val shape = checkNotNull(editor.deliberateShapeForPublication())
+                assertEquals(ShapeMethod.CLASSICAL_CURVE, shape)
+                val shapeOrder = preferences.beginShapeConfirmation()
+                val carried = checkNotNull(editor.checkpointedGuidedShape())
+                assertEquals(shape, carried.methodFor(reviewed))
+                assertNull(carried.methodFor(reviewed.copy(recipeRevision = reviewed.recipeRevision + 1)))
+                val publication = GuidedCorrectionPublication(preferences, checkNotNull(editor.deliberateCorrectionForPublication()),
+                    reviewed, generation, preferences.beginCorrectionConfirmation())
+                    .with(guidedShapePublicationMethod(preferences, shape, shapeOrder))
+                val request = RenderRequest(reviewed.sourceId.value, frame.source.sourcePixelHash, reviewed.pageId.value,
+                    reviewed.recipeRevision, reviewed.recipe, GeometrySizing.output(reviewed.recipe.geometry, RenderPurpose.PREVIEW, 1024),
+                    generation, null, FallbackPolicy.FAIL)
+                publication.observe(renderer).render(request).use {
+                    assertEquals(RenderStatus.OK, it.status)
+                    assertEquals("manual_four_sides_v1", it.stages.first().stageId)
+                }
+                publication.acceptDefault(reviewed.documentId, listOf(reviewed.pageId))
+                assertNull(preferences.shapeSetting.value)
+                publication.recordFreshDefaultPublication()
+                publication.acceptDefault(reviewed.documentId, listOf(reviewed.pageId))
+                assertEquals(listOf("gray"), file.correctionWrites)
+                assertEquals("A deliberately suggested curve must teach its method after exact delivery",
+                    ShapeMethod.CLASSICAL_CURVE.id, file.reopen().shapeSetting.value)
+                publication.acceptDefault(reviewed.documentId, listOf(reviewed.pageId))
+                assertEquals(listOf("classical-curve"), file.shapeWrites)
+
+                val pending = GuidedAlbumPublication(reviewed, generation,
+                    listOf(guidedShapePublicationMethod(preferences, shape, preferences.beginShapeConfirmation())))
+                pending.observe(renderer).render(request.copy(generation = generation + 1)).close()
+                pending.recordFreshDefaultPublication()
+                pending.acceptDefault(reviewed.documentId, listOf(reviewed.pageId))
+                assertEquals(listOf("classical-curve"), file.shapeWrites)
+                pending.observe(object : RenderCoordinator {
+                    override suspend fun render(request: RenderRequest) = RenderResult(request, RenderStatus.UNAVAILABLE,
+                        null, emptyList(), emptyList())
+                }).render(request).close()
+                pending.acceptDefault(reviewed.documentId, listOf(reviewed.pageId))
+                assertEquals(listOf("classical-curve"), file.shapeWrites)
+
+                verifyFreshGuidedSeed(file, activation, proposal)
+
+                // A later explicit Settings choice wins over an older publication, even when its render was valid.
+                val settingsFile = PreferenceFile()
+                val settingsPreferences = settingsFile.reopen()
+                val older = GuidedAlbumPublication(reviewed, generation, listOf(
+                    guidedShapePublicationMethod(settingsPreferences, shape, settingsPreferences.beginShapeConfirmation())))
+                older.observe(renderer).render(request).close()
+                assertTrue(BatchMethodDefaultSettings(settingsPreferences).selectShape(ShapeMethod.PERSPECTIVE))
+                older.recordFreshDefaultPublication()
+                older.acceptDefault(reviewed.documentId, listOf(reviewed.pageId))
+                assertEquals(listOf("perspective"), settingsFile.shapeWrites)
+            } finally { editor.close() }
+        }
+        assertEquals(0L, budget.usedBytes)
+    }
+
+    private suspend fun kotlinx.coroutines.test.TestScope.verifyFreshGuidedSeed(
+        file: PreferenceFile, activation: LibraryActivation, first: GeometryRecipe.ManualCurveFourSides,
+    ) {
+        val preferences = file.reopen()
+        val owner = GuidedIntakeOwner(preferences).also { it.startFresh() }
+        val page = page(3).let { it.copy(documentId = DocumentId("00000000-0000-4000-8000-000000000009")) }
+        val draft = AtelierDraftView(page.documentId.value, 4L, null, true, 0, page.pageId, null,
+            listOf(DocumentPage(page.pageId, page.sourceId, page.recipeRevision, 0)))
+        var reviewed = page
+        val checkpoint = RecipeCheckpoint { old, recipe ->
+            val receipt = saved(old, recipe)
+            reviewed = old.copy(recipe = recipe, recipeHash = receipt.recipeHash,
+                recipeRevision = receipt.recipeRevision, documentRevision = receipt.documentRevision)
+            receipt
+        }
+        fun view() = draft.copy(pages = listOf(DocumentPage(page.pageId, page.sourceId, reviewed.recipeRevision, 0)))
+        val prepared = owner.finish(activation, draft, { reviewed }, checkpoint, ::view,
+            SourceAnalyzer { _, _ -> error("Unset Outline keeps the existing editor frame path") })
+        val budget = ImageAllocationBudget(64L * 1024 * 1024)
+        val ownQuad = QuadPx(point(25, 22), point(149, 22), point(149, 118), point(25, 118))
+        image(-8.0, inset = 5).use { pixels ->
+            val renderer = object : RenderCoordinator {
+                override suspend fun render(request: RenderRequest): RenderResult {
+                    val geometry = GeometryEngine(budget).render(pixels, page.recipe.geometry.source,
+                        request.recipe.geometry, request.output, null, null) {}
+                    return RenderResult(request, RenderStatus.OK, geometry.image, listOf(geometry.stage), emptyList(), geometry)
+                }
+            }
+            val defaults = checkNotNull(owner.defaults)
+            assertNull(defaults.curveSeedGate(activation.copy(number = activation.number + 1), prepared))
+            val actions = object : GuidedEditorActions {
+                override val retainGuidedCorrection = true
+                override val retainGuidedShape = true
+                override val initialGuidedCorrection = null
+                override val claimGuidedCurveSeed = defaults.curveSeedGate(activation, prepared)
+                override suspend fun load(documentId: DocumentId, pageId: PageId) = reviewed
+                override suspend fun save(pageId: PageId, expectedRevision: Long, recipe: Recipe): SaveRecipeResult {
+                    assertEquals(reviewed.pageId, pageId)
+                    assertEquals(reviewed.recipeRevision, expectedRevision)
+                    return checkpoint.checkpoint(reviewed, recipe)
+                }
+            }
+            val editor = EditorSession(reviewed.documentId.value, reviewed.pageId.value, actions, renderer, this, imageBudget = budget)
+            try {
+                advanceUntilIdle()
+                val frameTicket = checkNotNull(editor.beginFrameAnalysis(checkNotNull(editor.state.value.draft).geometry))
+                assertTrue(editor.useDetectedFrame(frameTicket, ownQuad, automatic = true))
+                advanceUntilIdle()
+                val request = checkNotNull(editor.preview.value.request)
+                val curveTicket = checkNotNull(editor.beginCurveAnalysis(request, remembered = true))
+                assertNull(defaults.curveSeedGate(activation, prepared))
+                val frame = request.recipe.geometry as GeometryRecipe.Perspective
+                val second = checkNotNull(analyzeBatchCurve(frame, pixels, budget) {}.proposal)
+                assertEquals(ownQuad, second.quad)
+                assertNotEquals(first.source, second.source)
+                assertNotEquals(first.topMidpoint.y, second.topMidpoint.y)
+                assertTrue(second.topMidpoint.y < ownQuad.tl.y)
+                assertFalse(editor.useDetectedCurve(curveTicket, first))
+                assertTrue(editor.useDetectedCurve(curveTicket, second))
+                advanceUntilIdle()
+                assertTrue(editor.checkpointForNavigation())
+                assertEquals(second, reviewed.recipe.geometry)
+                assertNull(editor.deliberateShapeForPublication())
+                val final = view().copy(step = 2)
+                val input = freezeGuidedAtelierReview(activation, final, reviewed) { reviewed }
+                val finalRequest = RenderRequest(reviewed.sourceId.value, second.source.sourcePixelHash, reviewed.pageId.value,
+                    reviewed.recipeRevision, reviewed.recipe, GeometrySizing.output(second, RenderPurpose.PREVIEW, 1024),
+                    final.generation, null, FallbackPolicy.FAIL)
+                renderer.render(finalRequest).use { assertEquals("manual_four_sides_v1", it.stages.single().stageId) }
+                assertEquals(listOf(reviewed), input.reviewed)
+                assertEquals(listOf("classical-curve"), file.shapeWrites)
+
+                editor.selectPerspective()
+                assertEquals(ShapeMethod.PERSPECTIVE, editor.deliberateShapeForPublication())
+                editor.undo()
+                assertNull(editor.deliberateShapeForPublication())
+                editor.redo()
+                advanceUntilIdle()
+                assertTrue(editor.checkpointForNavigation())
+                assertEquals(ShapeMethod.PERSPECTIVE, editor.checkpointedGuidedShape()?.methodFor(reviewed))
+                val perspective = GuidedAlbumPublication(reviewed, final.generation, listOf(
+                    guidedShapePublicationMethod(preferences, ShapeMethod.PERSPECTIVE, preferences.beginShapeConfirmation())))
+                val perspectiveRequest = finalRequest.copy(recipe = reviewed.recipe, recipeRevision = reviewed.recipeRevision,
+                    output = GeometrySizing.output(reviewed.recipe.geometry, RenderPurpose.PREVIEW, 1024))
+                perspective.observe(renderer).render(perspectiveRequest).close()
+                // No Default freshness predicate here: exercise the exact adoption-style acknowledgement separately.
+                perspective.accept(reviewed.documentId, listOf(page.pageId))
+                assertEquals(listOf("classical-curve", "perspective"), file.shapeWrites)
+            } finally { editor.close() }
+        }
+        assertEquals(0L, budget.usedBytes)
+    }
 
     @Test fun restartedDefaultBatchReestablishesTheDurableReviewInputWithoutRewritingRetainedPages() = runTest {
         val pages = (1..2).map(::page)

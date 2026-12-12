@@ -1,5 +1,6 @@
 package app.pristinepage.editor
 
+import app.pristinepage.batch.ShapeMethod
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderStatus
 import app.pristinepage.core.recipe.RecipeCodec
@@ -14,6 +15,13 @@ internal interface GuidedEditorActions : EditorActions {
     val retainGuidedCorrection: Boolean
     val initialGuidedCorrection: GuidedCorrectionCheckpoint?
     val allowAutomaticFrame: ((EditablePage) -> Boolean)? get() = null
+    val retainGuidedShape: Boolean get() = false
+    val initialGuidedShape: GuidedShapeCheckpoint? get() = null
+    val claimGuidedCurveSeed: ((EditablePage) -> Boolean)? get() = null
+}
+
+internal class GuidedShapeCheckpoint(private val page: EditablePage, private val method: ShapeMethod) {
+    fun methodFor(loaded: EditablePage): ShapeMethod? = method.takeIf { page == loaded }
 }
 
 /** A live wizard may hand this to its replacement editor only for the exact privately accepted page. */
