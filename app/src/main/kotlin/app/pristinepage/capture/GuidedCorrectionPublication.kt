@@ -17,12 +17,17 @@ import app.pristinepage.editor.EditorLookCard
 import app.pristinepage.editor.EditorLooks
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** The only publication capability a Selected save needs: wrap its own final renderer. */
+internal interface SelectedAlbumPublicationObserver {
+    fun observe(renderer: RenderCoordinator): RenderCoordinator
+}
+
 /** One direct album publication can learn from its own final render and delivery, not a prior preview or receipt replay. */
 internal open class GuidedAlbumPublication(
     private val page: EditablePage,
     private val generation: Long,
     private val methods: List<Method>,
-) {
+) : SelectedAlbumPublicationObserver {
     class Method(val proves: (RenderRequest, RenderResult) -> Boolean, val order: Long, val remember: () -> Unit)
 
     fun with(method: Method) = GuidedAlbumPublication(page, generation, methods + method)
@@ -36,7 +41,7 @@ internal open class GuidedAlbumPublication(
         if (freshDefaultPublication.get()) accept(document, pageIds)
     }
 
-    fun observe(renderer: RenderCoordinator): RenderCoordinator = object : RenderCoordinator {
+    override fun observe(renderer: RenderCoordinator): RenderCoordinator = object : RenderCoordinator {
         override suspend fun render(request: RenderRequest): RenderResult =
             renderer.render(request).also { result ->
                 rendered.set(if (matchesReview(page, generation, request, result)) methods.filter { it.proves(request, result) } else emptyList())

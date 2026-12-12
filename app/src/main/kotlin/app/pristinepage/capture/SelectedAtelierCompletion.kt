@@ -1,11 +1,19 @@
 package app.pristinepage.capture
 
 import app.pristinepage.ApplicationServices
+import app.pristinepage.batch.AutomaticRecipePreferences
 import app.pristinepage.batch.BatchPageNote
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.model.DocumentId
+import app.pristinepage.data.model.EditablePage
 import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.SourceId
+import app.pristinepage.core.pipeline.RenderCoordinator
+import app.pristinepage.data.repository.AtelierDraftView
+import app.pristinepage.editor.EditorSession
+import app.pristinepage.editor.GuidedCorrectionCheckpoint
+import app.pristinepage.editor.GuidedEditorActions
+import app.pristinepage.editor.GuidedShapeCheckpoint
 import app.pristinepage.library.ImportLibrarySession
 import app.pristinepage.library.LibraryEvent
 import app.pristinepage.library.LibraryIdentity
@@ -54,6 +62,167 @@ internal fun AtelierCaptureState.selectedNoticeFor(current: LibraryActivation?):
     if (!selectedFolder || saved == null || current == null || (current != adopted && current != publishedFrom)) return null
     return recoveredSelectedNotice ?: completedBatchFallbacks.takeIf { it.isNotEmpty() }?.let {
         SelectedAtelierNotice(adopted, it, reviewRecoveredPages = false)
+    }
+}
+
+// One new page gives a single unambiguous method. A recovered draft does not carry in-process choice ownership.
+internal fun canLearnSelectedGuidedMethods(draft: AtelierDraftView, live: Boolean): Boolean =
+    live && draft.target == null && draft.pages.size == 1
+
+/**
+ * Process-local deliberate Correction (and single-page Shape) ownership for the live Selected wizard.
+ *
+ * A choice is captured only from the displayed page after its exact checkpoint and only while the same
+ * in-process new-album draft owns the wizard. An untouched automatic seed carries no deliberate choice, so
+ * it can never be captured or taught. The retained choices become methods on one publication whose observer
+ * proves each frozen page's actual final render; the normal Selected return then acknowledges that exact
+ * ordered projection once, at the same point the single-page path already learned.
+ */
+internal class SelectedGuidedMethods(private val live: () -> Boolean) {
+    private data class Binding(val activation: LibraryActivation, val draft: AtelierDraftView) {
+        fun matches(activation: LibraryActivation, view: AtelierDraftView): Boolean =
+            this.activation == activation && draft.id == view.id && draft.target == view.target &&
+                draft.generation == view.generation && draft.editing == view.editing
+    }
+
+    private data class Choices(
+        val page: EditablePage,
+        val correction: GuidedCorrectionCheckpoint?,
+        val shape: GuidedShapeCheckpoint?,
+        val correctionOrder: Long?,
+        val shapeOrder: Long?,
+    )
+
+    private var binding: Binding? = null
+    private val byPage = LinkedHashMap<PageId, Choices>()
+
+    fun reset() {
+        binding = null
+        byPage.clear()
+    }
+
+    private fun owns(activation: LibraryActivation, draft: AtelierDraftView): Boolean =
+        live() && binding?.matches(activation, draft) == true
+
+    /**
+     * Wraps the ordinary editor actions for this live draft. Retaining Correction across page navigation is
+     * safe because only a deliberate checkpoint is ever captured; the accepted automatic seed of an untouched
+     * page has no deliberate choice. Shape keeps the legacy single-page gate and is not widened here.
+     */
+    fun bindEditor(
+        activation: LibraryActivation, draft: AtelierDraftView, page: EditablePage, actions: GuidedEditorActions,
+    ): GuidedEditorActions {
+        if (live() && draft.editing && draft.target == null && draft.pages.isNotEmpty() && !owns(activation, draft)) {
+            // A new editing generation of the same wizard (for example after Add pages) starts a clean pass;
+            // unverified older page choices are never carried across it, and an untouched seed is still not a choice.
+            binding = Binding(activation, draft)
+            byPage.clear()
+        }
+        val retain = owns(activation, draft)
+        val choices = if (retain) byPage[page.pageId] else null
+        return object : GuidedEditorActions by actions {
+            override val retainGuidedCorrection = retain
+            override val retainGuidedShape = canLearnSelectedGuidedMethods(draft, live())
+            override val initialGuidedCorrection = actions.initialGuidedCorrection ?: choices?.correction?.forDefaultPage(page)
+        }
+    }
+
+    /** Capture the leaving page's exact checkpoint after its save and before the replacement editor opens. */
+    suspend fun navigate(
+        activation: LibraryActivation, draft: AtelierDraftView, editor: EditorSession,
+        preferences: AutomaticRecipePreferences?, transition: suspend () -> AtelierDraftView,
+    ): AtelierDraftView {
+        val choices = capture(draft, editor, preferences)
+        val next = transition()
+        if (owns(activation, draft) && owns(activation, next)) store(choices, next) else reset()
+        return next
+    }
+
+    /**
+     * Bind the one publication this save may deliver. The freeze lambda runs only after the ordinary save
+     * checkpoint, so every retained choice is matched to the exact frozen review and rendered page. A new-album
+     * Selected save keeps staging page identity, so the normal return can acknowledge the ordered projection
+     * through [SelectedGuidedPublication]; append drafts return no publication and keep their existing behavior.
+     */
+    fun beginSave(
+        activation: LibraryActivation, draft: AtelierDraftView, editor: EditorSession, preferences: AutomaticRecipePreferences?,
+    ): (ApplicationServices.AtelierSave) -> SelectedGuidedPublication? {
+        val options = preferences?.takeIf { draft.editing && draft.target == null && owns(activation, draft) }
+            ?: return { null }
+        val owner = binding
+        return freeze@{ input ->
+            if (binding !== owner || !owns(activation, draft) || input.issuedAt != activation || input.draft != draft) {
+                return@freeze null
+            }
+            // A dirty or mismatched displayed page cannot erase the other pages' retained choices; the
+            // active page is authoritative only when it can still be captured and validated.
+            val active = capture(draft, editor, options)
+            if (active != null && input.reviewed.any { it.documentId != active.page.documentId }) return@freeze null
+            val methods = input.reviewed.mapNotNull { page ->
+                val candidates = buildList {
+                    if (active != null && page.pageId == active.page.pageId) add(active)
+                    byPage[page.pageId]?.let { add(it) }
+                }.distinct()
+                var correction: GuidedAlbumPublication.Method? = null
+                var shape: GuidedAlbumPublication.Method? = null
+                for (choices in candidates) {
+                    if (correction == null) {
+                        choices.correction?.forDefaultPage(page)?.lookFor(page)?.let { look ->
+                            // The order was allocated when this deliberate choice was captured, not here in
+                            // reviewed order, so a later reviewed page cannot inherit the preference.
+                            correction = guidedCorrectionPublicationMethod(options, look,
+                                choices.correctionOrder ?: options.beginCorrectionConfirmation())
+                        }
+                    }
+                    if (shape == null) {
+                        choices.shape?.forDefaultPage(page)?.methodFor(page)?.let { method ->
+                            shape = guidedShapePublicationMethod(options, method,
+                                choices.shapeOrder ?: options.beginShapeConfirmation())
+                        }
+                    }
+                    if (correction != null && shape != null) break
+                }
+                page.pageId to listOfNotNull(correction, shape)
+            }.filter { it.second.isNotEmpty() }.toMap()
+            methods.takeIf { it.isNotEmpty() }?.let {
+                SelectedGuidedPublication(GuidedDefaultMethodPublication(input, it))
+            }
+        }
+    }
+
+    private fun capture(draft: AtelierDraftView, editor: EditorSession, preferences: AutomaticRecipePreferences?): Choices? {
+        val state = editor.state.value
+        val page = state.page ?: return null
+        if (state.dirty || page.pageId != draft.selected ||
+            draft.pages.none { it.pageId == page.pageId && it.sourceId == page.sourceId }) return null
+        val correction = editor.checkpointedGuidedCorrection()
+        val shape = editor.checkpointedGuidedShape()
+        return Choices(page, correction, shape,
+            correction?.let { preferences?.beginCorrectionConfirmation() },
+            shape?.let { preferences?.beginShapeConfirmation() })
+    }
+
+    private fun store(choices: Choices?, next: AtelierDraftView) {
+        if (choices == null) return
+        val page = choices.page
+        if ((choices.correction != null || choices.shape != null) && next.pages.any {
+                it.pageId == page.pageId && it.sourceId == page.sourceId && it.recipeRevision == page.recipeRevision
+            }) byPage[page.pageId] = choices
+        else byPage.remove(page.pageId)
+    }
+}
+
+/**
+ * Consumes this save's exact normal Selected return as its fresh delivery. A new album keeps the staging page
+ * identity and order, so the frozen review maps to the delivered pages without another ID formula. A replay
+ * that never renders through the observed writer proves nothing and therefore writes no preference.
+ */
+internal class SelectedGuidedPublication(private val methods: GuidedDefaultMethodPublication) : SelectedAlbumPublicationObserver {
+    override fun observe(renderer: RenderCoordinator): RenderCoordinator = methods.observe(renderer)
+
+    fun accept(document: DocumentId, pageIds: List<PageId>) {
+        methods.recordFreshDefaultPublication()
+        methods.acceptDefault(document, pageIds) { it }
     }
 }
 

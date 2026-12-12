@@ -1,6 +1,7 @@
 package app.pristinepage
 
 import android.content.SharedPreferences
+import app.pristinepage.ApplicationServices
 import app.pristinepage.batch.AutomaticRecipePreferences
 import app.pristinepage.batch.BatchAutoProcessor
 import app.pristinepage.batch.BatchPageNote
@@ -18,6 +19,9 @@ import app.pristinepage.capture.GuidedCorrectionPublication
 import app.pristinepage.capture.GuidedAlbumPublication
 import app.pristinepage.capture.GuidedIntakeOwner
 import app.pristinepage.capture.GuidedMethodHandoff
+import app.pristinepage.capture.SelectedAtelierCompletion
+import app.pristinepage.capture.SelectedGuidedMethods
+import app.pristinepage.capture.SelectedGuidedPublication
 import app.pristinepage.capture.guidedShapePublicationMethod
 import app.pristinepage.capture.withSkipRecovery
 import app.pristinepage.core.image.ProtectionMask
@@ -1359,6 +1363,226 @@ class EditorAutomaticChoiceTest {
         publication.acceptDefault(document, listOf(pageId))
         assertEquals(listOf("gray"), file.correctionWrites)
         editor.close()
+    }
+
+    @Test fun selectedNewAlbumRemembersEarlierGrayAfterExactDeliveryFromTheNextPage() = runTest {
+        verifySelectedNewAlbumDelivery(twoPages = true)
+    }
+
+    @Test fun singlePageSelectedNewAlbumRemembersGrayOnlyAfterExactDelivery() = runTest {
+        verifySelectedNewAlbumDelivery(twoPages = false)
+    }
+
+    private suspend fun TestScope.verifySelectedNewAlbumDelivery(twoPages: Boolean) {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val a = GuidedPage(page)
+        val b = GuidedPage(page.copy(pageId = PageId("00000000-0000-4000-8000-000000000022"),
+            sourceId = SourceId("00000000-0000-4000-8000-000000000023")))
+        val staged = if (twoPages) listOf(a, b) else listOf(a)
+        val expectedOrder = staged.map { it.page.pageId }
+        val renderer = realCorrectionRenderer()
+        val methods = SelectedGuidedMethods { true }
+        fun reviewOn(record: GuidedPage) = AtelierDraftView(
+            document.value, publicationGeneration, null, true, 2, record.page.pageId, null,
+            staged.mapIndexed { ordinal, item ->
+                DocumentPage(item.page.pageId, item.page.sourceId, item.page.recipeRevision, ordinal)
+            },
+        )
+        fun open(record: GuidedPage, draft: AtelierDraftView): EditorSession {
+            val actions = methods.bindEditor(shapeActivation, draft, record.page, record.actions())
+            return EditorSession(document.value, record.page.pageId.value, actions, renderer, this).also { advanceUntilIdle() }
+        }
+
+        var draft = reviewOn(a)
+        var editor = open(a, draft)
+        try {
+            editor.chooseLook("gray")
+            advanceUntilIdle()
+            assertEquals(EditorLookCard.GRAY, editor.deliberateCorrectionForPublication())
+            if (twoPages) {
+                assertTrue(editor.checkpointForNavigation())
+                b.page = b.page.copy(documentRevision = a.page.documentRevision)
+                draft = methods.navigate(shapeActivation, draft, editor, preferences) { reviewOn(b) }
+                editor.close()
+                editor = open(b, draft)
+                assertEquals(page.recipeHash, b.page.recipeHash)
+                assertNull(editor.deliberateCorrectionForPublication())
+            }
+            val pending = methods.beginSave(shapeActivation, draft, editor, preferences)
+            assertTrue(editor.checkpointForNavigation())
+            val selected = checkNotNull(editor.state.value.page)
+            val input = freezeGuidedAtelierReview(shapeActivation, draft, selected) { id ->
+                staged.single { it.page.pageId == id }.page
+            }
+            val publication = pending(input)
+            assertEquals(expectedOrder, input.reviewed.map { it.pageId })
+            assertEquals(BinaryRecipe.GrayscaleV1, input.reviewed.first().recipe.binary)
+            assertEquals(emptyList<String>(), file.correctionWrites)
+
+            val finalRenderer = publication?.observe(renderer) ?: renderer
+            val renderedGray = mutableListOf<PageId>()
+            for (reviewed in input.reviewed) {
+                finalRenderer.render(publicationRequest(reviewed)).use { result ->
+                    assertEquals(RenderStatus.OK, result.status)
+                    if (result.stages.any { it.stageId == "grayscale_v1" && it.outcome == "OK" }) {
+                        renderedGray += reviewed.pageId
+                    }
+                }
+            }
+            assertEquals(listOf(a.page.pageId), renderedGray)
+            assertEquals("Final renders alone cannot write the default", emptyList<String>(), file.correctionWrites)
+            // A new album keeps the exact frozen page identities and order at the platform delivery boundary.
+            val album = input.reviewed.first().documentId
+            assertEquals(document, album)
+            assertTrue(input.reviewed.all { it.documentId == album })
+            val delivery = SelectedAtelierCompletion().publish(input) {
+                SelectedAtelierCompletion.Receipt(input.issuedAt.copy(number = input.issuedAt.number + 1),
+                    album, input.reviewed.map { it.pageId })
+            }
+            assertEquals(album, delivery.state.saved)
+            publication?.accept(delivery.receipt.document, delivery.receipt.pages)
+            assertEquals("Exact Selected delivery must remember A's Grayscale once",
+                listOf("gray"), file.correctionWrites)
+        } finally {
+            editor.close()
+        }
+    }
+
+    private inner class SelectedReady(
+        val file: PreferenceFile, val methods: SelectedGuidedMethods, val publication: SelectedGuidedPublication,
+        val input: ApplicationServices.AtelierSave, val editor: EditorSession, val draft: AtelierDraftView,
+        val page: GuidedPage, val renderer: RenderCoordinator, val preferences: AutomaticRecipePreferences,
+    ) : AutoCloseable {
+        override fun close() = editor.close()
+
+        suspend fun render() {
+            publication.observe(renderer).render(publicationRequest(page.page)).use {
+                assertEquals(RenderStatus.OK, it.status)
+            }
+        }
+
+        suspend fun accept(pages: List<PageId> = input.reviewed.map { it.pageId }) {
+            val delivery = SelectedAtelierCompletion().publish(input) {
+                SelectedAtelierCompletion.Receipt(input.issuedAt.copy(number = input.issuedAt.number + 1),
+                    input.reviewed.first().documentId, pages)
+            }
+            publication.accept(delivery.receipt.document, delivery.receipt.pages)
+        }
+    }
+
+    private suspend fun TestScope.readySelected(): SelectedReady {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val a = GuidedPage(page)
+        val renderer = realCorrectionRenderer()
+        val methods = SelectedGuidedMethods { true }
+        fun review() = AtelierDraftView(document.value, publicationGeneration, null, true, 2, a.page.pageId, null,
+            listOf(DocumentPage(a.page.pageId, a.page.sourceId, a.page.recipeRevision, 0)))
+        val draft = review()
+        val editor = EditorSession(document.value, a.page.pageId.value,
+            methods.bindEditor(shapeActivation, draft, a.page, a.actions()), renderer, this)
+        editor.also { advanceUntilIdle() }
+        editor.chooseLook("gray")
+        advanceUntilIdle()
+        val pending = methods.beginSave(shapeActivation, draft, editor, preferences)
+        assertTrue(editor.checkpointForNavigation())
+        val selected = checkNotNull(editor.state.value.page)
+        val input = freezeGuidedAtelierReview(shapeActivation, draft, selected) { a.page }
+        val publication = checkNotNull(pending(input))
+        return SelectedReady(file, methods, publication, input, editor, draft, a, renderer, preferences)
+    }
+
+    @Test fun selectedStaleActivationCannotProduceAPublication() = runTest {
+        val ready = readySelected()
+        try {
+            assertNull(ready.methods.beginSave(shapeActivation.copy(number = shapeActivation.number + 1),
+                ready.draft, ready.editor, ready.preferences)(ready.input))
+        } finally { ready.close() }
+    }
+
+    @Test fun selectedDeliveredPageCountMismatchCannotTeach() = runTest {
+        val ready = readySelected()
+        try {
+            ready.render()
+            ready.accept(listOf(ready.page.page.pageId, ready.page.page.pageId))
+            assertTrue(ready.file.correctionWrites.isEmpty())
+        } finally { ready.close() }
+    }
+
+    @Test fun selectedRetainedGraySurvivesAnUncapturableDisplayedPage() = runTest {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val a = GuidedPage(page)
+        val b = GuidedPage(page.copy(pageId = PageId("00000000-0000-4000-8000-000000000022"),
+            sourceId = SourceId("00000000-0000-4000-8000-000000000023")))
+        val staged = listOf(a, b)
+        val renderer = realCorrectionRenderer()
+        val methods = SelectedGuidedMethods { true }
+        fun reviewOn(record: GuidedPage) = AtelierDraftView(document.value, publicationGeneration, null, true, 2,
+            record.page.pageId, null, staged.mapIndexed { ordinal, item ->
+                DocumentPage(item.page.pageId, item.page.sourceId, item.page.recipeRevision, ordinal)
+            })
+        var draft = reviewOn(a)
+        var editor = EditorSession(document.value, a.page.pageId.value,
+            methods.bindEditor(shapeActivation, draft, a.page, a.actions()), renderer, this).also { advanceUntilIdle() }
+        try {
+            editor.chooseLook("gray")
+            advanceUntilIdle()
+            assertTrue(editor.checkpointForNavigation())
+            b.page = b.page.copy(documentRevision = a.page.documentRevision)
+            draft = methods.navigate(shapeActivation, draft, editor, preferences) { reviewOn(b) }
+            editor.close()
+            editor = EditorSession(document.value, b.page.pageId.value,
+                methods.bindEditor(shapeActivation, draft, b.page, b.actions()), renderer, this).also { advanceUntilIdle() }
+            editor.chooseLook("natural")
+            advanceUntilIdle()
+            assertTrue(editor.state.value.dirty)
+            val pending = methods.beginSave(shapeActivation, draft, editor, preferences)
+            val selected = checkNotNull(editor.state.value.page)
+            val input = freezeGuidedAtelierReview(shapeActivation, draft, selected) { id ->
+                staged.single { it.page.pageId == id }.page
+            }
+            val publication = checkNotNull(pending(input))
+            publication.observe(renderer).render(publicationRequest(a.page)).use {
+                assertEquals(RenderStatus.OK, it.status)
+            }
+            assertEquals("Renders alone cannot write the default", emptyList<String>(), file.correctionWrites)
+            val delivery = SelectedAtelierCompletion().publish(input) {
+                SelectedAtelierCompletion.Receipt(input.issuedAt.copy(number = input.issuedAt.number + 1),
+                    input.reviewed.first().documentId, input.reviewed.map { it.pageId })
+            }
+            publication.accept(delivery.receipt.document, delivery.receipt.pages)
+            assertEquals(listOf("gray"), file.correctionWrites)
+        } finally { editor.close() }
+    }
+
+    @Test fun selectedCanceledFinalRenderCannotTeach() = runTest {
+        val ready = readySelected()
+        try {
+            ready.publication.observe(object : RenderCoordinator {
+                override suspend fun render(request: RenderRequest) =
+                    RenderResult(request, RenderStatus.CANCELED, null, emptyList(), emptyList())
+            }).render(publicationRequest(ready.page.page)).close()
+            ready.accept()
+            assertTrue(ready.file.correctionWrites.isEmpty())
+        } finally { ready.close() }
+    }
+
+    @Test fun selectedReplayWithoutObservedRenderCannotTeach() = runTest {
+        val ready = readySelected()
+        try {
+            ready.accept()
+            assertTrue(ready.file.correctionWrites.isEmpty())
+        } finally { ready.close() }
+    }
+
+    @Test fun selectedAppendDraftCannotLearn() = runTest {
+        val ready = readySelected()
+        try {
+            assertNull(ready.methods.beginSave(shapeActivation, ready.draft.copy(target = document),
+                ready.editor, ready.preferences)(ready.input))
+        } finally { ready.close() }
     }
 
     @Test fun guidedDiscardRestoresTheAppliedGrayChoiceUntilExactFinalDelivery() = runTest {

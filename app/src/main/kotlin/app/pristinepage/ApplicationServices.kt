@@ -9,9 +9,9 @@ import app.pristinepage.core.ocr.OcrError
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderRequest
 import app.pristinepage.core.pipeline.RenderResult
-import app.pristinepage.capture.GuidedAlbumPublication
 import app.pristinepage.capture.GuidedDefaultMethodPublication
 import app.pristinepage.capture.PhotoImportController
+import app.pristinepage.capture.SelectedAlbumPublicationObserver
 import app.pristinepage.capture.PhotoImportKind
 import app.pristinepage.capture.PhotoImportRequest
 import app.pristinepage.capture.SelectedAtelierDraftActions
@@ -827,7 +827,7 @@ class ApplicationServices internal constructor(context: Context, internal val bu
         useDefaultAtelier(input.issuedAt) { atelier, _ -> EditorValue(atelier.inspectSaved(input.draft, input.reviewed)) }.value
 
     internal suspend fun saveSelectedAtelier(
-        input: AtelierSave, publication: GuidedAlbumPublication? = null, onSpent: () -> Unit,
+        input: AtelierSave, publication: SelectedAlbumPublicationObserver? = null, onSpent: () -> Unit,
     ): AndroidLibraryStartup.SelectedAtelierSave =
         withSelectedLibraryLane {
             selectedAtelier.publicationTarget(input.issuedAt, input.draft)?.let { target ->
