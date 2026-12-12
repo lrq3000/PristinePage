@@ -23,6 +23,12 @@ Acceptance is per task. A dependency in a task's row is sequencing, not an accep
 
 The detailed claim ledger below retains the historical evidence for each task. Its summary statuses are aligned to this roadmap; its long evidence text remains historical and does not reopen an accepted task. The [library portability recap](../../validation/storage/library-portability-recap.md) records the merged baseline and the continuation merge.
 
+### Standard debug inventory and remembered scan methods — T-09
+
+`DEBUG-INVENTORY-INT-01` (ACTIVE 2026-12-12T13:15:36Z), coordinator: from public `main` `370a397cbf40120390ba95be2488da78bc0a6d76`, prepare the tooling-only integration of the independently reviewed standard debug inventory verifier under the [12 December authority](OPERATIONAL_PLAN.md#t-09-standard-debug-inventory-and-remembered-scan-methods-12-december-2026). Scope is this queue, the authority record, and the reviewed [inventory verifier, tests and usage](../../validation/providers/ocr-standard-build.md#stage-the-diagnostic-patched-runtime). Require the exact two-parent tree, provider tooling suite, read-only held app and test APK inventory checks, and outgoing-history review before handoff. No app version change or device action belongs to this integration.
+
+`REMEMBER-METHODS-01-A` remains the active, separate T-09 scan claim on the same public baseline. Its scope is the app's automatic scan preferences, confirmed editor and acquisition paths, and focused tests, independent of any new vision provider. Its pending witness is to confirm a Correction on one scan, verify that a later scan reuses only the chosen method, and verify that the default and Cancel controls preserve their behavior. Review and verify that journey independently on an admitted exact build under the recorded emulator scope before acceptance. The verifier is a tooling prerequisite for the held pair; its result is not installation admission or scan acceptance.
+
 ### Classical appearance - T-07 / COLOR-BOOST-01
 
 `feat/color-boost` from public `909219b`: [standalone Color Boost](../superpowers/specs/2026-11-28-color-boost-design.md). Reuse the existing recipe codec, renderer and editor. Scope: the versioned RGB operation, renderer dispatch, Look and labels, scoped specification and regression tests. The rest of T-07, device testing and publication are not claimed by this feature.
