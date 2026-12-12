@@ -216,7 +216,7 @@ class PageEditorScreen(
                     horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                     HistoryButton("editor-undo", R.drawable.ic_carnet_undo, R.string.editor_undo, editable && state.canUndo, session::undo)
                     HistoryButton("editor-redo", R.drawable.ic_carnet_redo, R.string.editor_redo, editable && state.canRedo, session::redo)
-                    HistoryButton("editor-discard", R.drawable.ic_carnet_discard, R.string.editor_discard, editable && state.dirty, session::discard)
+                    HistoryButton("editor-discard", R.drawable.ic_carnet_discard, R.string.editor_discard, editable && state.canDiscardDraft, session::discard)
                 }
             }
         }

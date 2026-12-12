@@ -398,6 +398,7 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         clearPendingCorrection()
         resultBeforeComparison = null
         current.value = previous.copy(draft = edits.current, dirty = edits.dirty, canUndo = edits.canUndo, canRedo = edits.canRedo,
+            pendingGuidedShapeChange = edits.pendingGuidedShapeChange,
             error = previous.error.takeIf { previous.saveNeedsReopen }, confirmExit = false, view = EditorView.RESULT)
     }
 
@@ -424,8 +425,9 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
             val request = RenderRequest(page.sourceId.value, recipe.geometry.source.sourcePixelHash, page.pageId.value,
                 page.recipeRevision, recipe, output, generation, null, FallbackPolicy.FAIL)
             if (rememberedCurve != null) {
+                val priorProof = currentResultProof()?.takeIf { it.matches(page, draft) }
                 rememberedCurveRequest = request
-                scheduler.schedule(request, view, interactive = false) { settleRememberedCurve(it, page, draft) }
+                scheduler.schedule(request, view, interactive = false) { settleRememberedCurve(it, page, draft, priorProof) }
             } else {
                 scheduler.schedule(request, view, interactive = frameDrag != null || bezierDrag != null || shapeDrag != null,
                     onSettled = settleCorrection)
@@ -447,7 +449,7 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         }
     }
 
-    private fun settleRememberedCurve(request: RenderRequest, page: EditablePage, prior: Recipe) {
+    private fun settleRememberedCurve(request: RenderRequest, page: EditablePage, prior: Recipe, priorProof: RenderRequest?) {
         val owned = rememberedCurveRequest === request
         rememberedCurveRequest = null
         val state = current.value
@@ -460,8 +462,9 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
             return
         }
         val refusal = preview.value.failure
-        // Re-request the prior draft in its own generation; never present its pixels as a successful curve.
-        renderDraft()
+        // The rejected proposal never changed the draft. Reuse its exact prior Result instead of requiring a new render under the same pressure.
+        val restored = stillWanted && edits != null && priorProof != null && scheduler.restoreResultAfterRefusal(request, priorProof)
+        if (!restored) renderDraft()
         if (stillWanted && edits != null && refusal != null) reportRememberedCurveRefusal(refusal)
     }
 

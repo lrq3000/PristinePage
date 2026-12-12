@@ -103,7 +103,21 @@ class PreviewScheduler @JvmOverloads constructor(private val renderer: RenderCoo
         }
     }
 
-    private fun isCurrent(request: RenderRequest) = !closed && current.value.request == request
+    private fun isCurrent(request: RenderRequest) = !closed && request.generation == generation && current.value.request == request
+
+    /** Restore only the exact Result that was current before a refused optional preview. Its owners never left this scheduler. */
+    internal fun restoreResultAfterRefusal(refused: RenderRequest, retained: RenderRequest): Boolean {
+        val snapshot = current.value
+        val result = snapshot.preview ?: return false
+        if (!isCurrent(refused) || snapshot.processing || snapshot.failure == null || snapshot.storedConversionUnavailable ||
+            snapshot.view != EditorView.RESULT || !snapshot.previous || result.status != RenderStatus.OK || result.request != retained ||
+            retained.generation >= refused.generation || retained.pageId != refused.pageId || retained.sourceId != refused.sourceId ||
+            retained.recipeRevision != refused.recipeRevision || retained.recipe.geometry.source != refused.recipe.geometry.source) return false
+        // Keep the generation high-water mark: restoring the proven request does not reauthorize any older job.
+        current.value = PreviewState(retained, result, display = snapshot.display)
+        return true
+    }
+
     private fun fail(request: RenderRequest, status: RenderStatus, storedConversionUnavailable: Boolean = false) {
         if (!isCurrent(request)) return
         if (storedConversionUnavailable) unsupportedSource = request.sourceId to request.recipe.geometry.source

@@ -25,6 +25,7 @@ class RecipeHistory(initial: Recipe, private val limit: Int = 20) {
     val canUndo get() = gestureChanged || undo.isNotEmpty()
     val canRedo get() = !gestureChanged && redo.isNotEmpty()
     val dirty get() = current != accepted
+    internal val pendingGuidedShapeChange get() = shape != acceptedShape
 
     internal fun beginGesture() { check(gestureStart == null); gestureStart = draft }
 
