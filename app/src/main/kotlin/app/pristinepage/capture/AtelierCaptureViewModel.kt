@@ -14,6 +14,7 @@ import app.pristinepage.batch.BatchRunResult
 import app.pristinepage.batch.BatchRunState
 import app.pristinepage.batch.BatchStageStatus
 import app.pristinepage.batch.NeuralProbe
+import app.pristinepage.batch.ShapeMethod
 import app.pristinepage.batch.NeuralQuadProbe
 import app.pristinepage.batch.RecipeCheckpoint
 import app.pristinepage.image.provider.NeuralPageDetection
@@ -296,13 +297,14 @@ internal class AtelierCaptureViewModel(
         val analyzer = BatchPreviewAnalyzer(
             render = { _, request -> renderBatchPreview(issuedAt, finished, request) },
             neural = neuralProbe,
+            curveBudget = services.budget.takeIf { defaults.shape == ShapeMethod.CLASSICAL_CURVE },
         )
         val checkpoint = RecipeCheckpoint { page, recipe ->
             checkpointDraft(issuedAt, finished, page.pageId, page.recipeRevision, recipe)
         }
         val result = BatchAutoProcessor(pages, choices, analyzer, checkpoint, report = { progress ->
             if (current.value.busy) current.value = current.value.copy(batch = current.value.batch?.update(progress))
-        }, correctionMethod = defaults.correction).process()
+        }, correctionMethod = defaults.correction, shapeMethod = defaults.shape).process()
         if (!current.value.busy) return
         // The publication contract requires the wizard's final review step. Batch mode still edits every page's own
         // recipe, but it must advance the draft through steps 1 and 2 before the single guarded publish.

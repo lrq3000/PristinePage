@@ -11,6 +11,7 @@ import app.pristinepage.batch.NeuralProbe
 import app.pristinepage.batch.NeuralQuadProbe
 import app.pristinepage.batch.OrientationMethod
 import app.pristinepage.batch.OutlineMethod
+import app.pristinepage.batch.ShapeMethod
 import app.pristinepage.batch.RecipeCheckpoint
 import app.pristinepage.capture.GuidedCorrectionDefaults
 import app.pristinepage.capture.GuidedCorrectionPublication
@@ -93,7 +94,7 @@ class EditorAutomaticChoiceTest {
     private val recipe = Recipe(geometry = GeometryRecipe.None(binding))
     private val page = EditablePage(document, 5, pageId, sourceId, 7, RecipeCodec.hash(recipe), recipe)
 
-    private class PreferenceFile(val values: MutableMap<String, String> = mutableMapOf()) {
+    internal class PreferenceFile(val values: MutableMap<String, String> = mutableMapOf()) {
         var refuseWrites = false
         val correctionWrites = mutableListOf<String>()
 
@@ -163,6 +164,23 @@ class EditorAutomaticChoiceTest {
         val result = BatchAutoProcessor(listOf(fresh), defaults.recipe, analyzer, checkpoint,
             correctionMethod = defaults.correction, report = progress).process()
         return result to attempts
+    }
+
+    @Test fun shapeChoiceReopensIndependentlyAndOnlyStoresAMethodId() {
+        val initial = mapOf("automatic-recipe-v1" to legacyBatchBytes, "confirmed-orientation-v1" to "photo-only",
+            "confirmed-outline-v1" to "doc-quad", "confirmed-correction-v1" to "gray")
+        val file = PreferenceFile(initial.toMutableMap())
+        val before = file.reopen().batchDefaults()
+        assertEquals(ShapeMethod.PERSPECTIVE, before.shape)
+        assertTrue(BatchMethodDefaultSettings(file.reopen()).selectShape(ShapeMethod.CLASSICAL_CURVE))
+        assertEquals(initial + ("confirmed-shape-v1" to "classical-curve"), file.values)
+        assertEquals(before.copy(shape = ShapeMethod.CLASSICAL_CURVE), file.reopen().batchDefaults())
+        assertTrue(BatchMethodDefaultSettings(file.reopen()).selectShape(ShapeMethod.PERSPECTIVE))
+        assertEquals(before, file.reopen().batchDefaults())
+        assertEquals(initial + ("confirmed-shape-v1" to "perspective"), file.values)
+        file.values["confirmed-shape-v1"] = "future-shape"
+        assertEquals(before, file.reopen().batchDefaults())
+        assertEquals("future-shape", file.values["confirmed-shape-v1"])
     }
 
     @Test fun changingOnlyOrientationKeepsTheLegacyOutlineAndTunedCorrection() = runTest {

@@ -22,10 +22,16 @@ internal enum class OutlineMethod(val id: String, val choice: AutomaticGeometryC
     WHOLE_IMAGE("whole-image", AutomaticGeometryChoice.WHOLE_IMAGE),
 }
 
+internal enum class ShapeMethod(val id: String) {
+    PERSPECTIVE("perspective"),
+    CLASSICAL_CURVE("classical-curve"),
+}
+
 internal data class BatchMethodSnapshot(
     val recipe: AutomaticRecipe,
     val correction: EditorLookCard? = null,
     val outline: OutlineMethod? = null,
+    val shape: ShapeMethod = ShapeMethod.PERSPECTIVE,
 )
 
 /**
@@ -44,8 +50,10 @@ class AutomaticRecipePreferences internal constructor(private val storage: Share
     internal val correctionSetting = currentCorrection.asStateFlow()
     private val currentOrientation = MutableStateFlow(readId(ORIENTATION_KEY))
     private val currentOutline = MutableStateFlow(readId(OUTLINE_KEY))
+    private val currentShape = MutableStateFlow(readId(SHAPE_KEY))
     internal val orientationSetting = currentOrientation.asStateFlow()
     internal val outlineSetting = currentOutline.asStateFlow()
+    internal val shapeSetting = currentShape.asStateFlow()
     private var nextCorrectionConfirmation = 0L
     private var lastAcceptedCorrectionConfirmation = 0L
 
@@ -56,9 +64,10 @@ class AutomaticRecipePreferences internal constructor(private val storage: Share
         val legacy = load()
         val orientation = OrientationMethod.entries.firstOrNull { it.id == currentOrientation.value }
         val outline = OutlineMethod.entries.firstOrNull { it.id == currentOutline.value }
+        val shape = ShapeMethod.entries.firstOrNull { it.id == currentShape.value } ?: ShapeMethod.PERSPECTIVE
         return BatchMethodSnapshot(
             legacy.copy(orientation = orientation?.choice ?: legacy.orientation, geometry = outline?.choice ?: legacy.geometry),
-            currentCorrection.value, outline,
+            currentCorrection.value, outline, shape,
         )
     }
 
@@ -67,6 +76,8 @@ class AutomaticRecipePreferences internal constructor(private val storage: Share
 
     internal fun setOutlineFromSettings(method: OutlineMethod?): Boolean =
         writeMethod(OUTLINE_KEY, method?.id, currentOutline)
+
+    internal fun setShapeFromSettings(method: ShapeMethod): Boolean = writeMethod(SHAPE_KEY, method.id, currentShape)
 
     @Synchronized private fun writeMethod(key: String, id: String?, state: MutableStateFlow<String?>): Boolean {
         try { storage.edit { if (id == null) remove(key) else putString(key, id) } }
@@ -136,5 +147,6 @@ class AutomaticRecipePreferences internal constructor(private val storage: Share
         const val CORRECTION_KEY = "confirmed-correction-v1"
         const val ORIENTATION_KEY = "confirmed-orientation-v1"
         const val OUTLINE_KEY = "confirmed-outline-v1"
+        const val SHAPE_KEY = "confirmed-shape-v1"
     }
 }

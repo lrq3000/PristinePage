@@ -8,6 +8,7 @@ import app.pristinepage.core.recipe.AutomaticGeometryChoice
 import app.pristinepage.core.recipe.AutomaticOrientationChoice
 import app.pristinepage.core.recipe.AutomaticRecipe
 import app.pristinepage.core.recipe.GeometryRecipe
+import app.pristinepage.core.recipe.SourceBinding
 import app.pristinepage.core.recipe.TargetRule
 import app.pristinepage.data.model.EditablePage
 import app.pristinepage.data.model.OperationError
@@ -46,6 +47,11 @@ internal enum class BatchPageNote {
     OCR_UNAVAILABLE,
     OCR_NEEDS_REVIEW,
     OSD_UNAVAILABLE,
+    SHAPE_NO_FRAME,
+    SHAPE_NO_PROPOSAL,
+    SHAPE_RESOURCE_LIMIT,
+    SHAPE_RENDER_REFUSED,
+    SHAPE_EDITED_PAGE_RETAINED,
 }
 
 internal data class BatchPageProgress(
@@ -63,7 +69,7 @@ internal data class BatchPageProgress(
         copy(stages = stages + (BatchStage.OCR to status), note = this.note ?: note)
 }
 
-internal enum class BatchPageOutcome { SAVED, DEGRADED, NEEDS_REVIEW, FAILED }
+internal enum class BatchPageOutcome { SAVED, DEGRADED, NEEDS_REVIEW, RETAINED, FAILED }
 
 internal data class BatchPageResult(
     val pageId: PageId,
@@ -83,12 +89,12 @@ internal data class BatchRunState(val pages: List<BatchPageProgress>, val saving
 }
 
 internal data class BatchRunResult(val pages: List<BatchPageResult>) {
-    val savedPageIds: List<PageId> = pages.filter { it.outcome != BatchPageOutcome.FAILED }.map { it.pageId }
+    val savedPageIds: List<PageId> = pages.filter { it.recipeRevision != null }.map { it.pageId }
     val failedPageIds: List<PageId> = pages.filter { it.outcome == BatchPageOutcome.FAILED }.map { it.pageId }
     /** Publish the review stop with the retained recipe when a later failure left the page unedited. */
     val ocrRefusedPageIds: List<PageId> = pages.filter { it.orientationNeedsReview }.map { it.pageId }
     val ocrEligiblePageIds: List<PageId> = pages
-        .filter { it.outcome != BatchPageOutcome.FAILED && !it.orientationNeedsReview }
+        .filter { it.recipeRevision != null && !it.orientationNeedsReview }
         .map { it.pageId }
     val completionNotes: Set<BatchPageNote> = pages.flatMap { it.completionNotes }.toSet()
 
@@ -109,8 +115,19 @@ internal data class SourceAnalysis(
     val classicalQuad: QuadPx? = null,
     val neuralQuad: QuadPx? = null,
     val neuralUnavailable: Boolean = false,
+    val curve: BatchCurveAnalysis? = null,
 ) {
     init { require(turns in 0..3) }
+
+    fun perspective(source: SourceBinding, method: AutomaticGeometryChoice): GeometryRecipe.Perspective? {
+        val quad = when (method) {
+            AutomaticGeometryChoice.WHOLE_IMAGE -> null
+            AutomaticGeometryChoice.NEURAL_DOC_QUAD -> neuralQuad ?: classicalQuad
+            AutomaticGeometryChoice.CLASSICAL_EDGES -> classicalQuad
+        } ?: return null
+        return try { GeometryRecipe.Perspective(source, quad, targetRule = TargetRule.EdgeExtents, outputQuarterTurns = turns) }
+        catch (_: IllegalArgumentException) { null }
+    }
 }
 
 internal class SourceAnalysisFailure(val note: BatchPageNote, cause: Throwable? = null) : Exception(cause)
@@ -137,6 +154,7 @@ internal class BatchAutoProcessor(
     private val checkpoint: RecipeCheckpoint,
     private val report: (BatchPageProgress) -> Unit = {},
     private val correctionMethod: EditorLookCard? = null,
+    private val shapeMethod: ShapeMethod = ShapeMethod.PERSPECTIVE,
 ) {
     suspend fun process(): BatchRunResult {
         val results = ArrayList<BatchPageResult>(pages.size)
@@ -154,6 +172,15 @@ internal class BatchAutoProcessor(
             report(progress)
         }
         report(progress)
+
+        val source = page.recipe.geometry.source
+        val tryCurve = shapeMethod == ShapeMethod.CLASSICAL_CURVE
+        // Only the ingest baseline is fresh. A resumed or edited recipe must not be re-framed by the opt-in shape path.
+        if (tryCurve && (page.recipeRevision != 1L || page.recipe != Recipe(geometry = GeometryRecipe.None(source)))) {
+            val note = BatchPageNote.SHAPE_EDITED_PAGE_RETAINED
+            for (stage in BatchStage.entries) update(stage, BatchStageStatus.SKIPPED, note)
+            return BatchPageResult(page.pageId, ordinal, BatchPageOutcome.RETAINED, note = note, completionNotes = setOf(note))
+        }
 
         update(BatchStage.ORIENTATION, BatchStageStatus.RUNNING)
         var analysisFailureNote = BatchPageNote.SOURCE_UNAVAILABLE
@@ -189,23 +216,22 @@ internal class BatchAutoProcessor(
             }, orientationNote)
 
         update(BatchStage.GEOMETRY, BatchStageStatus.RUNNING, pageNote)
-        val source = page.recipe.geometry.source
-        val quad = if (choices.geometry == AutomaticGeometryChoice.WHOLE_IMAGE) null else when {
-            choices.geometry == AutomaticGeometryChoice.NEURAL_DOC_QUAD -> analysis.neuralQuad ?: analysis.classicalQuad
-            else -> analysis.classicalQuad
+        val geometry = analysis.perspective(source, choices.geometry)
+            ?: GeometryRecipe.None(source, outputQuarterTurns = analysis.turns)
+        val curve = if (tryCurve && geometry is GeometryRecipe.Perspective) analysis.curve?.proposal?.takeIf {
+            !it.straight && it.source == geometry.source && it.quad == geometry.quad &&
+                it.targetRule == geometry.targetRule && it.outputQuarterTurns == geometry.outputQuarterTurns
+        } else null
+        var shapeNote = when {
+            !tryCurve || curve != null -> null
+            geometry is GeometryRecipe.None -> BatchPageNote.SHAPE_NO_FRAME
+            analysis.curve?.resourceLimited == true -> BatchPageNote.SHAPE_RESOURCE_LIMIT
+            else -> BatchPageNote.SHAPE_NO_PROPOSAL
         }
         var geometryNote: BatchPageNote? = null
         if (choices.geometry == AutomaticGeometryChoice.NEURAL_DOC_QUAD && analysis.neuralQuad == null) {
             geometryNote = if (analysis.neuralUnavailable) BatchPageNote.NEURAL_UNAVAILABLE
                 else BatchPageNote.NEURAL_NO_PROPOSAL
-        }
-        val geometry = when {
-            quad == null -> GeometryRecipe.None(source, outputQuarterTurns = analysis.turns)
-            else -> try {
-                GeometryRecipe.Perspective(source, quad, targetRule = TargetRule.EdgeExtents, outputQuarterTurns = analysis.turns)
-            } catch (_: IllegalArgumentException) {
-                GeometryRecipe.None(source, outputQuarterTurns = analysis.turns)
-            }
         }
         if (geometry is GeometryRecipe.None && choices.geometry != AutomaticGeometryChoice.WHOLE_IMAGE &&
             geometryNote != BatchPageNote.NEURAL_UNAVAILABLE) {
@@ -213,16 +239,16 @@ internal class BatchAutoProcessor(
         }
         val neuralSubstitution = geometryNote == BatchPageNote.NEURAL_UNAVAILABLE ||
             geometryNote == BatchPageNote.NEURAL_NO_PROPOSAL
-        val geometryStatus = if (neuralSubstitution ||
+        val geometryStatus = if (shapeNote != null || neuralSubstitution ||
             geometry is GeometryRecipe.None && choices.geometry != AutomaticGeometryChoice.WHOLE_IMAGE)
             BatchStageStatus.DEGRADED else BatchStageStatus.DONE
-        update(BatchStage.GEOMETRY, geometryStatus, pageNote ?: geometryNote)
+        update(BatchStage.GEOMETRY, geometryStatus, pageNote ?: geometryNote ?: shapeNote)
         if (geometry is GeometryRecipe.None && choices.geometry != AutomaticGeometryChoice.WHOLE_IMAGE) {
             geometryNote = geometryNote ?: BatchPageNote.NO_PAGE_BOUNDARY
         }
 
         var appearanceNote: BatchPageNote? = null
-        fun displayNote(): BatchPageNote? = pageNote ?: geometryNote ?: appearanceNote
+        fun displayNote(): BatchPageNote? = pageNote ?: geometryNote ?: shapeNote ?: appearanceNote
         update(BatchStage.ILLUMINATION, BatchStageStatus.RUNNING, displayNote())
         val appearance = correctionMethod?.let { method ->
             // Start on this page with no finishing controls. The two editor strengths name one remembered method.
@@ -232,8 +258,20 @@ internal class BatchAutoProcessor(
         } ?: choices.appearance
         val full = Recipe(geometry = geometry, appearance = appearance.selected, denoise = appearance.denoise,
             detail = appearance.detail, binary = appearance.binary)
-        var attempted = full
-        var saved = attemptCheckpoint(page, full)
+        val first = if (curve != null) full.copy(geometry = curve) else full
+        var attempted = first
+        currentCoroutineContext().ensureActive()
+        var saved = attemptCheckpoint(page, attempted)
+        val curveRejection = (saved as? SaveRecipeResult.Rejected)?.error?.takeIf { curve != null }
+        val appearanceOnlyRefusal = curveRejection?.isAppearancePreflightRefusal() == true
+        if (curveRejection != null && !appearanceOnlyRefusal &&
+            (curveRejection.canTryBatchFallback() || curveRejection.isGeometryPreflightRefusal())) {
+            // Before the ordinary outline/Correction alternatives, try the exact pre-Shape frame with unchanged Correction.
+            shapeNote = BatchPageNote.SHAPE_RENDER_REFUSED
+            currentCoroutineContext().ensureActive()
+            attempted = full
+            saved = attemptCheckpoint(page, attempted)
+        }
         if (saved is SaveRecipeResult.Rejected && saved.error.canTryBatchFallback()) {
             val wholeImage = GeometryRecipe.None(source, outputQuarterTurns = analysis.turns)
             val withoutFrame = full.copy(geometry = wholeImage)
@@ -249,17 +287,21 @@ internal class BatchAutoProcessor(
             } else listOf(otherCorrection, withoutFrame)
             // Legacy preferences may supply a second correction. If it also refuses, still give the framed
             // No enhancement recipe a chance before removing the outline.
-            val alternatives = (singleChanges + noEnhancement +
+            // A known appearance-only refusal is independent of geometry. Try the valid proposal with the fallback Correction.
+            val curvedCorrection = if (appearanceOnlyRefusal) listOf(otherCorrection.copy(geometry = checkNotNull(curve))) else emptyList()
+            val alternatives = (curvedCorrection + singleChanges + noEnhancement +
                 listOf(otherCorrection.copy(geometry = wholeImage), noEnhancement.copy(geometry = wholeImage))).distinct()
             var refusedGeometry: GeometryRecipe? = null
             var refusedAppearance: AppearanceRecipe? = null
             for (candidate in alternatives) {
                 val refusal = (saved as? SaveRecipeResult.Rejected)?.error ?: break
-                if (!refusal.canTryBatchFallback()) break
+                val curvedAdmissionRefusal = attempted.geometry == curve && refusal.isGeometryPreflightRefusal()
+                if (!refusal.canTryBatchFallback() && !curvedAdmissionRefusal) break
                 // These specific preflight refusals are independent of the other half of the recipe.
-                if (refusal.safeMessageKey == "draft_render_size_invalid") refusedGeometry = attempted.geometry
+                if (refusal.safeMessageKey == "draft_render_size_invalid" || curvedAdmissionRefusal) refusedGeometry = attempted.geometry
                 if (refusal.isAppearancePreflightRefusal()) refusedAppearance = attempted.appearance
-                if (candidate == full || candidate.geometry == refusedGeometry || candidate.appearance == refusedAppearance) continue
+                if (candidate == full || candidate == first || candidate.geometry == refusedGeometry ||
+                    candidate.appearance == refusedAppearance) continue
                 currentCoroutineContext().ensureActive()
                 attempted = candidate
                 saved = attemptCheckpoint(page, candidate)
@@ -267,8 +309,11 @@ internal class BatchAutoProcessor(
         }
         when (saved) {
             is SaveRecipeResult.Saved -> {
-                if (attempted.geometry != geometry) {
+                if (curve != null && attempted.geometry != curve) shapeNote = BatchPageNote.SHAPE_RENDER_REFUSED
+                if (attempted.geometry != geometry && attempted.geometry != curve) {
                     geometryNote = BatchPageNote.GEOMETRY_FALLBACK
+                }
+                if (geometryNote == BatchPageNote.GEOMETRY_FALLBACK || shapeNote != null) {
                     update(BatchStage.GEOMETRY, BatchStageStatus.DEGRADED, displayNote())
                 }
                 if (attempted != full.copy(geometry = attempted.geometry)) {
@@ -276,7 +321,7 @@ internal class BatchAutoProcessor(
                         BatchPageNote.NO_ENHANCEMENT_FALLBACK
                     } else BatchPageNote.APPEARANCE_FALLBACK
                 }
-                val degraded = orientationNote != null || geometryNote != null || appearanceNote != null
+                val degraded = orientationNote != null || geometryNote != null || shapeNote != null || appearanceNote != null
                 val outcome = when {
                     !orientationResolved -> BatchPageOutcome.NEEDS_REVIEW
                     degraded -> BatchPageOutcome.DEGRADED
@@ -284,12 +329,12 @@ internal class BatchAutoProcessor(
                 }
                 val outlineFallback = when (geometryNote) {
                     BatchPageNote.NEURAL_UNAVAILABLE, BatchPageNote.NEURAL_NO_PROPOSAL ->
-                        if (attempted.geometry is GeometryRecipe.Perspective) BatchPageNote.OUTLINE_CLASSICAL_FALLBACK
+                        if (attempted.geometry !is GeometryRecipe.None) BatchPageNote.OUTLINE_CLASSICAL_FALLBACK
                         else BatchPageNote.OUTLINE_WHOLE_IMAGE_FALLBACK
                     BatchPageNote.NO_PAGE_BOUNDARY, BatchPageNote.GEOMETRY_FALLBACK -> geometryNote
                     else -> null
                 }
-                progress = progress.copy(fallbackNotes = setOfNotNull(outlineFallback, appearanceNote))
+                progress = progress.copy(fallbackNotes = setOfNotNull(outlineFallback, shapeNote, appearanceNote))
                 // Orientation or geometry degradation does not mean the selected color/light method failed.
                 update(BatchStage.ILLUMINATION, if (appearanceNote != null) BatchStageStatus.DEGRADED else BatchStageStatus.DONE, displayNote())
                 // Pre-publish, no OCR decision is durable yet. A resolved page is waiting for its post-publish
@@ -313,7 +358,7 @@ internal class BatchAutoProcessor(
         update(BatchStage.OCR, BatchStageStatus.SKIPPED, failure)
         return BatchPageResult(page.pageId, ordinal, BatchPageOutcome.FAILED, note = failure,
             orientationNeedsReview = !orientationResolved,
-            completionNotes = setOfNotNull(failure, orientationNote.takeUnless { orientationResolved }))
+            completionNotes = setOfNotNull(failure, shapeNote, orientationNote.takeUnless { orientationResolved }))
     }
 
     /**
@@ -348,6 +393,9 @@ internal class BatchAutoProcessor(
         code == OperationErrorCode.PROVIDER_UNAVAILABLE && safeMessageKey in setOf(
             "gcdr_model_unavailable", "gcdr_profile_unsupported", "appearance_method_not_implemented",
         )
+
+    private fun OperationError.isGeometryPreflightRefusal(): Boolean =
+        code == OperationErrorCode.INVALID_INPUT && safeMessageKey == "invalid_recipe_geometry"
 
     private fun AppearanceRecipe.needsFallback(): Boolean = when (this) {
         AppearanceRecipe.NoneV1,

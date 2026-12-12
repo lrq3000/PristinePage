@@ -490,6 +490,11 @@ import kotlinx.coroutines.withTimeoutOrNull
     BatchPageNote.OCR_UNAVAILABLE -> R.string.batch_note_ocr_unavailable
     BatchPageNote.OCR_NEEDS_REVIEW -> R.string.batch_note_ocr_needs_review
     BatchPageNote.OSD_UNAVAILABLE -> R.string.batch_note_osd_unavailable
+    BatchPageNote.SHAPE_NO_FRAME -> R.string.batch_note_shape_no_frame
+    BatchPageNote.SHAPE_NO_PROPOSAL -> R.string.batch_note_shape_no_proposal
+    BatchPageNote.SHAPE_RESOURCE_LIMIT -> R.string.batch_note_shape_resources
+    BatchPageNote.SHAPE_RENDER_REFUSED -> R.string.batch_note_shape_render_refused
+    BatchPageNote.SHAPE_EDITED_PAGE_RETAINED -> R.string.batch_note_shape_existing_retained
 })
 
 @Composable private fun AtelierImportFeedback(issues: List<AtelierImportIssue>) {

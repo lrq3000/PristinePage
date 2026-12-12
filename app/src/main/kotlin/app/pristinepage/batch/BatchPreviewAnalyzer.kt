@@ -1,12 +1,14 @@
 package app.pristinepage.batch
 
 import app.pristinepage.core.geometry.AtelierEdgeDetector
+import app.pristinepage.core.geometry.AtelierCurveProposal
 import app.pristinepage.core.geometry.GeometrySizing
 import app.pristinepage.core.image.RgbImage
 import app.pristinepage.core.image.SampleGrid
 import app.pristinepage.core.orientation.OrientationReason
 import app.pristinepage.core.orientation.TextLineOrientation
 import app.pristinepage.core.pipeline.FallbackPolicy
+import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.QuadPx
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderPurpose
@@ -20,6 +22,13 @@ import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.data.model.EditablePage
 import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.RepositoryFailure
+import app.pristinepage.editor.analyzeAtelierPreviewLuma
+import app.pristinepage.image.decode.ImageAllocationBudget
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 /**
  * One detached analysis from the ordinary preview renderer.
@@ -38,10 +47,41 @@ internal fun interface NeuralQuadProbe {
     suspend fun detect(image: RgbImage): NeuralProbe
 }
 
+internal data class BatchCurveAnalysis(
+    val proposal: GeometryRecipe.ManualCurveFourSides? = null,
+    val resourceLimited: Boolean = false,
+)
+
+internal fun analyzeBatchCurve(
+    frame: GeometryRecipe.Perspective, image: RgbImage, budget: ImageAllocationBudget, checkpoint: () -> Unit,
+): BatchCurveAnalysis {
+    checkpoint()
+    // The preview result already owns its RGB charge on this budget; this permit covers only the additional curve workspace.
+    val permit = try { budget.reserve(AtelierCurveProposal.workspaceBytes()) }
+    catch (failure: RepositoryFailure) {
+        if (failure.error.code != OperationErrorCode.RESOURCE_LIMIT) throw failure
+        return BatchCurveAnalysis(resourceLimited = true)
+    }
+    return permit.use {
+        fun luma(x: Int, y: Int): Int =
+            (77 * image.getUnsigned(x, y, 0) + 150 * image.getUnsigned(x, y, 1) + 29 * image.getUnsigned(x, y, 2) + 128) shr 8
+        val proposal = try {
+            analyzeAtelierPreviewLuma(PixelSize(image.width, image.height), frame.source.sourceSize, checkpoint, ::luma) { w, h, check, sample ->
+                AtelierCurveProposal.detect(frame, w, h, check, sample)
+            }
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+        checkpoint()
+        BatchCurveAnalysis(proposal)
+    }
+}
+
 internal class BatchPreviewAnalyzer(
     private val render: suspend (EditablePage, RenderRequest) -> RenderResult,
     private val neural: NeuralQuadProbe? = null,
     private val osdAvailable: Boolean = false,
+    private val curveBudget: ImageAllocationBudget? = null,
 ) : SourceAnalyzer {
     override suspend fun analyze(page: EditablePage, choices: AutomaticRecipe): SourceAnalysis? {
         val source = page.recipe.geometry.source
@@ -60,10 +100,10 @@ internal class BatchPreviewAnalyzer(
             fallback = FallbackPolicy.FAIL,
         )
         val result = try { render(page, request) }
-        catch (canceled: kotlinx.coroutines.CancellationException) { throw canceled }
+        catch (canceled: CancellationException) { throw canceled }
         catch (failure: RepositoryFailure) {
             if (failure.error.code == OperationErrorCode.CANCELED) {
-                throw kotlinx.coroutines.CancellationException("batch analysis canceled")
+                throw CancellationException("batch analysis canceled")
             }
             throw SourceAnalysisFailure(noteFor(failure.error.code), failure)
         }
@@ -72,7 +112,7 @@ internal class BatchPreviewAnalyzer(
         }
         if (result.status == RenderStatus.CANCELED) {
             result.close()
-            throw kotlinx.coroutines.CancellationException("batch analysis canceled")
+            throw CancellationException("batch analysis canceled")
         }
         if (result.status != RenderStatus.OK || result.image == null) {
             result.close()
@@ -80,45 +120,56 @@ internal class BatchPreviewAnalyzer(
         }
         return result.use { rendered ->
             val image = rendered.image ?: return@use null
-            // Geometry stays at the detector's bounded scale. Orientation needs a finer sample because the 180-degree
-            // alignment check compares individual line ends; 384 pixels collapses a text line to a few rows.
-            val geometryGrid = SampleGrid.fromRgb(image, GEOMETRY_SAMPLE_EDGE) ?: return@use null
-            // Detect the page first so orientation sees the paper interior, not a large dark table surround.
-            val detectedQuad = detectQuad(geometryGrid)
-            val orientationGrid = SampleGrid.fromRgb(image, ORIENTATION_SAMPLE_EDGE) ?: return@use null
-            val orientationView = detectedQuad?.let { orientationGrid.cropped(it) } ?: orientationGrid
-            val orientation = when (choices.orientation) {
-                AutomaticOrientationChoice.EXIF_ONLY -> OrientationStep(0, true, null)
-                AutomaticOrientationChoice.EXIF_THEN_TEXT_LINES,
-                AutomaticOrientationChoice.OSD_IF_AVAILABLE -> {
-                    val evidence = TextLineOrientation.detect(orientationView)
-                    val resolved = evidence.confident && evidence.reason == OrientationReason.TEXT_LINES
-                    // The orientation note is the page-level reason a review is needed. A missing OSD pack is only a
-                    // fallback note after the text-line evidence has actually resolved the page.
-                    val note = when {
-                        evidence.reason == OrientationReason.UPSIDE_DOWN -> BatchPageNote.ORIENTATION_UPSIDE_DOWN
-                        !resolved -> BatchPageNote.ORIENTATION_AMBIGUOUS
-                        choices.orientation == AutomaticOrientationChoice.OSD_IF_AVAILABLE && !osdAvailable -> BatchPageNote.OSD_UNAVAILABLE
-                        else -> null
-                    }
-                    OrientationStep(evidence.turns, resolved, note)
-                }
+            if (curveBudget != null && (rendered.request != request ||
+                    image.width != output.size.width || image.height != output.size.height)) {
+                throw SourceAnalysisFailure(BatchPageNote.PROCESSING_FAILED)
             }
-            val quad = if (choices.geometry == AutomaticGeometryChoice.WHOLE_IMAGE) null else detectedQuad
-            val probe = if (choices.geometry == AutomaticGeometryChoice.NEURAL_DOC_QUAD) {
-                try { neural?.detect(image) }
-                catch (canceled: kotlinx.coroutines.CancellationException) { throw canceled }
-                catch (failure: Exception) { throw SourceAnalysisFailure(BatchPageNote.PROCESSING_FAILED, failure) }
-            } else null
-            SourceAnalysis(
-                turns = orientation.turns,
-                orientationResolved = orientation.resolved,
-                orientationNote = orientation.note,
-                classicalQuad = quad,
-                neuralQuad = probe?.quad,
-                neuralUnavailable = choices.geometry == AutomaticGeometryChoice.NEURAL_DOC_QUAD && probe?.available != true,
-            )
+            withContext(Dispatchers.Default) { analyzePreview(page, choices, image) }
         }
+    }
+
+    private suspend fun analyzePreview(page: EditablePage, choices: AutomaticRecipe, image: RgbImage): SourceAnalysis? {
+        val context = currentCoroutineContext()
+        val checkpoint = { context.ensureActive() }
+        // Detect at the bounded scale before inspecting the paper interior. Whole image deliberately has no frame search.
+        val detectedQuad = if (choices.geometry != AutomaticGeometryChoice.WHOLE_IMAGE) {
+            val geometryGrid = SampleGrid.fromRgb(image, GEOMETRY_SAMPLE_EDGE, checkpoint) ?: return null
+            detectQuad(geometryGrid, checkpoint)
+        } else null
+        // Orientation needs the finer scale to distinguish individual line ends.
+        val orientationGrid = SampleGrid.fromRgb(image, ORIENTATION_SAMPLE_EDGE, checkpoint) ?: return null
+        val orientationView = detectedQuad?.let { orientationGrid.cropped(it) } ?: orientationGrid
+        val orientation = when (choices.orientation) {
+            AutomaticOrientationChoice.EXIF_ONLY -> OrientationStep(0, true, null)
+            AutomaticOrientationChoice.EXIF_THEN_TEXT_LINES,
+            AutomaticOrientationChoice.OSD_IF_AVAILABLE -> {
+                val evidence = TextLineOrientation.detect(orientationView, checkpoint)
+                val resolved = evidence.confident && evidence.reason == OrientationReason.TEXT_LINES
+                val note = when {
+                    evidence.reason == OrientationReason.UPSIDE_DOWN -> BatchPageNote.ORIENTATION_UPSIDE_DOWN
+                    !resolved -> BatchPageNote.ORIENTATION_AMBIGUOUS
+                    choices.orientation == AutomaticOrientationChoice.OSD_IF_AVAILABLE && !osdAvailable -> BatchPageNote.OSD_UNAVAILABLE
+                    else -> null
+                }
+                OrientationStep(evidence.turns, resolved, note)
+            }
+        }
+        val probe = if (choices.geometry == AutomaticGeometryChoice.NEURAL_DOC_QUAD) {
+            try { neural?.detect(image) }
+            catch (canceled: CancellationException) { throw canceled }
+            catch (failure: Exception) { throw SourceAnalysisFailure(BatchPageNote.PROCESSING_FAILED, failure) }
+        } else null
+        val analysis = SourceAnalysis(
+            turns = orientation.turns,
+            orientationResolved = orientation.resolved,
+            orientationNote = orientation.note,
+            classicalQuad = detectedQuad,
+            neuralQuad = probe?.quad,
+            neuralUnavailable = choices.geometry == AutomaticGeometryChoice.NEURAL_DOC_QUAD && probe?.available != true,
+        )
+        val budget = curveBudget ?: return analysis
+        val frame = analysis.perspective(page.recipe.geometry.source, choices.geometry) ?: return analysis
+        return analysis.copy(curve = analyzeBatchCurve(frame, image, budget, checkpoint))
     }
 
     private data class OrientationStep(val turns: Int, val resolved: Boolean, val note: BatchPageNote?)
@@ -137,8 +188,10 @@ internal class BatchPreviewAnalyzer(
         else -> BatchPageNote.PROCESSING_FAILED
     }
 
-    private fun detectQuad(grid: SampleGrid): QuadPx? = try {
-        AtelierEdgeDetector.detectRgb(grid.width, grid.height) { x, y -> grid.packedRgb(x, y) }
+    private fun detectQuad(grid: SampleGrid, checkpoint: () -> Unit): QuadPx? = try {
+        AtelierEdgeDetector.detectRgb(grid.width, grid.height, checkpoint) { x, y -> grid.packedRgb(x, y) }
+    } catch (canceled: CancellationException) {
+        throw canceled
     } catch (_: IllegalArgumentException) {
         null
     } catch (_: IllegalStateException) {

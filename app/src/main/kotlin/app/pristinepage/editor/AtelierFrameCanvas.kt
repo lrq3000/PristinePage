@@ -387,7 +387,7 @@ internal suspend fun detectAtelierFrame(bitmap: android.graphics.Bitmap): QuadPx
     val width = bitmap.width
     val height = bitmap.height
     if (width > 1024 || height > 1024) return@withContext null
-    val size = analysisSize(bitmap) ?: return@withContext null
+    val size = analysisSize(width, height) ?: return@withContext null
     val jobContext = coroutineContext
     // Average disjoint preview cells before taking color differences. Sampling just one Bayer-like pattern phase
     // can turn identical average colors into a spurious boundary. Read one short stripe, never a new display raster.
@@ -415,8 +415,7 @@ internal suspend fun detectAtelierFrame(bitmap: android.graphics.Bitmap): QuadPx
     }
 }
 
-private fun analysisSize(bitmap: android.graphics.Bitmap): PixelSize? {
-    val w = bitmap.width; val h = bitmap.height
+private fun analysisSize(w: Int, h: Int): PixelSize? {
     val scale = 384.0 / maxOf(w, h)
     val dw = minOf(w, (w * scale).roundToInt())
     val dh = minOf(h, (h * scale).roundToInt())
@@ -428,20 +427,25 @@ private suspend fun <R> withAtelierLuma(
     orientedSource: PixelSize,
     analyze: (Int, Int, () -> Unit, (Int, Int) -> Int) -> R?,
 ): R? = withContext(Dispatchers.Default) {
-    val w = bitmap.width; val h = bitmap.height
-    val size = analysisSize(bitmap) ?: return@withContext null
-    val dw = size.width
-    val dh = size.height
     val jobContext = coroutineContext
     fun luma(x: Int, y: Int): Int {
         val rgb = bitmap.getPixel(x, y)
         return (77 * (rgb shr 16 and 255) + 150 * (rgb shr 8 and 255) + 29 * (rgb and 255) + 128) shr 8
     }
+    analyzeAtelierPreviewLuma(PixelSize(bitmap.width, bitmap.height), orientedSource, { jobContext.ensureActive() }, ::luma, analyze)
+}
+
+internal fun <R> analyzeAtelierPreviewLuma(
+    preview: PixelSize, orientedSource: PixelSize, checkpoint: () -> Unit, luma: (Int, Int) -> Int,
+    analyze: (Int, Int, () -> Unit, (Int, Int) -> Int) -> R?,
+): R? {
+    val (w, h) = preview
+    val (dw, dh) = analysisSize(w, h) ?: return null
     fun inBitmap(p: Int, samples: Int, source: Int, display: Int): Double {
         val original = p.toDouble() * (source - 1) / (samples - 1)
         return ((original + .5) * display / source - .5).coerceIn(0.0, (display - 1).toDouble())
     }
-    analyze(dw, dh, { jobContext.ensureActive() }) { x, y ->
+    return analyze(dw, dh, checkpoint) { x, y ->
         // Sample the already half-pixel-resized preview at the detector's original-source-aligned sites.
         val bx = inBitmap(x, dw, orientedSource.width, w)
         val by = inBitmap(y, dh, orientedSource.height, h)

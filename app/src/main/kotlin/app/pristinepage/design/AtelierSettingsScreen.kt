@@ -30,6 +30,7 @@ import app.pristinepage.R
 import app.pristinepage.batch.AutomaticRecipePreferences
 import app.pristinepage.batch.OrientationMethod
 import app.pristinepage.batch.OutlineMethod
+import app.pristinepage.batch.ShapeMethod
 import app.pristinepage.core.ocr.OcrLayout
 import app.pristinepage.core.recipe.GcdrNetGc
 import app.pristinepage.data.model.AlbumOrder
@@ -48,8 +49,11 @@ import kotlinx.coroutines.withContext
 internal class BatchMethodDefaultSettings(private val preferences: AutomaticRecipePreferences) {
     val orientation = preferences.orientationSetting
     val outline = preferences.outlineSetting
+    val shape = preferences.shapeSetting
 
     fun selectOrientation(method: OrientationMethod?): Boolean = preferences.setOrientationFromSettings(method)
+
+    fun selectShape(method: ShapeMethod): Boolean = preferences.setShapeFromSettings(method)
 
     fun outlineChoices(neuralReady: Boolean): List<OutlineMethod> =
         OutlineMethod.entries.filter { it != OutlineMethod.DOC_QUAD || neuralReady }
@@ -201,6 +205,7 @@ internal fun ScanDefaultSettings(
     val saved by settings.saved.collectAsStateWithLifecycle()
     val orientation by batch.orientation.collectAsStateWithLifecycle()
     val outline by batch.outline.collectAsStateWithLifecycle()
+    val shape by batch.shape.collectAsStateWithLifecycle()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var neuralReady by remember(appearance) { mutableStateOf<Boolean?>(null) }
     var outlineReady by remember { mutableStateOf<Boolean?>(null) }
@@ -263,6 +268,19 @@ internal fun ScanDefaultSettings(
             SettingsRadio(label, outline == method.id, "settings-outline-${method.id}") {
                 writeRefused = !batch.selectOutline(method, outlineReady == true)
             }
+        }
+    }
+
+    val selectedShape = ShapeMethod.entries.firstOrNull { it.id == shape }
+    SettingsHeading(R.string.settings_scan_shape)
+    if (shape != null && selectedShape == null) ScanDefaultStatus(R.string.settings_scan_unknown_method)
+    Column(Modifier.selectableGroup()) {
+        SettingsRadio(R.string.editor_shape_perspective, selectedShape != ShapeMethod.CLASSICAL_CURVE, "settings-shape-perspective") {
+            writeRefused = !batch.selectShape(ShapeMethod.PERSPECTIVE)
+        }
+        SettingsRadio(R.string.settings_scan_classical_curve, selectedShape == ShapeMethod.CLASSICAL_CURVE,
+            "settings-shape-classical-curve", help = R.string.settings_scan_classical_curve_help) {
+            writeRefused = !batch.selectShape(ShapeMethod.CLASSICAL_CURVE)
         }
     }
 

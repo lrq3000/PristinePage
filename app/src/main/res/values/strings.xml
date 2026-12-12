@@ -14,6 +14,9 @@
     <string name="settings_scan_outline_neural">Neural page outline</string>
     <string name="settings_scan_outline_checking">Neural page outline is saved. Checking whether it is available…</string>
     <string name="settings_scan_outline_unavailable">Neural page outline is saved but unavailable. Automatic batches try classical edges and keep the whole image if no usable outline is found.</string>
+    <string name="settings_scan_shape">Page shape</string>
+    <string name="settings_scan_classical_curve">Try classical curve</string>
+    <string name="settings_scan_classical_curve_help">Tries to flatten a bow on new pages with a usable outline. Uses perspective when a curve cannot be applied.</string>
     <string name="settings_scan_default_save_failed">Could not save your scan default. Your previous choice was kept. Select the method again to retry.</string>
     <string name="settings_correction_help">New guided scans and automatic batches start with this correction. A later correction you deliberately choose and save can replace this default.</string>
     <string name="settings_correction_unset">No correction is saved. Guided scans start with No enhancement; automatic batches use the existing batch correction.</string>
@@ -510,6 +513,11 @@
     <string name="batch_note_ocr_unavailable">Text recognition is not available for this library in this build. The page was saved without it.</string>
     <string name="batch_note_ocr_needs_review">Text recognition was not run because the page orientation needs review.</string>
     <string name="batch_note_osd_unavailable">Tesseract orientation data is not installed; text-line evidence was used.</string>
+    <string name="batch_note_shape_no_frame">No curve was applied because it requires a usable page outline.</string>
+    <string name="batch_note_shape_no_proposal">No reliable curve was found.</string>
+    <string name="batch_note_shape_resources">Curve analysis was skipped because there was not enough memory.</string>
+    <string name="batch_note_shape_render_refused">A proposed curve could not be applied with the batch settings.</string>
+    <string name="batch_note_shape_existing_retained">An existing page was kept without repeating batch processing.</string>
     <string name="batch_page_label">Page %1$d</string>
     <string name="page_actions">Page %1$d actions</string>
     <string name="page_action_duplicate">Duplicate page</string>
