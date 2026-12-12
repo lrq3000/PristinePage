@@ -456,6 +456,12 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
     fun apply() = save(andBack = false)
     fun applyAndBack() = save(andBack = true)
 
+    /** Read the deliberate intent before the guided checkpoint accepts and clears this editor's transaction. */
+    internal fun deliberateCorrectionForPublication(): EditorLookCard? {
+        val edits = editable() ?: return null
+        return edits.correction?.takeUnless { EditorLooks.isMethod(edits.accepted, it) }
+    }
+
     /** A wizard move can consume only the exact draft accepted by the ordinary save path, never a pending or failed write. */
     internal suspend fun checkpointForNavigation(): Boolean {
         cancelGeometryAnalysis()

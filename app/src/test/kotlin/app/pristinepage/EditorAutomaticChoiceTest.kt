@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import app.pristinepage.batch.AutomaticRecipePreferences
 import app.pristinepage.batch.RecipeCheckpoint
 import app.pristinepage.capture.GuidedCorrectionDefaults
+import app.pristinepage.capture.GuidedCorrectionPublication
 import app.pristinepage.core.image.ProtectionMask
 import app.pristinepage.core.image.RgbImage
 import app.pristinepage.core.pipeline.PixelSize
@@ -12,6 +13,7 @@ import app.pristinepage.core.pipeline.RenderCoordinator
 import app.pristinepage.core.pipeline.RenderRequest
 import app.pristinepage.core.pipeline.RenderResult
 import app.pristinepage.core.pipeline.RenderStatus
+import app.pristinepage.core.pipeline.StageRecord
 import app.pristinepage.core.recipe.AppearanceRecipe
 import app.pristinepage.core.recipe.AutomaticGeometryChoice
 import app.pristinepage.core.recipe.AutomaticRecipe
@@ -38,6 +40,11 @@ import app.pristinepage.editor.EditorSaveCandidate
 import app.pristinepage.editor.EditorSession
 import app.pristinepage.editor.SelectedEditorActions
 import app.pristinepage.image.provider.ProviderAppearanceRuntime
+import app.pristinepage.image.decode.ImageAllocationBudget
+import app.pristinepage.image.render.AppearanceEngine
+import app.pristinepage.core.geometry.GeometrySizing
+import app.pristinepage.core.pipeline.FallbackPolicy
+import app.pristinepage.core.pipeline.RenderPurpose
 import app.pristinepage.image.render.ClassicalRecipeAdmission
 import java.lang.reflect.Proxy
 import kotlin.coroutines.Continuation
@@ -167,6 +174,111 @@ class EditorAutomaticChoiceTest {
     ) =
         EditorSession(document.value, pageId.value, actions, renderer, scope,
             onAutomaticGeometryChoice = geometry, correctionPreferences = preferences)
+
+    private val publicationGeneration = 3L
+    private val reviewedGray = EditorLooks.select(recipe, "gray").let { page.copy(recipe = it, recipeHash = RecipeCodec.hash(it)) }
+
+    private fun grayPublication(preferences: AutomaticRecipePreferences) =
+        GuidedCorrectionPublication(preferences, EditorLookCard.GRAY, reviewedGray, publicationGeneration,
+            preferences.beginCorrectionConfirmation())
+
+    private fun publicationRequest(reviewed: EditablePage = reviewedGray): RenderRequest = RenderRequest(
+        reviewed.sourceId.value, reviewed.recipe.geometry.source.sourcePixelHash, reviewed.pageId.value, reviewed.recipeRevision,
+        reviewed.recipe, GeometrySizing.output(reviewed.recipe.geometry, RenderPurpose.PREVIEW, 1024),
+        publicationGeneration, null, FallbackPolicy.FAIL,
+    )
+
+    private fun realCorrectionRenderer(): RenderCoordinator = object : RenderCoordinator {
+        override suspend fun render(request: RenderRequest): RenderResult {
+            val size = request.output.size
+            val raster = RgbImage(size.width, size.height, size.width * 3, ByteArray(size.width * size.height * 3) { it.toByte() })
+                .use { AppearanceEngine(ImageAllocationBudget(64L * 1024 * 1024)).render(it, request.recipe, null) {} }
+            return RenderResult(request, RenderStatus.OK, raster.image, raster.stages, emptyList(), raster)
+        }
+    }
+
+    @Test fun guidedCorrectionTeachesOnlyAfterTheFrozenRenderAndExactFinalReceipt() = runTest {
+        val legacy = AutomaticRecipeCodec.encode(AutomaticRecipe.DEFAULT).toString(Charsets.UTF_8)
+        val file = PreferenceFile(mutableMapOf("automatic-recipe-v1" to legacy))
+        val preferences = file.reopen()
+        val editor = EditorSession(document.value, pageId.value, Actions(page), realCorrectionRenderer(), this)
+        advanceUntilIdle()
+        editor.chooseLook("gray")
+        val look = checkNotNull(editor.deliberateCorrectionForPublication())
+        val confirmation = preferences.beginCorrectionConfirmation()
+        assertTrue(editor.checkpointForNavigation())
+        val reviewed = checkNotNull(editor.state.value.page)
+        editor.close()
+        assertEquals(reviewedGray.recipe, reviewed.recipe)
+        val publication = GuidedCorrectionPublication(preferences, look, reviewed, publicationGeneration, confirmation)
+        publication.observe(realCorrectionRenderer()).render(publicationRequest(reviewed)).use {
+            assertTrue(it.stages.any { stage -> stage.stageId == "grayscale_v1" && stage.outcome == "OK" })
+        }
+        assertNull(preferences.correction())
+        publication.accept(document, emptyList())
+        assertNull(preferences.correction())
+        publication.accept(document, listOf(pageId))
+        publication.accept(document, listOf(pageId))
+        assertEquals(listOf("gray"), file.correctionWrites)
+        val reopened = file.reopen()
+        assertEquals(EditorLookCard.GRAY, reopened.correction())
+        val nextId = PageId("00000000-0000-0000-0000-000000000021")
+        val nextSource = SourceId("00000000-0000-0000-0000-000000000022")
+        val nextRecipe = recipe.copy(geometry = GeometryRecipe.None(binding.copy(sourcePixelHash = "b".repeat(64))))
+        val nextPage = page.copy(pageId = nextId, sourceId = nextSource, recipeRevision = 1, recipe = nextRecipe,
+            recipeHash = RecipeCodec.hash(nextRecipe))
+        val nextDraft = AtelierDraftView("new-draft", 2L, null, true, 0, nextId, null, listOf(DocumentPage(nextId, nextSource, 1, 0)))
+        assertTrue(GuidedCorrectionDefaults(reopened::correction).seed(nextDraft, { nextPage }, RecipeCheckpoint { fresh, seeded ->
+            assertEquals(nextPage, fresh)
+            assertEquals(nextRecipe.copy(binary = BinaryRecipe.GrayscaleV1), seeded)
+            SaveRecipeResult.Saved(fresh.pageId, 2, 6, RecipeCodec.hash(seeded))
+        }))
+        assertEquals(legacy, file.values["automatic-recipe-v1"])
+    }
+
+    @Test fun guidedCorrectionRejectsWrongGenerationFallbackAndMissingMethodExecution() = runTest {
+        val request = publicationRequest()
+        val preview = request.copy(generation = publicationGeneration - 1)
+        for ((issued, status, stages) in listOf(
+            Triple(preview, RenderStatus.OK, listOf(StageRecord("grayscale_v1", 1, null, "OK", preview.output.size, preview.output.size, emptyList()))),
+            Triple(request, RenderStatus.DEGRADED, emptyList()),
+            Triple(request, RenderStatus.OK, emptyList()),
+        )) {
+            val file = PreferenceFile()
+            val preferences = file.reopen()
+            val publication = grayPublication(preferences)
+            val size = issued.output.size
+            val renderer = object : RenderCoordinator {
+                override suspend fun render(request: RenderRequest) = RenderResult(issued, status,
+                    RgbImage(size.width, size.height, size.width * 3, ByteArray(size.width * size.height * 3)), stages, emptyList())
+            }
+            publication.observe(renderer).render(issued).close()
+            publication.accept(document, listOf(pageId))
+            assertNull(preferences.correction())
+            assertTrue(file.correctionWrites.isEmpty())
+        }
+    }
+
+    @Test fun laterConfirmationWinsOverAnOlderGuidedPublication() = runTest {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val publication = grayPublication(preferences)
+        publication.observe(realCorrectionRenderer()).render(publicationRequest()).close()
+        preferences.rememberCorrection(preferences.beginCorrectionConfirmation(), EditorLookCard.NATURAL)
+        publication.accept(document, listOf(pageId))
+        assertEquals(EditorLookCard.NATURAL, preferences.correction())
+        assertEquals(listOf("natural"), file.correctionWrites)
+    }
+
+    @Test fun guidedPreferenceFailureDoesNotInvalidateAnExactFinalReceipt() = runTest {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val publication = grayPublication(preferences)
+        publication.observe(realCorrectionRenderer()).render(publicationRequest()).close()
+        file.refuseWrites = true
+        publication.accept(document, listOf(pageId))
+        assertNull(preferences.correction())
+    }
 
     @Test fun aLookTeachesOnlyAfterMatchingApply() = runTest {
         val file = PreferenceFile()
