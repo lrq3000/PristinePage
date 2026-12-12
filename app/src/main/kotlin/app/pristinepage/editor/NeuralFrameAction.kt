@@ -237,7 +237,7 @@ internal class NeuralModelPicker(val service: NeuralPageDetection, val kind: Neu
 }
 
 /** Deliberately separate from the automatic seed and classical buttons. The analysis ticket stays live until the review dialog is answered or the editor invalidates the job. */
-@Composable internal fun NeuralFrameAction(model: NeuralModelPicker, image: OriginalPreviewBitmap, geometry: GeometryRecipe.Perspective, session: EditorSession, enabled: Boolean) {
+@Composable internal fun NeuralFrameAction(model: NeuralModelPicker, image: OriginalPreviewBitmap, geometry: GeometryRecipe, session: EditorSession, enabled: Boolean) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
     var status by remember { mutableStateOf<Availability?>(null) }

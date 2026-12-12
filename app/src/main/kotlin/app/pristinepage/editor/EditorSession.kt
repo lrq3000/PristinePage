@@ -222,6 +222,10 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
 
     internal class FrameAnalysis(val geometry: GeometryRecipe, internal val job: Job?)
 
+    internal fun maySeedGuidedFrame(page: EditablePage, frame: GeometryRecipe, correctionSeedRevision: Long?): Boolean =
+        frame is GeometryRecipe.None && (page.recipeRevision == 1L || page.recipeRevision == correctionSeedRevision) &&
+            (actions as? GuidedEditorActions)?.allowAutomaticFrame?.invoke(page) != false
+
     private fun mayUseFrame(expected: GeometryRecipe): Boolean =
         (expected is GeometryRecipe.None || expected is GeometryRecipe.Perspective) && editable()?.current?.geometry == expected &&
             active && !analysisTransition && !current.value.confirmExit && frameDrag == null && shapeDrag == null && bezierDrag == null

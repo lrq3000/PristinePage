@@ -69,6 +69,7 @@ internal data class AtelierCaptureState(
     val recoveredSelectedNotice: SelectedAtelierNotice? = null,
     val unavailableCorrection: EditorLookCard? = null,
     val correctionSeedRevision: Long? = null,
+    val outlineHint: GuidedOutlineHint? = null,
 ) {
     fun withImportResults(batch: ImportSessionId, results: List<IngestResult>): AtelierCaptureState =
         copy(importIssues = results.mapIndexedNotNull { index, result ->
@@ -99,20 +100,20 @@ internal class AtelierCaptureViewModel(
     private var frozenSelectedSave: ApplicationServices.AtelierSave? = null
     private val selectedCompletion = SelectedAtelierCompletion()
     private var batchJob: Job? = null
-    private var guidedCorrection: GuidedCorrectionDefaults? = null
+    private var guidedDefaults: GuidedIntakeDefaults? = null
     private data class PendingDefaultSave(val input: ApplicationServices.AtelierSave, val batch: BatchRunResult? = null)
     private data class CheckpointedCorrection(val draftId: String, val generation: Long, val intent: GuidedCorrectionCheckpoint)
     fun acknowledgeSave() { if (!current.value.open) current.value = AtelierCaptureState() }
 
     fun open(issuedAt: LibraryActivation, title: String, target: DocumentSummary?, selectedFolder: Boolean = false) {
         if (current.value.open) return
-        guidedCorrection = null
+        guidedDefaults = null
         current.value = AtelierCaptureState(open = true, activation = issuedAt, selectedFolder = selectedFolder)
         run {
             val opened = if (selectedFolder) services.openSelectedAtelier(issuedAt, title, target)
                 else services.openDefaultAtelier(issuedAt, title, target)
             // Without the issuing in-process acquisition, a retained draft does not prove which choices were automatic.
-            if (!opened.needsResume) guidedCorrection = GuidedCorrectionDefaults { automaticRecipes?.correction() }
+            if (!opened.needsResume) guidedDefaults = GuidedIntakeDefaults(automaticRecipes)
             val frozen = opened.frozen
             if (frozen != null) {
                 frozenSelectedSave = if (frozen.canOfferSave) ApplicationServices.AtelierSave(issuedAt, frozen.draft, frozen.reviewed) else null
@@ -420,11 +421,15 @@ internal class AtelierCaptureViewModel(
             withSkipRecovery(recover = {
                 current.value = current.value.copy(resumeChoice = true)
             }) {
-                val changed = guidedCorrection?.seed(finished, load = { loadDraftPage(issuedAt, finished, it) },
+                val prepared = guidedDefaults?.finish(finished, load = { loadDraftPage(issuedAt, finished, it) },
                     checkpoint = RecipeCheckpoint { page, recipe ->
                         checkpointDraft(issuedAt, finished, page.pageId, page.recipeRevision, recipe)
-                    }) == true
-                show(issuedAt, if (changed) refreshDraft(issuedAt, finished) else finished)
+                    }, refresh = { refreshDraft(issuedAt, finished) },
+                    analyzer = BatchPreviewAnalyzer(
+                        render = { _, request -> renderBatchPreview(issuedAt, finished, request) },
+                        guidedFrameBudget = services.budget,
+                    ))
+                show(issuedAt, prepared ?: finished)
             }
         }
     }
@@ -519,7 +524,7 @@ internal class AtelierCaptureViewModel(
 
     // One new page gives a single unambiguous method. A recovered draft does not carry in-process choice ownership.
     private fun canLearnGuidedCorrection(draft: AtelierDraftView): Boolean =
-        guidedCorrection != null && draft.target == null && draft.pages.size == 1
+        guidedDefaults != null && draft.target == null && draft.pages.size == 1
 
     private fun AtelierDraftView.bindCorrection(intent: GuidedCorrectionCheckpoint?): CheckpointedCorrection? =
         intent?.let { CheckpointedCorrection(id, generation, it) }
@@ -665,26 +670,27 @@ internal class AtelierCaptureViewModel(
             unconfirmedSave = null
             frozenSelectedSave = null
             dispatched = null
-            guidedCorrection = null
+            guidedDefaults = null
             current.value = AtelierCaptureState()
         }
     }
 
     private suspend fun show(issuedAt: LibraryActivation, view: AtelierDraftView, correction: CheckpointedCorrection? = null) {
         val selected = view.selected
-        val editor = if (view.editing && selected != null) {
-            val page = loadDraftPage(issuedAt, view, selected)
+        val page = if (view.editing && selected != null) loadDraftPage(issuedAt, view, selected) else null
+        val editor = if (page != null) {
             val selectedFolder = current.value.selectedFolder
             val renderer = object : RenderCoordinator {
                 override suspend fun render(request: RenderRequest) = if (selectedFolder) {
                     services.useSelectedAtelier { render(issuedAt, view, request) }
                 } else services.renderDefaultAtelier(issuedAt, view, request)
             }
-            EditorSession(page.documentId.value, selected.value, object : GuidedEditorActions {
+            EditorSession(page.documentId.value, page.pageId.value, object : GuidedEditorActions {
                 override val retainGuidedCorrection = canLearnGuidedCorrection(view)
                 override val initialGuidedCorrection = correction?.takeIf {
                     current.value.activation == issuedAt && it.draftId == view.id && it.generation == view.generation
                 }?.intent
+                override val allowAutomaticFrame = guidedDefaults?.let { it::allowsAutomaticFrame }
 
                 override suspend fun load(documentId: DocumentId, pageId: PageId) =
                     loadDraftPage(issuedAt, view, pageId, selectedFolder)
@@ -694,8 +700,9 @@ internal class AtelierCaptureViewModel(
         } else null
         val old = current.value.editor
         current.value = current.value.copy(draft = view, editor = editor,
-            unavailableCorrection = guidedCorrection?.unavailableLook(selected),
-            correctionSeedRevision = guidedCorrection?.seededRevision(selected))
+            unavailableCorrection = guidedDefaults?.correction?.unavailableLook(selected),
+            correctionSeedRevision = guidedDefaults?.correction?.seededRevision(selected),
+            outlineHint = guidedDefaults?.outlineHint(page))
         old?.close()
     }
 

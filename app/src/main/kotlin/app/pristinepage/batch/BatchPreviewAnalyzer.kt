@@ -82,6 +82,7 @@ internal class BatchPreviewAnalyzer(
     private val neural: NeuralQuadProbe? = null,
     private val osdAvailable: Boolean = false,
     private val curveBudget: ImageAllocationBudget? = null,
+    private val guidedFrameBudget: ImageAllocationBudget? = null,
 ) : SourceAnalyzer {
     override suspend fun analyze(page: EditablePage, choices: AutomaticRecipe): SourceAnalysis? = analyze(page, choices, 0)
 
@@ -125,11 +126,17 @@ internal class BatchPreviewAnalyzer(
         }
         return result.use { rendered ->
             val image = rendered.image ?: return@use null
-            if (curveBudget != null && (rendered.request != request ||
+            if ((curveBudget != null || guidedFrameBudget != null) && (rendered.request != request ||
                     image.width != output.size.width || image.height != output.size.height)) {
                 throw SourceAnalysisFailure(BatchPageNote.PROCESSING_FAILED)
             }
-            withContext(Dispatchers.Default) { analyzePreview(page, choices, image) }
+            // The retained render already owns the RGB charge. Reserve the detector and packed sampling grid together.
+            val permit = try {
+                guidedFrameBudget?.reserve(AtelierEdgeDetector.workspaceBytes() + GEOMETRY_SAMPLE_EDGE * GEOMETRY_SAMPLE_EDGE * 4L)
+            } catch (failure: RepositoryFailure) {
+                throw SourceAnalysisFailure(noteFor(failure.error.code), failure)
+            }
+            permit.use { withContext(Dispatchers.Default) { analyzePreview(page, choices, image) } }
         }
     }
 

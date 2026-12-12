@@ -13,6 +13,7 @@ interface EditorActions {
 internal interface GuidedEditorActions : EditorActions {
     val retainGuidedCorrection: Boolean
     val initialGuidedCorrection: GuidedCorrectionCheckpoint?
+    val allowAutomaticFrame: ((EditablePage) -> Boolean)? get() = null
 }
 
 /** A live wizard may hand this to its replacement editor only for the exact privately accepted page. */

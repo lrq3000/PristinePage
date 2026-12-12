@@ -136,8 +136,16 @@ import kotlinx.coroutines.withTimeoutOrNull
             Box(Modifier.weight(1f)) {
                 key(editor, draft.step) {
                     PageEditorScreen(loadOriginal = loadOriginal, guidedStep = draft.step,
-                        guidedBusy = state.busy || state.saveNeedsCheck || confirmExit || confirmSkip,
-                        guidedCorrectionSeedRevision = state.correctionSeedRevision)
+                         guidedBusy = state.busy || state.saveNeedsCheck || confirmExit || confirmSkip,
+                        guidedCorrectionSeedRevision = state.correctionSeedRevision,
+                        guidedOutlineMessage = when (state.outlineHint) {
+                            GuidedOutlineHint.NO_EDGES -> R.string.atelier_frame_no_edges
+                            GuidedOutlineHint.UNAVAILABLE -> R.string.atelier_remembered_outline_unavailable
+                            GuidedOutlineHint.NEURAL_REVIEW -> R.string.atelier_remembered_neural_outline
+                            GuidedOutlineHint.UNKNOWN -> R.string.atelier_remembered_outline_unknown
+                            null -> null
+                        },
+                        guidedNeuralOutline = state.outlineHint == GuidedOutlineHint.NEURAL_REVIEW)
                         .Content(editor, ::askBeforeLeaving)
                 }
             }

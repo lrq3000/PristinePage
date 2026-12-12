@@ -76,6 +76,7 @@ import kotlin.math.roundToInt
     onSourceReady: (suspend (android.graphics.Bitmap) -> Unit)? = null,
     curveRequest: RenderRequest? = null,
     modelPicker: NeuralModelPicker? = null,
+    neuralOnWholeImage: Boolean = false,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val load by rememberUpdatedState(loadOriginal)
@@ -278,7 +279,12 @@ import kotlin.math.roundToInt
             }
         }
     }
-    if (geometry !is GeometryRecipe.Perspective) return
+    if (geometry !is GeometryRecipe.Perspective) {
+        if (neuralOnWholeImage && geometry is GeometryRecipe.None && modelPicker != null) {
+            key(image, geometry, session) { NeuralFrameAction(modelPicker, image, geometry, session, enabled) }
+        }
+        return
+    }
     Button(enabled = enabled && !finding && !findingCurve, onClick = {
         val bitmap = image.bitmap
         val expected = geometry
