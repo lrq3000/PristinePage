@@ -1,0 +1,19 @@
+# Remembered scan methods — Correction host checkpoint
+
+T-09 / REMEMBER-METHODS-01-A targets `main` from `370a397cbf40120390ba95be2488da78bc0a6d76`. This branch-only checkpoint covers confirmed Apply in a reopened editor and reuse in the ordinary next guided scan. The complete remembered-methods feature remains open.
+
+## What changed
+
+- The existing private automatic-preferences owner stores one bounded Correction Look ID after the editor accepts the exact current save receipt. A successful current Result is required for remembering; Apply keeps its existing admission and can succeed without it. A preference write failure does not invalidate the page save. Confirmation order prevents an older late acceptance from overwriting a newer one.
+- The guided draft captures the confirmed ID once at Finish importing. It maps the ID through the existing Look preset, then uses the existing render-checked private recipe checkpoint for each fresh page. The source, geometry and already-saved pages are preserved. A Correction-only checkpoint does not suppress initial frame detection. A definite render refusal leaves that page's recipe intact and names the remembered Look in Correction; it does not replace the preference.
+- With no confirmed Correction, the guided flow keeps its existing No enhancement recipe and ordinary frame seed. Automatic batch import still consumes the legacy batch recipe, whose historical default is White paper; an existing tuned record is neither migrated nor rewritten by Correction learning. Existing geometry selection's legacy callback remains in place for the later geometry slice. No recipe encoding, original, schema, OCR settings or scheduling, export contract, build configuration or app version changed.
+
+## Host evidence and limits
+
+- Strict-offline RED: `:app:testDebugUnitTest --tests *EditorAutomaticChoiceTest` executed seven tests with five expected assertion failures: `aLookTeachesOnlyAfterMatchingApply`, `discardingALookDoesNotTeach`, `failedOrMismatchedSaveDoesNotTeach`, `aLateSaveAfterClosingTheEditorDoesNotTeach` and `failedCurrentPreviewDoesNotTeachOrBlockAnOtherwiseAcceptedLookSave`. A preceding daemon handshake failure reached no tests.
+- Strict-offline GREEN: `:app:testDebugUnitTest` executed 445 cases with zero failures, errors or skips, including all 11 `EditorAutomaticChoiceTest` cases. The added cases cover a new preference owner and distinct new source, preset-default strength, preservation of legacy bytes, newer-over-older result ordering, preference write refusal, and a named unavailable provider. Commands used the pinned Gradle 9.3.1 distribution, existing exact offline stage, strict verification, and four workers. No APK was assembled.
+- The JVM cases use the real editor, preview scheduler, automatic-preference code and guided seeding helper, with controlled repository, renderer and platform preference storage. They do not prove Android filesystem preference persistence, the Files/Gallery/camera journey, native model behavior or visual quality. With no exact successful Result yet, a Look-only Apply can save the page without teaching the preference. Algorithms whose existing contract returns a successful identity result are still treated as successful execution.
+
+## Next
+
+Independent review of the exact candidate should cover the confirmed editor receipt, stale-result and comparison proof, initial frame eligibility, and guarded private checkpoint. The next implementation slice should retain deliberate guided intent only to verified final publication, then add independent orientation, outline and shape choices, automatic/album batch and Settings consumers. The eventual device witness is a synthetic Files save, cold app reopen, a different page with all chosen methods and fresh page controls, plus unchanged first page and OCR defaults, cancel and named unavailability.

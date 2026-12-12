@@ -15,7 +15,7 @@ import app.pristinepage.batch.NeuralProbe
 import app.pristinepage.batch.NeuralQuadProbe
 import app.pristinepage.batch.RecipeCheckpoint
 import app.pristinepage.image.provider.NeuralPageDetection
-import app.pristinepage.editor.EditorAutomaticChoice
+import app.pristinepage.editor.EditorLookCard
 import app.pristinepage.core.pipeline.PointPx
 import app.pristinepage.core.pipeline.QuadPx
 import app.pristinepage.core.pipeline.Recipe
@@ -60,6 +60,8 @@ internal data class AtelierCaptureState(
     val batchMode: Boolean = false,
     val batch: BatchRunState? = null,
     val batchCanceled: Boolean = false,
+    val unavailableCorrection: EditorLookCard? = null,
+    val correctionSeedRevision: Long? = null,
 ) {
     fun withImportResults(batch: ImportSessionId, results: List<IngestResult>): AtelierCaptureState =
         copy(importIssues = results.mapIndexedNotNull { index, result ->
@@ -89,14 +91,18 @@ internal class AtelierCaptureViewModel(
     private var unconfirmedSave: ApplicationServices.AtelierSave? = null
     private var frozenSelectedSave: ApplicationServices.AtelierSave? = null
     private var batchJob: Job? = null
+    private var guidedCorrection: GuidedCorrectionDefaults? = null
     fun acknowledgeSave() { if (!current.value.open) current.value = AtelierCaptureState() }
 
     fun open(issuedAt: LibraryActivation, title: String, target: DocumentSummary?, selectedFolder: Boolean = false) {
         if (current.value.open) return
+        guidedCorrection = null
         current.value = AtelierCaptureState(open = true, activation = issuedAt, selectedFolder = selectedFolder)
         run {
             val opened = if (selectedFolder) services.openSelectedAtelier(issuedAt, title, target)
                 else services.openDefaultAtelier(issuedAt, title, target)
+            // Without the issuing in-process acquisition, a retained draft does not prove which choices were automatic.
+            if (!opened.needsResume) guidedCorrection = GuidedCorrectionDefaults { automaticRecipes?.correction() }
             val frozen = opened.frozen
             if (frozen != null) {
                 frozenSelectedSave = if (frozen.canOfferSave) ApplicationServices.AtelierSave(issuedAt, frozen.draft, frozen.reviewed) else null
@@ -395,7 +401,19 @@ internal class AtelierCaptureViewModel(
     fun finish() {
         val draft = current.value.draft ?: return
         if (current.value.photoNeedsRefresh) return
-        run { issuedAt -> show(issuedAt, useDraft({ finish(issuedAt, draft) }) { services.finishDefaultAtelier(issuedAt, draft) }) }
+        run { issuedAt ->
+            val finished = useDraft({ finish(issuedAt, draft) }) { services.finishDefaultAtelier(issuedAt, draft) }
+            current.value = current.value.copy(draft = finished)
+            withSkipRecovery(recover = {
+                current.value = current.value.copy(resumeChoice = true)
+            }) {
+                val changed = guidedCorrection?.seed(finished, load = { loadDraftPage(issuedAt, finished, it) },
+                    checkpoint = RecipeCheckpoint { page, recipe ->
+                        checkpointDraft(issuedAt, finished, page.pageId, page.recipeRevision, recipe)
+                    }) == true
+                show(issuedAt, if (changed) refreshDraft(issuedAt, finished) else finished)
+            }
+        }
     }
 
     fun skipPerspective() {
@@ -592,6 +610,7 @@ internal class AtelierCaptureViewModel(
             unconfirmedSave = null
             frozenSelectedSave = null
             dispatched = null
+            guidedCorrection = null
             current.value = AtelierCaptureState()
         }
     }
@@ -612,10 +631,12 @@ internal class AtelierCaptureViewModel(
                 override suspend fun save(pageId: PageId, expectedRevision: Long, recipe: Recipe) =
                     checkpointDraft(issuedAt, view, pageId, expectedRevision, recipe, selectedFolder)
             }, renderer, viewModelScope, RenderedPreviewBitmapLoader(services.budget), services.budget,
-                onAutomaticChoice = ::rememberAutomaticChoice).also { it.setActive(false) }
+                onAutomaticGeometryChoice = { automaticRecipes?.rememberGeometry(it) }).also { it.setActive(false) }
         } else null
         val old = current.value.editor
-        current.value = current.value.copy(draft = view, editor = editor)
+        current.value = current.value.copy(draft = view, editor = editor,
+            unavailableCorrection = guidedCorrection?.unavailableLook(selected),
+            correctionSeedRevision = guidedCorrection?.seededRevision(selected))
         old?.close()
     }
 
@@ -663,13 +684,6 @@ internal class AtelierCaptureViewModel(
         selectedFolder: Boolean = current.value.selectedFolder,
     ): SaveRecipeResult = useDraft({ checkpoint(issuedAt, draft, page, revision, recipe) }, selectedFolder) {
         services.checkpointDefaultAtelier(issuedAt, draft, page, revision, recipe)
-    }
-
-    private fun rememberAutomaticChoice(choice: EditorAutomaticChoice) {
-        when (choice) {
-            is EditorAutomaticChoice.Appearance -> automaticRecipes?.rememberAppearance(choice.recipe)
-            is EditorAutomaticChoice.Geometry -> automaticRecipes?.rememberGeometry(choice.choice)
-        }
     }
 
     override fun onCleared() { batchJob?.cancel(); current.value.editor?.close() }

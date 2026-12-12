@@ -129,9 +129,15 @@ import kotlinx.coroutines.withTimeoutOrNull
                 }
             }
             state.error?.let { Text(acquisitionError(it), color = MaterialTheme.colorScheme.error) }
+            state.unavailableCorrection?.takeIf { draft.step == 2 }?.let {
+                Text(stringResource(R.string.atelier_remembered_correction_unavailable, stringResource(it.label)),
+                    modifier = Modifier.padding(horizontal = 12.dp))
+            }
             Box(Modifier.weight(1f)) {
                 key(editor, draft.step) {
-                    PageEditorScreen(loadOriginal = loadOriginal, guidedStep = draft.step, guidedBusy = state.busy || state.saveNeedsCheck || confirmExit || confirmSkip)
+                    PageEditorScreen(loadOriginal = loadOriginal, guidedStep = draft.step,
+                        guidedBusy = state.busy || state.saveNeedsCheck || confirmExit || confirmSkip,
+                        guidedCorrectionSeedRevision = state.correctionSeedRevision)
                         .Content(editor, ::askBeforeLeaving)
                 }
             }

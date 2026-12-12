@@ -1,29 +1,47 @@
 package app.pristinepage.batch
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.core.content.edit
-import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.recipe.AutomaticGeometryChoice
 import app.pristinepage.core.recipe.AutomaticOrientationChoice
 import app.pristinepage.core.recipe.AutomaticRecipe
 import app.pristinepage.core.recipe.AutomaticRecipeCodec
+import app.pristinepage.editor.EditorLookCard
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Process-owned memory of the last confirmed automatic stage choices.
+ * Process-owned memory of automatic scan choices. The historical batch recipe is separate from confirmed defaults.
  *
  * It stores no photo, title, source binding, page point or picker reference. A malformed or future stored value falls
  * back to the documented defaults; it is not silently repaired or overwritten until the next real choice.
  */
-class AutomaticRecipePreferences(context: Context, name: String = "pristinepage.automatic.v1") {
-    private val storage = context.applicationContext.getSharedPreferences(name, Context.MODE_PRIVATE)
+class AutomaticRecipePreferences internal constructor(private val storage: SharedPreferences) {
+    constructor(context: Context, name: String = "pristinepage.automatic.v1") :
+        this(context.applicationContext.getSharedPreferences(name, Context.MODE_PRIVATE))
+
     private val current = MutableStateFlow(read(try { storage.getString(KEY, null) } catch (_: RuntimeException) { null }))
     val recipe = current.asStateFlow()
+    private var nextCorrectionConfirmation = 0L
+    private var lastAcceptedCorrectionConfirmation = 0L
 
     fun load(): AutomaticRecipe = current.value
 
-    fun rememberAppearance(saved: Recipe) = update { it.rememberAppearance(saved) }
+    internal fun correction(): EditorLookCard? {
+        val id = try { storage.getString(CORRECTION_KEY, null) } catch (_: RuntimeException) { null }
+        return EditorLookCard.entries.firstOrNull { it.id == id }
+    }
+
+    @Synchronized internal fun beginCorrectionConfirmation(): Long = ++nextCorrectionConfirmation
+
+    @Synchronized internal fun rememberCorrection(confirmation: Long, look: EditorLookCard) {
+        // A newer verified confirmation fences older asynchronous saves, even if storing this preference is refused.
+        if (confirmation <= lastAcceptedCorrectionConfirmation || confirmation > nextCorrectionConfirmation) return
+        lastAcceptedCorrectionConfirmation = confirmation
+        try { storage.edit { putString(CORRECTION_KEY, look.id) } }
+        catch (_: RuntimeException) { /* A committed page remains saved when the convenience preference cannot be written. */ }
+    }
 
     fun rememberGeometry(choice: AutomaticGeometryChoice) = update { it.withGeometry(choice) }
 
@@ -52,5 +70,6 @@ class AutomaticRecipePreferences(context: Context, name: String = "pristinepage.
 
     private companion object {
         const val KEY = "automatic-recipe-v1"
+        const val CORRECTION_KEY = "confirmed-correction-v1"
     }
 }

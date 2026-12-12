@@ -94,7 +94,6 @@ class EditorViewModel(
                             }
                             throw failure
                         }
-                        if (result is SaveRecipeResult.Saved) automaticRecipes?.rememberAppearance(recipe)
                         return EditorSaveCandidate(result, requireOwner = ::requireOwner, onAbandoned = delivery::abandon, onAccepted = {
                             if (activation != issuing.issuedAt) {
                                 val next = issuing.copy(issuedAt = activation)
@@ -110,7 +109,7 @@ class EditorViewModel(
                 }
                 val editor = EditorSession(identity.documentId.value, identity.pageId.value, actions, renderer, viewModelScope,
                      RenderedPreviewBitmapLoader(services.budget), services.budget, { album, pages -> onPagesSaved(live.issuedAt, album, pages) },
-                     onAutomaticChoice = ::rememberAutomaticChoice)
+                     onAutomaticGeometryChoice = { automaticRecipes?.rememberGeometry(it) }, correctionPreferences = automaticRecipes)
                 owningEditor = editor
                 // Construction can begin guarded metadata loading, but rendering belongs to a STARTED composition, not an invisible retained ViewModel.
                 editor.setActive(false)
@@ -121,13 +120,6 @@ class EditorViewModel(
             } catch (canceled: CancellationException) { throw canceled }
             catch (failure: RepositoryFailure) { failed(attempt, previousIdentity ?: identity, failure.error) }
             catch (_: Exception) { failed(attempt, previousIdentity ?: identity, OperationError(OperationErrorCode.STORAGE_FAILED, true, "editor_open_failed", identity.pageId.value)) }
-        }
-    }
-
-    private fun rememberAutomaticChoice(choice: EditorAutomaticChoice) {
-        when (choice) {
-            is EditorAutomaticChoice.Appearance -> automaticRecipes?.rememberAppearance(choice.recipe)
-            is EditorAutomaticChoice.Geometry -> automaticRecipes?.rememberGeometry(choice.choice)
         }
     }
 

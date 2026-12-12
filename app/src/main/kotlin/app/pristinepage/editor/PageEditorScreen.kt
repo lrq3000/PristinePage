@@ -66,6 +66,7 @@ class PageEditorScreen(
     private val savedOcr: SavedPageOcrReader? = null,
     private val showOcrDiagnostics: Boolean = false,
     private val allowSave: Boolean = true,
+    private val guidedCorrectionSeedRevision: Long? = null,
 ) : EditorContent {
     @Composable override fun Content(session: EditorSession, onExit: () -> Unit) {
         val modelPicker = rememberNeuralModelPicker()
@@ -264,7 +265,9 @@ class PageEditorScreen(
                 seedFeedback?.let { label -> Text(stringResource(label)) }
                 val page = state.page
                 val frame = it.geometry
-                val seed = guidedStep == 0 && !seedAttempted && page?.recipeRevision == 1L && frame is GeometryRecipe.None
+                // A verified, automatic Correction checkpoint has not touched the frame.
+                val initialFrame = page != null && (page.recipeRevision == 1L || page.recipeRevision == guidedCorrectionSeedRevision)
+                val seed = guidedStep == 0 && !seedAttempted && initialFrame && frame is GeometryRecipe.None
                 if (!session.previewBindingSuspended(state) && page != null && loadOriginal != null &&
                     (frame is GeometryRecipe.Perspective || frame is GeometryRecipe.ManualCurve || frame is GeometryRecipe.ManualCurveFourSides ||
                         frame is GeometryRecipe.Bezier || seed)) {
