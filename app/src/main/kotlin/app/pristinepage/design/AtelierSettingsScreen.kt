@@ -16,18 +16,43 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import app.pristinepage.R
+import app.pristinepage.batch.AutomaticRecipePreferences
 import app.pristinepage.core.ocr.OcrLayout
+import app.pristinepage.core.recipe.GcdrNetGc
 import app.pristinepage.data.model.AlbumOrder
+import app.pristinepage.editor.EditorLookCard
+import app.pristinepage.image.provider.ProviderAppearanceRuntime
 import app.pristinepage.library.AlbumTitleTemplate
 import app.pristinepage.library.defaultAlbumTitle
 import app.pristinepage.library.label
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+
+internal class CorrectionDefaultSettings(private val preferences: AutomaticRecipePreferences) {
+    val saved = preferences.correctionSetting
+
+    // The Settings choice is a method; the editor's light and medium strengths remain per-page controls.
+    fun choices(neuralReady: Boolean): List<EditorLookCard> =
+        EditorLookCard.entries.filter { !it.neural || (neuralReady && it == EditorLookCard.NEURAL_MEDIUM) }
+
+    fun select(look: EditorLookCard, neuralReady: Boolean): Boolean =
+        look in choices(neuralReady) && preferences.setCorrectionFromSettings(look)
+}
 
 internal enum class SettingsPage(val title: Int, val parent: SettingsPage?) {
     ROOT(R.string.atelier_settings, null),
@@ -37,11 +62,15 @@ internal enum class SettingsPage(val title: Int, val parent: SettingsPage?) {
     TITLE(R.string.carnet_title_template, HOME),
     OCR_LANGUAGES(R.string.settings_ocr_languages, OCR),
     LIBRARY_STORAGE(R.string.settings_library_storage, ROOT),
+    SCAN_DEFAULTS(R.string.settings_scan_defaults, ROOT),
 }
 
 @Composable
 internal fun AtelierSettingsScreen(page: SettingsPage, preferences: AtelierPreferences, ocrReady: Boolean,
-    libraryStorage: (@Composable () -> Unit)? = null, navigate: (SettingsPage?) -> Unit) {
+    libraryStorage: (@Composable () -> Unit)? = null,
+    scanDefaults: (@Composable () -> Unit)? = null,
+    navigate: (SettingsPage?) -> Unit,
+) {
     val settings by preferences.settings.collectAsStateWithLifecycle()
     val back = { navigate(page.parent) }
     val ocrStatus = if (ocrReady) R.string.settings_ocr_offline else R.string.settings_ocr_not_ready
@@ -61,9 +90,11 @@ internal fun AtelierSettingsScreen(page: SettingsPage, preferences: AtelierPrefe
                 when (page) {
                     SettingsPage.ROOT -> {
                         listOf(SettingsPage.HOME, SettingsPage.CAMERA, SettingsPage.OCR).forEach { SettingsLink(it, navigate) }
+                        if (scanDefaults != null) SettingsLink(SettingsPage.SCAN_DEFAULTS, navigate)
                         if (libraryStorage != null) SettingsLink(SettingsPage.LIBRARY_STORAGE, navigate)
                     }
                     SettingsPage.LIBRARY_STORAGE -> libraryStorage?.invoke()
+                    SettingsPage.SCAN_DEFAULTS -> scanDefaults?.invoke()
                     SettingsPage.HOME -> {
                         SettingsLink(SettingsPage.TITLE, navigate, tag = "carnet-title-template")
                         SettingsHeading(R.string.atelier_sort)
@@ -139,6 +170,51 @@ internal fun AtelierSettingsScreen(page: SettingsPage, preferences: AtelierPrefe
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ScanDefaultSettings(preferences: AutomaticRecipePreferences, appearance: ProviderAppearanceRuntime?) {
+    val settings = remember(preferences) { CorrectionDefaultSettings(preferences) }
+    val saved by settings.saved.collectAsStateWithLifecycle()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var neuralReady by remember(appearance) { mutableStateOf<Boolean?>(null) }
+    var writeRefused by remember { mutableStateOf(false) }
+    LaunchedEffect(lifecycle, appearance) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            neuralReady = null
+            neuralReady = try {
+                withContext(Dispatchers.IO) {
+                    val job = currentCoroutineContext()
+                    appearance != null && appearance.reference == GcdrNetGc.reference &&
+                        appearance.availability { job.ensureActive() } == ProviderAppearanceRuntime.Availability.READY
+                }
+            } catch (canceled: CancellationException) { throw canceled }
+            catch (_: Exception) { false }
+        }
+    }
+    val selected = if (saved?.neural == true) EditorLookCard.NEURAL_MEDIUM else saved ?: EditorLookCard.NONE
+    SettingsHeading(R.string.editor_looks)
+    Text(stringResource(R.string.settings_correction_help), style = MaterialTheme.typography.bodySmall)
+    if (neuralReady != true && (selected.neural || neuralReady == false)) {
+        val status = when {
+            neuralReady == null -> R.string.settings_correction_checking_saved_neural
+            selected.neural -> R.string.settings_correction_saved_neural_unavailable
+            else -> R.string.settings_correction_neural_unavailable
+        }
+        Text(stringResource(status), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall)
+    }
+    if (writeRefused) {
+        Text(stringResource(R.string.settings_correction_save_failed), Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            color = MaterialTheme.colorScheme.error)
+    }
+    Column(Modifier.selectableGroup()) {
+        for (look in settings.choices(neuralReady == true)) {
+            val label = if (look.neural) R.string.settings_correction_neural else look.label
+            SettingsRadio(label, selected == look, "settings-correction-${look.id}") {
+                writeRefused = !settings.select(look, neuralReady == true)
             }
         }
     }

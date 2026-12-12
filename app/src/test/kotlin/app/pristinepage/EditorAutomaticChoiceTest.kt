@@ -33,6 +33,7 @@ import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.model.SaveRecipeResult
 import app.pristinepage.data.model.SourceId
 import app.pristinepage.data.repository.AtelierDraftView
+import app.pristinepage.design.CorrectionDefaultSettings
 import app.pristinepage.editor.EditorActions
 import app.pristinepage.editor.EditorLookCard
 import app.pristinepage.editor.EditorLooks
@@ -882,6 +883,85 @@ class EditorAutomaticChoiceTest {
         assertEquals(EditorLookCard.NATURAL, file.reopen().correction())
         older.close()
         newer.close()
+    }
+
+    @Test fun explicitSettingsMethodSurvivesReopeningAndSeedsOnlyTheFreshMethod() = runTest {
+        val legacy = AutomaticRecipe.DEFAULT.rememberAppearance(recipe.copy(appearance = AppearanceRecipe.PaperGainV1(strength = .37)))
+        val legacyBytes = AutomaticRecipeCodec.encode(legacy).decodeToString()
+        val file = PreferenceFile(mutableMapOf("automatic-recipe-v1" to legacyBytes))
+        val settings = CorrectionDefaultSettings(file.reopen())
+        assertNull(settings.saved.value)
+        assertTrue(settings.select(EditorLookCard.NEURAL_MEDIUM, neuralReady = true))
+        assertEquals(EditorLookCard.NEURAL_MEDIUM, settings.saved.value)
+        assertEquals(mapOf("automatic-recipe-v1" to legacyBytes, "confirmed-correction-v1" to "neural-medium"), file.values)
+
+        val freshGeometry = GeometryRecipe.None(binding.copy(sourcePixelHash = "b".repeat(64)), outputQuarterTurns = 1)
+        val freshRecipe = recipe.copy(geometry = freshGeometry)
+        val fresh = page.copy(recipeRevision = 1, recipe = freshRecipe, recipeHash = RecipeCodec.hash(freshRecipe))
+        val draft = AtelierDraftView("new-draft", 2L, null, true, 0, pageId, null, listOf(DocumentPage(pageId, sourceId, 1, 0)))
+        val reopened = file.reopen()
+        assertEquals(legacy, reopened.load())
+        assertEquals(EditorLookCard.NEURAL_MEDIUM, CorrectionDefaultSettings(reopened).saved.value)
+        val wizard = GuidedCorrectionDefaults(reopened::correction)
+        assertTrue(wizard.seed(draft, { fresh }, RecipeCheckpoint { current, seeded ->
+            assertEquals(fresh, current)
+            assertEquals(fresh.recipe.geometry, seeded.geometry)
+            assertNull(seeded.binary)
+            assertNull(seeded.detail)
+            assertNull(seeded.denoise)
+            val appearance = seeded.appearance as AppearanceRecipe.ProviderAppearanceV1
+            assertTrue(GcdrNetGc.supports(appearance))
+            assertEquals(.50, appearance.strength, 0.0)
+            SaveRecipeResult.Saved(pageId, 2, 6, RecipeCodec.hash(seeded))
+        }))
+    }
+
+    @Test fun settingsDecisionFencesAnInFlightResultAndAllowsLaterConfirmedUse() = runTest {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val settings = CorrectionDefaultSettings(preferences)
+        val renderer = HeldGrayRenderer()
+        val older = session(this, preferences, renderer = renderer)
+        advanceUntilIdle()
+        older.chooseLook("gray")
+        runCurrent()
+        older.apply()
+        runCurrent()
+        assertEquals(8L, older.state.value.page?.recipeRevision)
+        val pending = renderer.attempts.last()
+        assertEquals(8L, pending.request.recipeRevision)
+
+        assertTrue(settings.select(EditorLookCard.NONE, neuralReady = false))
+        pending.completion.complete(RenderStatus.OK)
+        advanceUntilIdle()
+        assertEquals(listOf("none"), file.correctionWrites)
+        assertEquals(EditorLookCard.NONE, file.reopen().correction())
+        older.close()
+
+        val later = session(this, preferences)
+        advanceUntilIdle()
+        later.chooseLook("natural")
+        advanceUntilIdle()
+        later.apply()
+        advanceUntilIdle()
+        assertEquals(listOf("none", "natural"), file.correctionWrites)
+        assertEquals(EditorLookCard.NATURAL, settings.saved.value)
+        later.close()
+    }
+
+    @Test fun settingsKeepAnUnavailableSavedChoiceAndRefuseUnsupportedOrFailedWrites() {
+        val file = PreferenceFile(mutableMapOf("confirmed-correction-v1" to "neural-light"))
+        val settings = CorrectionDefaultSettings(file.reopen())
+        assertTrue(EditorLookCard.NONE in settings.choices(neuralReady = false))
+        assertFalse(settings.choices(neuralReady = false).any { it.neural })
+        assertEquals(listOf(EditorLookCard.NEURAL_MEDIUM), settings.choices(neuralReady = true).filter { it.neural })
+        assertEquals(EditorLookCard.NEURAL_LIGHT, settings.saved.value)
+        assertFalse(settings.select(EditorLookCard.NEURAL_MEDIUM, neuralReady = false))
+        file.refuseWrites = true
+        assertFalse(settings.select(EditorLookCard.PAPER, neuralReady = false))
+        assertEquals(EditorLookCard.NEURAL_LIGHT, settings.saved.value)
+        assertEquals("neural-light", file.values["confirmed-correction-v1"])
+        assertTrue(file.correctionWrites.isEmpty())
     }
 
     @Test fun refusingThePreferenceWriteDoesNotFailPageApply() = runTest {

@@ -47,6 +47,7 @@ import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.design.CarnetTheme
 import app.pristinepage.design.AtelierSettingsScreen
+import app.pristinepage.design.ScanDefaultSettings
 import app.pristinepage.design.SettingsPage
 import app.pristinepage.editor.EditorIdentity
 import app.pristinepage.editor.EditorViewModel
@@ -293,6 +294,9 @@ class MainActivity : ComponentActivity() {
                  AtelierSettingsScreen(checkNotNull(settingsPage), app.atelierPreferences, ocrReady,
                       libraryStorage = {
                             LibraryStorageSettings(storage, backup, library.activation, library.settingsReconnectAt)
+                      },
+                      scanDefaults = {
+                            ScanDefaultSettings(app.automaticRecipes, services.providerAppearanceRuntime())
                       }) {
                       if (storageState.busy) return@AtelierSettingsScreen
                       if (settingsPage == SettingsPage.LIBRARY_STORAGE && it != SettingsPage.LIBRARY_STORAGE) storage.cancelReview()

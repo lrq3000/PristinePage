@@ -23,6 +23,8 @@ class AutomaticRecipePreferences internal constructor(private val storage: Share
 
     private val current = MutableStateFlow(read(try { storage.getString(KEY, null) } catch (_: RuntimeException) { null }))
     val recipe = current.asStateFlow()
+    private val currentCorrection = MutableStateFlow(correction())
+    internal val correctionSetting = currentCorrection.asStateFlow()
     private var nextCorrectionConfirmation = 0L
     private var lastAcceptedCorrectionConfirmation = 0L
 
@@ -35,12 +37,21 @@ class AutomaticRecipePreferences internal constructor(private val storage: Share
 
     @Synchronized internal fun beginCorrectionConfirmation(): Long = ++nextCorrectionConfirmation
 
+    @Synchronized internal fun setCorrectionFromSettings(look: EditorLookCard): Boolean =
+        recordCorrection(++nextCorrectionConfirmation, look)
+
     @Synchronized internal fun rememberCorrection(confirmation: Long, look: EditorLookCard) {
-        // A newer verified confirmation fences older asynchronous saves, even if storing this preference is refused.
-        if (confirmation <= lastAcceptedCorrectionConfirmation || confirmation > nextCorrectionConfirmation) return
+        recordCorrection(confirmation, look)
+    }
+
+    private fun recordCorrection(confirmation: Long, look: EditorLookCard): Boolean {
+        // A later explicit choice or verified save fences older saves, even if the preference write is refused.
+        if (confirmation <= lastAcceptedCorrectionConfirmation || confirmation > nextCorrectionConfirmation) return false
         lastAcceptedCorrectionConfirmation = confirmation
         try { storage.edit { putString(CORRECTION_KEY, look.id) } }
-        catch (_: RuntimeException) { /* A committed page remains saved when the convenience preference cannot be written. */ }
+        catch (_: RuntimeException) { return false }
+        currentCorrection.value = look
+        return true
     }
 
     fun rememberGeometry(choice: AutomaticGeometryChoice) = update { it.withGeometry(choice) }

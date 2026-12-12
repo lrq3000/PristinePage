@@ -3,6 +3,13 @@
     <string name="settings_camera">Camera</string>
     <string name="settings_ocr">Text recognition (OCR)</string>
     <string name="settings_library_storage">Library storage and backup</string>
+    <string name="settings_scan_defaults">Scan defaults</string>
+    <string name="settings_correction_help">New guided scans start with this correction. A later correction you deliberately choose and save can replace this default.</string>
+    <string name="settings_correction_neural">Neural illumination</string>
+    <string name="settings_correction_neural_unavailable">Neural illumination is unavailable. You can choose a different correction.</string>
+    <string name="settings_correction_checking_saved_neural">Neural illumination is saved. Checking whether it is available…</string>
+    <string name="settings_correction_saved_neural_unavailable">Neural illumination is saved but unavailable. New guided scans use No enhancement while this method is unavailable. You can choose a different correction here.</string>
+    <string name="settings_correction_save_failed">Could not save your correction default. Your previous choice was kept. Select the method again to retry.</string>
     <string name="library_default_location">Default app storage</string>
     <string name="library_selected_folder">Selected library folder</string>
     <string name="library_change_folder">Change library folder</string>
