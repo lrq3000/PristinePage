@@ -35,7 +35,9 @@ class PreviewScheduler @JvmOverloads constructor(private val renderer: RenderCoo
     @JvmOverloads fun schedule(request: RenderRequest, view: EditorView = EditorView.RESULT) =
         schedule(request, view, interactive = false)
 
-    internal fun schedule(request: RenderRequest, view: EditorView, interactive: Boolean) {
+    internal fun schedule(request: RenderRequest, view: EditorView, interactive: Boolean,
+        onSettled: ((RenderRequest) -> Unit)? = null,
+    ) {
         check(!closed) { "Preview session is closed" }
         // Never reuse a generation after Undo, retry or a page switch. Pixel identity alone does not distinguish an obsolete in-flight request from a newly selected identical recipe (ABA).
         require(request.generation > generation && request.recipeRevision > 0) { "A preview request needs a newer positive generation and retained revision" }
@@ -44,6 +46,7 @@ class PreviewScheduler @JvmOverloads constructor(private val renderer: RenderCoo
         if (unsupportedSource == (request.sourceId to request.recipe.geometry.source)) {
             replace(PreviewState(request, failure = RenderStatus.UNAVAILABLE, view = view, storedConversionUnavailable = true),
                 request.pageId, request.sourceId, request.recipe.geometry.source)
+            if (isCurrent(request)) onSettled?.invoke(request)
             return
         }
         replace(PreviewState(request, processing = true, view = view), request.pageId, request.sourceId, request.recipe.geometry.source)
@@ -93,7 +96,10 @@ class PreviewScheduler @JvmOverloads constructor(private val renderer: RenderCoo
             } catch (_: Exception) {
                 // A broken adapter is not a user-visible exception message/path and must not erase a completed previous preview.
                 fail(request, RenderStatus.PROCESSING_FAILED)
-            } finally { try { display?.close() } finally { candidate?.close() } }
+            } finally {
+                try { display?.close() } finally { candidate?.close() }
+                if (isCurrent(request) && !current.value.processing) onSettled?.invoke(request)
+            }
         }
     }
 
@@ -126,9 +132,11 @@ class PreviewScheduler @JvmOverloads constructor(private val renderer: RenderCoo
 
     /** Detach draw state before releasing both owners. Pause is reversible but never resets generation, so late work cannot exploit request reuse after resume. */
     fun clear() {
-        work?.cancel()
         val previous = current.value
+        val previousWork = work
+        work = null
         current.value = PreviewState()
+        previousWork?.cancel()
         release(previous)
     }
 

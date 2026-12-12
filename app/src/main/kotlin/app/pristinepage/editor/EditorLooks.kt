@@ -9,8 +9,10 @@ import app.pristinepage.core.recipe.GcdrNetGc
 object EditorLooks {
     /** Compare the chosen method without treating ordinary strength/finishing edits as method choices. */
     internal fun isMethod(recipe: Recipe, look: EditorLookCard): Boolean {
+        // Light and Medium are strength presets for the same provider and profile.
+        if (look.neural) return (recipe.appearance as? AppearanceRecipe.ProviderAppearanceV1)?.let(GcdrNetGc::supports) == true
         val preset = select(recipe, look.id)
-        if (look == EditorLookCard.NONE || look.neural) return recipe == preset
+        if (look == EditorLookCard.NONE) return recipe == preset
         return recipe.appearance::class == preset.appearance::class && recipe.binary?.let { it::class } == preset.binary?.let { it::class }
     }
 

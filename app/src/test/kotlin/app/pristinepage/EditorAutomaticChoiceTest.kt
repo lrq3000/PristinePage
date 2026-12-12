@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import app.pristinepage.batch.AutomaticRecipePreferences
 import app.pristinepage.batch.RecipeCheckpoint
 import app.pristinepage.capture.GuidedCorrectionDefaults
+import app.pristinepage.core.image.ProtectionMask
 import app.pristinepage.core.image.RgbImage
 import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.Recipe
@@ -15,6 +16,8 @@ import app.pristinepage.core.recipe.AppearanceRecipe
 import app.pristinepage.core.recipe.AutomaticGeometryChoice
 import app.pristinepage.core.recipe.AutomaticRecipe
 import app.pristinepage.core.recipe.AutomaticRecipeCodec
+import app.pristinepage.core.recipe.BinaryRecipe
+import app.pristinepage.core.recipe.GcdrNetGc
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.core.recipe.SourceBinding
@@ -24,16 +27,29 @@ import app.pristinepage.data.model.EditablePage
 import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.PageId
+import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.model.SaveRecipeResult
 import app.pristinepage.data.model.SourceId
 import app.pristinepage.data.repository.AtelierDraftView
 import app.pristinepage.editor.EditorActions
 import app.pristinepage.editor.EditorLookCard
+import app.pristinepage.editor.EditorLooks
+import app.pristinepage.editor.EditorSaveCandidate
 import app.pristinepage.editor.EditorSession
+import app.pristinepage.editor.SelectedEditorActions
+import app.pristinepage.image.provider.ProviderAppearanceRuntime
+import app.pristinepage.image.render.ClassicalRecipeAdmission
 import java.lang.reflect.Proxy
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -55,6 +71,7 @@ class EditorAutomaticChoiceTest {
 
     private class PreferenceFile(val values: MutableMap<String, String> = mutableMapOf()) {
         var refuseWrites = false
+        val correctionWrites = mutableListOf<String>()
 
         fun reopen(): AutomaticRecipePreferences {
             val storage = Proxy.newProxyInstance(SharedPreferences::class.java.classLoader,
@@ -68,7 +85,10 @@ class EditorAutomaticChoiceTest {
                             arrayOf(SharedPreferences.Editor::class.java)) { editor, call, fields ->
                             when (call.name) {
                                 "putString" -> editor.also { staged[fields[0] as String] = fields[1] as String }
-                                "apply" -> values.putAll(staged)
+                                "apply" -> {
+                                    values.putAll(staged)
+                                    staged["confirmed-correction-v1"]?.let(correctionWrites::add)
+                                }
                                 else -> error("Unexpected preference write: ${call.name}")
                             }
                         }
@@ -98,8 +118,51 @@ class EditorAutomaticChoiceTest {
         }
     }
 
+    private class HeldGrayRenderer(private val holdNonCooperative: Boolean = false) : RenderCoordinator {
+        class Attempt(val request: RenderRequest) {
+            val completion = CompletableDeferred<RenderStatus>()
+            var canceled = false
+            var released = false
+        }
+
+        private val ordinary = Renderer()
+        val attempts = mutableListOf<Attempt>()
+
+        override suspend fun render(request: RenderRequest): RenderResult {
+            if (request.recipe.binary != BinaryRecipe.GrayscaleV1) return ordinary.render(request)
+            val attempt = Attempt(request).also(attempts::add)
+            val status = try {
+                if (holdNonCooperative && request.recipeRevision > 7L) withContext(NonCancellable) {
+                    attempt.completion.await()
+                } else attempt.completion.await()
+            } catch (canceled: CancellationException) {
+                attempt.canceled = true
+                throw canceled
+            }
+            if (status != RenderStatus.OK) return RenderResult(request, status, null, emptyList(), emptyList())
+            val size = request.output.size
+            return RenderResult(request, status,
+                RgbImage(size.width, size.height, size.width * 3, ByteArray(size.width * size.height * 3)),
+                emptyList(), emptyList(), AutoCloseable { attempt.released = true })
+        }
+    }
+
+    private fun selectedActions(onAccepted: () -> Unit = {}): EditorActions = object : SelectedEditorActions {
+        override val usesSelectedFolder = true
+        override suspend fun load(documentId: DocumentId, pageId: PageId) = page
+        override suspend fun save(pageId: PageId, expectedRevision: Long, recipe: Recipe): SaveRecipeResult =
+            error("Selected must use the exact save candidate")
+
+        override suspend fun prepareSave(pageId: PageId, expectedRevision: Long, recipe: Recipe): EditorSaveCandidate {
+            assertEquals(this@EditorAutomaticChoiceTest.pageId, pageId)
+            assertEquals(page.recipeRevision, expectedRevision)
+            return EditorSaveCandidate(SaveRecipeResult.Saved(pageId, 8, 6, RecipeCodec.hash(recipe)),
+                onAccepted = onAccepted)
+        }
+    }
+
     private fun session(scope: kotlinx.coroutines.CoroutineScope, preferences: AutomaticRecipePreferences,
-        actions: Actions = Actions(page), renderer: RenderCoordinator = Renderer(),
+        actions: EditorActions = Actions(page), renderer: RenderCoordinator = Renderer(),
         geometry: (AutomaticGeometryChoice) -> Unit = {},
     ) =
         EditorSession(document.value, pageId.value, actions, renderer, scope,
@@ -215,6 +278,428 @@ class EditorAutomaticChoiceTest {
         session.close()
     }
 
+    @Test fun earlyDefaultApplyCanLearnFromTheExactDraftResultDeliveredWhileSaveIsPending() = runTest {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val draftRender = CompletableDeferred<Unit>()
+        val savedRender = CompletableDeferred<Unit>()
+        val save = CompletableDeferred<Unit>()
+        val actions = Actions(page).apply {
+            result = { id, revision, candidate ->
+                save.await()
+                SaveRecipeResult.Saved(id, revision + 1, 6, RecipeCodec.hash(candidate))
+            }
+        }
+        val ordinary = Renderer()
+        val renderer = object : RenderCoordinator {
+            override suspend fun render(request: RenderRequest): RenderResult {
+                if (request.recipe.binary != null) {
+                    if (request.recipeRevision == page.recipeRevision) draftRender.await() else savedRender.await()
+                }
+                return ordinary.render(request)
+            }
+        }
+        val editor = session(this, preferences, actions, renderer)
+        try {
+            advanceUntilIdle()
+            editor.chooseLook("gray")
+            runCurrent()
+            assertTrue(editor.preview.value.processing)
+            editor.apply()
+            runCurrent()
+            assertTrue(editor.state.value.saving)
+            draftRender.complete(Unit)
+            runCurrent()
+            assertEquals(RenderStatus.OK, editor.preview.value.preview?.status)
+            assertNull(preferences.correction())
+
+            save.complete(Unit)
+            runCurrent()
+            assertEquals(8L, editor.state.value.page?.recipeRevision)
+            assertEquals(EditorLookCard.GRAY, preferences.correction())
+            savedRender.complete(Unit)
+            advanceUntilIdle()
+            assertEquals(listOf("gray"), file.correctionWrites)
+        } finally { editor.close() }
+    }
+
+    @Test fun earlySelectedApplyWaitsForTheNewlyAcceptedRevisionToRenderThenLearnsOnce() = runTest {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val save = CompletableDeferred<Unit>()
+        val obsoleteRender = CompletableDeferred<Unit>()
+        val acceptedRender = CompletableDeferred<Unit>()
+        val renders = mutableListOf<RenderRequest>()
+        var oldRenderCanceled = false
+        var acceptedReceipts = 0
+        val actions = object : SelectedEditorActions {
+            override val usesSelectedFolder = true
+            override suspend fun load(documentId: DocumentId, pageId: PageId) = page
+            override suspend fun save(pageId: PageId, expectedRevision: Long, recipe: Recipe): SaveRecipeResult =
+                error("Selected must use the exact save candidate")
+
+            override suspend fun prepareSave(pageId: PageId, expectedRevision: Long, recipe: Recipe): EditorSaveCandidate {
+                save.await()
+                return EditorSaveCandidate(SaveRecipeResult.Saved(pageId, 8, 6, RecipeCodec.hash(recipe)),
+                    onAccepted = { acceptedReceipts++ })
+            }
+        }
+        val ordinary = Renderer()
+        val renderer = object : RenderCoordinator {
+            override suspend fun render(request: RenderRequest): RenderResult {
+                renders += request
+                if (request.recipe.binary != null) {
+                    if (request.recipeRevision == 7L) {
+                        try { obsoleteRender.await() } finally { oldRenderCanceled = !obsoleteRender.isCompleted }
+                    } else acceptedRender.await()
+                }
+                return ordinary.render(request)
+            }
+        }
+        val editor = session(this, preferences, actions, renderer)
+        try {
+            advanceUntilIdle()
+            editor.chooseLook("gray")
+            runCurrent()
+            assertEquals(7L, renders.last().recipeRevision)
+            editor.apply()
+            runCurrent()
+            assertTrue(oldRenderCanceled)
+            assertTrue(editor.state.value.saving)
+            assertNull(preferences.correction())
+
+            save.complete(Unit)
+            runCurrent()
+            assertEquals(1, acceptedReceipts)
+            assertFalse(editor.state.value.saving)
+            assertEquals(8L, editor.state.value.page?.recipeRevision)
+            assertEquals(8L, renders.last().recipeRevision)
+            assertNull(preferences.correction())
+            acceptedRender.complete(Unit)
+            advanceUntilIdle()
+            assertEquals(EditorLookCard.GRAY, preferences.correction())
+            editor.retryPreview()
+            advanceUntilIdle()
+            assertEquals(listOf("gray"), file.correctionWrites)
+        } finally { editor.close() }
+    }
+
+    @Test fun selectedApplyLearnsFromTheReplacementResultAfterTheSameOwnerReattaches() = runTest {
+        val file = PreferenceFile()
+        val renderer = HeldGrayRenderer()
+        var acceptedReceipts = 0
+        val editor = session(this, file.reopen(), selectedActions { acceptedReceipts++ }, renderer)
+        try {
+            advanceUntilIdle()
+            editor.chooseLook("gray")
+            runCurrent()
+            assertEquals(7L, renderer.attempts.single().request.recipeRevision)
+            editor.apply()
+            runCurrent()
+            val first = renderer.attempts.last()
+            assertEquals(1, acceptedReceipts)
+            assertEquals(8L, editor.state.value.page?.recipeRevision)
+            assertEquals(8L, first.request.recipeRevision)
+            assertTrue(editor.preview.value.processing)
+            assertTrue(file.correctionWrites.isEmpty())
+
+            // Adopting the Selected activation disposes and reenters the screen with this same retained session.
+            editor.setActive(false)
+            runCurrent()
+            assertTrue(first.canceled)
+            assertNull(editor.preview.value.request)
+            first.completion.complete(RenderStatus.OK)
+            editor.setActive(true)
+            runCurrent()
+            val next = renderer.attempts.last()
+            assertTrue(next.request.generation > first.request.generation)
+            assertEquals(first.request, next.request.copy(generation = first.request.generation))
+            assertTrue(file.correctionWrites.isEmpty())
+
+            next.completion.complete(RenderStatus.OK)
+            advanceUntilIdle()
+            assertEquals(RenderStatus.OK, editor.preview.value.preview?.status)
+            assertEquals(next.request, editor.preview.value.preview?.request)
+            assertEquals(listOf("gray"), file.correctionWrites)
+        } finally { editor.close() }
+    }
+
+    @Test fun closingTheSelectedOwnerCannotTransferLearningToAReopenedPage() = runTest {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val renderer = HeldGrayRenderer()
+        val editor = session(this, preferences, selectedActions(), renderer)
+        try {
+            advanceUntilIdle()
+            editor.chooseLook("gray")
+            runCurrent()
+            editor.apply()
+            runCurrent()
+            val saved = checkNotNull(editor.state.value.page)
+            val canceled = renderer.attempts.last()
+            assertEquals(8L, saved.recipeRevision)
+            assertEquals(saved.recipeRevision, canceled.request.recipeRevision)
+            assertTrue(editor.preview.value.processing)
+            editor.close()
+            runCurrent()
+            assertTrue(canceled.canceled)
+            canceled.completion.complete(RenderStatus.OK)
+
+            val reopened = session(this, preferences, Actions(saved))
+            try {
+                advanceUntilIdle()
+                assertEquals(saved.recipe, reopened.preview.value.preview?.request?.recipe)
+                assertEquals(RenderStatus.OK, reopened.preview.value.preview?.status)
+                assertTrue(file.correctionWrites.isEmpty())
+            } finally { reopened.close() }
+        } finally { editor.close() }
+    }
+
+    @Test fun defaultApplyAndLeaveLearnsOnlyAfterTheSavedResultCompletes() = runTest {
+        verifyApplyAndLeave(Actions(page), RenderStatus.OK)
+    }
+
+    @Test fun selectedApplyAndLeaveLearnsOnlyAfterTheSavedResultCompletes() = runTest {
+        verifyApplyAndLeave(selectedActions(), RenderStatus.OK)
+    }
+
+    @Test fun applyAndLeaveExitsWithoutLearningWhenTheSavedResultFails() = runTest {
+        verifyApplyAndLeave(selectedActions(), RenderStatus.UNAVAILABLE)
+    }
+
+    private fun TestScope.startApplyAndLeave(editor: EditorSession, renderer: HeldGrayRenderer): HeldGrayRenderer.Attempt {
+        editor.chooseLook("gray")
+        runCurrent()
+        assertEquals(7L, renderer.attempts.single().request.recipeRevision)
+        assertTrue(editor.preview.value.processing)
+        editor.requestBack()
+        assertTrue(editor.state.value.confirmExit)
+        editor.applyAndBack()
+        runCurrent()
+        val accepted = checkNotNull(editor.state.value.page)
+        assertEquals(8L, accepted.recipeRevision)
+        assertEquals(BinaryRecipe.GrayscaleV1, accepted.recipe.binary)
+        val result = renderer.attempts.last()
+        assertEquals("The saved revision must get an opportunity to render before exit", accepted.recipeRevision, result.request.recipeRevision)
+        assertEquals(accepted.pageId.value, result.request.pageId)
+        assertEquals(accepted.sourceId.value, result.request.sourceId)
+        assertEquals(accepted.recipe, result.request.recipe)
+        assertFalse(editor.state.value.exitReady)
+        return result
+    }
+
+    private fun TestScope.verifyApplyAndLeave(actions: EditorActions, outcome: RenderStatus) {
+        val file = PreferenceFile()
+        val renderer = HeldGrayRenderer()
+        val editor = session(this, file.reopen(), actions, renderer)
+        try {
+            advanceUntilIdle()
+            val result = startApplyAndLeave(editor, renderer)
+            assertTrue(file.correctionWrites.isEmpty())
+            result.completion.complete(outcome)
+            runCurrent()
+            assertTrue(editor.state.value.exitReady)
+            assertEquals(8L, editor.state.value.page?.recipeRevision)
+            assertNull(editor.state.value.error)
+            assertEquals(if (outcome == RenderStatus.OK) listOf("gray") else emptyList<String>(), file.correctionWrites)
+        } finally { editor.close() }
+    }
+
+    @Test fun applyAndLeaveTimesOutAndCannotLearnFromAnExactResultReturningAfterExit() = runTest {
+        val file = PreferenceFile()
+        val renderer = HeldGrayRenderer(holdNonCooperative = true)
+        val editor = session(this, file.reopen(), renderer = renderer)
+        try {
+            advanceUntilIdle()
+            val result = startApplyAndLeave(editor, renderer)
+            assertTrue(file.correctionWrites.isEmpty())
+            advanceTimeBy(10_000)
+            runCurrent()
+            assertTrue("An unresponsive renderer must not strand Apply and leave", editor.state.value.exitReady)
+            assertEquals(8L, editor.state.value.page?.recipeRevision)
+
+            result.completion.complete(RenderStatus.OK)
+            advanceUntilIdle()
+            assertTrue(result.released)
+            assertTrue(file.correctionWrites.isEmpty())
+        } finally {
+            editor.close()
+            renderer.attempts.forEach { it.completion.complete(RenderStatus.OK) }
+        }
+    }
+
+    @Test fun delayedMismatchedResultCannotTeachAnAlreadySavedLook() = runTest {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val ordinary = Renderer()
+        val renderer = object : RenderCoordinator {
+            override suspend fun render(request: RenderRequest): RenderResult = when {
+                request.recipe.binary == null -> ordinary.render(request)
+                request.recipeRevision == 7L -> awaitCancellation()
+                else -> ordinary.render(request.copy(generation = request.generation - 1))
+            }
+        }
+        val editor = session(this, preferences, renderer = renderer)
+        try {
+            advanceUntilIdle()
+            editor.chooseLook("gray")
+            runCurrent()
+            editor.apply()
+            advanceUntilIdle()
+            assertEquals(8L, editor.state.value.page?.recipeRevision)
+            assertEquals(RenderStatus.PROCESSING_FAILED, editor.preview.value.failure)
+            assertTrue(file.correctionWrites.isEmpty())
+        } finally { editor.close() }
+    }
+
+    @Test fun aSupersededPostSaveResultCannotTeachEvenIfItsRendererReturnsOk() = runTest {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val delayed = CompletableDeferred<Continuation<Unit>>()
+        val ordinary = Renderer()
+        var latePixelsReleased = false
+        var lateRenderResumed = false
+        val renderer = object : RenderCoordinator {
+            override suspend fun render(request: RenderRequest): RenderResult = when {
+                request.recipe.binary == null -> ordinary.render(request)
+                request.recipeRevision == 7L -> awaitCancellation()
+                else -> {
+                    suspendCoroutine<Unit> { delayed.complete(it) }
+                    val size = request.output.size
+                    RenderResult(request, RenderStatus.OK,
+                        RgbImage(size.width, size.height, size.width * 3, ByteArray(size.width * size.height * 3)),
+                        emptyList(), emptyList(), AutoCloseable { latePixelsReleased = true })
+                }
+            }
+        }
+        val editor = session(this, preferences, renderer = renderer)
+        try {
+            advanceUntilIdle()
+            editor.chooseLook("gray")
+            runCurrent()
+            editor.apply()
+            runCurrent()
+            assertEquals(8L, editor.state.value.page?.recipeRevision)
+            assertTrue(delayed.isCompleted)
+            editor.chooseLook("paper")
+            runCurrent()
+            lateRenderResumed = true
+            delayed.await().resume(Unit)
+            advanceUntilIdle()
+            assertTrue(latePixelsReleased)
+            assertEquals(AppearanceRecipe.PaperGainV1(), editor.preview.value.preview?.request?.recipe?.appearance)
+            assertTrue(file.correctionWrites.isEmpty())
+        } finally {
+            editor.close()
+            if (delayed.isCompleted && !lateRenderResumed) delayed.await().resume(Unit)
+        }
+    }
+
+    @Test fun switchingNeuralStrengthOnAnAlreadyNeuralPageDoesNotTeachADifferentMethod() = runTest {
+        val file = PreferenceFile(mutableMapOf("confirmed-correction-v1" to "gray"))
+        val light = EditorLooks.select(recipe, "neural-light")
+        val medium = EditorLooks.select(recipe, "neural-medium")
+        val editor = session(this, file.reopen(), Actions(page.copy(recipe = light, recipeHash = RecipeCodec.hash(light))))
+        try {
+            advanceUntilIdle()
+            editor.chooseLook("neural-medium")
+            advanceUntilIdle()
+            editor.apply()
+            advanceUntilIdle()
+            assertEquals(medium, editor.state.value.page?.recipe)
+            assertEquals(8L, editor.state.value.page?.recipeRevision)
+            assertEquals(EditorLookCard.GRAY, file.reopen().correction())
+            assertTrue(file.correctionWrites.isEmpty())
+        } finally { editor.close() }
+    }
+
+    @Test fun tuningAfterADeliberateNeuralChoiceKeepsTheOriginalNamedPresetForFuturePages() = runTest {
+        val file = PreferenceFile()
+        val editor = session(this, file.reopen())
+        try {
+            advanceUntilIdle()
+            editor.chooseLook("neural-light")
+            val draft = checkNotNull(editor.state.value.draft)
+            val appearance = draft.appearance as AppearanceRecipe.ProviderAppearanceV1
+            assertEquals(.25, appearance.strength, 0.0)
+            editor.edit(draft.copy(appearance = appearance.copy(strength = .5)))
+            advanceUntilIdle()
+            editor.apply()
+            advanceUntilIdle()
+            assertEquals(.5, (editor.state.value.page?.recipe?.appearance as AppearanceRecipe.ProviderAppearanceV1).strength, 0.0)
+            assertEquals(listOf("neural-light"), file.correctionWrites)
+        } finally { editor.close() }
+    }
+
+    @Test fun eitherRememberedNeuralPresetSeedsTheSameFreshMethodStrength() = runTest {
+        val nextId = PageId("00000000-0000-0000-0000-000000000011")
+        val nextSource = SourceId("00000000-0000-0000-0000-000000000012")
+        val nextRecipe = Recipe(geometry = GeometryRecipe.None(binding.copy(sourcePixelHash = "b".repeat(64))))
+        val next = page.copy(pageId = nextId, sourceId = nextSource, recipeRevision = 1, recipe = nextRecipe,
+            recipeHash = RecipeCodec.hash(nextRecipe))
+        val draft = AtelierDraftView("draft", 2L, null, true, 0, nextId, null, listOf(DocumentPage(nextId, nextSource, 1, 0)))
+
+        val strengths = listOf("neural-light" to .25, "neural-medium" to .50).map { (id, editorStrength) ->
+            val file = PreferenceFile(mutableMapOf("confirmed-correction-v1" to id))
+            val selected = EditorLooks.select(recipe, id).appearance as AppearanceRecipe.ProviderAppearanceV1
+            assertEquals(editorStrength, selected.strength, 0.0)
+            val wizard = GuidedCorrectionDefaults(file.reopen()::correction)
+            var seeded: AppearanceRecipe.ProviderAppearanceV1? = null
+            assertTrue(wizard.seed(draft, { requested -> assertEquals(nextId, requested); next }, RecipeCheckpoint { current, candidate ->
+                assertEquals(next, current)
+                assertEquals(nextRecipe.geometry, candidate.geometry)
+                val appearance = candidate.appearance as AppearanceRecipe.ProviderAppearanceV1
+                assertEquals(selected.copy(strength = appearance.strength), appearance)
+                seeded = appearance
+                SaveRecipeResult.Saved(nextId, 2, 6, RecipeCodec.hash(candidate))
+            }))
+            assertEquals(2L, wizard.seededRevision(nextId))
+            assertEquals(id, file.values["confirmed-correction-v1"])
+            assertTrue(file.correctionWrites.isEmpty())
+            checkNotNull(seeded).strength
+        }
+        assertEquals(listOf(.50, .50), strengths)
+    }
+
+    @Test fun redoRestoresTheDeliberateLook() = runTest {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val editor = session(this, preferences)
+        try {
+            advanceUntilIdle()
+            editor.edit(recipe.copy(appearance = AppearanceRecipe.NaturalLV1(strength = .37)))
+            editor.chooseLook("gray")
+            editor.undo()
+            assertNull(preferences.correction())
+            editor.redo()
+            assertNull(preferences.correction())
+            advanceUntilIdle()
+            editor.apply()
+            advanceUntilIdle()
+            assertEquals(EditorLookCard.GRAY, preferences.correction())
+            assertEquals(listOf("gray"), file.correctionWrites)
+        } finally { editor.close() }
+    }
+
+    @Test fun undoAcrossAChoiceDoesNotTeachTheRestoredPlainParameterEdit() = runTest {
+        val file = PreferenceFile(mutableMapOf("confirmed-correction-v1" to "gray"))
+        val preferences = file.reopen()
+        val undoAcrossChoice = session(this, preferences)
+        try {
+            advanceUntilIdle()
+            val plainEdit = recipe.copy(appearance = AppearanceRecipe.NaturalLV1(strength = .37))
+            undoAcrossChoice.edit(plainEdit)
+            undoAcrossChoice.chooseLook("paper")
+            undoAcrossChoice.undo()
+            advanceUntilIdle()
+            undoAcrossChoice.apply()
+            advanceUntilIdle()
+            assertEquals(plainEdit, undoAcrossChoice.state.value.page?.recipe)
+            assertEquals(EditorLookCard.GRAY, preferences.correction())
+            assertTrue(file.correctionWrites.isEmpty())
+        } finally { undoAcrossChoice.close() }
+    }
+
     @Test fun confirmedCorrectionSeedsDifferentGuidedPagesWithFreshControlsAndDoesNotPromoteLegacy() = runTest {
         val legacy = AutomaticRecipe.DEFAULT.rememberAppearance(recipe.copy(appearance = AppearanceRecipe.PaperGainV1(strength = .37)))
         val legacyBytes = AutomaticRecipeCodec.encode(legacy).decodeToString()
@@ -315,5 +800,85 @@ class EditorAutomaticChoiceTest {
         assertEquals(EditorLookCard.NEURAL_MEDIUM, wizard.unavailableLook(pageId))
         assertNull(wizard.seededRevision(pageId))
         assertEquals(EditorLookCard.NEURAL_MEDIUM, file.reopen().correction())
+    }
+
+    @Test fun missingProviderAtRecipeAdmissionKeepsTheOriginalAndNamesTheRememberedLook() = runTest {
+        val file = PreferenceFile(mutableMapOf("confirmed-correction-v1" to "neural-medium"))
+        val fresh = page.copy(recipeRevision = 1)
+        val view = AtelierDraftView("draft", 2, null, true, 0, pageId, null, listOf(DocumentPage(pageId, sourceId, 1, 0)))
+        val wizard = GuidedCorrectionDefaults(file.reopen()::correction)
+        val runtime = object : ProviderAppearanceRuntime {
+            override val reference = GcdrNetGc.reference
+            override val runtime = GcdrNetGc.RUNTIME
+            override val precision = GcdrNetGc.PRECISION
+            override val assetBytes = GcdrNetGc.ASSET_BYTES
+            override fun availability(checkpoint: () -> Unit) = ProviderAppearanceRuntime.Availability.NEEDS_MODEL
+            override fun importModel(checkpoint: () -> Unit, source: () -> java.io.InputStream): Nothing =
+                error("Admission must not import a missing model")
+            override fun workspaceBytes(width: Int, height: Int): Long = error("Admission must not allocate render workspace")
+            override fun render(input: RgbImage, recipe: AppearanceRecipe.ProviderAppearanceV1, protection: ProtectionMask?,
+                checkpoint: () -> Unit): RgbImage = error("Admission must not render")
+        }
+        val admission = ClassicalRecipeAdmission(runtime)
+        val changed = wizard.seed(view, { fresh }, RecipeCheckpoint { current, candidate ->
+            assertEquals(fresh, current)
+            val error = checkNotNull(admission.check(candidate, hasProtection = false))
+            assertEquals(OperationErrorCode.PROVIDER_UNAVAILABLE, error.code)
+            assertEquals("gcdr_model_unavailable", error.safeMessageKey)
+            SaveRecipeResult.Rejected(error)
+        })
+        assertFalse(changed)
+        assertEquals(EditorLookCard.NEURAL_MEDIUM, wizard.unavailableLook(pageId))
+        assertNull(wizard.seededRevision(pageId))
+        assertEquals(EditorLookCard.NEURAL_MEDIUM, file.reopen().correction())
+        assertTrue(file.correctionWrites.isEmpty())
+    }
+
+    @Test fun unrelatedCheckpointRefusalStillSurfacesTheExactFailure() = runTest {
+        val file = PreferenceFile(mutableMapOf("confirmed-correction-v1" to "neural-medium"))
+        val fresh = page.copy(recipeRevision = 1)
+        val view = AtelierDraftView("draft", 2, null, true, 0, pageId, null, listOf(DocumentPage(pageId, sourceId, 1, 0)))
+        for (error in listOf(
+            OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, "editable_masks_unavailable", pageId.value),
+            OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, true, "gcdr_model_unavailable", pageId.value),
+            OperationError(OperationErrorCode.STORAGE_FAILED, true, "metadata_write_failed", null),
+            OperationError(OperationErrorCode.INTEGRITY_FAILED, false, "draft_render_identity_changed", pageId.value),
+            OperationError(OperationErrorCode.SOURCE_UNAVAILABLE, false, "library_activation_changed", pageId.value),
+        )) {
+            val wizard = GuidedCorrectionDefaults(file.reopen()::correction)
+            val rejected = try {
+                wizard.seed(view, { fresh }, RecipeCheckpoint { _, _ -> SaveRecipeResult.Rejected(error) })
+                null
+            } catch (failure: RepositoryFailure) { failure.error }
+            assertEquals(error, rejected)
+            assertNull(wizard.seededRevision(pageId))
+            assertNull(wizard.unavailableLook(pageId))
+        }
+    }
+
+    @Test fun addMoreInTheSameGuidedSessionKeepsTheSnapshotAndDoesNotReseedEarlierPages() = runTest {
+        val file = PreferenceFile(mutableMapOf("confirmed-correction-v1" to "gray"))
+        val first = page.copy(recipeRevision = 1)
+        val nextId = PageId("00000000-0000-0000-0000-000000000011")
+        val nextSource = SourceId("00000000-0000-0000-0000-000000000012")
+        val nextRecipe = Recipe(geometry = GeometryRecipe.None(binding.copy(sourcePixelHash = "b".repeat(64))))
+        val next = first.copy(pageId = nextId, sourceId = nextSource, recipe = nextRecipe, recipeHash = RecipeCodec.hash(nextRecipe))
+        val firstItem = DocumentPage(pageId, sourceId, 1, 0)
+        val nextItem = DocumentPage(nextId, nextSource, 1, 1)
+        val initial = AtelierDraftView("draft", 2, null, true, 0, pageId, null, listOf(firstItem))
+        val appended = initial.copy(generation = 4, pages = listOf(firstItem, nextItem))
+        val wizard = GuidedCorrectionDefaults(file.reopen()::correction)
+        val checkpoints = mutableListOf<Pair<PageId, Recipe>>()
+        val checkpoint = RecipeCheckpoint { current, candidate ->
+            checkpoints += current.pageId to candidate
+            SaveRecipeResult.Saved(current.pageId, 2, 6, RecipeCodec.hash(candidate))
+        }
+        assertTrue(wizard.seed(initial, { first }, checkpoint))
+        file.values["confirmed-correction-v1"] = "paper"
+        assertTrue(wizard.seed(appended, { id -> assertEquals(nextId, id); next }, checkpoint))
+        assertFalse(wizard.seed(appended, { error("Repeated Finish must not reseed either page") }, checkpoint))
+        assertEquals(listOf(pageId, nextId), checkpoints.map { it.first })
+        assertEquals(listOf(binding, nextRecipe.geometry.source), checkpoints.map { it.second.geometry.source })
+        assertEquals(listOf(BinaryRecipe.GrayscaleV1, BinaryRecipe.GrayscaleV1), checkpoints.map { it.second.binary })
     }
 }

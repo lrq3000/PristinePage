@@ -44,8 +44,12 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
     private var generation = 0L
     private var active = true
     private var closed = false
-    private var selectedCorrection: EditorLookCard? = null
     private var resultBeforeComparison: RenderRequest? = null
+    private var pendingCorrection: PendingCorrection? = null
+
+    private class PendingCorrection(val accepted: EditablePage, val remember: () -> Unit, val leave: Boolean) {
+        var exitDeadline: Job? = null
+    }
 
     init { retryLoad() }
 
@@ -70,19 +74,24 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
     }
 
     private fun rejectLoad(error: OperationError) { if (!closed) current.value = current.value.copy(loading = false, error = error) }
-    private fun editable(): RecipeHistory? = if (closed || current.value.loading || current.value.saving || current.value.exitReady) null else history
+    private fun editable(): RecipeHistory? =
+        if (closed || current.value.loading || current.value.saving || current.value.exitReady || pendingCorrection?.leave == true) null else history
 
     fun edit(recipe: Recipe) {
         val edits = editable() ?: return
-        endShapeDrag()
-        endFrameDrag()
-        endBezierDrag()
+        endGestures()
         replaceDraft(edits, recipe)
     }
 
-    private fun replaceDraft(edits: RecipeHistory, recipe: Recipe) {
+    private fun endGestures() {
+        endShapeDrag()
+        endFrameDrag()
+        endBezierDrag()
+    }
+
+    private fun replaceDraft(edits: RecipeHistory, recipe: Recipe, correction: EditorLookCard? = edits.correction) {
         cancelGeometryAnalysis()
-        if (!edits.replace(recipe)) {
+        if (!edits.replace(recipe, correction)) {
             // Choosing an already-selected recipe while looking at a reference still returns to its Result, without inventing another history entry or a dirty draft.
             if (current.value.view != EditorView.RESULT) { current.value = current.value.copy(view = EditorView.RESULT); renderDraft() }
             return
@@ -97,6 +106,7 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         endShapeDrag()
         endFrameDrag()
         endBezierDrag()
+        clearPendingCorrection()
         if (current.value.view == EditorView.RESULT) resultBeforeComparison = currentResultProof()
         current.value = current.value.copy(view = view)
         renderDraft()
@@ -110,11 +120,13 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         edit(draft.copy(geometry = draft.geometry.withOutputQuarterTurns(Math.floorMod(draft.geometry.outputQuarterTurns + quarters, 4))))
     }
     fun chooseLook(id: String) {
-        val before = editable()?.current ?: return
+        val edits = editable() ?: return
+        val before = edits.current
         val next = EditorLooks.select(before, id)
         val look = EditorLookCard.entries.first { it.id == id }
-        if (next != before && !EditorLooks.isMethod(before, look)) selectedCorrection = look
-        edit(next)
+        endGestures()
+        val correction = if (EditorLooks.isMethod(before, look)) edits.correction else look
+        replaceDraft(edits, next, correction)
     }
     internal fun resetShape() {
         if (editable() == null) return
@@ -342,14 +354,14 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         edit(draft.copy(geometry = change(draft.geometry)))
     }
 
-    fun undo() { val edits = editable() ?: return; endShapeDrag(); endFrameDrag(); endBezierDrag(); if (!edits.canUndo) return; edits.undo(); updateDraft(); renderDraft() }
-    fun redo() { val edits = editable() ?: return; endShapeDrag(); endFrameDrag(); endBezierDrag(); if (!edits.canRedo) return; edits.redo(); updateDraft(); renderDraft() }
-    fun discard() { val edits = editable() ?: return; endShapeDrag(); endFrameDrag(); endBezierDrag(); selectedCorrection = null; edits.discard(); updateDraft(); renderDraft() }
+    fun undo() { val edits = editable() ?: return; endGestures(); if (!edits.canUndo) return; edits.undo(); updateDraft(); renderDraft() }
+    fun redo() { val edits = editable() ?: return; endGestures(); if (!edits.canRedo) return; edits.redo(); updateDraft(); renderDraft() }
+    fun discard() { val edits = editable() ?: return; endGestures(); edits.discard(); updateDraft(); renderDraft() }
 
     private fun updateDraft() {
         val edits = checkNotNull(history)
         val previous = current.value
-        selectedCorrection = selectedCorrection?.takeIf { EditorLooks.isMethod(edits.current, it) }
+        clearPendingCorrection()
         resultBeforeComparison = null
         current.value = previous.copy(draft = edits.current, dirty = edits.dirty, canUndo = edits.canUndo, canRedo = edits.canRedo,
             error = previous.error.takeIf { previous.saveNeedsReopen }, confirmExit = false, view = EditorView.RESULT)
@@ -363,15 +375,27 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         val view = current.value.view
         if (view == EditorView.RESULT) resultBeforeComparison = null
         val recipe = EditorViews.recipe(draft, view)
+        val correction = pendingCorrection?.takeIf { view == EditorView.RESULT && page == it.accepted && draft == it.accepted.recipe }
+        val settleCorrection: ((RenderRequest) -> Unit)? = correction?.let { pending ->
+            { request ->
+                if (!closed && active && current.value.page == pending.accepted && current.value.draft == pending.accepted.recipe &&
+                    request.matches(pending.accepted, pending.accepted.recipe)) {
+                    finishPendingCorrection(pending, verified = scope.isActive && currentResultProof() == request)
+                }
+            }
+        }
         try {
             generation = Math.addExact(generation, 1)
             val output = GeometrySizing.output(recipe.geometry, RenderPurpose.PREVIEW, 1024)
             scheduler.schedule(RenderRequest(page.sourceId.value, recipe.geometry.source.sourcePixelHash, page.pageId.value, page.recipeRevision, recipe, output, generation, null, FallbackPolicy.FAIL), view,
-                interactive = frameDrag != null || bezierDrag != null || shapeDrag != null)
+                interactive = frameDrag != null || bezierDrag != null || shapeDrag != null,
+                onSettled = settleCorrection)
         } catch (_: IllegalArgumentException) {
             scheduler.rejectSizing(page.pageId.value, page.sourceId.value, recipe.geometry.source, RenderStatus.INVALID_INPUT)
+            correction?.let { finishPendingCorrection(it, verified = false) }
         } catch (_: ArithmeticException) {
             scheduler.rejectSizing(page.pageId.value, page.sourceId.value, recipe.geometry.source, RenderStatus.RESOURCE_LIMIT)
+            correction?.let { finishPendingCorrection(it, verified = false) }
         }
     }
 
@@ -384,13 +408,49 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         }
     }
 
-    fun retryPreview() { if (editable() != null) renderDraft() }
+    private fun hasResultProof(page: EditablePage, recipe: Recipe): Boolean {
+        val proof = currentResultProof() ?: resultBeforeComparison ?: return false
+        return proof.matches(page, recipe)
+    }
+
+    private fun RenderRequest.matches(page: EditablePage, draft: Recipe): Boolean =
+        pageId == page.pageId.value && sourceId == page.sourceId.value &&
+            sourcePixelHash == draft.geometry.source.sourcePixelHash && recipeRevision == page.recipeRevision && recipe == draft
+
+    private fun clearPendingCorrection() {
+        val pending = pendingCorrection
+        pendingCorrection = null
+        pending?.exitDeadline?.cancel()
+    }
+
+    private fun finishPendingCorrection(pending: PendingCorrection, verified: Boolean) {
+        if (pendingCorrection !== pending) return
+        clearPendingCorrection()
+        if (verified) pending.remember()
+        if (pending.leave) exit()
+    }
+
+    fun retryPreview() {
+        if (editable() == null) return
+        clearPendingCorrection()
+        renderDraft()
+    }
     internal fun previewBindingSuspended(state: EditorState): Boolean = state.saveNeedsReopen || usesSelectedFolder && state.saving
     fun setActive(value: Boolean) {
         if (closed || active == value) return
         active = value
         resultBeforeComparison = null
-        if (active) renderDraft() else { cancelGeometryAnalysis(); endShapeDrag(); endFrameDrag(cancel = true); endBezierDrag(cancel = true); scheduler.clear() }
+        if (active) {
+            renderDraft()
+        } else {
+            cancelGeometryAnalysis()
+            endShapeDrag()
+            endFrameDrag(cancel = true)
+            endBezierDrag(cancel = true)
+            scheduler.clear()
+            // A Selected activation rekey can immediately reattach this same editor. No request from the detached screen can still prove the save.
+            if (!usesSelectedFolder) pendingCorrection?.let { finishPendingCorrection(it, verified = false) }
+        }
     }
 
     fun apply() = save(andBack = false)
@@ -418,18 +478,17 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         if (!edits.dirty) { if (andBack) exit(); return }
         // Both Apply paths pass this guard before enqueueing the repository CAS, not just when the buttons recompose.
         if (current.value.shapeBlocksApply(preview.value)) return
-        endShapeDrag()
-        endFrameDrag()
-        endBezierDrag()
+        endGestures()
         val page = checkNotNull(current.value.page)
         val draft = edits.current
-        // Look-only saves retain their existing admission. Remember the method only when the exact Result already ran.
-        val correction = selectedCorrection?.takeIf { !EditorLooks.isMethod(edits.accepted, it) }?.takeIf {
-            val proof = currentResultProof() ?: resultBeforeComparison
-            proof != null && proof.pageId == page.pageId.value && proof.sourceId == page.sourceId.value &&
-                proof.recipeRevision == page.recipeRevision && proof.recipe == draft
-        }
-        val confirmation = correction?.let { correctionPreferences?.beginCorrectionConfirmation() }
+        val correction = edits.correction?.takeUnless { EditorLooks.isMethod(edits.accepted, it) }
+        val preferences = correctionPreferences
+        val learnCorrection: (() -> Unit)? = if (correction != null && preferences != null) {
+            preferences.beginCorrectionConfirmation().let { confirmation ->
+                { preferences.rememberCorrection(confirmation, correction) }
+            }
+        } else null
+        val renderedAtApply = learnCorrection != null && hasResultProof(page, draft)
         current.value = current.value.copy(saving = true, error = null, confirmExit = false)
         if (usesSelectedFolder) invalidatePreviewBinding()
         saving = scope.launch {
@@ -445,15 +504,32 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
                             candidate.close()
                             saveFailed(OperationError(OperationErrorCode.INTEGRITY_FAILED, false, "editor_save_identity_mismatch", selected.value)); return@launch
                         }
+                        // Default can finish its draft Result during the save; Selected must detach the old activation first.
+                        val rendered = renderedAtApply || (learnCorrection != null && hasResultProof(page, draft))
+                        val accepted = page.copy(documentRevision = result.documentRevision, recipeRevision = result.recipeRevision,
+                            recipeHash = result.recipeHash, recipe = draft)
                         candidate.accept {
                             edits.accept()
-                            selectedCorrection = null
-                            current.value = current.value.copy(page = page.copy(documentRevision = result.documentRevision, recipeRevision = result.recipeRevision, recipeHash = result.recipeHash, recipe = draft), saving = false)
+                            current.value = current.value.copy(page = accepted, saving = false)
                             updateDraft()
                         }
-                        if (correction != null && confirmation != null) correctionPreferences?.rememberCorrection(confirmation, correction)
+                        if (!closed && rendered && currentCoroutineContext().isActive) learnCorrection?.invoke()
                         sendCommittedOcrHint(document, listOf(result.pageId), onPagesSaved)
-                        if (andBack) exit() else renderDraft()
+                        if (closed || !currentCoroutineContext().isActive) return@launch
+                        if (!rendered && learnCorrection != null && (active || usesSelectedFolder)) {
+                            val proof = PendingCorrection(accepted, learnCorrection, andBack)
+                            pendingCorrection = proof
+                            // The page is already accepted. Only the foreground exit, not the save, can wait for this proof.
+                            if (andBack) proof.exitDeadline = scope.launch {
+                                delay(CORRECTION_EXIT_TIMEOUT_MS)
+                                finishPendingCorrection(proof, verified = false)
+                            }
+                            renderDraft()
+                        } else if (andBack) {
+                            exit()
+                        } else {
+                            renderDraft()
+                        }
                     }
                     is SaveRecipeResult.Conflict -> saveFailed(OperationError(OperationErrorCode.REVISION_CONFLICT, false, "editor_revision_conflict", selected.value))
                     is SaveRecipeResult.Rejected -> saveFailed(result.error)
@@ -475,6 +551,7 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
 
     internal fun invalidatePreviewBinding() {
         cancelGeometryAnalysis()
+        clearPendingCorrection()
         scheduler.clear()
     }
 
@@ -491,17 +568,29 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         if (current.value.dirty) current.value = current.value.copy(confirmExit = true) else exit()
     }
     fun keepEditing() { if (!closed) current.value = current.value.copy(confirmExit = false) }
-    fun discardAndBack() { val edits = editable() ?: return; selectedCorrection = null; edits.discard(); updateDraft(); exit() }
-    private fun exit() { endShapeDrag(); endFrameDrag(cancel = true); endBezierDrag(cancel = true); current.value = current.value.copy(exitReady = true, confirmExit = false); close() }
+    fun discardAndBack() { val edits = editable() ?: return; edits.discard(); updateDraft(); exit() }
+    private fun exit() {
+        clearPendingCorrection()
+        endShapeDrag()
+        endFrameDrag(cancel = true)
+        endBezierDrag(cancel = true)
+        current.value = current.value.copy(exitReady = true, confirmExit = false)
+        close()
+    }
 
     override fun close() {
         if (closed) return
         closed = true
+        clearPendingCorrection()
         cancelGeometryAnalysis()
         endShapeDrag()
         endFrameDrag(cancel = true)
         endBezierDrag(cancel = true)
         loading?.cancel(); saving?.cancel()
         scheduler.close()
+    }
+
+    private companion object {
+        const val CORRECTION_EXIT_TIMEOUT_MS = 4_000L
     }
 }

@@ -14,7 +14,8 @@ import app.pristinepage.editor.EditorLooks
 
 /** Once per live acquisition draft, keep the same confirmed Correction for every fresh page, including pages added later. */
 internal class GuidedCorrectionDefaults(readCorrection: () -> EditorLookCard?) {
-    private val preferred by lazy(readCorrection)
+    // Both stored neural Look IDs identify one method. A fresh page uses its established Medium strength.
+    private val preferred by lazy { readCorrection()?.let { if (it.neural) EditorLookCard.NEURAL_MEDIUM else it } }
     private val attempted = mutableSetOf<PageId>()
     private val seededRevisions = mutableMapOf<PageId, Long>()
     private val unavailable = mutableSetOf<PageId>()
@@ -51,10 +52,13 @@ internal class GuidedCorrectionDefaults(readCorrection: () -> EditorLookCard?) {
                 is SaveRecipeResult.Conflict ->
                     refuse(OperationErrorCode.REVISION_CONFLICT, "draft_preview_changed", item.pageId)
                 is SaveRecipeResult.Rejected -> {
-                    // This reason is issued by the trusted renderer before any recipe write. Storage or identity ambiguity still takes the existing refresh path.
-                    if (result.error.safeMessageKey == "draft_render_failed" && result.error.code in renderRefusal) {
-                        unavailable += item.pageId
-                    } else throw RepositoryFailure(result.error)
+                    val error = result.error
+                    // Both refusals precede the recipe write. Preserve unrelated admission, retry and storage failures for the normal recovery path.
+                    val missingModel = look.neural && error.code == OperationErrorCode.PROVIDER_UNAVAILABLE &&
+                        error.safeMessageKey == "gcdr_model_unavailable"
+                    val renderRefused = error.safeMessageKey == "draft_render_failed" && error.code in renderRefusal
+                    if (error.retryable || !(missingModel || renderRefused)) throw RepositoryFailure(error)
+                    unavailable += item.pageId
                 }
             }
         }

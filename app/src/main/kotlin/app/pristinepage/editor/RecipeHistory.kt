@@ -4,67 +4,87 @@ import app.pristinepage.core.pipeline.Recipe
 
 /** Main-confined immutable draft snapshots. Undo/Redo never processes pixels or writes revisions; accept is called ONLY after the matching repository CAS is confirmed saved. The accepted baseline survives draft eviction so Discard always restores the last confirmed recipe. */
 class RecipeHistory(initial: Recipe, private val limit: Int = 20) {
+    private data class Draft(val recipe: Recipe, val correction: EditorLookCard? = null)
+
     init { require(limit in 1..100) { "Draft history must be bounded" } }
     var accepted: Recipe = initial
         private set
-    var current: Recipe = initial
-        private set
-    private val undo = ArrayDeque<Recipe>()
-    private val redo = ArrayDeque<Recipe>()
-    private var gestureStart: Recipe? = null
-    private val gestureChanged get() = gestureStart?.let { it != current } == true
+    private var draft = Draft(initial)
+    val current get() = draft.recipe
+    internal val correction get() = draft.correction
+    private val undo = ArrayDeque<Draft>()
+    private val redo = ArrayDeque<Draft>()
+    private var gestureStart: Draft? = null
+    private val gestureChanged get() = gestureStart?.let { it != draft } == true
     val canUndo get() = gestureChanged || undo.isNotEmpty()
     val canRedo get() = !gestureChanged && redo.isNotEmpty()
     val dirty get() = current != accepted
 
-    internal fun beginGesture() { check(gestureStart == null); gestureStart = current }
+    internal fun beginGesture() { check(gestureStart == null); gestureStart = draft }
 
     /** Live replacements are visible immediately; only the net change consumes one bounded history slot. */
     internal fun endGesture() {
         val start = gestureStart ?: return
         gestureStart = null
-        if (current != start) recordUndo(start)
+        if (draft != start) recordUndo(start)
     }
 
     internal fun cancelGesture(): Boolean {
         val start = gestureStart ?: return false
         gestureStart = null
-        val moved = current != start
-        current = start
+        val moved = draft != start
+        draft = start
         return moved
     }
 
-    fun replace(recipe: Recipe): Boolean {
+    fun replace(recipe: Recipe): Boolean = replace(recipe, correction)
+
+    internal fun replace(recipe: Recipe, deliberateCorrection: EditorLookCard?): Boolean {
         require(recipe.geometry.source == accepted.geometry.source) { "A page draft cannot rebind its source" }
         if (recipe == current) return false
-        if (gestureStart == null) recordUndo(current)
-        current = recipe
+        if (gestureStart == null) recordUndo(draft)
+        draft = Draft(recipe, deliberateCorrection?.takeIf { EditorLooks.isMethod(recipe, it) })
         return true
     }
 
     fun undo(): Recipe {
         endGesture()
-        if (canUndo) { remember(redo, current); current = undo.removeLast() }
+        if (canUndo) { remember(redo, draft); draft = undo.removeLast() }
         return current
     }
 
     fun redo(): Recipe {
         endGesture()
-        if (canRedo) { remember(undo, current); current = redo.removeLast() }
+        if (canRedo) { remember(undo, draft); draft = redo.removeLast() }
         return current
     }
 
     /** Keep history after Apply: Undo may create a new unsaved draft of an earlier recipe, never decrement the persisted revision. */
-    fun accept() { endGesture(); accepted = current }
-    fun discard() { gestureStart = null; current = accepted; undo.clear(); redo.clear() }
+    fun accept() {
+        endGesture()
+        accepted = current
+        // Undo still restores recipes across Apply, but the prior transaction's choices are no longer pending.
+        draft = Draft(accepted)
+        clearCorrection(undo)
+        clearCorrection(redo)
+    }
 
-    private fun recordUndo(recipe: Recipe) {
-        remember(undo, recipe)
+    fun discard() { gestureStart = null; draft = Draft(accepted); undo.clear(); redo.clear() }
+
+    private fun clearCorrection(history: ArrayDeque<Draft>) {
+        for (index in history.indices) {
+            val entry = history[index]
+            if (entry.correction != null) history[index] = entry.copy(correction = null)
+        }
+    }
+
+    private fun recordUndo(entry: Draft) {
+        remember(undo, entry)
         redo.clear()
     }
 
-    private fun remember(history: ArrayDeque<Recipe>, recipe: Recipe) {
+    private fun remember(history: ArrayDeque<Draft>, entry: Draft) {
         if (history.size == limit) history.removeFirst()
-        history.addLast(recipe)
+        history.addLast(entry)
     }
 }
