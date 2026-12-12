@@ -410,6 +410,93 @@ class GuidedIntakeOutlineTest {
         assertEquals(afterSettings, file.values)
     }
 
+    @Test fun aLaterInterruptedFinishKeepsBothNewPagesOutOfOcr() = runTest {
+        verifySecondFinish(interrupted = true, initial = OrientationMethod.TEXT_LINES)
+    }
+
+    @Test fun aLaterSuccessfulFinishResolvesNewPagesWithTheOriginalOrientationChoice() = runTest {
+        verifySecondFinish(interrupted = false, initial = OrientationMethod.TEXT_LINES)
+        verifySecondFinish(interrupted = false, initial = OrientationMethod.PHOTO_ONLY)
+    }
+
+    private suspend fun TestScope.verifySecondFinish(interrupted: Boolean, initial: OrientationMethod) {
+        val file = PreferenceFile()
+        val intake = Intake(file)
+        val settings = BatchMethodDefaultSettings(intake.preferences)
+        assertTrue(settings.selectOrientation(initial))
+        assertTrue(settings.selectOutline(OutlineMethod.WHOLE_IMAGE, neuralReady = false))
+        val first = page(1)
+        val second = page(2, sourceSize = PixelSize(400, 320))
+        val third = page(3)
+        intake.add(first)
+        intake.sourceRaster = { textPageOnDarkTable(sideways = it.pageId == second.pageId) }
+        val firstFinish = intake.finish()
+        val checkedFirst = if (initial == OrientationMethod.TEXT_LINES) listOf(first.sourceId) else emptyList()
+        assertEquals(checkedFirst, intake.sampled)
+        assertFalse(intake.owner.needsOrientationReview(activation, firstFinish, first))
+
+        // Verify a real earlier edit survives the interrupted path. Leave revision 1 in the success control so an
+        // accidental reset of the previous upright assessment would resample it and fail the source trace.
+        if (interrupted) {
+            val editor = with(intake) { editor(first.pageId, firstFinish, allowCheckpoint = true) }
+            try {
+                editor.chooseLook("gray")
+                advanceUntilIdle()
+                assertTrue(editor.checkpointForNavigation())
+            } finally { editor.close() }
+        }
+        val priorEdit = intake.pages.getValue(first.pageId)
+        assertEquals(if (interrupted) BinaryRecipe.GrayscaleV1 else first.recipe.binary, priorEdit.recipe.binary)
+        val earlierCheckpoints = intake.checkpointed.toList()
+        assertEquals(if (interrupted) listOf(first.pageId) else emptyList(), earlierCheckpoints.map { it.first })
+
+        val changed = if (initial == OrientationMethod.TEXT_LINES) OrientationMethod.PHOTO_ONLY else OrientationMethod.TEXT_LINES
+        assertTrue(settings.selectOrientation(changed))
+        val afterSettings = file.values.toMap()
+        // The repository's Add pages and Finish each advance generation. This owner remains live.
+        intake.generation++
+        intake.add(second)
+        intake.add(third)
+        intake.generation++
+        val loadFailure = RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, true, "draft_fixture_read_failed", second.pageId.value))
+        val loaded = mutableListOf<PageId>()
+        val secondFinish = runCatching {
+            intake.finish { id ->
+                loaded += id
+                if (interrupted && id == second.pageId && loaded.size == 1) throw loadFailure
+                intake.pages.getValue(id)
+            }
+        }
+        val editing = if (interrupted) {
+            assertSame(loadFailure, secondFinish.exceptionOrNull())
+            assertEquals(listOf(second.pageId), loaded)
+            intake.owner.resume(activation) { intake.view() }
+        } else secondFinish.getOrThrow()
+        val review = editing.copy(step = 2)
+        val input = freezeGuidedAtelierReview(activation, review, priorEdit,
+            { intake.owner.needsOrientationReview(activation, review, it) }, intake.pages::getValue)
+        val expectedHeld = when {
+            interrupted -> setOf(second.pageId, third.pageId)
+            initial == OrientationMethod.TEXT_LINES -> setOf(second.pageId)
+            else -> emptySet()
+        }
+        assertEquals("A later Finish must hold every unchecked new page through Save", expectedHeld, input.ocrReviewPageIds)
+        assertEquals(listOf(priorEdit, second, third), input.reviewed)
+        assertTrue(input.reviewed.all { it.recipe.geometry.outputQuarterTurns == 0 })
+        val published = input.reviewed.map { it.pageId }
+        val expectedEligible = when {
+            interrupted -> listOf(first.pageId)
+            initial == OrientationMethod.TEXT_LINES -> listOf(first.pageId, third.pageId)
+            else -> published
+        }
+        assertEquals(expectedEligible, input.publishedGuidedOcrPages(published + PageId(id(60))) { it })
+        assertEquals(if (interrupted || initial == OrientationMethod.PHOTO_ONLY) checkedFirst
+            else checkedFirst + listOf(second.sourceId, third.sourceId), intake.sampled)
+        assertFalse(intake.owner.needsOrientationReview(activation, editing, third.copy(sourceId = first.sourceId)))
+        assertEquals(earlierCheckpoints, intake.checkpointed)
+        assertEquals(afterSettings, file.values)
+    }
+
     @Test fun guidedOrientationDoesNotTrustAStaleUprightPreview() = runTest {
         val intake = Intake(PreferenceFile())
         val settings = BatchMethodDefaultSettings(intake.preferences)
