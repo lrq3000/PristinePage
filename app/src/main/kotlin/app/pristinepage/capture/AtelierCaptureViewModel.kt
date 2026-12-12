@@ -66,6 +66,7 @@ internal data class AtelierCaptureState(
     val batch: BatchRunState? = null,
     val batchCanceled: Boolean = false,
     val completedBatchFallbacks: Set<BatchPageNote> = emptySet(),
+    val recoveredSelectedNotice: SelectedAtelierNotice? = null,
     val unavailableCorrection: EditorLookCard? = null,
     val correctionSeedRevision: Long? = null,
 ) {
@@ -96,6 +97,7 @@ internal class AtelierCaptureViewModel(
     private var dispatched: PhotoImportRequest? = null
     private var unconfirmedSave: PendingDefaultSave? = null
     private var frozenSelectedSave: ApplicationServices.AtelierSave? = null
+    private val selectedCompletion = SelectedAtelierCompletion()
     private var batchJob: Job? = null
     private var guidedCorrection: GuidedCorrectionDefaults? = null
     private data class PendingDefaultSave(val input: ApplicationServices.AtelierSave, val batch: BatchRunResult? = null)
@@ -557,18 +559,21 @@ internal class AtelierCaptureViewModel(
     fun saveFrozenSelected() {
         val review = frozenSelectedSave ?: return
         if (current.value.saveNeedsCheck || !current.value.frozenReview) return
-        run { if (it == review.issuedAt) publishSelected(review) }
+        run { if (it == review.issuedAt) publishSelected(review, recovered = true) }
     }
 
     /** Batch publish has no editor. A spent-but-undelivered save keeps the exact frozen review instead of guessing. */
     private suspend fun publishBatchSelected(input: ApplicationServices.AtelierSave, fallbacks: Set<BatchPageNote>) {
         val spent = java.util.concurrent.atomic.AtomicBoolean(false)
         fun fence() {
+            selectedCompletion.forget(input)
             frozenSelectedSave = input
             current.value = current.value.copy(editor = null, busy = false, batch = null, frozenReview = true, saveNeedsCheck = true)
         }
         val saved = try {
-            services.saveSelectedAtelier(input) { spent.set(true) }
+            selectedCompletion.publish(input, batchNotes = fallbacks) {
+                writeSelected(input, null) { spent.set(true) }
+            }
         } catch (canceled: CancellationException) {
             if (spent.get()) fence()
             throw canceled
@@ -580,21 +585,24 @@ internal class AtelierCaptureViewModel(
             throw failure
         }
         frozenSelectedSave = null
-        current.value = AtelierCaptureState(activation = saved.activation, saved = saved.saved.document,
-             selectedFolder = true, publishedFrom = input.issuedAt, completedBatchFallbacks = fallbacks)
+        current.value = saved.state
     }
 
     private suspend fun publishSelected(
         input: ApplicationServices.AtelierSave, correction: GuidedCorrectionPublication? = null, editor: EditorSession? = null,
+        recovered: Boolean = false,
     ) {
         val spent = java.util.concurrent.atomic.AtomicBoolean(false)
         fun fence() {
+            selectedCompletion.forget(input)
             frozenSelectedSave = null
             current.value.editor?.close()
             current.value = current.value.copy(editor = null, frozenReview = true, saveNeedsCheck = true)
         }
         val saved = try {
-            services.saveSelectedAtelier(input, correction) { spent.set(true) }
+            selectedCompletion.publish(input, recovered = recovered) {
+                writeSelected(input, correction) { spent.set(true) }
+            }
         } catch (canceled: CancellationException) {
             if (spent.get()) fence()
             throw canceled
@@ -606,12 +614,18 @@ internal class AtelierCaptureViewModel(
             throw failure
         }
         if (correction != null && editor != null && isCurrentGuidedPublication(input, editor)) {
-            correction.accept(saved.saved.document, saved.saved.pages)
+            correction.accept(saved.receipt.document, saved.receipt.pages)
         }
         frozenSelectedSave = null
         current.value.editor?.close()
-        current.value = AtelierCaptureState(activation = saved.activation, saved = saved.saved.document,
-            selectedFolder = true, publishedFrom = input.issuedAt)
+        current.value = saved.state
+    }
+
+    private suspend fun writeSelected(
+        input: ApplicationServices.AtelierSave, correction: GuidedCorrectionPublication?, onSpent: () -> Unit,
+    ): SelectedAtelierCompletion.Receipt {
+        val saved = services.saveSelectedAtelier(input, correction, onSpent)
+        return SelectedAtelierCompletion.Receipt(saved.activation, saved.saved.document, saved.saved.pages)
     }
 
     private fun acceptSave(issuedAt: LibraryActivation, saved: AtelierSavedPages, batch: BatchRunResult? = null) {

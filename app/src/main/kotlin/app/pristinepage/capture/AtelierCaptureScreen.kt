@@ -450,6 +450,19 @@ import kotlinx.coroutines.withTimeoutOrNull
     )
 }
 
+@Composable internal fun SelectedRecoveryNotice(notice: SelectedAtelierNotice, dismiss: () -> Unit) {
+    if (notice.reviewRecoveredPages) {
+        AlertDialog(
+            onDismissRequest = dismiss,
+            title = { Text(stringResource(R.string.atelier_selected_recovered_saved)) },
+            text = { Text(stringResource(R.string.atelier_selected_recovered_review)) },
+            confirmButton = { TextButton(dismiss) { Text(stringResource(R.string.atelier_close)) } },
+        )
+    } else {
+        BatchFallbackNotice(notice.fallbacks.toList(), dismiss)
+    }
+}
+
 @Composable private fun batchStageLabel(stage: BatchStage): String = stringResource(when (stage) {
     BatchStage.ORIENTATION -> R.string.batch_step_orientation
     BatchStage.GEOMETRY -> R.string.batch_step_geometry
