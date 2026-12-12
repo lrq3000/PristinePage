@@ -64,12 +64,26 @@ class AtelierAcquisition internal constructor(
     suspend fun checkpoint(view: AtelierDraftView, page: PageId, expectedRevision: Long, recipe: Recipe, renderer: RenderCoordinator): SaveRecipeResult =
         documents.checkpointDraftRecipe(view.id, view.generation, page, expectedRevision, recipe, renderer)
     suspend fun save(view: AtelierDraftView, reviewed: List<EditablePage>, renderer: RenderCoordinator,
-        ocrReviewPageIds: Set<PageId> = emptySet()): AtelierSavedPages {
+        ocrReviewPageIds: Set<PageId> = emptySet()): AtelierSavedPages =
+        publish(view, reviewed, renderer, ocrReviewPageIds).receipt.savedPages()
+
+    private suspend fun publish(view: AtelierDraftView, reviewed: List<EditablePage>, renderer: RenderCoordinator,
+        ocrReviewPageIds: Set<PageId>): RoomDocumentRepository.AtelierPublicationAttempt {
         val reviews = reviewed.filter { it.pageId in ocrReviewPageIds }.map {
             OrientationReviewRecord(it.pageId, it.recipeRevision, it.recipeHash, orientationSignature(it.recipe))
         }
-        return documents.publishAtelierDraft(rows, view.id, view.generation, witnesses(reviewed), renderer, reviews)
-            .savedPages()
+        return documents.publishAtelierDraftAttempt(rows, view.id, view.generation, witnesses(reviewed), renderer, reviews)
+    }
+
+    /** The Default wizard can distinguish its own commit without changing any saved-page acknowledgement. */
+    suspend fun saveNotifyingFreshPublication(
+        view: AtelierDraftView, reviewed: List<EditablePage>, renderer: RenderCoordinator, ocrReviewPageIds: Set<PageId>,
+        onFreshPublication: () -> Unit,
+    ): AtelierSavedPages {
+        val attempt = publish(view, reviewed, renderer, ocrReviewPageIds)
+        val saved = attempt.receipt.savedPages()
+        if (attempt.committedHere) onFreshPublication()
+        return saved
     }
 
     suspend fun inspectSaved(view: AtelierDraftView, reviewed: List<EditablePage>): AtelierSavedPages? =

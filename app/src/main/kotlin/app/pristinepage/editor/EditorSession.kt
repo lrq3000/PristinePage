@@ -28,6 +28,7 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
     private val document = DocumentId(documentId)
     private val selected = PageId(pageId)
     private val usesSelectedFolder = (actions as? SelectedEditorActions)?.usesSelectedFolder == true
+    private val guidedActions = (actions as? GuidedEditorActions)?.takeIf { it.retainGuidedCorrection }
     private val current = MutableStateFlow(EditorState())
     val state: StateFlow<EditorState> = current.asStateFlow()
     private val scheduler = PreviewScheduler(renderer, scope, converter)
@@ -64,7 +65,9 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
                 if (page.documentId != document || page.pageId != selected || RecipeCodec.hash(page.recipe) != page.recipeHash) {
                     rejectLoad(OperationError(OperationErrorCode.INTEGRITY_FAILED, false, "editor_page_identity_mismatch", selected.value)); return@launch
                 }
-                history = RecipeHistory(page.recipe)
+                history = RecipeHistory(page.recipe).also { edits ->
+                    guidedActions?.initialGuidedCorrection?.lookFor(page)?.let(edits::restoreGuidedCorrection)
+                }
                 current.value = EditorState(page = page, draft = page.recipe, loading = false)
                 renderDraft()
             } catch (canceled: CancellationException) { throw canceled }
@@ -456,10 +459,13 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
     fun apply() = save(andBack = false)
     fun applyAndBack() = save(andBack = true)
 
-    /** Read the deliberate intent before the guided checkpoint accepts and clears this editor's transaction. */
-    internal fun deliberateCorrectionForPublication(): EditorLookCard? {
-        val edits = editable() ?: return null
-        return edits.correction?.takeUnless { EditorLooks.isMethod(edits.accepted, it) }
+    internal fun deliberateCorrectionForPublication(): EditorLookCard? = editable()?.correctionForPublication()
+
+    internal fun checkpointedGuidedCorrection(): GuidedCorrectionCheckpoint? {
+        if (guidedActions == null || current.value.saveNeedsReopen) return null
+        val page = current.value.page ?: return null
+        val look = deliberateCorrectionForPublication()?.takeIf { EditorLooks.isMethod(page.recipe, it) } ?: return null
+        return GuidedCorrectionCheckpoint(page, look)
     }
 
     /** A wizard move can consume only the exact draft accepted by the ordinary save path, never a pending or failed write. */
@@ -515,7 +521,7 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
                         val accepted = page.copy(documentRevision = result.documentRevision, recipeRevision = result.recipeRevision,
                             recipeHash = result.recipeHash, recipe = draft)
                         candidate.accept {
-                            edits.accept()
+                            edits.accept(retainGuidedCorrection = guidedActions != null)
                             current.value = current.value.copy(page = accepted, saving = false)
                             updateDraft()
                         }

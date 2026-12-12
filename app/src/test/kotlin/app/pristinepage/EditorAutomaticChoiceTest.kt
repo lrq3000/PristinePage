@@ -8,6 +8,8 @@ import app.pristinepage.capture.GuidedCorrectionPublication
 import app.pristinepage.core.image.ProtectionMask
 import app.pristinepage.core.image.RgbImage
 import app.pristinepage.core.pipeline.PixelSize
+import app.pristinepage.core.pipeline.PointPx
+import app.pristinepage.core.pipeline.QuadPx
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderCoordinator
 import app.pristinepage.core.pipeline.RenderRequest
@@ -39,6 +41,8 @@ import app.pristinepage.editor.EditorLookCard
 import app.pristinepage.editor.EditorLooks
 import app.pristinepage.editor.EditorSaveCandidate
 import app.pristinepage.editor.EditorSession
+import app.pristinepage.editor.GuidedCorrectionCheckpoint
+import app.pristinepage.editor.GuidedEditorActions
 import app.pristinepage.editor.SelectedEditorActions
 import app.pristinepage.image.provider.ProviderAppearanceRuntime
 import app.pristinepage.image.decode.ImageAllocationBudget
@@ -196,6 +200,106 @@ class EditorAutomaticChoiceTest {
                 .use { AppearanceEngine(ImageAllocationBudget(64L * 1024 * 1024)).render(it, request.recipe, null) {} }
             return RenderResult(request, RenderStatus.OK, raster.image, raster.stages, emptyList(), raster)
         }
+    }
+
+    private class GuidedPage(var page: EditablePage) {
+        var refuse = false
+
+        fun actions(carried: GuidedCorrectionCheckpoint? = null) = object : GuidedEditorActions {
+            override val retainGuidedCorrection = true
+            override val initialGuidedCorrection = carried
+
+            override suspend fun load(documentId: DocumentId, pageId: PageId) = page
+            override suspend fun save(pageId: PageId, expectedRevision: Long, recipe: Recipe): SaveRecipeResult {
+                assertEquals(page.pageId, pageId)
+                assertEquals(page.recipeRevision, expectedRevision)
+                if (refuse) return SaveRecipeResult.Rejected(OperationError(OperationErrorCode.PROCESSING_FAILED, false, "draft_render_failed", pageId.value))
+                return checkpoint(recipe)
+            }
+        }
+
+        fun checkpoint(recipe: Recipe): SaveRecipeResult.Saved {
+            page = page.copy(documentRevision = page.documentRevision + 1, recipeRevision = page.recipeRevision + 1,
+                recipe = recipe, recipeHash = RecipeCodec.hash(recipe))
+            return SaveRecipeResult.Saved(page.pageId, page.recipeRevision, page.documentRevision, page.recipeHash)
+        }
+    }
+
+    @Test fun explicitGuidedApplyKeepsDeliberateIntentUntilFinalPublication() = runTest {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val guided = GuidedPage(page)
+        val editor = EditorSession(document.value, pageId.value, guided.actions(), Renderer(), this)
+        advanceUntilIdle()
+        editor.chooseLook("gray")
+        editor.apply()
+        advanceUntilIdle()
+        assertEquals(BinaryRecipe.GrayscaleV1, guided.page.recipe.binary)
+        assertNull(preferences.correction())
+        val look = editor.deliberateCorrectionForPublication()
+        assertEquals(EditorLookCard.GRAY, look)
+
+        val publication = GuidedCorrectionPublication(preferences, checkNotNull(look), guided.page, publicationGeneration,
+            preferences.beginCorrectionConfirmation())
+        publication.observe(realCorrectionRenderer()).render(publicationRequest(guided.page)).close()
+        assertNull(preferences.correction())
+        publication.acceptDefault(document, listOf(pageId))
+        assertNull(preferences.correction())
+        publication.recordFreshDefaultPublication()
+        publication.acceptDefault(document, listOf(pageId))
+        assertEquals(listOf("gray"), file.correctionWrites)
+        editor.close()
+    }
+
+    @Test fun verifiedSkipGeometryCheckpointCarriesOnlyTheExactGuidedChoice() = runTest {
+        val full = QuadPx(PointPx(0.0, 0.0), PointPx(1.0, 0.0), PointPx(1.0, 1.0), PointPx(0.0, 1.0))
+        val framed = recipe.copy(geometry = GeometryRecipe.Perspective(binding, full))
+        val guided = GuidedPage(page.copy(recipe = framed, recipeHash = RecipeCodec.hash(framed)))
+        val editor = EditorSession(document.value, pageId.value, guided.actions(), Renderer(), this)
+        advanceUntilIdle()
+        editor.chooseLook("gray")
+        assertTrue(editor.checkpointForNavigation())
+        val carried = checkNotNull(editor.checkpointedGuidedCorrection())
+        editor.close()
+
+        val prior = guided.page
+        val whole = prior.recipe.copy(geometry = GeometryRecipe.None(binding))
+        val saved = guided.checkpoint(whole)
+        assertNull(carried.afterGeometryCheckpoint(prior.copy(sourceId = SourceId("00000000-0000-0000-0000-000000000022")), whole, saved))
+        assertNull(carried.afterGeometryCheckpoint(prior, whole, saved.copy(recipeHash = "c".repeat(64))))
+        val exact = checkNotNull(carried.afterGeometryCheckpoint(prior, whole, saved))
+        val replaced = GuidedPage(guided.page.copy(recipeRevision = saved.recipeRevision + 1))
+        val wrongEditor = EditorSession(document.value, pageId.value, replaced.actions(exact), Renderer(), this)
+        advanceUntilIdle()
+        assertNull(wrongEditor.deliberateCorrectionForPublication())
+        wrongEditor.close()
+
+        val next = EditorSession(document.value, pageId.value, guided.actions(exact), Renderer(), this)
+        advanceUntilIdle()
+        assertEquals(EditorLookCard.GRAY, next.deliberateCorrectionForPublication())
+        next.discard()
+        assertNull(next.deliberateCorrectionForPublication())
+        next.close()
+    }
+
+    @Test fun failedApplyAndUndoCannotSupplyGuidedCheckpointIntent() = runTest {
+        val guided = GuidedPage(page)
+        val editor = EditorSession(document.value, pageId.value, guided.actions(), Renderer(), this)
+        advanceUntilIdle()
+        guided.refuse = true
+        editor.chooseLook("gray")
+        editor.apply()
+        advanceUntilIdle()
+        assertNull(editor.checkpointedGuidedCorrection())
+        assertEquals(page, guided.page)
+        guided.refuse = false
+        editor.apply()
+        advanceUntilIdle()
+        assertEquals(EditorLookCard.GRAY, editor.deliberateCorrectionForPublication())
+        editor.undo()
+        assertNull(editor.deliberateCorrectionForPublication())
+        assertNull(editor.checkpointedGuidedCorrection())
+        editor.close()
     }
 
     @Test fun guidedCorrectionTeachesOnlyAfterTheFrozenRenderAndExactFinalReceipt() = runTest {

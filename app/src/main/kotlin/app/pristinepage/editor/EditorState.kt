@@ -2,11 +2,32 @@ package app.pristinepage.editor
 
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderStatus
+import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.data.model.*
 
 interface EditorActions {
     suspend fun load(documentId: DocumentId, pageId: PageId): EditablePage
     suspend fun save(pageId: PageId, expectedRevision: Long, recipe: Recipe): SaveRecipeResult
+}
+
+internal interface GuidedEditorActions : EditorActions {
+    val retainGuidedCorrection: Boolean
+    val initialGuidedCorrection: GuidedCorrectionCheckpoint?
+}
+
+/** A live wizard may hand this to its replacement editor only for the exact privately accepted page. */
+internal class GuidedCorrectionCheckpoint(private val page: EditablePage, private val look: EditorLookCard) {
+    fun lookFor(loaded: EditablePage): EditorLookCard? = look.takeIf { page == loaded }
+
+    fun afterGeometryCheckpoint(before: EditablePage, recipe: Recipe, result: SaveRecipeResult.Saved): GuidedCorrectionCheckpoint? {
+        if (before != page || recipe.geometry.source != page.recipe.geometry.source ||
+            recipe.copy(geometry = page.recipe.geometry) != page.recipe ||
+            result.pageId != page.pageId || result.recipeRevision <= page.recipeRevision ||
+            result.documentRevision <= page.documentRevision || result.recipeHash != RecipeCodec.hash(recipe)) return null
+        val accepted = page.copy(documentRevision = result.documentRevision, recipeRevision = result.recipeRevision,
+            recipe = recipe, recipeHash = result.recipeHash)
+        return GuidedCorrectionCheckpoint(accepted, look)
+    }
 }
 
 /** Foreground editor for a folder whose private activation changes when a new accepted generation is saved. */

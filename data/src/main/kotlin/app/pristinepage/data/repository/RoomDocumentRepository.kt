@@ -198,10 +198,18 @@ class RoomDocumentRepository @JvmOverloads constructor(private val metadata: Met
         catch (_: Exception) { reject(OperationErrorCode.PROCESSING_FAILED, "draft_render_failed", request.pageId) }
     }
 
-    /** Re-prove every requested page before publishing; never use a completed recipe hash alone as proof of available, current pixels. */
     internal suspend fun publishAtelierDraft(drafts: AtelierDraftDao, draftId: String, generation: Long,
         witnessed: List<AtelierPageWitness>, renderer: RenderCoordinator,
-        orientationReviews: List<OrientationReviewRecord> = emptyList()): AtelierPublicationReceipt = withContext(dispatcher) {
+        orientationReviews: List<OrientationReviewRecord> = emptyList()): AtelierPublicationReceipt =
+        publishAtelierDraftAttempt(drafts, draftId, generation, witnessed, renderer, orientationReviews).receipt
+
+    /** Caller-local outcome of this transaction; the durable receipt remains identical for a replay. */
+    internal class AtelierPublicationAttempt(val receipt: AtelierPublicationReceipt, val committedHere: Boolean)
+
+    /** Re-prove every requested page before publishing; never use a completed recipe hash alone as proof of available, current pixels. */
+    internal suspend fun publishAtelierDraftAttempt(drafts: AtelierDraftDao, draftId: String, generation: Long,
+        witnessed: List<AtelierPageWitness>, renderer: RenderCoordinator,
+        orientationReviews: List<OrientationReviewRecord>): AtelierPublicationAttempt = withContext(dispatcher) {
         try {
             requireAtelierPublicationRequest(drafts, draftId, generation, witnessed)
             val inputs = witnessed.toList()
@@ -211,7 +219,7 @@ class RoomDocumentRepository @JvmOverloads constructor(private val metadata: Met
                 replayPublication(row, generation, inputs)?.let { return@transaction it }
                 publicationSnapshot(row, scope, inputs)
             }
-            if (initial is AtelierPublicationReceipt) return@withContext initial
+            if (initial is AtelierPublicationReceipt) return@withContext AtelierPublicationAttempt(initial, committedHere = false)
             val snapshot = initial as DraftPublication
             val editable = RoomEditablePages(metadata, bounds, dispatcher)
             val prepared = try {
@@ -234,14 +242,14 @@ class RoomDocumentRepository @JvmOverloads constructor(private val metadata: Met
                 if (failure.error.code in setOf(OperationErrorCode.SOURCE_UNAVAILABLE, OperationErrorCode.REVISION_CONFLICT)) {
                     coroutineContext.ensureActive()
                     metadata.transaction { replayPublication(publicationRow(drafts, draftId), generation, inputs) }
-                        ?.let { return@withContext it }
+                        ?.let { return@withContext AtelierPublicationAttempt(it, committedHere = false) }
                 }
                 throw failure
             }
             metadata.transaction {
                 coroutineContext.ensureActive()
                 val row = publicationRow(drafts, draftId)
-                replayPublication(row, generation, inputs)?.let { return@transaction it }
+                replayPublication(row, generation, inputs)?.let { return@transaction AtelierPublicationAttempt(it, committedHere = false) }
                 val live = publicationSnapshot(row, scope, inputs)
                 if (live != snapshot) reject(OperationErrorCode.REVISION_CONFLICT, "draft_changed", draftId)
                 val pages = prepared.mapIndexed { index, proof ->
@@ -305,7 +313,7 @@ class RoomDocumentRepository @JvmOverloads constructor(private val metadata: Met
                 }
                 for ((pageId, filename) in copiedNames) verifyCopiedScanName(pageId, document.value, filename)
                 coroutineContext.ensureActive()
-                receipt
+                AtelierPublicationAttempt(receipt, committedHere = true)
             }
         } catch (canceled: CancellationException) { throw canceled }
         catch (failure: RepositoryFailure) { throw failure }

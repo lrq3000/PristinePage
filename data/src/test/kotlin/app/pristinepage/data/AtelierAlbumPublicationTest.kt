@@ -155,6 +155,36 @@ class AtelierAlbumPublicationTest {
         } finally { resume.complete(Unit) }
     }
 
+    @Test fun singlePageRenderLoserReceivesTheSameAcknowledgementWithoutFreshPublication() = runBlocking {
+        val f = Fixture(newAlbum = true, singlePage = true)
+        val entered = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        f.beforeReturn = {
+            f.beforeReturn = {}
+            entered.complete(Unit)
+            resume.await()
+        }
+        val fresh = mutableListOf<String>()
+        val rendering = async { f.saveAcquisition(onFresh = { fresh += "render-loser" }) }
+        entered.await()
+        try {
+            val winner = f.saveAcquisition(onFresh = { fresh += "winner" })
+            assertEquals(1, f.publications)
+            val committed = f.snapshot()
+            resume.complete(Unit)
+            val replay = rendering.await()
+            assertEquals(winner.document, replay.document)
+            assertEquals(winner.pageIds, replay.pageIds)
+            assertEquals(f.base.pageIds, replay.pageIds)
+            assertEquals(winner.savedIdFor(f.base.pageIds.single()), replay.savedIdFor(f.base.pageIds.single()))
+            f.saveAcquisition(onFresh = { fresh += "later-replay" })
+            assertEquals(committed, f.snapshot())
+            assertEquals(2, f.renders)
+            assertEquals(1, f.publications)
+            assertEquals(listOf("winner"), fresh)
+        } finally { resume.complete(Unit) }
+    }
+
     @Test fun retiredSingleCopyDraftsDoNotPreventOpeningANewScan() = runBlocking {
         val fixture = Fixture(onlyRetiredDrafts = true)
         val draft = fixture.openFreshDraft()
@@ -163,12 +193,14 @@ class AtelierAlbumPublicationTest {
         assertTrue(fixture.base.metadata.activePages(draft.stagingDocumentId).isEmpty())
     }
 
-    private class Fixture(primary: Fixture? = null, newAlbum: Boolean = false, private val onlyRetiredDrafts: Boolean = false) {
-        val base: RepositoryFixture = primary?.base ?: RepositoryFixture()
+    private class Fixture(primary: Fixture? = null, newAlbum: Boolean = false, private val onlyRetiredDrafts: Boolean = false, singlePage: Boolean = false) {
+        val base: RepositoryFixture = primary?.base ?: RepositoryFixture(count = if (singlePage) 1 else 2)
         val target: DocumentId = primary?.target ?: DocumentId(UUID.randomUUID().toString())
         val id: String = primary?.id ?: UUID.randomUUID().toString()
         val witnesses = base.pageIds.map { AtelierPageWitness(it, 1, RecipeCodec.hash(base.initial)) }
         var renders = 0
+        var publications = 0
+            private set
         var beforeReturn: suspend (Int) -> Unit = {}
         private var record = AtelierDraftRow(id, base.document.value, target.value.takeUnless { newAlbum }, 1L.takeUnless { newAlbum },
             if (onlyRetiredDrafts) "ABANDONED" else "EDITING", 4, 2, base.pageIds.first().value, null, 0)
@@ -196,6 +228,7 @@ class AtelierAlbumPublicationTest {
             }
             override fun update(row: AtelierDraftRow): Int {
                 check(q.inTransaction)
+                if (row.state == "COMMITTED") publications++
                 record = row
                 return 1
             }
@@ -233,12 +266,13 @@ class AtelierAlbumPublicationTest {
         suspend fun observe(witness: List<AtelierPageWitness> = witnesses): AtelierPublicationReceipt? =
             repository.inspectAtelierPublication(dao, id, 4L, witness)
 
-        suspend fun saveAcquisition(witness: List<AtelierPageWitness> = witnesses) = RoomEditablePages(access, q, Dispatchers.Unconfined).let { pages ->
+        suspend fun saveAcquisition(witness: List<AtelierPageWitness> = witnesses, onFresh: (() -> Unit)? = null) = RoomEditablePages(access, q, Dispatchers.Unconfined).let { pages ->
             val sessions = RoomImportSessions(access, ImportSessionTest.Fixture(0), dispatcher = Dispatchers.Unconfined, drafts = dao)
             val acquisition = AtelierAcquisition(RoomAtelierDrafts(access, dao, sessions), dao, pages, repository)
             val view = AtelierDraftView(id, 4L, record.targetDocumentId?.let(::DocumentId), true, 2, base.pageIds.first(), null, emptyList())
             val reviewed = witness.map { EditablePage(base.document, 1L, it.page, base.source, it.revision, it.recipeHash, base.initial) }
-            acquisition.save(view, reviewed, renderer)
+            if (onFresh == null) acquisition.save(view, reviewed, renderer)
+            else acquisition.saveNotifyingFreshPublication(view, reviewed, renderer, emptySet(), onFresh)
         }
 
         fun seedDestinationPage(): PageId {

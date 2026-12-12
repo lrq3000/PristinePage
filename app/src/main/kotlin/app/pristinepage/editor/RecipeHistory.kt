@@ -9,9 +9,12 @@ class RecipeHistory(initial: Recipe, private val limit: Int = 20) {
     init { require(limit in 1..100) { "Draft history must be bounded" } }
     var accepted: Recipe = initial
         private set
+    private var acceptedCorrection: EditorLookCard? = null
     private var draft = Draft(initial)
     val current get() = draft.recipe
     internal val correction get() = draft.correction
+    internal fun correctionForPublication(): EditorLookCard? =
+        correction?.takeIf { it == acceptedCorrection || !EditorLooks.isMethod(accepted, it) }
     private val undo = ArrayDeque<Draft>()
     private val redo = ArrayDeque<Draft>()
     private var gestureStart: Draft? = null
@@ -60,16 +63,24 @@ class RecipeHistory(initial: Recipe, private val limit: Int = 20) {
     }
 
     /** Keep history after Apply: Undo may create a new unsaved draft of an earlier recipe, never decrement the persisted revision. */
-    fun accept() {
+    fun accept() = accept(retainGuidedCorrection = false)
+
+    internal fun accept(retainGuidedCorrection: Boolean) {
         endGesture()
+        val pending = if (retainGuidedCorrection) correctionForPublication() else null
         accepted = current
-        // Undo still restores recipes across Apply, but the prior transaction's choices are no longer pending.
-        draft = Draft(accepted)
+        // A private guided checkpoint has not published the album. Only its current deliberate choice stays pending.
+        restoreGuidedCorrection(pending)
         clearCorrection(undo)
         clearCorrection(redo)
     }
 
-    fun discard() { gestureStart = null; draft = Draft(accepted); undo.clear(); redo.clear() }
+    internal fun restoreGuidedCorrection(look: EditorLookCard?) {
+        acceptedCorrection = look?.takeIf { EditorLooks.isMethod(accepted, it) }
+        draft = Draft(accepted, acceptedCorrection)
+    }
+
+    fun discard() { gestureStart = null; restoreGuidedCorrection(null); undo.clear(); redo.clear() }
 
     private fun clearCorrection(history: ArrayDeque<Draft>) {
         for (index in history.indices) {

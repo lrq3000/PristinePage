@@ -820,7 +820,9 @@ class ApplicationServices internal constructor(context: Context, internal val bu
 
     internal suspend fun saveDefaultAtelier(input: AtelierSave, correction: GuidedCorrectionPublication? = null): AtelierSavedPages =
         useDefaultAtelier(input.issuedAt) { atelier, renderer ->
-            atelier.save(input.draft, input.reviewed, correction?.observe(renderer) ?: renderer, input.ocrReviewPageIds)
+            if (correction == null) atelier.save(input.draft, input.reviewed, renderer, input.ocrReviewPageIds)
+            else atelier.saveNotifyingFreshPublication(input.draft, input.reviewed, correction.observe(renderer),
+                input.ocrReviewPageIds, correction::recordFreshDefaultPublication)
         }
 
     internal suspend fun recoverDefaultAtelierSave(input: AtelierSave): AtelierSavedPages? =

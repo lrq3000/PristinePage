@@ -24,6 +24,13 @@ internal class GuidedCorrectionPublication(
     private val confirmation: Long,
 ) {
     private val rendered = AtomicBoolean(false)
+    private val freshDefaultPublication = AtomicBoolean(false)
+
+    fun recordFreshDefaultPublication() { freshDefaultPublication.set(true) }
+
+    fun acceptDefault(document: DocumentId, pageIds: List<PageId>) {
+        if (freshDefaultPublication.get()) accept(document, pageIds)
+    }
 
     fun observe(renderer: RenderCoordinator): RenderCoordinator = object : RenderCoordinator {
         override suspend fun render(request: RenderRequest): RenderResult =
