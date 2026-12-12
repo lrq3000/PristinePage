@@ -80,7 +80,13 @@ class RecipeHistory(initial: Recipe, private val limit: Int = 20) {
         draft = Draft(accepted, acceptedCorrection)
     }
 
-    fun discard() { gestureStart = null; restoreGuidedCorrection(null); undo.clear(); redo.clear() }
+    fun discard() {
+        gestureStart = null
+        // Discard the working choice together with its recipe; an accepted guided checkpoint is still pending publication.
+        draft = Draft(accepted, acceptedCorrection)
+        undo.clear()
+        redo.clear()
+    }
 
     private fun clearCorrection(history: ArrayDeque<Draft>) {
         for (index in history.indices) {

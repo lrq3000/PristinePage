@@ -379,6 +379,105 @@ class EditorAutomaticChoiceTest {
         editor.close()
     }
 
+    @Test fun guidedDiscardRestoresTheAppliedGrayChoiceUntilExactFinalDelivery() = runTest {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val guided = GuidedPage(page)
+        val editor = EditorSession(document.value, pageId.value, guided.actions(), Renderer(), this)
+        advanceUntilIdle()
+        editor.chooseLook("gray")
+        editor.apply()
+        advanceUntilIdle()
+        val applied = guided.page
+        assertEquals(BinaryRecipe.GrayscaleV1, applied.recipe.binary)
+        assertEquals(EditorLookCard.GRAY, editor.deliberateCorrectionForPublication())
+        assertTrue(file.correctionWrites.isEmpty())
+
+        editor.chooseLook("natural")
+        assertTrue(editor.state.value.dirty)
+        assertEquals(EditorLookCard.NATURAL, editor.deliberateCorrectionForPublication())
+        editor.discard()
+        assertEquals(applied.recipe, editor.state.value.draft)
+        assertEquals("Discard must restore the accepted Gray evidence, not the discarded Natural choice",
+            EditorLookCard.GRAY, editor.deliberateCorrectionForPublication())
+        editor.rotateClockwise()
+        assertTrue(editor.state.value.dirty)
+        editor.discard()
+        assertFalse(editor.state.value.dirty)
+        assertFalse(editor.state.value.canUndo)
+        assertFalse(editor.state.value.canRedo)
+        assertEquals(applied.recipe, editor.state.value.draft)
+        assertTrue(file.correctionWrites.isEmpty())
+
+        // Save album reads the live choice before checkpointing, then binds it to the accepted page.
+        val look = editor.deliberateCorrectionForPublication()
+        val confirmation = preferences.beginCorrectionConfirmation()
+        assertEquals(EditorLookCard.GRAY, look)
+        assertTrue(editor.checkpointForNavigation())
+        assertEquals(applied, guided.page)
+        val canceled = GuidedCorrectionPublication(preferences, checkNotNull(look), applied, publicationGeneration, confirmation)
+        val request = publicationRequest(applied)
+        canceled.observe(object : RenderCoordinator {
+            override suspend fun render(request: RenderRequest) =
+                RenderResult(request, RenderStatus.CANCELED, null, emptyList(), emptyList())
+        }).render(request).close()
+        canceled.recordFreshDefaultPublication()
+        canceled.acceptDefault(document, listOf(pageId))
+        assertTrue(file.correctionWrites.isEmpty())
+
+        val publication = GuidedCorrectionPublication(preferences, look, applied, publicationGeneration, confirmation)
+        publication.observe(realCorrectionRenderer()).render(request).use {
+            assertTrue(it.stages.any { stage -> stage.stageId == "grayscale_v1" && stage.outcome == "OK" })
+        }
+        assertTrue(file.correctionWrites.isEmpty())
+        publication.recordFreshDefaultPublication()
+        publication.acceptDefault(document, emptyList())
+        assertTrue(file.correctionWrites.isEmpty())
+        publication.acceptDefault(document, listOf(pageId))
+        assertEquals(listOf("gray"), file.correctionWrites)
+        assertEquals(EditorLookCard.GRAY, file.reopen().correction())
+        editor.close()
+    }
+
+    @Test fun guidedDiscardWithoutADeliberateCheckpointDoesNotTeachAnInheritedOrDiscardedLook() = runTest {
+        val guided = GuidedPage(reviewedGray)
+        val editor = EditorSession(document.value, pageId.value, guided.actions(), Renderer(), this)
+        advanceUntilIdle()
+        assertNull(editor.deliberateCorrectionForPublication())
+        editor.chooseLook("natural")
+        assertTrue(editor.state.value.dirty)
+        assertEquals(EditorLookCard.NATURAL, editor.deliberateCorrectionForPublication())
+        editor.discard()
+        assertEquals(reviewedGray.recipe, editor.state.value.draft)
+        assertFalse(editor.state.value.dirty)
+        assertNull(editor.deliberateCorrectionForPublication())
+        assertTrue(editor.checkpointForNavigation())
+        assertEquals(reviewedGray, guided.page)
+        assertNull(editor.checkpointedGuidedCorrection())
+        editor.close()
+    }
+
+    @Test fun ordinaryDiscardRestoresTheAppliedRecipeWithoutRestoringGuidedIntent() = runTest {
+        val file = PreferenceFile()
+        val editor = session(this, file.reopen())
+        advanceUntilIdle()
+        editor.chooseLook("gray")
+        advanceUntilIdle()
+        editor.apply()
+        advanceUntilIdle()
+        assertEquals(listOf("gray"), file.correctionWrites)
+        val applied = checkNotNull(editor.state.value.page)
+        editor.chooseLook("natural")
+        assertTrue(editor.state.value.dirty)
+        editor.discard()
+        assertEquals(applied.recipe, editor.state.value.draft)
+        assertEquals(applied, editor.state.value.page)
+        assertNull(editor.deliberateCorrectionForPublication())
+        assertNull(editor.checkpointedGuidedCorrection())
+        assertEquals(listOf("gray"), file.correctionWrites)
+        editor.close()
+    }
+
     @Test fun verifiedSkipGeometryCheckpointCarriesOnlyTheExactGuidedChoice() = runTest {
         val full = QuadPx(PointPx(0.0, 0.0), PointPx(1.0, 0.0), PointPx(1.0, 1.0), PointPx(0.0, 1.0))
         val framed = recipe.copy(geometry = GeometryRecipe.Perspective(binding, full))
@@ -400,13 +499,23 @@ class EditorAutomaticChoiceTest {
         val wrongEditor = EditorSession(document.value, pageId.value, replaced.actions(exact), Renderer(), this)
         advanceUntilIdle()
         assertNull(wrongEditor.deliberateCorrectionForPublication())
+        wrongEditor.chooseLook("natural")
+        assertTrue(wrongEditor.state.value.dirty)
+        wrongEditor.discard()
+        assertEquals(replaced.page.recipe, wrongEditor.state.value.draft)
+        assertNull(wrongEditor.deliberateCorrectionForPublication())
+        assertNull(wrongEditor.checkpointedGuidedCorrection())
         wrongEditor.close()
 
         val next = EditorSession(document.value, pageId.value, guided.actions(exact), Renderer(), this)
         advanceUntilIdle()
+        assertFalse(next.state.value.dirty)
         assertEquals(EditorLookCard.GRAY, next.deliberateCorrectionForPublication())
+        next.rotateClockwise()
+        assertTrue(next.state.value.dirty)
         next.discard()
-        assertNull(next.deliberateCorrectionForPublication())
+        assertEquals(guided.page.recipe, next.state.value.draft)
+        assertEquals(EditorLookCard.GRAY, next.deliberateCorrectionForPublication())
         next.close()
     }
 

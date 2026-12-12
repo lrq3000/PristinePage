@@ -49,6 +49,14 @@ An initial host attempt stopped at fixture compilation. The corrected strict-off
 
 Shape remains open. The batch currently rectifies an admitted quad by perspective or keeps the whole image. The editor's classical **Suggest a curve** needs source-space luminance evidence, a bounded analysis reservation, and an admitted frame; automatic use needs a batch adapter that keeps the accepted outline and orientation if that proof fails. The current UVDoc action replaces the frame with whole-page input and refuses nonzero output turns. Neither can be exposed as an independent batch Shape choice until its dependency and fallback behavior are implemented and verified. OSD and Mirage are not offered.
 
+## REMEMBER-METHODS-01-B3 — guided Discard after Apply
+
+Discard now restores the accepted recipe and its already-verified guided Correction choice together. Gray → private Apply → try Natural light or rotate → Discard restores the accepted Gray recipe without writing the preference. Only the matching successful final publication can confirm Gray. A loaded Gray recipe with no deliberate checkpoint does not gain a choice, and ordinary reopened-editor Discard still restores the accepted recipe and clears undo and redo without a new confirmation.
+
+The earlier Skip witness invoked Discard on the clean replacement editor, where the actual button is disabled. The corrected witness makes a new dirty edit on each replacement editor before Discard. Exact geometry-only checkpoint carry restores Gray; a wrong revision restores the recipe without supplying intent. The wrong-source and wrong-receipt-hash checks still reject the carry.
+
+The focused strict-offline RED exited 1 with 50/52 passing: both dirty guided Discard cases restored the recipe but lost Gray's intent. GREEN exited 0 with 46/46 `EditorAutomaticChoiceTest` and 6/6 `EditorRevisionTest` passing, no errors or skips. The host tests exercised the production editor and history with supplied private checkpoint receipts, the real grayscale stage, and the final preference guard with canceled render, mismatched delivery and successful delivery witnesses. The app's Android controls, actual library publication and cold reopen were not run.
+
 ## Confirmed defects and next evidence
 
 - Resume → Add more can miss seeding the newly delivered page, and reopened-editor Apply and leave can dispatch Next while its Result is pending. The frozen Android pair still needs to reproduce both intended assertions before either behavior is changed. The prior device admission stopped at a loopback TCP connect timeout; the shared ADB server owner must establish a responsive protocol-41 listener before a freshly authorized run.
