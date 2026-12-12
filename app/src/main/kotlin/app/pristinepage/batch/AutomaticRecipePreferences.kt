@@ -11,6 +11,23 @@ import app.pristinepage.editor.EditorLookCard
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+internal enum class OrientationMethod(val id: String, val choice: AutomaticOrientationChoice) {
+    TEXT_LINES("text-lines", AutomaticOrientationChoice.EXIF_THEN_TEXT_LINES),
+    PHOTO_ONLY("photo-only", AutomaticOrientationChoice.EXIF_ONLY),
+}
+
+internal enum class OutlineMethod(val id: String, val choice: AutomaticGeometryChoice) {
+    CLASSICAL_EDGES("classical-edges", AutomaticGeometryChoice.CLASSICAL_EDGES),
+    DOC_QUAD("doc-quad", AutomaticGeometryChoice.NEURAL_DOC_QUAD),
+    WHOLE_IMAGE("whole-image", AutomaticGeometryChoice.WHOLE_IMAGE),
+}
+
+internal data class BatchMethodSnapshot(
+    val recipe: AutomaticRecipe,
+    val correction: EditorLookCard? = null,
+    val outline: OutlineMethod? = null,
+)
+
 /**
  * Process-owned memory of automatic scan choices. The historical batch recipe is separate from confirmed defaults.
  *
@@ -21,19 +38,54 @@ class AutomaticRecipePreferences internal constructor(private val storage: Share
     constructor(context: Context, name: String = "pristinepage.automatic.v1") :
         this(context.applicationContext.getSharedPreferences(name, Context.MODE_PRIVATE))
 
-    private val current = MutableStateFlow(read(try { storage.getString(KEY, null) } catch (_: RuntimeException) { null }))
+    private val current = MutableStateFlow(read(readId(KEY)))
     val recipe = current.asStateFlow()
     private val currentCorrection = MutableStateFlow(correction())
     internal val correctionSetting = currentCorrection.asStateFlow()
+    private val currentOrientation = MutableStateFlow(readId(ORIENTATION_KEY))
+    private val currentOutline = MutableStateFlow(readId(OUTLINE_KEY))
+    internal val orientationSetting = currentOrientation.asStateFlow()
+    internal val outlineSetting = currentOutline.asStateFlow()
     private var nextCorrectionConfirmation = 0L
     private var lastAcceptedCorrectionConfirmation = 0L
 
     fun load(): AutomaticRecipe = current.value
 
+    /** Freeze independent method selections once per batch. Missing fields inherit the historical record without rewriting it. */
+    @Synchronized internal fun batchDefaults(): BatchMethodSnapshot {
+        val legacy = load()
+        val orientation = OrientationMethod.entries.firstOrNull { it.id == currentOrientation.value }
+        val outline = OutlineMethod.entries.firstOrNull { it.id == currentOutline.value }
+        return BatchMethodSnapshot(
+            legacy.copy(orientation = orientation?.choice ?: legacy.orientation, geometry = outline?.choice ?: legacy.geometry),
+            currentCorrection.value, outline,
+        )
+    }
+
+    internal fun setOrientationFromSettings(method: OrientationMethod?): Boolean =
+        writeMethod(ORIENTATION_KEY, method?.id, currentOrientation)
+
+    internal fun setOutlineFromSettings(method: OutlineMethod?): Boolean =
+        writeMethod(OUTLINE_KEY, method?.id, currentOutline)
+
+    @Synchronized private fun writeMethod(key: String, id: String?, state: MutableStateFlow<String?>): Boolean {
+        try { storage.edit { if (id == null) remove(key) else putString(key, id) } }
+        catch (_: RuntimeException) { return false }
+        state.value = id
+        return true
+    }
+
+    private fun readId(key: String): String? =
+        try { storage.getString(key, null) } catch (_: RuntimeException) { null }
+
     internal fun correction(): EditorLookCard? {
-        val id = try { storage.getString(CORRECTION_KEY, null) } catch (_: RuntimeException) { null }
+        val id = readId(CORRECTION_KEY)
         return EditorLookCard.entries.firstOrNull { it.id == id }
     }
+
+    internal fun hasUnknownCorrection(): Boolean = readId(CORRECTION_KEY)?.let { id ->
+        EditorLookCard.entries.none { it.id == id }
+    } == true
 
     @Synchronized internal fun beginCorrectionConfirmation(): Long = ++nextCorrectionConfirmation
 
@@ -82,5 +134,7 @@ class AutomaticRecipePreferences internal constructor(private val storage: Share
     private companion object {
         const val KEY = "automatic-recipe-v1"
         const val CORRECTION_KEY = "confirmed-correction-v1"
+        const val ORIENTATION_KEY = "confirmed-orientation-v1"
+        const val OUTLINE_KEY = "confirmed-outline-v1"
     }
 }

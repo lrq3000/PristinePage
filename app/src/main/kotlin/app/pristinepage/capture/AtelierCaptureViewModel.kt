@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.pristinepage.ApplicationServices
 import app.pristinepage.batch.AutomaticRecipePreferences
+import app.pristinepage.batch.BatchMethodSnapshot
 import app.pristinepage.batch.BatchAutoProcessor
 import app.pristinepage.batch.BatchPageNote
 import app.pristinepage.batch.BatchPageProgress
@@ -29,6 +30,7 @@ import app.pristinepage.editor.EditorSession
 import app.pristinepage.editor.GuidedCorrectionCheckpoint
 import app.pristinepage.editor.GuidedEditorActions
 import app.pristinepage.core.recipe.GeometryRecipe
+import app.pristinepage.core.recipe.AutomaticRecipe
 import app.pristinepage.image.preview.RenderedPreviewBitmapLoader
 import app.pristinepage.library.ApplicationLibraryActions
 import app.pristinepage.library.LibraryPhotoResult
@@ -61,6 +63,7 @@ internal data class AtelierCaptureState(
     val batchMode: Boolean = false,
     val batch: BatchRunState? = null,
     val batchCanceled: Boolean = false,
+    val completedBatchFallbacks: Set<BatchPageNote> = emptySet(),
     val unavailableCorrection: EditorLookCard? = null,
     val correctionSeedRevision: Long? = null,
 ) {
@@ -196,11 +199,12 @@ internal class AtelierCaptureViewModel(
         val issuedAt = value.activation ?: return
         if (!value.batchMode || value.busy || value.request != null || value.photoNeedsRefresh || value.saveNeedsCheck ||
             draft.pending != null || draft.pages.isEmpty() || value.editor != null || draft.editing) return
+        val defaults = automaticRecipes?.batchDefaults() ?: BatchMethodSnapshot(AutomaticRecipe.DEFAULT)
         val initial = draft.pages.mapIndexed { index, page -> BatchPageProgress(page.pageId, index + 1) }
         current.value = value.copy(busy = true, error = null, batchCanceled = false, batch = BatchRunState(initial))
         batchJob = viewModelScope.launch {
             try {
-                runBatch(issuedAt, draft)
+                runBatch(issuedAt, draft, defaults)
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (failure: RepositoryFailure) {
@@ -264,11 +268,11 @@ internal class AtelierCaptureViewModel(
         }
     }
 
-    private suspend fun runBatch(issuedAt: LibraryActivation, draft: AtelierDraftView) {
+    private suspend fun runBatch(issuedAt: LibraryActivation, draft: AtelierDraftView, defaults: BatchMethodSnapshot) {
         val finished = useDraft({ finish(issuedAt, draft) }) { services.finishDefaultAtelier(issuedAt, draft) }
         if (!finished.editing) throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT, false, "draft_preview_changed", null))
         current.value = current.value.copy(draft = finished)
-        val choices = automaticRecipes?.load() ?: app.pristinepage.core.recipe.AutomaticRecipe.DEFAULT
+        val choices = defaults.recipe
         val pages = finished.pages.map { loadDraftPage(issuedAt, finished, it.pageId) }
         val neuralProbe = if (choices.geometry == app.pristinepage.core.recipe.AutomaticGeometryChoice.NEURAL_DOC_QUAD) {
             val runtime = (appContext.applicationContext as? app.pristinepage.PristinePageApplication)?.services?.providerAppearanceRuntime()
@@ -294,10 +298,11 @@ internal class AtelierCaptureViewModel(
         val checkpoint = RecipeCheckpoint { page, recipe ->
             checkpointDraft(issuedAt, finished, page.pageId, page.recipeRevision, recipe)
         }
-        val result = BatchAutoProcessor(pages, choices, analyzer, checkpoint) { progress ->
+        val result = BatchAutoProcessor(pages, choices, analyzer, checkpoint, report = { progress ->
             if (current.value.busy) current.value = current.value.copy(batch = current.value.batch?.update(progress))
-        }.process()
+        }, correctionMethod = defaults.correction, outlineMethod = defaults.outline).process()
         if (!current.value.busy) return
+        val fallbacks = current.value.batch?.pages.orEmpty().flatMap { it.fallbackNotes }.toSet()
         // The publication contract requires the wizard's final review step. Batch mode still edits every page's own
         // recipe, but it must advance the draft through steps 1 and 2 before the single guarded publish.
         val lastPage = finished.pages.last().pageId
@@ -315,7 +320,7 @@ internal class AtelierCaptureViewModel(
         if (current.value.selectedFolder) {
             markOcr(result.pages.map { it.pageId }, BatchStageStatus.SKIPPED, BatchPageNote.OCR_UNAVAILABLE)
             try {
-                publishBatchSelected(input)
+                publishBatchSelected(input, fallbacks)
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (failure: Exception) {
@@ -335,7 +340,7 @@ internal class AtelierCaptureViewModel(
                 // never send it through the ordinary committed-page hint as if its orientation were trusted.
                 markOcr(result.ocrEligiblePageIds, BatchStageStatus.QUEUED, BatchPageNote.OCR_QUEUED)
                 markOcr(result.ocrRefusedPageIds, BatchStageStatus.REFUSED, BatchPageNote.OCR_NEEDS_REVIEW)
-                acceptSave(issuedAt, saved, result.ocrRefusedPageIds)
+                acceptSave(issuedAt, saved, result.ocrRefusedPageIds, fallbacks)
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (failure: Exception) {
@@ -553,7 +558,7 @@ internal class AtelierCaptureViewModel(
     }
 
     /** Batch publish has no editor. A spent-but-undelivered save keeps the exact frozen review instead of guessing. */
-    private suspend fun publishBatchSelected(input: ApplicationServices.AtelierSave) {
+    private suspend fun publishBatchSelected(input: ApplicationServices.AtelierSave, fallbacks: Set<BatchPageNote>) {
         val spent = java.util.concurrent.atomic.AtomicBoolean(false)
         fun fence() {
             frozenSelectedSave = input
@@ -573,7 +578,7 @@ internal class AtelierCaptureViewModel(
         }
         frozenSelectedSave = null
         current.value = AtelierCaptureState(activation = saved.activation, saved = saved.saved.document,
-            selectedFolder = true, publishedFrom = input.issuedAt)
+             selectedFolder = true, publishedFrom = input.issuedAt, completedBatchFallbacks = fallbacks)
     }
 
     private suspend fun publishSelected(
@@ -607,10 +612,10 @@ internal class AtelierCaptureViewModel(
     }
 
     private fun acceptSave(issuedAt: LibraryActivation, saved: AtelierSavedPages,
-        refusedOcrPageIds: List<PageId> = emptyList()) {
+        refusedOcrPageIds: List<PageId> = emptyList(), fallbacks: Set<BatchPageNote> = emptySet()) {
         unconfirmedSave = null
         current.value.editor?.close()
-        current.value = AtelierCaptureState(activation = issuedAt, saved = saved.document)
+        current.value = AtelierCaptureState(activation = issuedAt, saved = saved.document, completedBatchFallbacks = fallbacks)
         // Append publication creates new durable page IDs. The refusal set and the eligible set must both use those
         // destination IDs; the draft IDs are valid only for the batch progress rows still shown to the user.
         val refusedSaved = refusedOcrPageIds.mapNotNull(saved::savedIdFor)
@@ -668,8 +673,7 @@ internal class AtelierCaptureViewModel(
                     loadDraftPage(issuedAt, view, pageId, selectedFolder)
                 override suspend fun save(pageId: PageId, expectedRevision: Long, recipe: Recipe) =
                     checkpointDraft(issuedAt, view, pageId, expectedRevision, recipe, selectedFolder)
-            }, renderer, viewModelScope, RenderedPreviewBitmapLoader(services.budget), services.budget,
-                onAutomaticGeometryChoice = { automaticRecipes?.rememberGeometry(it) }).also { it.setActive(false) }
+            }, renderer, viewModelScope, RenderedPreviewBitmapLoader(services.budget), services.budget).also { it.setActive(false) }
         } else null
         val old = current.value.editor
         current.value = current.value.copy(draft = view, editor = editor,

@@ -2,6 +2,15 @@ package app.pristinepage
 
 import android.content.SharedPreferences
 import app.pristinepage.batch.AutomaticRecipePreferences
+import app.pristinepage.batch.BatchAutoProcessor
+import app.pristinepage.batch.BatchPageNote
+import app.pristinepage.batch.BatchPageProgress
+import app.pristinepage.batch.BatchPreviewAnalyzer
+import app.pristinepage.batch.BatchRunResult
+import app.pristinepage.batch.NeuralProbe
+import app.pristinepage.batch.NeuralQuadProbe
+import app.pristinepage.batch.OrientationMethod
+import app.pristinepage.batch.OutlineMethod
 import app.pristinepage.batch.RecipeCheckpoint
 import app.pristinepage.capture.GuidedCorrectionDefaults
 import app.pristinepage.capture.GuidedCorrectionPublication
@@ -17,7 +26,9 @@ import app.pristinepage.core.pipeline.RenderResult
 import app.pristinepage.core.pipeline.RenderStatus
 import app.pristinepage.core.pipeline.StageRecord
 import app.pristinepage.core.recipe.AppearanceRecipe
+import app.pristinepage.core.recipe.AutomaticAppearance
 import app.pristinepage.core.recipe.AutomaticGeometryChoice
+import app.pristinepage.core.recipe.AutomaticOrientationChoice
 import app.pristinepage.core.recipe.AutomaticRecipe
 import app.pristinepage.core.recipe.AutomaticRecipeCodec
 import app.pristinepage.core.recipe.BinaryRecipe
@@ -36,6 +47,7 @@ import app.pristinepage.data.model.SaveRecipeResult
 import app.pristinepage.data.model.SourceId
 import app.pristinepage.data.repository.AtelierDraftView
 import app.pristinepage.design.CorrectionDefaultSettings
+import app.pristinepage.design.BatchMethodDefaultSettings
 import app.pristinepage.editor.EditorActions
 import app.pristinepage.editor.EditorLookCard
 import app.pristinepage.editor.EditorLooks
@@ -93,11 +105,14 @@ class EditorAutomaticChoiceTest {
                     "edit" -> {
                         check(!refuseWrites)
                         val staged = mutableMapOf<String, String>()
+                        val removed = mutableSetOf<String>()
                         Proxy.newProxyInstance(SharedPreferences.Editor::class.java.classLoader,
                             arrayOf(SharedPreferences.Editor::class.java)) { editor, call, fields ->
                             when (call.name) {
                                 "putString" -> editor.also { staged[fields[0] as String] = fields[1] as String }
+                                "remove" -> editor.also { removed += fields[0] as String }
                                 "apply" -> {
+                                    removed.forEach(values::remove)
                                     values.putAll(staged)
                                     staged["confirmed-correction-v1"]?.let(correctionWrites::add)
                                 }
@@ -110,6 +125,120 @@ class EditorAutomaticChoiceTest {
             } as SharedPreferences
             return AutomaticRecipePreferences(storage)
         }
+    }
+
+    private val legacyBatch = AutomaticRecipe(
+        geometry = AutomaticGeometryChoice.NEURAL_DOC_QUAD,
+        appearance = AutomaticAppearance(selected = AppearanceRecipe.PaperGainV1(target = 251, strength = .23)),
+    )
+    private val legacyBatchBytes get() = AutomaticRecipeCodec.encode(legacyBatch).decodeToString()
+    private val detected = QuadPx(PointPx(.1, .2), PointPx(.8, .1), PointPx(.9, .8), PointPx(.2, .9))
+
+    private suspend fun processNextBatch(
+        file: PreferenceFile,
+        probe: NeuralProbe = NeuralProbe(true, detected),
+        reject: (Recipe) -> Boolean = { false },
+        progress: (BatchPageProgress) -> Unit = {},
+    ): Pair<BatchRunResult, List<Recipe>> {
+        val source = binding.copy(sourceSize = PixelSize(160, 160))
+        val incoming = Recipe(geometry = GeometryRecipe.None(source, outputQuarterTurns = 2))
+        val fresh = page.copy(recipe = incoming, recipeHash = RecipeCodec.hash(incoming))
+        val defaults = file.reopen().batchDefaults()
+        val attempts = mutableListOf<Recipe>()
+        val analyzer = BatchPreviewAnalyzer(
+            render = { _, request ->
+                val size = request.output.size
+                val raster = RgbImage(size.width, size.height, size.width * 3, ByteArray(size.width * size.height * 3) { -1 })
+                RenderResult(request, RenderStatus.OK, raster, emptyList(), emptyList())
+            },
+            neural = NeuralQuadProbe { probe },
+        )
+        val checkpoint = RecipeCheckpoint { current, candidate ->
+            assertEquals(source, candidate.geometry.source)
+            attempts += candidate
+            if (reject(candidate)) SaveRecipeResult.Rejected(
+                OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, "gcdr_model_unavailable", current.pageId.value),
+            ) else SaveRecipeResult.Saved(current.pageId, current.recipeRevision + 1, 6, RecipeCodec.hash(candidate))
+        }
+        val result = BatchAutoProcessor(listOf(fresh), defaults.recipe, analyzer, checkpoint,
+            correctionMethod = defaults.correction, outlineMethod = defaults.outline, report = progress).process()
+        return result to attempts
+    }
+
+    @Test fun changingOnlyOrientationKeepsTheLegacyOutlineAndTunedCorrection() = runTest {
+        val file = PreferenceFile(mutableMapOf("automatic-recipe-v1" to legacyBatchBytes))
+        val (before, beforeRecipes) = processNextBatch(file)
+        assertEquals(listOf(pageId), before.ocrRefusedPageIds)
+        assertEquals(AutomaticRecipe.DEFAULT, PreferenceFile().reopen().batchDefaults().recipe)
+
+        assertTrue(BatchMethodDefaultSettings(file.reopen()).selectOrientation(OrientationMethod.PHOTO_ONLY))
+        val (after, afterRecipes) = processNextBatch(file)
+        assertEquals(listOf(pageId), after.ocrEligiblePageIds)
+        assertEquals(beforeRecipes, afterRecipes)
+        val framed = afterRecipes.single().geometry as GeometryRecipe.Perspective
+        assertEquals(detected, framed.quad)
+        assertEquals(0, framed.outputQuarterTurns)
+        assertEquals(AppearanceRecipe.PaperGainV1(target = 251, strength = .23), afterRecipes.single().appearance)
+        assertEquals(legacyBatchBytes, file.values["automatic-recipe-v1"])
+        assertEquals("photo-only", file.values["confirmed-orientation-v1"])
+        assertNull(file.reopen().correction())
+    }
+
+    @Test fun explicitWholeImageAndNoEnhancementOverrideOnlyTheirFields() = runTest {
+        val file = PreferenceFile(mutableMapOf("automatic-recipe-v1" to legacyBatchBytes))
+        val preferences = file.reopen()
+        val settings = BatchMethodDefaultSettings(preferences)
+        assertTrue(settings.selectOutline(OutlineMethod.WHOLE_IMAGE, neuralReady = false))
+        assertTrue(CorrectionDefaultSettings(preferences).select(EditorLookCard.NONE, neuralReady = false))
+        val (result, attempts) = processNextBatch(file)
+        assertEquals(listOf(pageId), result.ocrRefusedPageIds)
+        assertTrue(attempts.single().geometry is GeometryRecipe.None)
+        assertEquals(AppearanceRecipe.NoneV1, attempts.single().appearance)
+        assertNull(attempts.single().binary)
+        assertEquals("whole-image", file.values["confirmed-outline-v1"])
+        assertEquals("none", file.values["confirmed-correction-v1"])
+        assertEquals(legacyBatchBytes, file.values["automatic-recipe-v1"])
+
+        assertTrue(settings.selectOutline(null, neuralReady = false))
+        assertTrue(processNextBatch(file).second.single().geometry is GeometryRecipe.Perspective)
+        assertEquals(AppearanceRecipe.NoneV1, processNextBatch(file).second.single().appearance)
+    }
+
+    @Test fun savedDocQuadSurvivesItsFallbackAndRecoversOnTheNextBatch() = runTest {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val settings = BatchMethodDefaultSettings(preferences)
+        assertTrue(settings.selectOrientation(OrientationMethod.PHOTO_ONLY))
+        assertFalse(settings.selectOutline(OutlineMethod.DOC_QUAD, neuralReady = false))
+        assertTrue(settings.selectOutline(OutlineMethod.DOC_QUAD, neuralReady = true))
+        val notes = mutableListOf<BatchPageProgress>()
+        val (missing, missingRecipes) = processNextBatch(file, NeuralProbe(false, null), progress = { notes += it })
+        assertEquals(BatchPageNote.NEURAL_UNAVAILABLE, missing.pages.single().note)
+        assertEquals(setOf(BatchPageNote.OUTLINE_WHOLE_IMAGE_FALLBACK), notes.last().fallbackNotes)
+        assertTrue(missingRecipes.single().geometry is GeometryRecipe.None)
+        assertEquals(listOf(pageId), missing.ocrEligiblePageIds)
+        val (recovered, recoveredRecipes) = processNextBatch(file)
+        assertNull(recovered.pages.single().note)
+        assertEquals(detected, (recoveredRecipes.single().geometry as GeometryRecipe.Perspective).quad)
+        assertEquals("doc-quad", file.values["confirmed-outline-v1"])
+    }
+
+    @Test fun confirmedNeuralCorrectionStartsAtCanonicalStrengthAndDoesNotLearnFromFallback() = runTest {
+        val file = PreferenceFile(mutableMapOf(
+            "automatic-recipe-v1" to legacyBatchBytes,
+            "confirmed-correction-v1" to "neural-light",
+        ))
+        val notes = mutableListOf<BatchPageProgress>()
+        val (missing, attempts) = processNextBatch(file,
+            reject = { it.appearance is AppearanceRecipe.ProviderAppearanceV1 }, progress = { notes += it })
+        assertEquals(.5, (attempts.first().appearance as? AppearanceRecipe.ProviderAppearanceV1)?.strength)
+        assertEquals(AppearanceRecipe.NoneV1, attempts.last().appearance)
+        assertEquals(attempts.first().geometry, attempts.last().geometry)
+        assertEquals(listOf(pageId), missing.ocrRefusedPageIds)
+        assertTrue(BatchPageNote.NO_ENHANCEMENT_FALLBACK in notes.last().fallbackNotes)
+        assertEquals(.5, (processNextBatch(file).second.single().appearance as AppearanceRecipe.ProviderAppearanceV1).strength, 0.0)
+        assertEquals("neural-light", file.values["confirmed-correction-v1"])
+        assertEquals(legacyBatchBytes, file.values["automatic-recipe-v1"])
     }
 
     private class Actions(private val page: EditablePage) : EditorActions {
@@ -175,10 +304,9 @@ class EditorAutomaticChoiceTest {
 
     private fun session(scope: kotlinx.coroutines.CoroutineScope, preferences: AutomaticRecipePreferences,
         actions: EditorActions = Actions(page), renderer: RenderCoordinator = Renderer(),
-        geometry: (AutomaticGeometryChoice) -> Unit = {},
     ) =
         EditorSession(document.value, pageId.value, actions, renderer, scope,
-            onAutomaticGeometryChoice = geometry, correctionPreferences = preferences)
+            correctionPreferences = preferences)
 
     private val publicationGeneration = 3L
     private val reviewedGray = EditorLooks.select(recipe, "gray").let { page.copy(recipe = it, recipeHash = RecipeCodec.hash(it)) }
@@ -400,13 +528,18 @@ class EditorAutomaticChoiceTest {
         session.close()
     }
 
-    @Test fun wholeImageRetainsItsExistingGeometryCallback() = runTest {
-        val choices = mutableListOf<AutomaticGeometryChoice>()
-        val session = session(this, PreferenceFile().reopen(), geometry = { choices += it })
+    @Test fun aDraftFrameResetKeepsItsOwnSourceWithoutTeachingTheOutlineDefault() = runTest {
+        val file = PreferenceFile(mutableMapOf("automatic-recipe-v1" to legacyBatchBytes))
+        val preferences = file.reopen()
+        assertTrue(BatchMethodDefaultSettings(preferences).selectOutline(OutlineMethod.CLASSICAL_EDGES, neuralReady = false))
+        val framed = recipe.copy(geometry = GeometryRecipe.Perspective(binding, detected))
+        val session = session(this, preferences, Actions(page.copy(recipe = framed, recipeHash = RecipeCodec.hash(framed))))
         advanceUntilIdle()
         session.resetShape()
         advanceUntilIdle()
-        assertEquals(listOf(AutomaticGeometryChoice.WHOLE_IMAGE), choices)
+        assertEquals(GeometryRecipe.None(binding), session.state.value.draft?.geometry)
+        assertEquals(AutomaticGeometryChoice.CLASSICAL_EDGES, file.reopen().batchDefaults().recipe.geometry)
+        assertEquals(legacyBatchBytes, file.values["automatic-recipe-v1"])
         session.close()
     }
 

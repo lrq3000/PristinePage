@@ -423,13 +423,31 @@ import kotlinx.coroutines.withTimeoutOrNull
                 Text("${batchStageLabel(stage)}: ${batchStatusLabel(stage, status)}",
                     style = MaterialTheme.typography.bodySmall, color = color)
             }
-            page.note?.let { note ->
+            val notes = page.fallbackNotes
+            val primary = page.note?.takeUnless {
+                (it == BatchPageNote.NEURAL_UNAVAILABLE || it == BatchPageNote.NEURAL_NO_PROPOSAL) &&
+                    (BatchPageNote.OUTLINE_CLASSICAL_FALLBACK in notes || BatchPageNote.OUTLINE_WHOLE_IMAGE_FALLBACK in notes)
+            }
+            for (note in notes + listOfNotNull(primary)) {
                 Text(batchNoteLabel(note), style = MaterialTheme.typography.bodySmall,
                     color = if (page.stages.values.any { it == BatchStageStatus.FAILED }) MaterialTheme.colorScheme.error
                         else MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
+}
+
+@Composable internal fun BatchFallbackNotice(notes: List<BatchPageNote>, dismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(stringResource(R.string.batch_fallback_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                notes.forEach { Text(batchNoteLabel(it)) }
+            }
+        },
+        confirmButton = { TextButton(dismiss) { Text(stringResource(R.string.atelier_close)) } },
+    )
 }
 
 @Composable private fun batchStageLabel(stage: BatchStage): String = stringResource(when (stage) {
@@ -457,9 +475,12 @@ import kotlinx.coroutines.withTimeoutOrNull
     BatchPageNote.ORIENTATION_UPSIDE_DOWN -> R.string.batch_note_orientation_upside_down
     BatchPageNote.NEURAL_UNAVAILABLE -> R.string.batch_note_neural_unavailable
     BatchPageNote.NEURAL_NO_PROPOSAL -> R.string.batch_note_neural_no_proposal
+    BatchPageNote.OUTLINE_CLASSICAL_FALLBACK -> R.string.batch_note_outline_classical_fallback
+    BatchPageNote.OUTLINE_WHOLE_IMAGE_FALLBACK -> R.string.batch_note_outline_whole_image_fallback
     BatchPageNote.NO_PAGE_BOUNDARY -> R.string.batch_note_no_page_boundary
     BatchPageNote.GEOMETRY_FALLBACK -> R.string.batch_note_geometry_fallback
     BatchPageNote.APPEARANCE_FALLBACK -> R.string.batch_note_appearance_fallback
+    BatchPageNote.NO_ENHANCEMENT_FALLBACK -> R.string.batch_note_no_enhancement_fallback
     BatchPageNote.SOURCE_UNAVAILABLE -> R.string.batch_note_source_unavailable
     BatchPageNote.CONFLICT -> R.string.batch_note_conflict
     BatchPageNote.PROCESSING_FAILED -> R.string.batch_note_processing_failed

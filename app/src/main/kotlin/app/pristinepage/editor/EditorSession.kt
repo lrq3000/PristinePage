@@ -6,7 +6,6 @@ import app.pristinepage.core.geometry.AtelierEdgeDetector
 import app.pristinepage.core.geometry.GeometrySizing
 import app.pristinepage.core.geometry.QuadValidation
 import app.pristinepage.core.pipeline.*
-import app.pristinepage.core.recipe.AutomaticGeometryChoice
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.data.model.*
@@ -22,7 +21,6 @@ import kotlinx.coroutines.flow.asStateFlow
 class EditorSession @JvmOverloads constructor(documentId: String, pageId: String, private val actions: EditorActions, renderer: RenderCoordinator,
     private val scope: CoroutineScope, converter: RenderedPreviewBitmaps? = null, private val imageBudget: ImageAllocationBudget? = null,
     private val onPagesSaved: (DocumentId, List<PageId>) -> Unit = { _, _ -> },
-    private val onAutomaticGeometryChoice: ((AutomaticGeometryChoice) -> Unit)? = null,
     private val correctionPreferences: AutomaticRecipePreferences? = null,
 ) : AutoCloseable {
     private val document = DocumentId(documentId)
@@ -131,11 +129,7 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         val correction = if (EditorLooks.isMethod(before, look)) edits.correction else look
         replaceDraft(edits, next, correction)
     }
-    internal fun resetShape() {
-        if (editable() == null) return
-        editShape(EditorShapes::reset)
-        onAutomaticGeometryChoice?.invoke(AutomaticGeometryChoice.WHOLE_IMAGE)
-    }
+    internal fun resetShape() = editShape(EditorShapes::reset)
     internal fun selectPerspective() = editShape(EditorShapes::perspective)
     internal fun selectManualCurve() = editShape(EditorShapes::manualCurve)
     internal fun selectBezier() = editShape(EditorShapes::bezier)
@@ -241,7 +235,7 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         if (frameAnalysis === analysis) frameAnalysis = null
     }
 
-    internal fun useDetectedFrame(analysis: FrameAnalysis, quad: QuadPx, method: AutomaticGeometryChoice? = null): Boolean {
+    internal fun useDetectedFrame(analysis: FrameAnalysis, quad: QuadPx): Boolean {
         if (frameAnalysis !== analysis || !mayUseFrame(analysis.geometry)) return false
         val edits = editable() ?: return false
         val geometry = EditorShapes.perspective(analysis.geometry) as? GeometryRecipe.Perspective ?: return false
@@ -249,7 +243,6 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         if (!validFrame(candidate)) return false
         endFrameAnalysis(analysis)
         edit(edits.current.copy(geometry = candidate))
-        method?.let { onAutomaticGeometryChoice?.invoke(it) }
         return true
     }
 

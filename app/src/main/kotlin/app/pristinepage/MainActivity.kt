@@ -38,6 +38,8 @@ import app.pristinepage.capture.PhotoImportRequest.Companion.restoreActivation
 import app.pristinepage.capture.PhotoImportRequest.Companion.saveActivation
 import app.pristinepage.capture.AtelierCaptureViewModel
 import app.pristinepage.capture.AtelierCaptureScreen
+import app.pristinepage.capture.BatchFallbackNotice
+import app.pristinepage.batch.BatchPageNote
 import app.pristinepage.data.model.DocumentId
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.model.DocumentPage
@@ -215,6 +217,7 @@ class MainActivity : ComponentActivity() {
         setContent { AppTheme {
             val libraryState = rememberSaveableStateHolder()
             var settingsPage by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
+            var batchFallbacks by rememberSaveable { mutableStateOf(arrayListOf<BatchPageNote>()) }
             val thumbnailPermit = remember { Semaphore(1) }
             val settings by app.atelierPreferences.settings.collectAsStateWithLifecycle()
             val host by editorOwner.state.collectAsStateWithLifecycle()
@@ -262,12 +265,15 @@ class MainActivity : ComponentActivity() {
                     val adopted = acquiring.activation
                     if (issuing != null && adopted != null && library.activation == issuing) {
                         retained.reloadAfterLibraryChange(issuing, LibraryIdentity(album, selectedAt = adopted))
+                        batchFallbacks = ArrayList(acquiring.completedBatchFallbacks)
                     } else if (library.activation == adopted) {
                         retained.accept(if (library.selectedId == album) LibraryEvent.RefreshAlbum else LibraryEvent.Open(album))
+                        batchFallbacks = ArrayList(acquiring.completedBatchFallbacks)
                     }
                     acquisition.acknowledgeSave()
                 }
             }
+            if (batchFallbacks.isNotEmpty()) BatchFallbackNotice(batchFallbacks) { batchFallbacks = arrayListOf() }
             if (acquiring.open) {
                 val draft = acquiring.draft
                 val issuing = checkNotNull(acquiring.activation)
@@ -296,7 +302,7 @@ class MainActivity : ComponentActivity() {
                             LibraryStorageSettings(storage, backup, library.activation, library.settingsReconnectAt)
                       },
                       scanDefaults = {
-                            ScanDefaultSettings(app.automaticRecipes, services.providerAppearanceRuntime())
+                            ScanDefaultSettings(app.automaticRecipes, services.providerAppearanceRuntime(), services::batchDocQuadReady)
                       }) {
                       if (storageState.busy) return@AtelierSettingsScreen
                       if (settingsPage == SettingsPage.LIBRARY_STORAGE && it != SettingsPage.LIBRARY_STORAGE) storage.cancelReview()

@@ -28,6 +28,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import app.pristinepage.R
 import app.pristinepage.batch.AutomaticRecipePreferences
+import app.pristinepage.batch.OrientationMethod
+import app.pristinepage.batch.OutlineMethod
 import app.pristinepage.core.ocr.OcrLayout
 import app.pristinepage.core.recipe.GcdrNetGc
 import app.pristinepage.data.model.AlbumOrder
@@ -43,8 +45,22 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
+internal class BatchMethodDefaultSettings(private val preferences: AutomaticRecipePreferences) {
+    val orientation = preferences.orientationSetting
+    val outline = preferences.outlineSetting
+
+    fun selectOrientation(method: OrientationMethod?): Boolean = preferences.setOrientationFromSettings(method)
+
+    fun outlineChoices(neuralReady: Boolean): List<OutlineMethod> =
+        OutlineMethod.entries.filter { it != OutlineMethod.DOC_QUAD || neuralReady }
+
+    fun selectOutline(method: OutlineMethod?, neuralReady: Boolean): Boolean =
+        (method == null || method in outlineChoices(neuralReady)) && preferences.setOutlineFromSettings(method)
+}
+
 internal class CorrectionDefaultSettings(private val preferences: AutomaticRecipePreferences) {
     val saved = preferences.correctionSetting
+    val hasUnknownSavedChoice get() = preferences.hasUnknownCorrection()
 
     // The Settings choice is a method; the editor's light and medium strengths remain per-page controls.
     fun choices(neuralReady: Boolean): List<EditorLookCard> =
@@ -176,39 +192,92 @@ internal fun AtelierSettingsScreen(page: SettingsPage, preferences: AtelierPrefe
 }
 
 @Composable
-internal fun ScanDefaultSettings(preferences: AutomaticRecipePreferences, appearance: ProviderAppearanceRuntime?) {
+internal fun ScanDefaultSettings(
+    preferences: AutomaticRecipePreferences, appearance: ProviderAppearanceRuntime?,
+    docQuadReady: (() -> Unit) -> Boolean,
+) {
     val settings = remember(preferences) { CorrectionDefaultSettings(preferences) }
+    val batch = remember(preferences) { BatchMethodDefaultSettings(preferences) }
     val saved by settings.saved.collectAsStateWithLifecycle()
+    val orientation by batch.orientation.collectAsStateWithLifecycle()
+    val outline by batch.outline.collectAsStateWithLifecycle()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var neuralReady by remember(appearance) { mutableStateOf<Boolean?>(null) }
+    var outlineReady by remember { mutableStateOf<Boolean?>(null) }
     var writeRefused by remember { mutableStateOf(false) }
     LaunchedEffect(lifecycle, appearance) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             neuralReady = null
-            neuralReady = try {
-                withContext(Dispatchers.IO) {
-                    val job = currentCoroutineContext()
-                    appearance != null && appearance.reference == GcdrNetGc.reference &&
-                        appearance.availability { job.ensureActive() } == ProviderAppearanceRuntime.Availability.READY
-                }
-            } catch (canceled: CancellationException) { throw canceled }
-            catch (_: Exception) { false }
+            neuralReady = scanMethodReady { checkpoint ->
+                appearance != null && appearance.reference == GcdrNetGc.reference &&
+                    appearance.availability(checkpoint) == ProviderAppearanceRuntime.Availability.READY
+            }
         }
     }
-    val selected = if (saved?.neural == true) EditorLookCard.NEURAL_MEDIUM else saved ?: EditorLookCard.NONE
+    LaunchedEffect(lifecycle, docQuadReady) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            outlineReady = null
+            outlineReady = scanMethodReady(docQuadReady)
+        }
+    }
+
+    if (writeRefused) {
+        Text(stringResource(R.string.settings_scan_default_save_failed), Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            color = MaterialTheme.colorScheme.error)
+    }
+    SettingsHeading(R.string.batch_step_orientation)
+    Text(stringResource(R.string.settings_scan_batch_help), style = MaterialTheme.typography.bodySmall)
+    if (orientation != null && OrientationMethod.entries.none { it.id == orientation }) {
+        ScanDefaultStatus(R.string.settings_scan_unknown_method)
+    }
+    Column(Modifier.selectableGroup()) {
+        SettingsRadio(R.string.settings_scan_use_existing, orientation == null, "settings-orientation-inherited") {
+            writeRefused = !batch.selectOrientation(null)
+        }
+        for (method in OrientationMethod.entries) {
+            val label = when (method) {
+                OrientationMethod.TEXT_LINES -> R.string.settings_scan_orientation_text_lines
+                OrientationMethod.PHOTO_ONLY -> R.string.settings_scan_orientation_photo_only
+            }
+            SettingsRadio(label, orientation == method.id, "settings-orientation-${method.id}") {
+                writeRefused = !batch.selectOrientation(method)
+            }
+        }
+    }
+    SettingsHeading(R.string.settings_scan_outline)
+    when {
+        outline == OutlineMethod.DOC_QUAD.id && outlineReady == null -> ScanDefaultStatus(R.string.settings_scan_outline_checking)
+        outline == OutlineMethod.DOC_QUAD.id && outlineReady == false -> ScanDefaultStatus(R.string.settings_scan_outline_unavailable)
+        outline != null && OutlineMethod.entries.none { it.id == outline } -> ScanDefaultStatus(R.string.settings_scan_unknown_method)
+    }
+    Column(Modifier.selectableGroup()) {
+        SettingsRadio(R.string.settings_scan_use_existing, outline == null, "settings-outline-inherited") {
+            writeRefused = !batch.selectOutline(null, outlineReady == true)
+        }
+        for (method in batch.outlineChoices(outlineReady == true)) {
+            val label = when (method) {
+                OutlineMethod.CLASSICAL_EDGES -> R.string.settings_scan_outline_classical
+                OutlineMethod.DOC_QUAD -> R.string.settings_scan_outline_neural
+                OutlineMethod.WHOLE_IMAGE -> R.string.editor_shape_reset
+            }
+            SettingsRadio(label, outline == method.id, "settings-outline-${method.id}") {
+                writeRefused = !batch.selectOutline(method, outlineReady == true)
+            }
+        }
+    }
+
+    val selected = if (saved?.neural == true) EditorLookCard.NEURAL_MEDIUM else saved
     SettingsHeading(R.string.editor_looks)
     Text(stringResource(R.string.settings_correction_help), style = MaterialTheme.typography.bodySmall)
-    if (neuralReady != true && (selected.neural || neuralReady == false)) {
+    if (selected == null) ScanDefaultStatus(if (settings.hasUnknownSavedChoice)
+        R.string.settings_correction_unknown else R.string.settings_correction_unset)
+    if (neuralReady != true && (selected?.neural == true || neuralReady == false)) {
         val status = when {
             neuralReady == null -> R.string.settings_correction_checking_saved_neural
-            selected.neural -> R.string.settings_correction_saved_neural_unavailable
+            selected?.neural == true -> R.string.settings_correction_saved_neural_unavailable
             else -> R.string.settings_correction_neural_unavailable
         }
-        Text(stringResource(status), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall)
-    }
-    if (writeRefused) {
-        Text(stringResource(R.string.settings_correction_save_failed), Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-            color = MaterialTheme.colorScheme.error)
+        ScanDefaultStatus(status)
     }
     Column(Modifier.selectableGroup()) {
         for (look in settings.choices(neuralReady == true)) {
@@ -218,6 +287,18 @@ internal fun ScanDefaultSettings(preferences: AutomaticRecipePreferences, appear
             }
         }
     }
+}
+
+private suspend fun scanMethodReady(check: (() -> Unit) -> Boolean): Boolean = try {
+    withContext(Dispatchers.IO) {
+        val job = currentCoroutineContext()
+        check { job.ensureActive() }
+    }
+} catch (canceled: CancellationException) { throw canceled }
+catch (_: Exception) { false }
+
+@Composable private fun ScanDefaultStatus(label: Int) {
+    Text(stringResource(label), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall)
 }
 
 internal fun OcrLayout.label(): Int = when (this) {

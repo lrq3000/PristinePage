@@ -162,6 +162,9 @@ class ApplicationServices internal constructor(context: Context, internal val bu
     private val neuralGeometry by lazy { openNeural(this.context, budget, appearanceRuntime) }
 
     internal fun providerAppearanceRuntime(): ProviderAppearanceRuntime? = appearanceRuntime
+    internal fun batchDocQuadReady(checkpoint: () -> Unit): Boolean =
+        neuralGeometry.availability(checkpoint) == NeuralPageDetection.Availability.READY
+
     internal suspend fun batchRecipeAdmission(pages: List<EditablePage>): app.pristinepage.image.render.ClassicalRecipeAdmission {
         // Draft gestures are synchronous on Main. Take one capability snapshot for the draft; the actual repository save rechecks.
         val available = pages.any { it.recipe.geometry is app.pristinepage.core.recipe.GeometryRecipe.RoughCropDewarp } &&

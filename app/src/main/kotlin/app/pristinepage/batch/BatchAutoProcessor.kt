@@ -3,6 +3,7 @@ package app.pristinepage.batch
 import app.pristinepage.core.pipeline.QuadPx
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.recipe.AppearanceRecipe
+import app.pristinepage.core.recipe.AutomaticAppearance
 import app.pristinepage.core.recipe.AutomaticGeometryChoice
 import app.pristinepage.core.recipe.AutomaticOrientationChoice
 import app.pristinepage.core.recipe.AutomaticRecipe
@@ -14,6 +15,8 @@ import app.pristinepage.data.model.OperationErrorCode
 import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.model.SaveRecipeResult
+import app.pristinepage.editor.EditorLookCard
+import app.pristinepage.editor.EditorLooks
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
@@ -28,9 +31,12 @@ internal enum class BatchPageNote {
     ORIENTATION_UPSIDE_DOWN,
     NEURAL_UNAVAILABLE,
     NEURAL_NO_PROPOSAL,
+    OUTLINE_CLASSICAL_FALLBACK,
+    OUTLINE_WHOLE_IMAGE_FALLBACK,
     NO_PAGE_BOUNDARY,
     GEOMETRY_FALLBACK,
     APPEARANCE_FALLBACK,
+    NO_ENHANCEMENT_FALLBACK,
     SOURCE_UNAVAILABLE,
     CONFLICT,
     PROCESSING_FAILED,
@@ -47,6 +53,7 @@ internal data class BatchPageProgress(
     val ordinal: Int,
     val stages: Map<BatchStage, BatchStageStatus> = BatchStage.entries.associateWith { BatchStageStatus.PENDING },
     val note: BatchPageNote? = null,
+    val fallbackNotes: Set<BatchPageNote> = emptySet(),
 ) {
     fun with(stage: BatchStage, status: BatchStageStatus, note: BatchPageNote? = this.note): BatchPageProgress =
         copy(stages = stages + (stage to status), note = note)
@@ -122,6 +129,8 @@ internal class BatchAutoProcessor(
     private val analyzer: SourceAnalyzer,
     private val checkpoint: RecipeCheckpoint,
     private val report: (BatchPageProgress) -> Unit = {},
+    private val correctionMethod: EditorLookCard? = null,
+    private val outlineMethod: OutlineMethod? = null,
 ) {
     suspend fun process(): BatchRunResult {
         val results = ArrayList<BatchPageResult>(pages.size)
@@ -208,7 +217,14 @@ internal class BatchAutoProcessor(
         var appearanceNote: BatchPageNote? = null
         fun displayNote(): BatchPageNote? = pageNote ?: geometryNote ?: appearanceNote
         update(BatchStage.ILLUMINATION, BatchStageStatus.RUNNING, displayNote())
-        val appearance = choices.appearance
+        val appearance = correctionMethod?.let { method ->
+            // Start on this page with no finishing controls. The two editor strengths name one remembered method.
+            val canonical = if (method.neural) EditorLookCard.NEURAL_MEDIUM else method
+            val preset = EditorLooks.select(Recipe(geometry = geometry), canonical.id)
+            AutomaticAppearance(preset.appearance, denoise = preset.denoise, detail = preset.detail, binary = preset.binary)
+        } ?: choices.appearance
+        val enhancementFallback = if (correctionMethod == null) BatchPageNote.APPEARANCE_FALLBACK
+            else BatchPageNote.NO_ENHANCEMENT_FALLBACK
         val full = Recipe(geometry = geometry, appearance = appearance.selected, denoise = appearance.denoise,
             detail = appearance.detail, binary = appearance.binary)
         var saved = attemptCheckpoint(page, full)
@@ -222,7 +238,7 @@ internal class BatchAutoProcessor(
             appearanceFallbackTried = true
             appearanceFallback = true
             usedFallback = true
-            appearanceNote = BatchPageNote.APPEARANCE_FALLBACK
+            appearanceNote = enhancementFallback
             update(BatchStage.ILLUMINATION, BatchStageStatus.RUNNING, displayNote())
             saved = attemptCheckpoint(page, full.copy(appearance = classical))
         }
@@ -240,7 +256,7 @@ internal class BatchAutoProcessor(
             appearanceFallbackTried = true
             appearanceFallback = true
             usedFallback = true
-            appearanceNote = BatchPageNote.APPEARANCE_FALLBACK
+            appearanceNote = enhancementFallback
             update(BatchStage.ILLUMINATION, BatchStageStatus.RUNNING, displayNote())
             saved = attemptCheckpoint(page, Recipe(
                 geometry = GeometryRecipe.None(source, outputQuarterTurns = analysis.turns),
@@ -250,10 +266,10 @@ internal class BatchAutoProcessor(
                 binary = appearance.binary,
             ))
         }
-        if (saved is SaveRecipeResult.Rejected && fallbackEligible(saved.error.code)) {
+        if (saved is SaveRecipeResult.Rejected && correctionMethod != EditorLookCard.NONE && fallbackEligible(saved.error.code)) {
             usedFallback = true
             appearanceFallback = true
-            appearanceNote = BatchPageNote.APPEARANCE_FALLBACK
+            appearanceNote = enhancementFallback
             update(BatchStage.ILLUMINATION, BatchStageStatus.RUNNING, displayNote())
             saved = attemptCheckpoint(page, Recipe(geometry = GeometryRecipe.None(source, outputQuarterTurns = analysis.turns)))
         }
@@ -267,6 +283,15 @@ internal class BatchAutoProcessor(
                     degraded -> BatchPageOutcome.DEGRADED
                     else -> BatchPageOutcome.SAVED
                 }
+                val outlineFallback = if (outlineMethod == null || geometryNote == null) null else when (geometryNote) {
+                    BatchPageNote.NEURAL_UNAVAILABLE, BatchPageNote.NEURAL_NO_PROPOSAL ->
+                        if (geometry is GeometryRecipe.Perspective) BatchPageNote.OUTLINE_CLASSICAL_FALLBACK
+                        else BatchPageNote.OUTLINE_WHOLE_IMAGE_FALLBACK
+                    BatchPageNote.NO_PAGE_BOUNDARY, BatchPageNote.GEOMETRY_FALLBACK -> geometryNote
+                    else -> null
+                }
+                progress = progress.copy(fallbackNotes = setOfNotNull(outlineFallback,
+                    appearanceNote.takeIf { appearanceFallback && it == BatchPageNote.NO_ENHANCEMENT_FALLBACK }))
                 // Orientation or geometry degradation does not mean the selected color/light method failed.
                 update(BatchStage.ILLUMINATION, if (appearanceFallback) BatchStageStatus.DEGRADED else BatchStageStatus.DONE, displayNote())
                 // Pre-publish, no OCR decision is durable yet. A resolved page is waiting for its post-publish

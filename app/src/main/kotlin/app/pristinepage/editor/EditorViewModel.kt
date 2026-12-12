@@ -109,7 +109,7 @@ class EditorViewModel(
                 }
                 val editor = EditorSession(identity.documentId.value, identity.pageId.value, actions, renderer, viewModelScope,
                      RenderedPreviewBitmapLoader(services.budget), services.budget, { album, pages -> onPagesSaved(live.issuedAt, album, pages) },
-                     onAutomaticGeometryChoice = { automaticRecipes?.rememberGeometry(it) }, correctionPreferences = automaticRecipes)
+                     correctionPreferences = automaticRecipes)
                 owningEditor = editor
                 // Construction can begin guarded metadata loading, but rendering belongs to a STARTED composition, not an invisible retained ViewModel.
                 editor.setActive(false)

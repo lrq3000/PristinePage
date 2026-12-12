@@ -43,7 +43,6 @@ import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.PointPx
 import app.pristinepage.core.pipeline.QuadPx
 import app.pristinepage.core.pipeline.RenderRequest
-import app.pristinepage.core.recipe.AutomaticGeometryChoice
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.ContourSide
 import app.pristinepage.core.recipe.BezierContour
@@ -292,7 +291,7 @@ import kotlin.math.roundToInt
                 feedback = when {
                     analysis == null -> R.string.atelier_frame_not_replaced
                     result == null -> R.string.atelier_frame_no_edges
-                    original === image && session.useDetectedFrame(analysis, result, AutomaticGeometryChoice.CLASSICAL_EDGES) -> null
+                    original === image && session.useDetectedFrame(analysis, result) -> null
                     else -> R.string.atelier_frame_not_replaced
                 }
             } catch (canceled: CancellationException) { throw canceled }
