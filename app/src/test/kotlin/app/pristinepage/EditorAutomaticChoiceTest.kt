@@ -15,6 +15,9 @@ import app.pristinepage.batch.ShapeMethod
 import app.pristinepage.batch.RecipeCheckpoint
 import app.pristinepage.capture.GuidedCorrectionDefaults
 import app.pristinepage.capture.GuidedCorrectionPublication
+import app.pristinepage.capture.GuidedAlbumPublication
+import app.pristinepage.capture.GuidedIntakeOwner
+import app.pristinepage.capture.guidedShapePublicationMethod
 import app.pristinepage.core.image.ProtectionMask
 import app.pristinepage.core.image.RgbImage
 import app.pristinepage.core.pipeline.PixelSize
@@ -46,6 +49,7 @@ import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.model.SaveRecipeResult
 import app.pristinepage.data.model.SourceId
+import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.repository.AtelierDraftView
 import app.pristinepage.design.CorrectionDefaultSettings
 import app.pristinepage.design.BatchMethodDefaultSettings
@@ -56,7 +60,9 @@ import app.pristinepage.editor.EditorSaveCandidate
 import app.pristinepage.editor.EditorSession
 import app.pristinepage.editor.GuidedCorrectionCheckpoint
 import app.pristinepage.editor.GuidedEditorActions
+import app.pristinepage.editor.GuidedShapeCheckpoint
 import app.pristinepage.editor.SelectedEditorActions
+import app.pristinepage.editor.shapeBlocksApply
 import app.pristinepage.image.provider.ProviderAppearanceRuntime
 import app.pristinepage.image.decode.ImageAllocationBudget
 import app.pristinepage.image.render.AppearanceEngine
@@ -64,6 +70,7 @@ import app.pristinepage.core.geometry.GeometrySizing
 import app.pristinepage.core.pipeline.FallbackPolicy
 import app.pristinepage.core.pipeline.RenderPurpose
 import app.pristinepage.image.render.ClassicalRecipeAdmission
+import app.pristinepage.image.render.GeometryEngine
 import java.lang.reflect.Proxy
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.resume
@@ -353,9 +360,14 @@ class EditorAutomaticChoiceTest {
     private class GuidedPage(var page: EditablePage) {
         var refuse = false
 
-        fun actions(carried: GuidedCorrectionCheckpoint? = null) = object : GuidedEditorActions {
+        fun actions(carried: GuidedCorrectionCheckpoint? = null, retainShape: Boolean = false,
+            carriedShape: GuidedShapeCheckpoint? = null, seed: ((EditablePage) -> Boolean)? = null,
+        ) = object : GuidedEditorActions {
             override val retainGuidedCorrection = true
             override val initialGuidedCorrection = carried
+            override val retainGuidedShape = retainShape
+            override val initialGuidedShape = carriedShape
+            override val claimGuidedCurveSeed = seed
 
             override suspend fun load(documentId: DocumentId, pageId: PageId) = page
             override suspend fun save(pageId: PageId, expectedRevision: Long, recipe: Recipe): SaveRecipeResult {
@@ -371,6 +383,244 @@ class EditorAutomaticChoiceTest {
                 recipe = recipe, recipeHash = RecipeCodec.hash(recipe))
             return SaveRecipeResult.Saved(page.pageId, page.recipeRevision, page.documentRevision, page.recipeHash)
         }
+    }
+
+    private val shapeSource = SourceBinding("b".repeat(64), PixelSize(96, 96), "fixture-srgb-v1")
+    private val frame = GeometryRecipe.Perspective(shapeSource,
+        QuadPx(PointPx(.15, .15), PointPx(.85, .15), PointPx(.85, .85), PointPx(.15, .85)))
+    private val suggestedCurve = GeometryRecipe.ManualCurveFourSides(shapeSource, frame.quad,
+        topMidpoint = PointPx(.5, .18), bottomMidpoint = PointPx(.5, .88))
+    private val framedPage get() = Recipe(geometry = frame).let { page.copy(recipeRevision = 1, recipe = it, recipeHash = RecipeCodec.hash(it)) }
+
+    private class ShapeRenderer(
+        private val beforeRender: suspend (RenderRequest) -> RenderStatus? = { null },
+    ) : RenderCoordinator {
+        private val budget = ImageAllocationBudget(16L * 1024 * 1024)
+        override suspend fun render(request: RenderRequest): RenderResult {
+            beforeRender(request)?.let { return RenderResult(request, it, null, emptyList(), emptyList()) }
+            val size = request.recipe.geometry.source.sourceSize
+            val raster = RgbImage(size.width, size.height, size.width * 3, ByteArray(size.width * size.height * 3) { it.toByte() })
+            val geometry = raster.use {
+                GeometryEngine(budget).render(it, request.recipe.geometry.source, request.recipe.geometry, request.output, null, null) {}
+            }
+            return RenderResult(request, RenderStatus.OK, geometry.image, listOf(geometry.stage), emptyList(), geometry)
+        }
+    }
+
+    private fun EditorSession.suggest(remembered: Boolean = false) {
+        val request = checkNotNull(preview.value.request)
+        val analysis = checkNotNull(beginCurveAnalysis(request, remembered = remembered))
+        assertTrue(useDetectedCurve(analysis, suggestedCurve))
+    }
+
+    private val shapeActivation = LibraryActivation("00000000-0000-4000-8000-000000000008", 1)
+
+    private fun rememberedCurveGate(preferences: AutomaticRecipePreferences, fresh: EditablePage): (EditablePage) -> Boolean {
+        val intake = GuidedIntakeOwner(preferences).also { it.startFresh() }
+        val view = AtelierDraftView(document.value, 3, null, true, 0, fresh.pageId, null,
+            listOf(DocumentPage(fresh.pageId, fresh.sourceId, fresh.recipeRevision, 0)))
+        val defaults = checkNotNull(intake.defaults)
+        defaults.bindCurveSeed(shapeActivation, view, checkNotNull(defaults.beginCurveSeed(view)))
+        return checkNotNull(defaults.curveSeedGate(shapeActivation, view))
+    }
+
+    @Test fun rememberedCurveRefusalKeepsPerspectiveAvailableForNext() = runTest {
+        for (refusal in listOf(RenderStatus.RESOURCE_LIMIT, RenderStatus.INVALID_MAP)) {
+            val fresh = framedPage
+            val guided = GuidedPage(fresh)
+            val file = PreferenceFile(mutableMapOf("confirmed-shape-v1" to ShapeMethod.CLASSICAL_CURVE.id))
+            val rejected = mutableListOf<RenderRequest>()
+            val renderer = ShapeRenderer { request ->
+                refusal.takeIf { request.recipe.geometry == suggestedCurve }?.also { rejected += request }
+            }
+            EditorSession(document.value, pageId.value,
+                guided.actions(retainShape = true, seed = rememberedCurveGate(file.reopen(), fresh)), renderer, this).use { editor ->
+                advanceUntilIdle()
+                assertEquals(RenderStatus.OK, editor.preview.value.preview?.status)
+                editor.suggest(remembered = true)
+                advanceUntilIdle()
+                assertEquals(suggestedCurve, rejected.single().recipe.geometry)
+                assertFalse("Next must stay available after a remembered curve render refusal: $refusal",
+                    editor.state.value.shapeBlocksApply(editor.preview.value))
+                assertEquals(fresh.recipe, editor.state.value.draft)
+                assertEquals(fresh.recipe, editor.preview.value.preview?.request?.recipe)
+                assertEquals(refusal, when (editor.state.value.error?.code) {
+                    OperationErrorCode.RESOURCE_LIMIT -> RenderStatus.RESOURCE_LIMIT
+                    OperationErrorCode.INVALID_MAP -> RenderStatus.INVALID_MAP
+                    else -> null
+                })
+                assertFalse(editor.state.value.canUndo)
+                assertTrue(editor.checkpointForNavigation())
+                assertEquals(fresh, guided.page)
+                assertNull(editor.deliberateShapeForPublication())
+                assertTrue(file.shapeWrites.isEmpty())
+            }
+        }
+    }
+
+    @Test fun rememberedCurveSucceedsAsAnUndoableDraftWithoutTeaching() = runTest {
+        val fresh = framedPage
+        val guided = GuidedPage(fresh)
+        val file = PreferenceFile(mutableMapOf("confirmed-shape-v1" to ShapeMethod.CLASSICAL_CURVE.id))
+        EditorSession(document.value, pageId.value, guided.actions(retainShape = true, seed = rememberedCurveGate(file.reopen(), fresh)),
+            ShapeRenderer(), this).use { editor ->
+            advanceUntilIdle()
+            editor.suggest(remembered = true)
+            advanceUntilIdle()
+            assertEquals(suggestedCurve, editor.state.value.draft?.geometry)
+            assertEquals(editor.state.value.draft, editor.preview.value.preview?.request?.recipe)
+            assertFalse(editor.state.value.shapeBlocksApply(editor.preview.value))
+            assertNull(editor.deliberateShapeForPublication())
+            assertEquals(fresh, guided.page)
+            editor.undo()
+            advanceUntilIdle()
+            assertEquals(fresh.recipe, editor.state.value.draft)
+            assertTrue(file.shapeWrites.isEmpty())
+        }
+    }
+
+    @Test fun refusedRememberedCurveDoesNotDiscardTheUncheckpointedAutomaticFrame() = runTest {
+        val whole = Recipe(geometry = GeometryRecipe.None(shapeSource))
+        val fresh = framedPage.copy(recipe = whole, recipeHash = RecipeCodec.hash(whole))
+        val guided = GuidedPage(fresh)
+        val file = PreferenceFile(mutableMapOf("confirmed-shape-v1" to ShapeMethod.CLASSICAL_CURVE.id))
+        val renderer = ShapeRenderer { request -> RenderStatus.INVALID_MAP.takeIf { request.recipe.geometry == suggestedCurve } }
+        EditorSession(document.value, pageId.value, guided.actions(retainShape = true, seed = rememberedCurveGate(file.reopen(), fresh)),
+            renderer, this).use { editor ->
+            advanceUntilIdle()
+            val analysis = checkNotNull(editor.beginFrameAnalysis(whole.geometry))
+            assertTrue(editor.useDetectedFrame(analysis, frame.quad, automatic = true))
+            advanceUntilIdle()
+            assertEquals(frame, editor.state.value.draft?.geometry)
+            editor.suggest(remembered = true)
+            advanceUntilIdle()
+            assertEquals(fresh, guided.page)
+            assertEquals(frame, editor.preview.value.preview?.request?.recipe?.geometry)
+            assertFalse(editor.state.value.shapeBlocksApply(editor.preview.value))
+            assertTrue(editor.checkpointForNavigation())
+            assertEquals(frame, guided.page.recipe.geometry)
+            assertEquals(2L, guided.page.recipeRevision)
+            assertNull(editor.checkpointedGuidedShape())
+            assertTrue(file.shapeWrites.isEmpty())
+        }
+    }
+
+    @Test fun lateRememberedRefusalCannotUndoNewerShapeOrTeachAMethod() = runTest {
+        val fresh = framedPage
+        val guided = GuidedPage(fresh)
+        val file = PreferenceFile(mutableMapOf("confirmed-shape-v1" to ShapeMethod.CLASSICAL_CURVE.id))
+        val refusal = CompletableDeferred<RenderStatus>()
+        var started = false
+        var returned = false
+        val renderer = ShapeRenderer { request ->
+            if (request.recipe.geometry != suggestedCurve || started) null else {
+                started = true
+                // Simulate an adapter that returns its obsolete result even after cancellation.
+                suspendCoroutine { continuation ->
+                    refusal.invokeOnCompletion { continuation.resume(RenderStatus.INVALID_MAP) }
+                }.also { returned = true }
+            }
+        }
+        EditorSession(document.value, pageId.value,
+            guided.actions(retainShape = true, seed = rememberedCurveGate(file.reopen(), fresh)), renderer, this).use { editor ->
+            advanceUntilIdle()
+            editor.suggest(remembered = true)
+            runCurrent()
+            assertTrue(started)
+            val manual = fresh.recipe.copy(geometry = suggestedCurve.copy(topMidpoint = PointPx(.5, .2)))
+            editor.edit(manual)
+            advanceUntilIdle()
+            refusal.complete(RenderStatus.INVALID_MAP)
+            advanceUntilIdle()
+            assertTrue(returned)
+            assertEquals(manual, editor.state.value.draft)
+            assertEquals(manual, editor.preview.value.preview?.request?.recipe)
+            assertNull(editor.state.value.error)
+            assertFalse(editor.state.value.exitReady)
+            assertEquals(fresh, guided.page)
+            assertNull(editor.deliberateShapeForPublication())
+            assertTrue(file.shapeWrites.isEmpty())
+        }
+    }
+
+    @Test fun undoOfAnAppliedPerspectiveRestoresDeliberateCurveForSaveAlbum() = runTest {
+        val guided = GuidedPage(framedPage)
+        val renderer = ShapeRenderer()
+        val file = PreferenceFile()
+        EditorSession(document.value, pageId.value, guided.actions(retainShape = true), renderer, this).use { editor ->
+            advanceUntilIdle()
+            editor.suggest()
+            advanceUntilIdle()
+            editor.apply()
+            advanceUntilIdle()
+            assertEquals(suggestedCurve, guided.page.recipe.geometry)
+            editor.selectPerspective()
+            advanceUntilIdle()
+            editor.apply()
+            advanceUntilIdle()
+            assertEquals(frame, guided.page.recipe.geometry)
+            editor.undo()
+            advanceUntilIdle()
+            assertNull(editor.checkpointedGuidedShape())
+            assertTrue(editor.checkpointForNavigation())
+            assertEquals(suggestedCurve, guided.page.recipe.geometry)
+            val shape = editor.checkpointedGuidedShape()
+            assertEquals("Undo must restore the accepted curve's deliberate method through Next",
+                ShapeMethod.CLASSICAL_CURVE, shape?.methodFor(guided.page))
+            assertNull(shape?.methodFor(guided.page.copy(recipeRevision = 99)))
+            assertNull(shape?.methodFor(guided.page.copy(sourceId = SourceId("00000000-0000-4000-8000-000000000004"))))
+            EditorSession(document.value, pageId.value, guided.actions(retainShape = true, carriedShape = shape),
+                renderer, this).use { next ->
+                advanceUntilIdle()
+                publishShape(file, guided.page, next.deliberateShapeForPublication(), renderer)
+                assertEquals(listOf(ShapeMethod.CLASSICAL_CURVE.id), file.shapeWrites)
+            }
+        }
+    }
+
+    @Test fun explicitSuggestionMatchingAnAppliedManualRecipeCanTeachWithoutAnotherCheckpoint() = runTest {
+        val guided = GuidedPage(framedPage)
+        val renderer = ShapeRenderer()
+        val file = PreferenceFile()
+        EditorSession(document.value, pageId.value, guided.actions(retainShape = true), renderer, this).use { editor ->
+            advanceUntilIdle()
+            editor.edit(framedPage.recipe.copy(geometry = suggestedCurve))
+            advanceUntilIdle()
+            editor.apply()
+            advanceUntilIdle()
+            val manual = guided.page
+            assertNull(editor.deliberateShapeForPublication())
+            assertTrue(file.shapeWrites.isEmpty())
+            editor.selectPerspective()
+            advanceUntilIdle()
+            editor.suggest()
+            advanceUntilIdle()
+            assertTrue(editor.checkpointForNavigation())
+            assertEquals(manual, guided.page)
+            val intent = editor.deliberateShapeForPublication()
+            assertEquals("Explicit Suggest must own the method even when its recipe equals the accepted manual bend",
+                ShapeMethod.CLASSICAL_CURVE, intent)
+            publishShape(file, manual, intent, renderer, changeSettings = true)
+            assertEquals(listOf(ShapeMethod.PERSPECTIVE.id), file.shapeWrites)
+            publishShape(file, manual, intent, renderer)
+            assertEquals(listOf(ShapeMethod.PERSPECTIVE.id, ShapeMethod.CLASSICAL_CURVE.id), file.shapeWrites)
+        }
+    }
+
+    private suspend fun publishShape(file: PreferenceFile, accepted: EditablePage, method: ShapeMethod?, renderer: RenderCoordinator,
+        changeSettings: Boolean = false,
+    ) {
+        val preferences = file.reopen()
+        val publication = GuidedAlbumPublication(accepted, publicationGeneration, listOf(
+            guidedShapePublicationMethod(preferences, checkNotNull(method), preferences.beginShapeConfirmation())))
+        val request = publicationRequest(accepted)
+        publication.observe(renderer).render(request).use {
+            assertEquals(RenderStatus.OK, it.status)
+            assertEquals("manual_four_sides_v1", it.stages.single().stageId)
+        }
+        if (changeSettings) assertTrue(BatchMethodDefaultSettings(preferences).selectShape(ShapeMethod.PERSPECTIVE))
+        publication.recordFreshDefaultPublication()
+        publication.acceptDefault(accepted.documentId, listOf(accepted.pageId))
     }
 
     @Test fun explicitGuidedApplyKeepsDeliberateIntentUntilFinalPublication() = runTest {

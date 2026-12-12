@@ -41,6 +41,7 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
     private var frameDrag: FrameDrag? = null
     private var bezierDrag: BezierDrag? = null
     private var curveAnalysis: CurveAnalysis? = null
+    private var rememberedCurveRequest: RenderRequest? = null
     private var automaticFrame: GeometryRecipe.Perspective? = null
     private var frameAnalysis: FrameAnalysis? = null
     private var analysisTransition = false
@@ -294,6 +295,7 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         val frame = frameAnalysis
         curveAnalysis = null
         frameAnalysis = null
+        rememberedCurveRequest = null
         curve?.job?.cancel()
         frame?.job?.cancel()
     }
@@ -329,10 +331,15 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         val frame = edits.current.geometry as? GeometryRecipe.Perspective ?: return false
         if (candidate.straight || candidate.source != frame.source || candidate.quad != frame.quad ||
             candidate.targetRule != frame.targetRule || candidate.outputQuarterTurns != frame.outputQuarterTurns) return false
-        // Rendering and save admission still use the selected generation and exact candidate recipe.
         endCurveAnalysis(analysis)
-        val method = ShapeMethod.CLASSICAL_CURVE.takeIf { !analysis.remembered && guidedEditor?.retainGuidedShape == true }
-        replaceDraft(edits, edits.current.copy(geometry = candidate), shape = method)
+        val recipe = edits.current.copy(geometry = candidate)
+        if (analysis.remembered) {
+            // An unsolicited proposal may not replace an already usable draft unless its exact Result succeeds.
+            renderDraft(rememberedCurve = recipe)
+        } else {
+            val method = ShapeMethod.CLASSICAL_CURVE.takeIf { guidedEditor?.retainGuidedShape == true }
+            replaceDraft(edits, recipe, shape = method)
+        }
         return true
     }
 
@@ -394,14 +401,14 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
             error = previous.error.takeIf { previous.saveNeedsReopen }, confirmExit = false, view = EditorView.RESULT)
     }
 
-    private fun renderDraft() {
+    private fun renderDraft(rememberedCurve: Recipe? = null) {
         cancelGeometryAnalysis()
         if (closed || !active || previewBindingSuspended(current.value)) return
         val page = current.value.page ?: return
         val draft = current.value.draft ?: return
         val view = current.value.view
         if (view == EditorView.RESULT) resultBeforeComparison = null
-        val recipe = EditorViews.recipe(draft, view)
+        val recipe = EditorViews.recipe(rememberedCurve ?: draft, view)
         val correction = pendingCorrection?.takeIf { view == EditorView.RESULT && page == it.accepted && draft == it.accepted.recipe }
         val settleCorrection: ((RenderRequest) -> Unit)? = correction?.let { pending ->
             { request ->
@@ -414,16 +421,63 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         try {
             generation = Math.addExact(generation, 1)
             val output = GeometrySizing.output(recipe.geometry, RenderPurpose.PREVIEW, 1024)
-            scheduler.schedule(RenderRequest(page.sourceId.value, recipe.geometry.source.sourcePixelHash, page.pageId.value, page.recipeRevision, recipe, output, generation, null, FallbackPolicy.FAIL), view,
-                interactive = frameDrag != null || bezierDrag != null || shapeDrag != null,
-                onSettled = settleCorrection)
+            val request = RenderRequest(page.sourceId.value, recipe.geometry.source.sourcePixelHash, page.pageId.value,
+                page.recipeRevision, recipe, output, generation, null, FallbackPolicy.FAIL)
+            if (rememberedCurve != null) {
+                rememberedCurveRequest = request
+                scheduler.schedule(request, view, interactive = false) { settleRememberedCurve(it, page, draft) }
+            } else {
+                scheduler.schedule(request, view, interactive = frameDrag != null || bezierDrag != null || shapeDrag != null,
+                    onSettled = settleCorrection)
+            }
         } catch (_: IllegalArgumentException) {
+            if (rememberedCurve != null) {
+                reportRememberedCurveRefusal(RenderStatus.INVALID_INPUT)
+                return
+            }
             scheduler.rejectSizing(page.pageId.value, page.sourceId.value, recipe.geometry.source, RenderStatus.INVALID_INPUT)
             correction?.let { finishPendingCorrection(it, verified = false) }
         } catch (_: ArithmeticException) {
+            if (rememberedCurve != null) {
+                reportRememberedCurveRefusal(RenderStatus.RESOURCE_LIMIT)
+                return
+            }
             scheduler.rejectSizing(page.pageId.value, page.sourceId.value, recipe.geometry.source, RenderStatus.RESOURCE_LIMIT)
             correction?.let { finishPendingCorrection(it, verified = false) }
         }
+    }
+
+    private fun settleRememberedCurve(request: RenderRequest, page: EditablePage, prior: Recipe) {
+        val owned = rememberedCurveRequest === request
+        rememberedCurveRequest = null
+        val state = current.value
+        if (closed || !active || !scope.isActive || state.page != page || state.draft != prior || state.view != EditorView.RESULT) return
+        val edits = editable()
+        val stillWanted = owned && !analysisTransition && !state.confirmExit
+        if (stillWanted && edits != null && currentResultProof() == request) {
+            edits.replace(request.recipe, edits.correction, deliberateShape = null)
+            updateDraft()
+            return
+        }
+        val refusal = preview.value.failure
+        // Re-request the prior draft in its own generation; never present its pixels as a successful curve.
+        renderDraft()
+        if (stillWanted && edits != null && refusal != null) reportRememberedCurveRefusal(refusal)
+    }
+
+    private fun reportRememberedCurveRefusal(status: RenderStatus) {
+        rememberedCurveRequest = null
+        val code = when (status) {
+            RenderStatus.INVALID_MAP -> OperationErrorCode.INVALID_MAP
+            RenderStatus.INVALID_INPUT -> OperationErrorCode.INVALID_INPUT
+            RenderStatus.RESOURCE_LIMIT -> OperationErrorCode.RESOURCE_LIMIT
+            RenderStatus.STORAGE_FAILED -> OperationErrorCode.STORAGE_FAILED
+            RenderStatus.UNAVAILABLE -> OperationErrorCode.PROVIDER_UNAVAILABLE
+            RenderStatus.CANCELED -> return
+            else -> OperationErrorCode.PROCESSING_FAILED
+        }
+        showNavigationRefusal(OperationError(code, status == RenderStatus.RESOURCE_LIMIT || status == RenderStatus.STORAGE_FAILED,
+            "editor_remembered_curve_refused", selected.value))
     }
 
     private fun currentResultProof(): RenderRequest? {
@@ -485,12 +539,13 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
 
     internal fun deliberateCorrectionForPublication(): EditorLookCard? = editable()?.correctionForPublication()
 
-    internal fun deliberateShapeForPublication(): ShapeMethod? = editable()?.shapeForPublication()
+    internal fun deliberateShapeForPublication(): ShapeMethod? = editable()?.shape
 
     internal fun checkpointedGuidedShape(): GuidedShapeCheckpoint? {
         if (guidedEditor?.retainGuidedShape != true || current.value.saveNeedsReopen) return null
         val page = current.value.page ?: return null
-        val method = deliberateShapeForPublication()?.takeIf { it.matches(page.recipe.geometry) } ?: return null
+        val edits = editable()?.takeUnless { it.dirty } ?: return null
+        val method = edits.shape ?: return null
         return GuidedShapeCheckpoint(page, method)
     }
 

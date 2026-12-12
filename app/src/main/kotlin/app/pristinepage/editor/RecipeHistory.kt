@@ -18,8 +18,6 @@ class RecipeHistory(initial: Recipe, private val limit: Int = 20) {
     internal val shape get() = draft.shape
     internal fun correctionForPublication(): EditorLookCard? =
         correction?.takeIf { it == acceptedCorrection || !EditorLooks.isMethod(accepted, it) }
-    internal fun shapeForPublication(): ShapeMethod? =
-        shape?.takeIf { it == acceptedShape || !it.matches(accepted.geometry) }
     private val undo = ArrayDeque<Draft>()
     private val redo = ArrayDeque<Draft>()
     private var gestureStart: Draft? = null
@@ -74,12 +72,12 @@ class RecipeHistory(initial: Recipe, private val limit: Int = 20) {
     internal fun accept(retainGuidedCorrection: Boolean, retainGuidedShape: Boolean = false) {
         endGesture()
         val pending = if (retainGuidedCorrection) correctionForPublication() else null
-        val pendingShape = if (retainGuidedShape) shapeForPublication() else null
+        val pendingShape = shape.takeIf { retainGuidedShape }
         accepted = current
-        // A private guided checkpoint has not published the album. Only its current deliberate choice stays pending.
+        // A private checkpoint has not published Shape. Undo may restore both an earlier recipe and its deliberate choice.
         restoreGuidedChoices(pending, pendingShape)
-        clearChoices(undo)
-        clearChoices(redo)
+        clearChoices(undo, retainGuidedShape)
+        clearChoices(redo, retainGuidedShape)
     }
 
     internal fun restoreGuidedChoices(look: EditorLookCard?, shape: ShapeMethod?) {
@@ -96,10 +94,12 @@ class RecipeHistory(initial: Recipe, private val limit: Int = 20) {
         redo.clear()
     }
 
-    private fun clearChoices(history: ArrayDeque<Draft>) {
+    private fun clearChoices(history: ArrayDeque<Draft>, retainGuidedShape: Boolean) {
         for (index in history.indices) {
             val entry = history[index]
-            if (entry.correction != null || entry.shape != null) history[index] = entry.copy(correction = null, shape = null)
+            if (entry.correction != null || (!retainGuidedShape && entry.shape != null)) {
+                history[index] = entry.copy(correction = null, shape = entry.shape.takeIf { retainGuidedShape })
+            }
         }
     }
 
