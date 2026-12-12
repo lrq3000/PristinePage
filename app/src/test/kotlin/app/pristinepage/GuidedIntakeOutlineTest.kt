@@ -72,9 +72,11 @@ class GuidedIntakeOutlineTest {
         return RgbImage(size.width, size.height, size.width * 3, pixels)
     }
 
-    private inner class Intake(file: PreferenceFile, val target: DocumentId? = null, budgetBytes: Long = 32L * 1024 * 1024) {
+    private inner class Intake(
+        file: PreferenceFile, val target: DocumentId? = null, budgetBytes: Long = 32L * 1024 * 1024, fresh: Boolean = true,
+    ) {
         val preferences = file.reopen()
-        val owner = GuidedIntakeOwner(preferences).also { it.startFresh() }
+        val owner = GuidedIntakeOwner(preferences).also { if (fresh) it.startFresh() }
         val wizard get() = checkNotNull(owner.defaults)
         val pages = linkedMapOf<PageId, EditablePage>()
         val sampled = mutableListOf<SourceId>()
@@ -165,6 +167,48 @@ class GuidedIntakeOutlineTest {
         }
     }
 
+    @Test fun warmResumeUsesTheOutlineFromFinishForTheFirstVisitToPageTwo() = runTest {
+        for (original in listOf(OutlineMethod.WHOLE_IMAGE, null)) {
+            val intake = Intake(PreferenceFile())
+            val settings = BatchMethodDefaultSettings(intake.preferences)
+            assertTrue(settings.selectOutline(original, neuralReady = false))
+            val first = page(1)
+            val second = page(2)
+            intake.add(first)
+            intake.add(second)
+            val finished = intake.finish()
+            assertEquals(first.pageId, finished.selected)
+            val firstFrame = with(intake) { editor(first.pageId, finished) }.use { session ->
+                intake.seedAsEditor(session).also { assertEquals(original == null, it is GeometryRecipe.Perspective) }
+            }
+            if (firstFrame != first.recipe.geometry) {
+                val checkpoint = first.recipe.copy(geometry = firstFrame)
+                intake.add(first.copy(recipe = checkpoint, recipeRevision = 2L, recipeHash = RecipeCodec.hash(checkpoint)))
+            }
+            val kept = intake.view()
+
+            intake.owner.keep(activation, kept)
+            val opposite = if (original == null) OutlineMethod.WHOLE_IMAGE else null
+            assertTrue(settings.selectOutline(opposite, neuralReady = false))
+            intake.owner.resetActive()
+            val resumed = intake.owner.resume(activation) { kept }
+            assertNull(intake.owner.defaults)
+            with(intake) { editor(first.pageId, resumed) }.use { session ->
+                assertEquals(firstFrame, intake.seedAsEditor(session))
+            }
+            val next = resumed.copy(selected = second.pageId)
+            with(intake) { editor(second.pageId, next) }.use { session ->
+                val frame = intake.seedAsEditor(session)
+                if (original == null) {
+                    assertTrue("The original unset choice must offer a frame on page two", frame is GeometryRecipe.Perspective)
+                } else {
+                    assertEquals(second.recipe.geometry, frame)
+                }
+            }
+            assertEquals(if (original == null) listOf(first.sourceId, second.sourceId) else emptyList(), intake.sampled)
+        }
+    }
+
     @Test fun keptRevisionOneWholeImageSurvivesOwnerlessResumeOnADetectablePage() = runTest {
         val file = PreferenceFile()
         val intake = Intake(file)
@@ -178,22 +222,48 @@ class GuidedIntakeOutlineTest {
         assertEquals(1L, finished.pages.single().recipeRevision)
         assertTrue(intake.checkpointed.isEmpty())
 
-        // Keep drops live ownership. The reopened wizard receives only the verified private draft and page.
-        intake.owner.clear()
-        assertTrue(BatchMethodDefaultSettings(intake.preferences).selectOutline(OutlineMethod.CLASSICAL_EDGES, neuralReady = false))
-        assertNull(intake.owner.defaults)
-        assertEquals(finished, intake.owner.resume(activation) { issued ->
+        intake.owner.keep(activation, finished)
+        assertTrue(BatchMethodDefaultSettings(intake.preferences).selectOutline(null, neuralReady = false))
+        // A new capture owner can read the durable pages and current Settings, but has no Finish policy.
+        val cold = Intake(file, fresh = false).apply { add(first) }
+        assertNull(cold.owner.defaults)
+        assertEquals(finished, cold.owner.resume(activation) { issued ->
             assertEquals(activation, issued)
-            intake.view()
+            cold.view()
         })
-        with(intake) { editor(first.pageId) }.use { session ->
-            assertEquals(first.recipe.geometry, intake.seedAsEditor(session))
+        with(cold) { editor(first.pageId) }.use { session ->
+            assertEquals(first.recipe.geometry, cold.seedAsEditor(session))
             assertFalse(session.state.value.dirty)
             session.selectPerspective()
             assertTrue(session.state.value.draft?.geometry is GeometryRecipe.Perspective)
         }
-        assertTrue(intake.sampled.isEmpty())
-        assertEquals(first, intake.pages[first.pageId])
+        assertTrue(cold.sampled.isEmpty())
+        assertEquals(first, cold.pages[first.pageId])
+    }
+
+    @Test fun keptUnsetOutlineCannotAuthorizeAnotherDraftActivationGenerationOrSource() = runTest {
+        val first = page(1)
+        val otherSource = page(2).sourceId
+        val intake = Intake(PreferenceFile()).apply { add(first) }
+        val finished = intake.finish()
+        val replacement = first.copy(sourceId = otherSource)
+        val replaced = finished.copy(pages = listOf(finished.pages.single().copy(sourceId = otherSource)))
+        for ((issued, resumed) in listOf(
+            activation.copy(number = activation.number + 1) to finished,
+            LibraryActivation(id(53), activation.number) to finished,
+            activation to finished.copy(id = id(91)),
+            activation to finished.copy(generation = finished.generation + 2),
+            activation to replaced,
+        )) {
+            val owner = GuidedIntakeOwner(intake.preferences).also { it.startFresh() }
+            owner.defaults!!.finish(finished, { first }, RecipeCheckpoint { _, _ -> error("Unexpected checkpoint") },
+                { finished }, intake.analyzer)
+            owner.keep(activation, finished)
+            owner.resetActive()
+            owner.resume(issued) { resumed }
+            val page = if (resumed == replaced) replacement else first
+            assertFalse(checkNotNull(owner.frameGate(issued, resumed))(page))
+        }
     }
 
     @Test fun recoveredEditingMembershipSurvivesNavigationAndFinishWithoutEnrollingNewPages() = runTest {

@@ -114,7 +114,7 @@ internal class AtelierCaptureViewModel(
 
     fun open(issuedAt: LibraryActivation, title: String, target: DocumentSummary?, selectedFolder: Boolean = false) {
         if (current.value.open) return
-        guidedIntake.clear()
+        guidedIntake.resetActive()
         current.value = AtelierCaptureState(open = true, activation = issuedAt, selectedFolder = selectedFolder)
         run {
             val opened = if (selectedFolder) services.openSelectedAtelier(issuedAt, title, target)
@@ -677,7 +677,7 @@ internal class AtelierCaptureViewModel(
             unconfirmedSave = null
             frozenSelectedSave = null
             dispatched = null
-            guidedIntake.clear()
+            if (abandon) guidedIntake.clear() else guidedIntake.keep(issuedAt, draft)
             current.value = AtelierCaptureState()
         }
     }
