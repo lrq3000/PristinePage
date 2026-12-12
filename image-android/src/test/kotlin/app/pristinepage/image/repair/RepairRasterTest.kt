@@ -30,6 +30,26 @@ class RepairRasterTest {
     }
 
     @Test
+    fun interiorSelectionPreservesBothExteriorSpans() {
+        val source = ByteArray(60) { it.toByte() }
+        val patch = ByteArray(12) { (100 + it).toByte() }
+        val expected = byteArrayOf(
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+            15, 16, 17, 100, 101, 102, 103, 104, 105, 24, 25, 26, 27, 28, 29,
+            30, 31, 32, 106, 107, 108, 109, 110, 111, 39, 40, 41, 42, 43, 44,
+            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+        )
+        val output = ByteArrayOutputStream()
+
+        RepairComposite.write(PixelSize(5, 4), RectPx(1, 1, 2, 2), source.inputStream(), patch.inputStream(), output)
+
+        val actual = output.toByteArray()
+        assertArrayEquals("Interior repair must retain both exterior spans", expected, actual)
+        // Known answer: SHA-256 of the literal byte sequence above, computed independently with Python hashlib.
+        org.junit.Assert.assertEquals("092f480379fc6a8fbd513b49e3ab50a0b4875948ece5eac8644c66f1f18e31f5", sha256(actual))
+    }
+
+    @Test
     fun verifiesExactCanonicalRgb8AndBothDigests() {
         val bytes = canonicalRaster()
         val digest = sha256(bytes)
