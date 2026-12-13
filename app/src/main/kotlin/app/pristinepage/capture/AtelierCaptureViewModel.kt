@@ -104,7 +104,7 @@ internal class AtelierCaptureViewModel(
     private val guidedIntake = GuidedIntakeOwner(automaticRecipes)
     private val guidedDefaults get() = guidedIntake.defaults
     private val guidedMethods = GuidedMethodHandoff(automaticRecipes) { guidedDefaults != null }
-    private val selectedMethods = SelectedGuidedMethods { guidedDefaults != null }
+    private val selectedMethods = SelectedGuidedMethods(automaticRecipes) { guidedDefaults != null }
     private data class PendingDefaultSave(val input: ApplicationServices.AtelierSave, val batch: BatchRunResult? = null)
     private data class CheckpointedCorrection(val draftId: String, val generation: Long, val intent: GuidedCorrectionCheckpoint)
     private data class CheckpointedShape(val draftId: String, val generation: Long, val intent: GuidedShapeCheckpoint)
@@ -496,7 +496,7 @@ internal class AtelierCaptureViewModel(
             if (current.value.selectedFolder) {
                 val correction = draft.bindCorrection(editor.checkpointedGuidedCorrection())
                 val shape = editor.checkpointedGuidedShape()?.let { CheckpointedShape(draft.id, draft.generation, it) }
-                val next = selectedMethods.navigate(issuedAt, draft, editor, automaticRecipes) {
+                val next = selectedMethods.navigate(issuedAt, draft, editor) {
                     navigateDraft(issuedAt, draft, page, step)
                 }
                 show(issuedAt, next, correction, shape)

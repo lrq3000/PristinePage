@@ -78,7 +78,10 @@ internal fun canLearnSelectedGuidedMethods(draft: AtelierDraftView, live: Boolea
  * proves each frozen page's actual final render; the normal Selected return then acknowledges that exact
  * ordered projection once, at the same point the single-page path already learned.
  */
-internal class SelectedGuidedMethods(private val live: () -> Boolean) {
+internal class SelectedGuidedMethods(
+    private val preferences: AutomaticRecipePreferences?,
+    private val live: () -> Boolean,
+) {
     private data class Binding(val activation: LibraryActivation, val draft: AtelierDraftView) {
         fun matches(activation: LibraryActivation, view: AtelierDraftView): Boolean =
             this.activation == activation && draft.id == view.id && draft.target == view.target &&
@@ -123,16 +126,19 @@ internal class SelectedGuidedMethods(private val live: () -> Boolean) {
         return object : GuidedEditorActions by actions {
             override val retainGuidedCorrection = retain
             override val retainGuidedShape = canLearnSelectedGuidedMethods(draft, live())
-            override val initialGuidedCorrection = actions.initialGuidedCorrection ?: choices?.correction?.forDefaultPage(page)
+            override val guidedMethodPreferences = preferences.takeIf { retain }
+            override val initialGuidedCorrection = actions.initialGuidedCorrection
+                ?.takeIf { it.lookFor(page) != null }
+                ?: choices?.correction?.forDefaultPage(page)
         }
     }
 
     /** Capture the leaving page's exact checkpoint after its save and before the replacement editor opens. */
     suspend fun navigate(
         activation: LibraryActivation, draft: AtelierDraftView, editor: EditorSession,
-        preferences: AutomaticRecipePreferences?, transition: suspend () -> AtelierDraftView,
+        transition: suspend () -> AtelierDraftView,
     ): AtelierDraftView {
-        val choices = capture(draft, editor, preferences)
+        val choices = capture(draft, editor)
         val next = transition()
         if (owns(activation, draft) && owns(activation, next)) store(choices, next) else reset()
         return next
@@ -156,7 +162,7 @@ internal class SelectedGuidedMethods(private val live: () -> Boolean) {
             }
             // A dirty or mismatched displayed page cannot erase the other pages' retained choices; the
             // active page is authoritative only when it can still be captured and validated.
-            val active = capture(draft, editor, options)
+            val active = capture(draft, editor)
             if (active != null && input.reviewed.any { it.documentId != active.page.documentId }) return@freeze null
             val methods = input.reviewed.mapNotNull { page ->
                 val candidates = buildList {
@@ -167,17 +173,19 @@ internal class SelectedGuidedMethods(private val live: () -> Boolean) {
                 var shape: GuidedAlbumPublication.Method? = null
                 for (choices in candidates) {
                     if (correction == null) {
-                        choices.correction?.forDefaultPage(page)?.lookFor(page)?.let { look ->
-                            // The order was allocated when this deliberate choice was captured, not here in
-                            // reviewed order, so a later reviewed page cannot inherit the preference.
-                            correction = guidedCorrectionPublicationMethod(options, look,
-                                choices.correctionOrder ?: options.beginCorrectionConfirmation())
+                        // Publish only the order carried by the actual deliberate choice. A missing order
+                        // identifies no confirmed method action and must not be manufactured here.
+                        choices.correctionOrder?.let { order ->
+                            choices.correction?.forDefaultPage(page)?.lookFor(page)?.let { look ->
+                                correction = guidedCorrectionPublicationMethod(options, look, order)
+                            }
                         }
                     }
                     if (shape == null) {
-                        choices.shape?.forDefaultPage(page)?.methodFor(page)?.let { method ->
-                            shape = guidedShapePublicationMethod(options, method,
-                                choices.shapeOrder ?: options.beginShapeConfirmation())
+                        choices.shapeOrder?.let { order ->
+                            choices.shape?.forDefaultPage(page)?.methodFor(page)?.let { method ->
+                                shape = guidedShapePublicationMethod(options, method, order)
+                            }
                         }
                     }
                     if (correction != null && shape != null) break
@@ -190,16 +198,15 @@ internal class SelectedGuidedMethods(private val live: () -> Boolean) {
         }
     }
 
-    private fun capture(draft: AtelierDraftView, editor: EditorSession, preferences: AutomaticRecipePreferences?): Choices? {
+    private fun capture(draft: AtelierDraftView, editor: EditorSession): Choices? {
         val state = editor.state.value
         val page = state.page ?: return null
         if (state.dirty || page.pageId != draft.selected ||
             draft.pages.none { it.pageId == page.pageId && it.sourceId == page.sourceId }) return null
         val correction = editor.checkpointedGuidedCorrection()
         val shape = editor.checkpointedGuidedShape()
-        return Choices(page, correction, shape,
-            correction?.let { preferences?.beginCorrectionConfirmation() },
-            shape?.let { preferences?.beginShapeConfirmation() })
+        // Carry the order allocated by the actual editor choice. Capture and save are not choice events.
+        return Choices(page, correction, shape, correction?.order, shape?.order)
     }
 
     private fun store(choices: Choices?, next: AtelierDraftView) {

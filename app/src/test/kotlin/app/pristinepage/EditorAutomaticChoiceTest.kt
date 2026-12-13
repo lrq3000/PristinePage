@@ -1402,7 +1402,7 @@ class EditorAutomaticChoiceTest {
         val staged = if (twoPages) listOf(a, b) else listOf(a)
         val expectedOrder = staged.map { it.page.pageId }
         val renderer = realCorrectionRenderer()
-        val methods = SelectedGuidedMethods { true }
+        val methods = SelectedGuidedMethods(preferences) { true }
         fun reviewOn(record: GuidedPage) = AtelierDraftView(
             document.value, publicationGeneration, null, true, 2, record.page.pageId, null,
             staged.mapIndexed { ordinal, item ->
@@ -1423,7 +1423,7 @@ class EditorAutomaticChoiceTest {
             if (twoPages) {
                 assertTrue(editor.checkpointForNavigation())
                 b.page = b.page.copy(documentRevision = a.page.documentRevision)
-                draft = methods.navigate(shapeActivation, draft, editor, preferences) { reviewOn(b) }
+                draft = methods.navigate(shapeActivation, draft, editor) { reviewOn(b) }
                 editor.close()
                 editor = open(b, draft)
                 assertEquals(page.recipeHash, b.page.recipeHash)
@@ -1464,6 +1464,184 @@ class EditorAutomaticChoiceTest {
             publication?.accept(delivery.receipt.document, delivery.receipt.pages)
             assertEquals("Exact Selected delivery must remember A's Grayscale once",
                 listOf("gray"), file.correctionWrites)
+        } finally {
+            editor.close()
+        }
+    }
+
+    @Test fun selectedRestoredPageMustNotPromoteOlderCorrectionOverNewerSibling() = runTest {
+        // A is the older deliberate Gray, B is the newer deliberate Natural; C is untouched.
+        // C leaves no correction checkpoint. The defect is exposed when beginSave re-captures A
+        // and allocates a newer order than B's. This fixture does not model the leaving-page carry,
+        // so C is a realistic extra page, not a strict necessity for the failure.
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val a = GuidedPage(page)
+        val b = GuidedPage(page.copy(pageId = PageId("00000000-0000-4000-8000-000000000022"),
+            sourceId = SourceId("00000000-0000-4000-8000-000000000023")))
+        val c = GuidedPage(page.copy(pageId = PageId("00000000-0000-4000-8000-000000000024"),
+            sourceId = SourceId("00000000-0000-4000-8000-000000000025")))
+        val staged = listOf(a, b, c)
+        val renderer = realCorrectionRenderer()
+        val methods = SelectedGuidedMethods(preferences) { true }
+        fun reviewOn(record: GuidedPage) = AtelierDraftView(
+            document.value, publicationGeneration, null, true, 2, record.page.pageId, null,
+            staged.mapIndexed { ordinal, item ->
+                DocumentPage(item.page.pageId, item.page.sourceId, item.page.recipeRevision, ordinal)
+            },
+        )
+        fun open(record: GuidedPage, draft: AtelierDraftView): EditorSession {
+            val actions = methods.bindEditor(shapeActivation, draft, record.page, record.actions())
+            return EditorSession(document.value, record.page.pageId.value, actions, renderer, this).also { advanceUntilIdle() }
+        }
+
+        var draft = reviewOn(a)
+        var editor = open(a, draft)
+        try {
+            editor.chooseLook("gray")
+            advanceUntilIdle()
+            assertTrue(editor.checkpointForNavigation())
+            b.page = b.page.copy(documentRevision = a.page.documentRevision)
+            c.page = c.page.copy(documentRevision = a.page.documentRevision)
+            draft = methods.navigate(shapeActivation, draft, editor) { reviewOn(b) }
+            editor.close()
+            editor = open(b, draft)
+
+            editor.chooseLook("natural")
+            advanceUntilIdle()
+            assertTrue(editor.checkpointForNavigation())
+            c.page = c.page.copy(documentRevision = b.page.documentRevision)
+            draft = methods.navigate(shapeActivation, draft, editor) { reviewOn(c) }
+            editor.close()
+            editor = open(c, draft)
+
+            // C is untouched, so it leaves no correction checkpoint.
+            assertTrue(editor.checkpointForNavigation())
+            draft = methods.navigate(shapeActivation, draft, editor) { reviewOn(a) }
+            editor.close()
+            editor = open(a, draft)
+            assertEquals(EditorLookCard.GRAY, editor.deliberateCorrectionForPublication())
+
+            val pending = methods.beginSave(shapeActivation, draft, editor, preferences)
+            assertTrue(editor.checkpointForNavigation())
+            val selected = checkNotNull(editor.state.value.page)
+            val input = freezeGuidedAtelierReview(shapeActivation, draft, selected) { id ->
+                staged.single { it.page.pageId == id }.page
+            }
+            val publication = pending(input)
+            val finalRenderer = publication?.observe(renderer) ?: renderer
+            for (reviewed in input.reviewed) {
+                finalRenderer.render(publicationRequest(reviewed)).use {
+                    assertEquals(RenderStatus.OK, it.status)
+                }
+            }
+            val delivery = SelectedAtelierCompletion().publish(input) {
+                SelectedAtelierCompletion.Receipt(input.issuedAt.copy(number = input.issuedAt.number + 1),
+                    input.reviewed.first().documentId, input.reviewed.map { it.pageId })
+            }
+            publication?.accept(delivery.receipt.document, delivery.receipt.pages)
+            assertEquals("The newer B Natural must win over the older restored A Gray",
+                listOf("natural"), file.correctionWrites)
+            assertEquals(EditorLookCard.NATURAL, preferences.correction())
+            assertEquals(BinaryRecipe.GrayscaleV1, a.page.recipe.binary)
+            assertEquals(AppearanceRecipe.NaturalLV1::class, b.page.recipe.appearance::class)
+        } finally {
+            editor.close()
+        }
+    }
+
+    @Test fun selectedCrossPageShadowMustNotDropNewerNaturalBeforeSave() = runTest {
+        // B's own Natural must survive A's different-page carry. Every leaving checkpoint is
+        // passed through the real initialGuidedCorrection seam, including null, and every saved
+        // page syncs the document revision on the other staged pages.
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val a = GuidedPage(page)
+        val b = GuidedPage(page.copy(pageId = PageId("00000000-0000-4000-8000-000000000022"),
+            sourceId = SourceId("00000000-0000-4000-8000-000000000023")))
+        val c = GuidedPage(page.copy(pageId = PageId("00000000-0000-4000-8000-000000000024"),
+            sourceId = SourceId("00000000-0000-4000-8000-000000000025")))
+        val staged = listOf(a, b, c)
+        val renderer = realCorrectionRenderer()
+        val methods = SelectedGuidedMethods(preferences) { true }
+        fun reviewOn(record: GuidedPage) = AtelierDraftView(
+            document.value, publicationGeneration, null, true, 2, record.page.pageId, null,
+            staged.mapIndexed { ordinal, item ->
+                DocumentPage(item.page.pageId, item.page.sourceId, item.page.recipeRevision, ordinal)
+            },
+        )
+        fun open(record: GuidedPage, draft: AtelierDraftView, carried: GuidedCorrectionCheckpoint? = null): EditorSession {
+            val actions = methods.bindEditor(shapeActivation, draft, record.page, record.actions(carried))
+            return EditorSession(document.value, record.page.pageId.value, actions, renderer, this).also { advanceUntilIdle() }
+        }
+
+        var draft = reviewOn(a)
+        var editor = open(a, draft)
+        try {
+            editor.chooseLook("gray")
+            advanceUntilIdle()
+            assertTrue(editor.checkpointForNavigation())
+            val aGray = checkNotNull(editor.checkpointedGuidedCorrection())
+            b.page = b.page.copy(documentRevision = a.page.documentRevision)
+            c.page = c.page.copy(documentRevision = a.page.documentRevision)
+            draft = methods.navigate(shapeActivation, draft, editor) { reviewOn(b) }
+            editor.close()
+            editor = open(b, draft, carried = aGray)
+
+            editor.chooseLook("natural")
+            advanceUntilIdle()
+            assertTrue(editor.checkpointForNavigation())
+            val bNatural = checkNotNull(editor.checkpointedGuidedCorrection())
+            a.page = a.page.copy(documentRevision = b.page.documentRevision)
+            c.page = c.page.copy(documentRevision = b.page.documentRevision)
+            draft = methods.navigate(shapeActivation, draft, editor) { reviewOn(c) }
+            editor.close()
+            editor = open(c, draft, carried = bNatural)
+
+            assertTrue(editor.checkpointForNavigation())
+            val cNone = editor.checkpointedGuidedCorrection()
+            assertNull(cNone)
+            draft = methods.navigate(shapeActivation, draft, editor) { reviewOn(a) }
+            editor.close()
+            editor = open(a, draft, carried = cNone)
+            assertEquals(EditorLookCard.GRAY, editor.deliberateCorrectionForPublication())
+            assertTrue(editor.checkpointForNavigation())
+            val aAgain = checkNotNull(editor.checkpointedGuidedCorrection())
+
+            draft = methods.navigate(shapeActivation, draft, editor) { reviewOn(b) }
+            editor.close()
+            editor = open(b, draft, carried = aAgain)
+            assertEquals("A's different checkpoint must not erase B's restored Natural",
+                EditorLookCard.NATURAL, editor.deliberateCorrectionForPublication())
+            assertTrue(editor.checkpointForNavigation())
+            val bAgain = checkNotNull(editor.checkpointedGuidedCorrection())
+            draft = methods.navigate(shapeActivation, draft, editor) { reviewOn(c) }
+            editor.close()
+            editor = open(c, draft, carried = bAgain)
+
+            val pending = methods.beginSave(shapeActivation, draft, editor, preferences)
+            assertTrue(editor.checkpointForNavigation())
+            val selected = checkNotNull(editor.state.value.page)
+            val input = freezeGuidedAtelierReview(shapeActivation, draft, selected) { id ->
+                staged.single { it.page.pageId == id }.page
+            }
+            val publication = pending(input)
+            val finalRenderer = publication?.observe(renderer) ?: renderer
+            for (reviewed in input.reviewed) {
+                finalRenderer.render(publicationRequest(reviewed)).use {
+                    assertEquals(RenderStatus.OK, it.status)
+                }
+            }
+            val delivery = SelectedAtelierCompletion().publish(input) {
+                SelectedAtelierCompletion.Receipt(input.issuedAt.copy(number = input.issuedAt.number + 1),
+                    input.reviewed.first().documentId, input.reviewed.map { it.pageId })
+            }
+            publication?.accept(delivery.receipt.document, delivery.receipt.pages)
+            assertEquals("B Natural must still be the latest surviving method after the A carry",
+                listOf("natural"), file.correctionWrites)
+            assertEquals(EditorLookCard.NATURAL, preferences.correction())
+            assertEquals(BinaryRecipe.GrayscaleV1, a.page.recipe.binary)
+            assertEquals(AppearanceRecipe.NaturalLV1::class, b.page.recipe.appearance::class)
         } finally {
             editor.close()
         }
@@ -1869,7 +2047,7 @@ class EditorAutomaticChoiceTest {
         val preferences = file.reopen()
         val a = GuidedPage(page)
         val renderer = realCorrectionRenderer()
-        val methods = SelectedGuidedMethods { true }
+        val methods = SelectedGuidedMethods(preferences) { true }
         fun review() = AtelierDraftView(document.value, publicationGeneration, null, true, 2, a.page.pageId, null,
             listOf(DocumentPage(a.page.pageId, a.page.sourceId, a.page.recipeRevision, 0)))
         val draft = review()
@@ -1911,7 +2089,7 @@ class EditorAutomaticChoiceTest {
             sourceId = SourceId("00000000-0000-4000-8000-000000000023")))
         val staged = listOf(a, b)
         val renderer = realCorrectionRenderer()
-        val methods = SelectedGuidedMethods { true }
+        val methods = SelectedGuidedMethods(preferences) { true }
         fun reviewOn(record: GuidedPage) = AtelierDraftView(document.value, publicationGeneration, null, true, 2,
             record.page.pageId, null, staged.mapIndexed { ordinal, item ->
                 DocumentPage(item.page.pageId, item.page.sourceId, item.page.recipeRevision, ordinal)
@@ -1924,7 +2102,7 @@ class EditorAutomaticChoiceTest {
             advanceUntilIdle()
             assertTrue(editor.checkpointForNavigation())
             b.page = b.page.copy(documentRevision = a.page.documentRevision)
-            draft = methods.navigate(shapeActivation, draft, editor, preferences) { reviewOn(b) }
+            draft = methods.navigate(shapeActivation, draft, editor) { reviewOn(b) }
             editor.close()
             editor = EditorSession(document.value, b.page.pageId.value,
                 methods.bindEditor(shapeActivation, draft, b.page, b.actions()), renderer, this).also { advanceUntilIdle() }
