@@ -38,6 +38,11 @@ import app.pristinepage.capture.PhotoImportRequest.Companion.restoreActivation
 import app.pristinepage.capture.PhotoImportRequest.Companion.saveActivation
 import app.pristinepage.capture.AtelierCaptureViewModel
 import app.pristinepage.capture.AtelierCaptureScreen
+import app.pristinepage.capture.BatchFallbackNotice
+import app.pristinepage.capture.SelectedRecoveryNotice
+import app.pristinepage.capture.forActivation
+import app.pristinepage.capture.routeSavedAlbum
+import app.pristinepage.batch.BatchPageNote
 import app.pristinepage.data.model.DocumentId
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.model.DocumentPage
@@ -47,6 +52,7 @@ import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.design.CarnetTheme
 import app.pristinepage.design.AtelierSettingsScreen
+import app.pristinepage.design.ScanDefaultSettings
 import app.pristinepage.design.SettingsPage
 import app.pristinepage.editor.EditorIdentity
 import app.pristinepage.editor.EditorViewModel
@@ -134,7 +140,8 @@ class MainActivity : ComponentActivity() {
         val batchOwner = ViewModelProvider(this, object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST") override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 require(modelClass == BatchEditViewModel::class.java)
-                return BatchEditViewModel(services, app.savedOcrSignals::onPagesSaved, app.savedOcrSignals::requireStartupReconciliation) as T
+                return BatchEditViewModel(services, app.savedOcrSignals::onPagesSaved,
+                    app.savedOcrSignals::requireStartupReconciliation, batchPreferences = app.automaticRecipes) as T
             }
         })[BatchEditViewModel::class.java]
         val pageCommandOwner = ViewModelProvider(this, object : ViewModelProvider.Factory {
@@ -214,6 +221,7 @@ class MainActivity : ComponentActivity() {
         setContent { AppTheme {
             val libraryState = rememberSaveableStateHolder()
             var settingsPage by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
+            var batchFallbacks by rememberSaveable { mutableStateOf(arrayListOf<BatchPageNote>()) }
             val thumbnailPermit = remember { Semaphore(1) }
             val settings by app.atelierPreferences.settings.collectAsStateWithLifecycle()
             val host by editorOwner.state.collectAsStateWithLifecycle()
@@ -255,18 +263,18 @@ class MainActivity : ComponentActivity() {
                 val document = batch.savedDocument
                 if (issuing != null && document != null && batch.savedRevision != null) refreshBatchAlbum(issuing, document)
             }
-            LaunchedEffect(acquiring.saved, acquiring.activation, acquiring.publishedFrom, library.activation) {
-                acquiring.saved?.let { album ->
-                    val issuing = acquiring.publishedFrom
-                    val adopted = acquiring.activation
-                    if (issuing != null && adopted != null && library.activation == issuing) {
-                        retained.reloadAfterLibraryChange(issuing, LibraryIdentity(album, selectedAt = adopted))
-                    } else if (library.activation == adopted) {
-                        retained.accept(if (library.selectedId == album) LibraryEvent.RefreshAlbum else LibraryEvent.Open(album))
-                    }
-                    acquisition.acknowledgeSave()
-                }
-            }
+             LaunchedEffect(acquiring.saved, acquiring.activation, acquiring.publishedFrom, library.activation) {
+                 val pending = acquisition.state.value
+                 if (pending.saved != null) {
+                     val visible = retained.state.value
+                     if (pending.routeSavedAlbum(retained, visible)) batchFallbacks = ArrayList(pending.completedBatchFallbacks)
+                     acquisition.acknowledgeSave(visible.activation)
+                 }
+             }
+             if (batchFallbacks.isNotEmpty()) BatchFallbackNotice(batchFallbacks) { batchFallbacks = arrayListOf() }
+             if (acquiring.saved == null) acquiring.recoveredSelectedNotice.forActivation(library.activation)?.let { notice ->
+                 SelectedRecoveryNotice(notice) { acquisition.dismissRecoveredSave(notice) }
+             }
             if (acquiring.open) {
                 val draft = acquiring.draft
                 val issuing = checkNotNull(acquiring.activation)
@@ -293,6 +301,9 @@ class MainActivity : ComponentActivity() {
                  AtelierSettingsScreen(checkNotNull(settingsPage), app.atelierPreferences, ocrReady,
                       libraryStorage = {
                             LibraryStorageSettings(storage, backup, library.activation, library.settingsReconnectAt)
+                      },
+                      scanDefaults = {
+                            ScanDefaultSettings(app.automaticRecipes, services.providerAppearanceRuntime(), services::batchDocQuadReady)
                       }) {
                       if (storageState.busy) return@AtelierSettingsScreen
                       if (settingsPage == SettingsPage.LIBRARY_STORAGE && it != SettingsPage.LIBRARY_STORAGE) storage.cancelReview()

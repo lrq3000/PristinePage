@@ -9,7 +9,9 @@ import app.pristinepage.core.ocr.OcrError
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderRequest
 import app.pristinepage.core.pipeline.RenderResult
+import app.pristinepage.capture.GuidedDefaultMethodPublication
 import app.pristinepage.capture.PhotoImportController
+import app.pristinepage.capture.SelectedAlbumPublicationObserver
 import app.pristinepage.capture.PhotoImportKind
 import app.pristinepage.capture.PhotoImportRequest
 import app.pristinepage.capture.SelectedAtelierDraftActions
@@ -47,6 +49,8 @@ import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.model.SaveRecipeResult
 import app.pristinepage.data.model.UndoId
 import app.pristinepage.editor.EditorIdentity
+import app.pristinepage.editor.BatchCorrectionProof
+import app.pristinepage.editor.BatchPreviewDelivery
 import app.pristinepage.editor.SelectedEditorSaveDelivery
 import app.pristinepage.data.library.CatalogRevisionSpendUnconfirmed
 import app.pristinepage.data.files.SourceInspector
@@ -161,6 +165,9 @@ class ApplicationServices internal constructor(context: Context, internal val bu
     private val neuralGeometry by lazy { openNeural(this.context, budget, appearanceRuntime) }
 
     internal fun providerAppearanceRuntime(): ProviderAppearanceRuntime? = appearanceRuntime
+    internal fun batchDocQuadReady(checkpoint: () -> Unit): Boolean =
+        neuralGeometry.availability(checkpoint) == NeuralPageDetection.Availability.READY
+
     internal suspend fun batchRecipeAdmission(pages: List<EditablePage>): app.pristinepage.image.render.ClassicalRecipeAdmission {
         // Draft gestures are synchronous on Main. Take one capability snapshot for the draft; the actual repository save rechecks.
         val available = pages.any { it.recipe.geometry is app.pristinepage.core.recipe.GeometryRecipe.RoughCropDewarp } &&
@@ -770,15 +777,25 @@ class ApplicationServices internal constructor(context: Context, internal val bu
     ) {
         val reviewed: List<EditablePage> = java.util.Collections.unmodifiableList(reviewed.toList())
         val ocrReviewPageIds: Set<PageId> = java.util.Collections.unmodifiableSet(ocrReviewPageIds.toSet())
+
+        fun publishedGuidedOcrPages(savedPages: List<PageId>, savedIdFor: (PageId) -> PageId?): List<PageId> {
+            val published = savedPages.toSet()
+            val blocked = ocrReviewPageIds.mapNotNullTo(mutableSetOf(), savedIdFor)
+            return reviewed.mapNotNull { page ->
+                savedIdFor(page.pageId)?.takeIf { it in published && it !in blocked }
+            }.distinct()
+        }
     }
 
-    internal suspend fun freezeDefaultAtelierSave(issuedAt: LibraryActivation, draft: AtelierDraftView, selected: EditablePage): AtelierSave =
+    internal suspend fun freezeDefaultAtelierSave(
+        issuedAt: LibraryActivation, draft: AtelierDraftView, selected: EditablePage, needsOrientationReview: (EditablePage) -> Boolean = { false },
+    ): AtelierSave =
         useDefaultAtelier(issuedAt) { atelier, _ ->
-            freezeAtelierReview(issuedAt, draft, selected) { atelier.load(draft, it) }
+            freezeGuidedAtelierReview(issuedAt, draft, selected, needsOrientationReview) { atelier.load(draft, it) }
         }
 
     internal suspend fun freezeSelectedAtelierSave(issuedAt: LibraryActivation, draft: AtelierDraftView, selected: EditablePage): AtelierSave =
-        useSelectedAtelier { freezeAtelierReview(issuedAt, draft, selected) { load(issuedAt, draft, it) } }
+        useSelectedAtelier { freezeGuidedAtelierReview(issuedAt, draft, selected) { load(issuedAt, draft, it) } }
 
     /**
      * Batch mode has no selected wizard page in its caller, but the repository still requires the final review step
@@ -801,31 +818,19 @@ class ApplicationServices internal constructor(context: Context, internal val bu
             AtelierSave(issuedAt, live, live.pages.map { load(issuedAt, live, it.pageId) })
         }
 
-    private suspend fun freezeAtelierReview(issuedAt: LibraryActivation, draft: AtelierDraftView, selected: EditablePage,
-        load: suspend (PageId) -> EditablePage,
-    ): AtelierSave {
-        if (!draft.editing || draft.step != 2 || draft.selected != selected.pageId) atelierReviewChanged()
-        val ordered = draft.pages.map { item ->
-            val live = load(item.pageId)
-            val isSelected = item.pageId == selected.pageId
-            val revision = if (isSelected) selected.recipeRevision else item.recipeRevision
-            if (live.sourceId != item.sourceId || live.recipeRevision != revision ||
-                isSelected && (live.documentId != selected.documentId || live.recipeHash != selected.recipeHash)) atelierReviewChanged()
-            live
-        }
-        if (ordered.none { it.pageId == selected.pageId }) atelierReviewChanged()
-        return AtelierSave(issuedAt, draft, ordered)
-    }
-
-    internal suspend fun saveDefaultAtelier(input: AtelierSave): AtelierSavedPages =
+    internal suspend fun saveDefaultAtelier(input: AtelierSave, publication: GuidedDefaultMethodPublication? = null): AtelierSavedPages =
         useDefaultAtelier(input.issuedAt) { atelier, renderer ->
-            atelier.save(input.draft, input.reviewed, renderer, input.ocrReviewPageIds)
+            if (publication == null) atelier.save(input.draft, input.reviewed, renderer, input.ocrReviewPageIds)
+            else atelier.saveNotifyingFreshPublication(input.draft, input.reviewed, publication.observe(renderer),
+                input.ocrReviewPageIds, publication::recordFreshDefaultPublication)
         }
 
     internal suspend fun recoverDefaultAtelierSave(input: AtelierSave): AtelierSavedPages? =
         useDefaultAtelier(input.issuedAt) { atelier, _ -> EditorValue(atelier.inspectSaved(input.draft, input.reviewed)) }.value
 
-    internal suspend fun saveSelectedAtelier(input: AtelierSave, onSpent: () -> Unit): AndroidLibraryStartup.SelectedAtelierSave =
+    internal suspend fun saveSelectedAtelier(
+        input: AtelierSave, publication: SelectedAlbumPublicationObserver? = null, onSpent: () -> Unit,
+    ): AndroidLibraryStartup.SelectedAtelierSave =
         withSelectedLibraryLane {
             selectedAtelier.publicationTarget(input.issuedAt, input.draft)?.let { target ->
                 // Refuse a known oversize append while its draft can still be corrected or abandoned.
@@ -834,7 +839,10 @@ class ApplicationServices internal constructor(context: Context, internal val bu
             val scratch = selectedLibraryScratch()
             val outcome = try {
                 libraryStartup.advanceSelectedAtelierSave(scratch, input.issuedAt, selectedDrafts, input.draft, input.reviewed,
-                    { originals -> selectedRenderer(SourceDecoder(originals, AndroidSourceInspector(budget), budget)) }, onSpent, {})
+                    { originals ->
+                        val renderer = selectedRenderer(SourceDecoder(originals, AndroidSourceInspector(budget), budget))
+                        publication?.observe(renderer) ?: renderer
+                    }, onSpent, {})
             } catch (_: CatalogRevisionSpendUnconfirmed) {
                 onSpent()
                 throw RepositoryFailure(OperationError(OperationErrorCode.STORAGE_FAILED, false, "selected_atelier_save_unconfirmed", null))
@@ -854,9 +862,6 @@ class ApplicationServices internal constructor(context: Context, internal val bu
                 OperationError(OperationErrorCode.RESOURCE_LIMIT, false, "document_page_limit", null))
         }
     }
-
-    private fun atelierReviewChanged(): Nothing =
-        throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT, false, "draft_preview_changed", null))
 
     /** The wizard and its retained editor receive only detached values; raw ports stay within the lease. */
     private suspend fun <T : Any> useDefaultAtelier(issuedAt: LibraryActivation, operation: suspend (AtelierAcquisition, RenderCoordinator) -> T): T =
@@ -1158,7 +1163,7 @@ class ApplicationServices internal constructor(context: Context, internal val bu
             .load(album, tile)
     }
 
-    internal suspend fun renderDefaultBatchPreview(issuedAt: LibraryActivation, page: EditablePage, request: RenderRequest): RenderedPreviewBitmap =
+    internal suspend fun renderDefaultBatchPreview(issuedAt: LibraryActivation, page: EditablePage, request: RenderRequest): BatchPreviewDelivery =
         activationPixels(issuedAt, revalidate = { graph ->
             requireBatchPage(graph, page)
             requireSameDefault(issuedAt)
@@ -1170,7 +1175,9 @@ class ApplicationServices internal constructor(context: Context, internal val bu
                 if (result.request != request || result.status != RenderStatus.OK) {
                     throw RepositoryFailure(OperationError(OperationErrorCode.PROCESSING_FAILED, true, "batch_preview_failed", null))
                 }
-                RenderedPreviewBitmapLoader(graph.budget).convert(result)
+                val stages = result.stages.toList()
+                val bitmap = RenderedPreviewBitmapLoader(graph.budget).convert(result)
+                BatchPreviewDelivery(bitmap, BatchCorrectionProof(request, stages))
             }
         }
 
@@ -1447,6 +1454,27 @@ class ApplicationServices internal constructor(context: Context, internal val bu
             else -> false
         }
 }
+
+internal suspend fun freezeGuidedAtelierReview(
+    issuedAt: LibraryActivation, draft: AtelierDraftView, selected: EditablePage,
+    needsOrientationReview: (EditablePage) -> Boolean = { false }, load: suspend (PageId) -> EditablePage,
+): ApplicationServices.AtelierSave {
+    if (!draft.editing || draft.step != 2 || draft.selected != selected.pageId) atelierReviewChanged()
+    val ordered = draft.pages.map { item ->
+        val live = load(item.pageId)
+        val isSelected = item.pageId == selected.pageId
+        val revision = if (isSelected) selected.recipeRevision else item.recipeRevision
+        if (live.pageId != item.pageId || live.sourceId != item.sourceId || live.recipeRevision != revision ||
+            isSelected && (live.documentId != selected.documentId || live.recipeHash != selected.recipeHash)) atelierReviewChanged()
+        live
+    }
+    if (ordered.none { it.pageId == selected.pageId }) atelierReviewChanged()
+    val reviewIds = ordered.filter(needsOrientationReview).mapTo(mutableSetOf()) { it.pageId }
+    return ApplicationServices.AtelierSave(issuedAt, draft, ordered, reviewIds)
+}
+
+private fun atelierReviewChanged(): Nothing =
+    throw RepositoryFailure(OperationError(OperationErrorCode.REVISION_CONFLICT, false, "draft_preview_changed", null))
 
 /** One identity/lifetime for foreground import and later source consumption. Reports describe implemented recovery domains only; a blocked report is not successful provider resumption or all-domain integrity proof. */
 class ApplicationImports internal constructor(val store: PrivateImportStore, val photoImports: PhotoImportController, val decoder: SourceDecoder,

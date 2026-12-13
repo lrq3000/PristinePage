@@ -4,9 +4,16 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import app.pristinepage.batch.AutomaticRecipePreferences
+import app.pristinepage.capture.AtelierCaptureState
+import app.pristinepage.capture.AtelierCaptureViewModel
 import app.pristinepage.capture.PhotoImportController
+import app.pristinepage.capture.PhotoImportKind
 import app.pristinepage.core.ocr.OcrConfiguration
 import app.pristinepage.core.ocr.OcrLanguagePack
 import app.pristinepage.core.ocr.OcrLanguagePacks
@@ -20,6 +27,8 @@ import app.pristinepage.core.pipeline.RenderRequest
 import app.pristinepage.core.pipeline.RenderStatus
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.FallbackPolicy
+import app.pristinepage.core.recipe.AppearanceRecipe
+import app.pristinepage.core.recipe.BinaryRecipe
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.SourceBinding
 import app.pristinepage.data.files.SourceInspector
@@ -29,9 +38,12 @@ import app.pristinepage.data.repository.*
 import app.pristinepage.editor.BatchEditViewModel
 import app.pristinepage.editor.BatchReadback
 import app.pristinepage.editor.BatchSaveBlock
+import app.pristinepage.editor.EditorLookCard
 import app.pristinepage.image.decode.AndroidSourceInspector
 import app.pristinepage.image.decode.ImageAllocationBudget
 import app.pristinepage.image.decode.SourceDecoder
+import app.pristinepage.library.ApplicationLibraryActions
+import app.pristinepage.library.LibraryPhotoResult
 import app.pristinepage.ocr.SavedOcrAppSignals
 import app.pristinepage.ocr.SavedOcrScheduling
 import java.io.ByteArrayInputStream
@@ -527,6 +539,103 @@ class ApplicationCompositionTest {
                 assertTrue(unknown.isFile)
                 assertNull(graph.store.atelier.refresh(draft).pending)
                 assertTrue(f.opened.isEmpty())
+            }
+        }
+    }
+
+    @Test fun resumedAtelierSeedsOnlyTheNewlyDeliveredPageWhenFinishingAgain() = runBlocking {
+        Fixture(disposable = true).use { f ->
+            val services = ApplicationServices(f.context, f.budget, f.provider)
+            services.imports().useStore { graph ->
+                val activation = graph.activation
+                val route = ApplicationLibraryActions(f.context, null, services)
+                val selection = LibraryPhotoResult.Selected(listOf(f.good), 0)
+                val initial = services.openDefaultAtelier(activation, "Synthetic resumed scan", null).draft
+                val first = services.reserveDefaultAtelier(activation, initial, PhotoImportKind.FILES)
+                val acquired = route.deliverAtelier(activation, initial, first, selection).draft
+                val oldRequest = services.reserveDefaultAtelier(activation, acquired, PhotoImportKind.FILES)
+                val recovered = route.deliverAtelier(activation, acquired, oldRequest, selection).draft
+                val editing = services.finishDefaultAtelier(activation, recovered)
+                assertEquals(2, editing.pages.size)
+                val (untouchedId, editedId) = editing.pages.map(DocumentPage::pageId)
+                val untouched = services.loadDefaultAtelierPage(activation, editing, untouchedId)
+                assertEquals(1L, untouched.recipeRevision)
+                val beforeEdit = services.loadDefaultAtelierPage(activation, editing, editedId)
+                val editedRecipe = beforeEdit.recipe.copy(
+                    geometry = beforeEdit.recipe.geometry.withOutputQuarterTurns(1),
+                    appearance = AppearanceRecipe.NaturalLV1(strength = .37),
+                )
+                assertTrue(services.checkpointDefaultAtelier(activation, editing, editedId, beforeEdit.recipeRevision, editedRecipe) is SaveRecipeResult.Saved)
+                val edited = services.loadDefaultAtelierPage(activation, editing, editedId)
+                assertEquals(editedRecipe, edited.recipe)
+
+                val preferenceName = "t09-resume-${UUID.randomUUID()}"
+                val models = ViewModelStore()
+                try {
+                    val storage = f.context.getSharedPreferences(preferenceName, Context.MODE_PRIVATE)
+                    assertTrue(storage.edit().putString("confirmed-correction-v1", "gray").commit())
+                    val preferences = AutomaticRecipePreferences(storage)
+                    assertEquals(EditorLookCard.GRAY, preferences.correction())
+                    val owner = withContext(Dispatchers.Main) {
+                        val factory = object : ViewModelProvider.Factory {
+                            @Suppress("UNCHECKED_CAST")
+                            override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                                AtelierCaptureViewModel(f.context, services, onPagesSaved = { _, _, _ ->
+                                    error("This test never publishes the private draft")
+                                }, automaticRecipes = preferences) as T
+                        }
+                        ViewModelProvider(models, factory)[AtelierCaptureViewModel::class.java]
+                    }
+                    suspend fun drive(action: () -> Unit): AtelierCaptureState {
+                        withContext(Dispatchers.Main) { action() }
+                        return withTimeout(15_000) { owner.state.first { !it.busy } }.also {
+                            assertNull(it.error?.safeMessageKey, it.error)
+                        }
+                    }
+                    suspend fun waitForEditor() {
+                        val editor = checkNotNull(owner.state.value.editor)
+                        val state = withTimeout(15_000) { editor.state.first { !it.loading } }
+                        assertNotNull(state.page)
+                    }
+
+                    val opened = drive { owner.open(activation, "Resume this exact draft", null) }
+                    assertTrue(opened.resumeChoice)
+                    assertEquals(editing.id, opened.draft?.id)
+                    assertFalse(drive(owner::resumeChoice).resumeChoice)
+                    waitForEditor()
+                    assertFalse(checkNotNull(drive(owner::addMore).draft).editing)
+                    val request = checkNotNull(drive { owner.reserve(PhotoImportKind.FILES) }.request)
+                    val appended = checkNotNull(drive {
+                        assertTrue(owner.claim(request))
+                        assertFalse(owner.delivered(oldRequest, selection))
+                        assertTrue(owner.delivered(request, selection))
+                        assertFalse(owner.delivered(request, selection))
+                    }.draft)
+                    val newPage = appended.pages.last()
+                    assertEquals(listOf(untouchedId, editedId, newPage.pageId), appended.pages.map(DocumentPage::pageId))
+                    assertEquals(3, appended.pages.map(DocumentPage::pageId).distinct().size)
+                    assertEquals(1L, newPage.recipeRevision)
+
+                    val finished = checkNotNull(drive(owner::finish).draft)
+                    waitForEditor()
+                    assertFalse(checkNotNull(drive(owner::addMore).draft).editing)
+                    val repeated = checkNotNull(drive(owner::finish).draft)
+                    assertEquals(finished.pages, repeated.pages)
+                    for (older in listOf(untouched, edited)) {
+                        val page = services.loadDefaultAtelierPage(activation, repeated, older.pageId)
+                        assertEquals(older.sourceId, page.sourceId)
+                        assertEquals(older.recipeRevision, page.recipeRevision)
+                        assertEquals(older.recipeHash, page.recipeHash)
+                        assertEquals(older.recipe, page.recipe)
+                    }
+                    val seeded = services.loadDefaultAtelierPage(activation, repeated, newPage.pageId)
+                    assertEquals(newPage.sourceId, seeded.sourceId)
+                    assertEquals(BinaryRecipe.GrayscaleV1, seeded.recipe.binary)
+                    assertEquals(newPage.recipeRevision + 1, seeded.recipeRevision)
+                } finally {
+                    try { withContext(Dispatchers.Main) { models.clear() } }
+                    finally { check(f.context.deleteSharedPreferences(preferenceName)) }
+                }
             }
         }
     }

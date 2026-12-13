@@ -9,6 +9,7 @@ import app.pristinepage.core.recipe.AutomaticAppearance
 import app.pristinepage.core.recipe.AutomaticGeometryChoice
 import app.pristinepage.core.recipe.AutomaticOrientationChoice
 import app.pristinepage.core.recipe.AutomaticRecipe
+import app.pristinepage.core.recipe.BinaryRecipe
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.core.recipe.SourceBinding
@@ -20,6 +21,7 @@ import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.model.SaveRecipeResult
 import app.pristinepage.data.model.SourceId
+import app.pristinepage.editor.EditorLookCard
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -50,6 +52,128 @@ class BatchAutoProcessorTest {
 
     private fun analyzer(analysis: SourceAnalysis?) = SourceAnalyzer { _, _ -> analysis }
 
+    private fun refused(code: OperationErrorCode, key: String = "draft_render_failed") =
+        SaveRecipeResult.Rejected(OperationError(code, false, key, null))
+
+    @Test fun correctionRefusedOnEitherGeometryKeepsTheInheritedOutlineAndTurns() = runTest {
+        val page = page(1)
+        var applied = base
+        val result = BatchAutoProcessor(listOf(page), AutomaticRecipe.DEFAULT,
+            analyzer(SourceAnalysis(1, true, classicalQuad = quad)), RecipeCheckpoint { _, recipe ->
+                if (recipe.binary != null) refused(OperationErrorCode.PROCESSING_FAILED)
+                else {
+                    applied = recipe
+                    saved(page)
+                }
+            }, correctionMethod = EditorLookCard.GRAY).process()
+
+        assertEquals(GeometryRecipe.Perspective(binding, quad, outputQuarterTurns = 1), applied.geometry)
+        assertEquals(null, applied.binary)
+        assertEquals(setOf(BatchPageNote.NO_ENHANCEMENT_FALLBACK), result.completionNotes)
+    }
+
+    @Test fun geometryRefusedWithEitherCorrectionKeepsGrayAndDisclosesInheritedOutlineFallback() = runTest {
+        val page = page(1)
+        var applied = base
+        val result = BatchAutoProcessor(listOf(page), AutomaticRecipe.DEFAULT,
+            analyzer(SourceAnalysis(1, true, classicalQuad = quad)), RecipeCheckpoint { _, recipe ->
+                if (recipe.geometry is GeometryRecipe.Perspective) refused(OperationErrorCode.PROCESSING_FAILED)
+                else {
+                    applied = recipe
+                    saved(page)
+                }
+            }, correctionMethod = EditorLookCard.GRAY).process()
+
+        assertEquals(GeometryRecipe.None(binding, outputQuarterTurns = 1), applied.geometry)
+        assertEquals(BinaryRecipe.GrayscaleV1, applied.binary)
+        assertEquals(setOf(BatchPageNote.GEOMETRY_FALLBACK), result.completionNotes)
+    }
+
+    @Test fun aCheckpointExceptionWithUnknownCommitStatusNeverTriggersAnotherWrite() = runTest {
+        val page = page(1)
+        var calls = 0
+        val result = BatchAutoProcessor(listOf(page), AutomaticRecipe.DEFAULT,
+            analyzer(SourceAnalysis(0, true, classicalQuad = quad)), RecipeCheckpoint { _, _ ->
+                if (++calls == 1) error("Checkpoint delivery failed")
+                saved(page)
+            }, correctionMethod = EditorLookCard.GRAY).process()
+
+        assertEquals(listOf(page.pageId), result.failedPageIds)
+        assertEquals(1, calls)
+    }
+
+    @Test fun legacyProviderAndItsClassicalFallbackCanStillSaveWithoutEnhancement() = runTest {
+        val page = page(1)
+        val provider = AppearanceRecipe.ProviderAppearanceV1("fixture", 1, "c".repeat(64), "v1", "d".repeat(64))
+        val classical = AppearanceRecipe.PaperShadowV1(.6)
+        val choices = AutomaticRecipe.DEFAULT.copy(appearance = AutomaticAppearance(provider, classical))
+        var accepted = base
+        val result = BatchAutoProcessor(listOf(page), choices,
+            analyzer(SourceAnalysis(1, true, classicalQuad = quad)), RecipeCheckpoint { current, candidate ->
+                when (candidate.appearance) {
+                    provider -> refused(OperationErrorCode.PROVIDER_UNAVAILABLE, "gcdr_model_unavailable")
+                    classical -> refused(OperationErrorCode.PROCESSING_FAILED)
+                    AppearanceRecipe.NoneV1 -> {
+                        accepted = candidate
+                        SaveRecipeResult.Saved(current.pageId, current.recipeRevision + 1,
+                            current.documentRevision + 1, RecipeCodec.hash(candidate))
+                    }
+                    else -> error("Unexpected automatic correction")
+                }
+            }).process()
+
+        assertEquals(BatchPageOutcome.DEGRADED, result.pages.single().outcome)
+        assertEquals(GeometryRecipe.Perspective(binding, quad, outputQuarterTurns = 1), accepted.geometry)
+        assertEquals(AppearanceRecipe.NoneV1, accepted.appearance)
+        assertEquals(setOf(BatchPageNote.NO_ENHANCEMENT_FALLBACK), result.completionNotes)
+    }
+
+    private suspend fun resourceRefusedBatch(): BatchRunResult {
+        val pages = (1..5).map(::page)
+        val retained = pages.associate { it.pageId to it.recipe }.toMutableMap()
+        val attempts = mutableListOf<PageId>()
+        val progress = mutableMapOf<PageId, BatchPageProgress>()
+        val result = BatchAutoProcessor(pages, AutomaticRecipe.DEFAULT, SourceAnalyzer { current, _ ->
+            when (current.pageId) {
+                pages[0].pageId, pages[3].pageId ->
+                    SourceAnalysis(0, false, BatchPageNote.ORIENTATION_UPSIDE_DOWN, classicalQuad = quad)
+                pages[1].pageId, pages[4].pageId -> SourceAnalysis(0, true, classicalQuad = quad)
+                else -> null
+            }
+        }, RecipeCheckpoint { current, recipe ->
+            attempts += current.pageId
+            assertTrue(recipe.appearance is AppearanceRecipe.ProviderAppearanceV1)
+            if (current in pages.take(2)) refused(OperationErrorCode.RESOURCE_LIMIT)
+            else {
+                retained[current.pageId] = recipe
+                saved(current)
+            }
+        }, { progress[it.pageId] = it }, correctionMethod = EditorLookCard.NEURAL_MEDIUM).process()
+
+        assertEquals(listOf(pages[0], pages[1], pages[3], pages[4]).map { it.pageId }, attempts)
+        for (page in pages.take(3)) {
+            assertEquals(base, retained[page.pageId])
+            assertEquals(BatchStageStatus.SKIPPED, progress.getValue(page.pageId).stages[BatchStage.OCR])
+        }
+        assertTrue(retained.getValue(pages[4].pageId).appearance is AppearanceRecipe.ProviderAppearanceV1)
+        return result
+    }
+
+    @Test fun completionNamesTheResourceRefusalAndOtherUnappliedProcessing() = runTest {
+        val result = resourceRefusedBatch()
+        assertEquals(setOf(BatchPageNote.RESOURCE_LIMIT, BatchPageNote.SOURCE_UNAVAILABLE,
+            BatchPageNote.ORIENTATION_UPSIDE_DOWN), result.completionNotes)
+    }
+
+    @Test fun defaultBatchOcrOnlyHintsProvenMappedPagesAndRetainsRealOrientationRefusals() = runTest {
+        val result = resourceRefusedBatch()
+        val published = (11..15).map { page(it).pageId }
+        val mapping = (1..5).map { page(it).pageId }.zip(published).toMap()
+        val (eligible, refused) = result.publishedOcrPages(published + page(16).pageId, mapping::get)
+        assertEquals(listOf(published[4]), eligible)
+        assertEquals(listOf(published[0], published[3]), refused)
+    }
+
     @Test fun happyPathAppliesOrientationGeometryAndFullAppearance() = runTest {
         val page = page(1)
         val checkpoint = Checkpoint(page)
@@ -72,7 +196,7 @@ class BatchAutoProcessorTest {
     @Test fun geometricFailureFallsBackToWholeImageAndStillSaves() = runTest {
         val page = page(1)
         val checkpoint = Checkpoint(page)
-        checkpoint.reply = { index -> if (index == 0) SaveRecipeResult.Rejected(OperationError(OperationErrorCode.INVALID_MAP, false, "fixture", null)) else saved(page) }
+        checkpoint.reply = { index -> if (index == 0) refused(OperationErrorCode.INVALID_MAP) else saved(page) }
         val progress = mutableListOf<BatchPageProgress>()
         val result = BatchAutoProcessor(listOf(page), AutomaticRecipe.DEFAULT,
             analyzer(SourceAnalysis(1, true, classicalQuad = quad)), checkpoint, progress::add).process()
@@ -89,7 +213,7 @@ class BatchAutoProcessorTest {
     @Test fun missingProviderAppearanceUsesTheRememberedClassicalFallback() = runTest {
         val page = page(1)
         val checkpoint = Checkpoint(page)
-        checkpoint.reply = { index -> if (index < 1) SaveRecipeResult.Rejected(OperationError(OperationErrorCode.PROVIDER_UNAVAILABLE, false, "fixture", null)) else saved(page) }
+        checkpoint.reply = { index -> if (index == 0) refused(OperationErrorCode.PROVIDER_UNAVAILABLE) else saved(page) }
         val provider = AppearanceRecipe.ProviderAppearanceV1("fixture", 1, "c".repeat(64), "v1", "d".repeat(64))
         val choices = AutomaticRecipe.DEFAULT.copy(appearance = AutomaticAppearance(provider, AppearanceRecipe.PaperShadowV1(.6)))
         val result = BatchAutoProcessor(listOf(page), choices,
@@ -219,7 +343,7 @@ class BatchAutoProcessorTest {
         val page = page(1)
         val checkpoint = Checkpoint(page)
         checkpoint.reply = { index ->
-            if (index == 0) SaveRecipeResult.Rejected(OperationError(OperationErrorCode.INVALID_MAP, false, "fixture", null))
+            if (index == 0) refused(OperationErrorCode.INVALID_MAP)
             else saved(page)
         }
         val result = BatchAutoProcessor(listOf(page), AutomaticRecipe.DEFAULT,

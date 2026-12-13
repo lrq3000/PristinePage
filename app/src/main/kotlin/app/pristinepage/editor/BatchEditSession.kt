@@ -5,6 +5,7 @@ import app.pristinepage.core.pipeline.FallbackPolicy
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderPurpose
 import app.pristinepage.core.pipeline.RenderRequest
+import app.pristinepage.core.pipeline.StageRecord
 import app.pristinepage.core.recipe.AppearanceRecipe
 import app.pristinepage.core.recipe.BinaryRecipe
 import app.pristinepage.core.recipe.GcdrNetGc
@@ -47,13 +48,48 @@ internal sealed interface BatchEditOutcome {
     data class Failed(val error: OperationError) : BatchEditOutcome
 }
 
+/** The exact execution the UI accepted for one live batch preview. Geometry sizing is never repeated at Done. */
+internal data class BatchCorrectionProof(val request: RenderRequest, val stages: List<StageRecord>) {
+    fun proves(look: BatchLook): Boolean {
+        if (!EditorLooks.isMethod(request.recipe, look.card)) return false
+        val stageId = when (look) {
+            BatchLook.NONE -> "none_v1"
+            BatchLook.PAPER -> "paper_gain_v1"
+            BatchLook.NATURAL -> "natural_l_v1"
+            BatchLook.DOCUMENT_COLOR -> "document_color_v1"
+            BatchLook.PAPER_SHADOW -> "paper_shadow_v1"
+            BatchLook.COLOR_BOOST -> "color_boost_v1"
+            BatchLook.GRAY -> "grayscale_v1"
+            BatchLook.BINARY -> "sauvola_v1"
+            BatchLook.NEURAL_LIGHT, BatchLook.NEURAL_MEDIUM -> "gcdr_gc"
+        }
+        val stage = stages.singleOrNull { it.stageId == stageId } ?: return false
+        if (stage.version != 1 || stage.outputSize != request.output.size) return false
+        if (look.card.neural) {
+            val method = request.recipe.appearance as? AppearanceRecipe.ProviderAppearanceV1 ?: return false
+            val provider = stage.provider ?: return false
+            return stage.outcome == "OK" && provider.id == method.providerId &&
+                provider.contractVersion == method.contractVersion && provider.assetSha256 == method.assetSha256
+        }
+        return stage.provider == null && (stage.outcome == "OK" || stage.outcome == "EXACT_IDENTITY")
+    }
+}
+
+internal data class BatchCorrectionApplication(
+    val pageId: PageId,
+    val look: BatchLook,
+    val confirmation: Long,
+    val proof: BatchCorrectionProof,
+)
+
 /** Main-confined draft owner. Each history entry captures exact affected IDs; changing the selection never mutates those commands. */
 internal class BatchEditSession(pages: List<EditablePage>,
     private val admit: (PageId, Recipe) -> OperationError?,
     private val save: suspend (DocumentId, Long, List<BatchRecipeChange>) -> DocumentMutationResult,
     initialSelection: Set<PageId> = emptySet(),
 ) {
-    private data class Change(val before: Map<PageId, Recipe>, val after: Map<PageId, Recipe>)
+    private data class Change(val before: Map<PageId, Recipe>, val after: Map<PageId, Recipe>,
+        val look: BatchLook? = null, var confirmation: Long? = null)
     private var entries = pages.associateBy { it.pageId }
     private val document = pages.first().documentId
     private var revision = pages.first().documentRevision
@@ -63,6 +99,8 @@ internal class BatchEditSession(pages: List<EditablePage>,
     private val future = ArrayDeque<Change>()
     private val current = LinkedHashMap(accepted)
     private val generations = HashMap<PageId, Long>()
+    private val proofs = HashMap<PageId, BatchCorrectionProof>()
+    private var lastLookChange: BatchLook? = null
     private var closed = false
     var saveBlock: BatchSaveBlock? = null
         private set
@@ -94,7 +132,12 @@ internal class BatchEditSession(pages: List<EditablePage>,
     fun rotateClockwise(): BatchEditRejection? = change { recipe ->
         recipe.copy(geometry = recipe.geometry.withOutputQuarterTurns((recipe.geometry.outputQuarterTurns + 1) % 4))
     }
-    fun chooseLook(look: BatchLook): BatchEditRejection? = change { EditorLooks.select(it, look.recipeId) }
+    fun chooseLook(look: BatchLook): BatchEditRejection? {
+        if (!canEdit || selected.isEmpty()) return null
+        val before = selected.associateWith { current.getValue(it) }
+        val deliberate = before.any { (_, recipe) -> !EditorLooks.isMethod(recipe, look.card) }
+        return change(if (deliberate) look else null) { EditorLooks.select(it, look.recipeId) }
+    }
 
     fun lookChanges(look: BatchLook): Map<PageId, List<BatchLookField>> =
         selected.associateWith { id ->
@@ -148,7 +191,7 @@ internal class BatchEditSession(pages: List<EditablePage>,
         }
     }
 
-    private fun change(build: (Recipe) -> Recipe): BatchEditRejection? {
+    private fun change(look: BatchLook? = null, build: (Recipe) -> Recipe): BatchEditRejection? {
         if (!canEdit || selected.isEmpty()) return null
         val before = LinkedHashMap<PageId, Recipe>()
         val after = LinkedHashMap<PageId, Recipe>()
@@ -163,7 +206,8 @@ internal class BatchEditSession(pages: List<EditablePage>,
         if (after.isNotEmpty()) {
             before.keys.retainAll(after.keys)
             replace(after)
-            history.addLast(Change(before, after))
+            history.addLast(Change(before, after, look))
+            if (look != null) lastLookChange = look
             if (history.size > 32) history.removeFirst()
             future.clear()
         }
@@ -176,7 +220,10 @@ internal class BatchEditSession(pages: List<EditablePage>,
     }
 
     private fun replace(changes: Map<PageId, Recipe>) {
-        changes.keys.forEach { generations[it] = Math.addExact(previewGeneration(it), 1L) }
+        changes.keys.forEach {
+            generations[it] = Math.addExact(previewGeneration(it), 1L)
+            proofs.remove(it)
+        }
         current.putAll(changes)
     }
 
@@ -255,6 +302,50 @@ internal class BatchEditSession(pages: List<EditablePage>,
     fun acceptsPreview(page: EditablePage, request: RenderRequest): Boolean =
         !closed && entries[page.pageId] == page &&
             request == batchPreviewRequest(page, current.getValue(page.pageId), previewGeneration(page.pageId))
+
+    fun acceptPreview(page: EditablePage, request: RenderRequest, proof: BatchCorrectionProof): Boolean {
+        if (!acceptsPreview(page, request) || proof.request != request) return false
+        proofs[page.pageId] = proof
+        return true
+    }
+
+    fun takeLastLookChange(): BatchLook? {
+        val look = lastLookChange
+        lastLookChange = null
+        return look
+    }
+
+    fun attachConfirmation(confirmation: Long) {
+        val change = history.lastOrNull() ?: return
+        if (change.look != null) change.confirmation = confirmation
+    }
+
+    /** Latest surviving deliberate method action for a page in the confirmed changed set; no request is rebuilt. */
+    fun latestCorrection(changed: Set<PageId>): BatchCorrectionApplication? {
+        for (change in history.asReversed()) {
+            val look = change.look ?: continue
+            val confirmation = change.confirmation ?: return null
+            // A command survives only if at least one saved page actually changed method. A command
+            // containing only tuning-only or restored-page members did not survive into this save, so
+            // it must not hide an older deliberate method action. Once a command survives, every saved
+            // method-changing member is considered; a missing or mismatched proof blocks fallback to
+            // older actions rather than reviving an earlier choice.
+            val eligible = change.after.keys.filter { pageId ->
+                pageId in changed && !EditorLooks.isMethod(change.before.getValue(pageId), look.card)
+            }
+            if (eligible.isEmpty()) continue
+            for (pageId in eligible) {
+                val proof = proofs[pageId] ?: continue
+                val page = entries.getValue(pageId)
+                if (proof.request.pageId != page.pageId.value || proof.request.sourceId != page.sourceId.value ||
+                    proof.request.recipeRevision != page.recipeRevision || proof.request.recipe != current.getValue(pageId) ||
+                    proof.request.generation != previewGeneration(pageId) || !proof.proves(look)) continue
+                return BatchCorrectionApplication(pageId, look, confirmation, proof)
+            }
+            return null
+        }
+        return null
+    }
 }
 
 internal fun batchPreviewRequest(page: EditablePage, recipe: Recipe, generation: Long): RenderRequest =

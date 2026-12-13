@@ -3,8 +3,12 @@ package app.pristinepage.editor
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.pristinepage.ApplicationServices
+import app.pristinepage.batch.AutomaticRecipePreferences
+import app.pristinepage.core.pipeline.RenderRequest
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.model.*
+import android.graphics.Bitmap
+import app.pristinepage.image.preview.RenderedPreviewBitmap
 import app.pristinepage.image.render.ClassicalRecipeAdmission
 import app.pristinepage.ocr.sendCommittedOcrHint
 import kotlinx.coroutines.*
@@ -34,6 +38,13 @@ internal data class BatchHost(
         }
 }
 
+internal class BatchPreviewDelivery(val preview: RenderedPreviewBitmap, val proof: BatchCorrectionProof) : AutoCloseable {
+    /** Source-compatible preview views: the Android bitmap is the real one owned by [preview], not a second container. */
+    val request: RenderRequest get() = preview.request
+    val bitmap: Bitmap get() = preview.bitmap
+    override fun close() = preview.close()
+}
+
 internal class BatchEditViewModel(
     private val loadAlbum: suspend (LibraryActivation, DocumentId) -> DocumentOverview,
     private val loadPages: suspend (LibraryActivation, DocumentOverview) -> List<EditablePage>,
@@ -43,13 +54,16 @@ internal class BatchEditViewModel(
     private val onUnconfirmedMutation: (LibraryActivation) -> Unit,
     private val scope: CoroutineScope? = null,
     private val draftAdmission: suspend (List<EditablePage>) -> ClassicalRecipeAdmission = { ClassicalRecipeAdmission() },
+    private val batchPreferences: AutomaticRecipePreferences? = null,
 ) : ViewModel() {
     constructor(
         services: ApplicationServices,
         onPagesSaved: (LibraryActivation, DocumentId, List<PageId>) -> Unit,
         onUnconfirmedMutation: (LibraryActivation) -> Unit,
+        batchPreferences: AutomaticRecipePreferences? = null,
     ) : this(services::loadDefaultAlbum, services::loadDefaultBatchPages, services::applyDefaultBatch,
-        services::undoDefaultBatch, onPagesSaved, onUnconfirmedMutation, draftAdmission = services::batchRecipeAdmission)
+        services::undoDefaultBatch, onPagesSaved, onUnconfirmedMutation, draftAdmission = services::batchRecipeAdmission,
+        batchPreferences = batchPreferences)
 
     private val commands get() = scope ?: viewModelScope
     private val mutable = MutableStateFlow(BatchHost())
@@ -84,7 +98,20 @@ internal class BatchEditViewModel(
         val session = draft ?: return
         if (value.saving || value.saveBlock == BatchSaveBlock.UNCONFIRMED) return
         val rejection = session.action()
+        val look = session.takeLastLookChange()
+        if (look != null) {
+            val confirmation = batchPreferences?.beginCorrectionConfirmation()
+            if (confirmation != null) session.attachConfirmation(confirmation)
+        }
         mutable.value = value.copy(error = null, rejection = rejection, refresh = value.refresh + 1)
+    }
+
+    fun acceptPreview(issuedAt: LibraryActivation, session: BatchEditSession, page: EditablePage,
+        request: RenderRequest, proof: BatchCorrectionProof,
+    ): Boolean {
+        val value = mutable.value
+        if (value.issuingActivation != issuedAt || value.draft !== session) return false
+        return session.acceptPreview(page, request, proof)
     }
 
     fun done() {
@@ -96,6 +123,8 @@ internal class BatchEditViewModel(
             try {
                 when (val result = session.done()) {
                     is BatchEditOutcome.Saved -> {
+                        val latest = session.latestCorrection(result.pageIds.toSet())
+                        if (latest != null) batchPreferences?.rememberCorrection(latest.confirmation, latest.look.card)
                         val document = checkNotNull(mutable.value.album).document
                         mutable.value = BatchHost(undo = result.undo, savedDocument = document.documentId, savedRevision = document.documentRevision + 1,
                             issuingActivation = activation)

@@ -1117,6 +1117,12 @@ Input `ceb7e57`; after the T-05 feedback milestone, resume the accepted [Home pl
 
 Input `3b2f6f1` on `feat/carnet-redesign`: [approved Carnet design](../design/carnet/README.md) and [presentation plan](../superpowers/plans/2026-11-20-carnet-presentation.md). Scope is presentation and the Home thumbnail preference: Compose theme, library/camera chrome, settings, English resources, focused tests and evidence. Preserve renderer, data layer, schema and previously gated acceptance.
 
+### Remembered scan methods — T-09
+
+T-09 / REMEMBER-METHODS-01-A — active from 370a397c; one local worktree, app auto-preference/confirmed editor/app acquisition and focused tests, no schema, dependency, model or release changes. Independent of new vision provider. First witness: choose and confirm a Correction, then a different new scan reuses that method only; unchanged default/Cancel controls; host evidence before independent review and emulator.
+
+The [Correction host checkpoint](../wrap-ups/handoffs/remembered-scan-methods.md) records the focused RED and full app JVM GREEN for reopened-editor Apply and the guided acquisition default. Keep the four-stage requirement open: independent review, final guided publication learning, orientation/outline/shape, batch and Settings integration, and the cold native scan witness remain outstanding.
+
 ### Carnet corrective continuation — T-09 / CARNET-CAPTURE-CROP-01
 
 Public input `b60f5b9`, isolated Carnet corrective worktree. Uses the existing T-04/T-05 capture, T-06 map, and T-10 ordered catalog prerequisites. Scope is app camera/editor/navigation and host witnesses, tightly coupled decode budgeting/contour shape proof, and the [corrective checkpoint](../../validation/ui/carnet-camera-crop-checkpoint.md). No change to published `main`, persistent schema, input bytes, accepted plan or device authorization.

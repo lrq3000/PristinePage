@@ -43,7 +43,6 @@ import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.PointPx
 import app.pristinepage.core.pipeline.QuadPx
 import app.pristinepage.core.pipeline.RenderRequest
-import app.pristinepage.core.recipe.AutomaticGeometryChoice
 import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.ContourSide
 import app.pristinepage.core.recipe.BezierContour
@@ -77,6 +76,7 @@ import kotlin.math.roundToInt
     onSourceReady: (suspend (android.graphics.Bitmap) -> Unit)? = null,
     curveRequest: RenderRequest? = null,
     modelPicker: NeuralModelPicker? = null,
+    neuralOnWholeImage: Boolean = false,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val load by rememberUpdatedState(loadOriginal)
@@ -279,7 +279,12 @@ import kotlin.math.roundToInt
             }
         }
     }
-    if (geometry !is GeometryRecipe.Perspective) return
+    if (geometry !is GeometryRecipe.Perspective) {
+        if (neuralOnWholeImage && geometry is GeometryRecipe.None && modelPicker != null) {
+            key(image, geometry, session) { NeuralFrameAction(modelPicker, image, geometry, session, enabled) }
+        }
+        return
+    }
     Button(enabled = enabled && !finding && !findingCurve, onClick = {
         val bitmap = image.bitmap
         val expected = geometry
@@ -292,7 +297,7 @@ import kotlin.math.roundToInt
                 feedback = when {
                     analysis == null -> R.string.atelier_frame_not_replaced
                     result == null -> R.string.atelier_frame_no_edges
-                    original === image && session.useDetectedFrame(analysis, result, AutomaticGeometryChoice.CLASSICAL_EDGES) -> null
+                    original === image && session.useDetectedFrame(analysis, result) -> null
                     else -> R.string.atelier_frame_not_replaced
                 }
             } catch (canceled: CancellationException) { throw canceled }
@@ -306,34 +311,39 @@ import kotlin.math.roundToInt
         Text(stringResource(if (finding) R.string.atelier_finding_edges else R.string.atelier_find_edges))
     }
     if (modelPicker != null) key(image, geometry, session) { NeuralFrameAction(modelPicker, image, geometry, session, enabled && !finding && !findingCurve) }
-    if (session.supportsCurveAnalysis) Button(enabled = enabled && !finding && !findingCurve && curveRequest != null, onClick = {
-        val request = curveRequest ?: return@Button
-        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@Button
+    suspend fun findCurve(request: RenderRequest, remembered: Boolean) {
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        val analysis = session.beginCurveAnalysis(request, currentCoroutineContext()[Job], remembered) ?: return
         findingCurve = true
         feedback = null
-        // Register the ticket in this click before a later navigation or gesture can run on Main.
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            val analysis = session.beginCurveAnalysis(request, coroutineContext[Job])
-            try {
-                if (analysis == null) return@launch
-                val bitmap = image.bitmap
-                val result = session.reserveCurveAnalysis(bitmap.allocationByteCount).use {
-                    withAtelierLuma(bitmap, geometry.source.sourceSize) { w, h, checkpoint, luma ->
-                        AtelierCurveProposal.detect(geometry, w, h, checkpoint, luma)
-                    }
+        try {
+            val bitmap = image.bitmap
+            val result = session.reserveCurveAnalysis(bitmap.allocationByteCount).use {
+                withAtelierLuma(bitmap, geometry.source.sourceSize) { w, h, checkpoint, luma ->
+                    AtelierCurveProposal.detect(geometry, w, h, checkpoint, luma)
                 }
-                feedback = when {
-                    result == null -> R.string.atelier_curve_not_found
-                    original === image && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && session.useDetectedCurve(analysis, result) -> null
-                    else -> R.string.atelier_curve_not_replaced
-                }
-            } catch (canceled: CancellationException) { throw canceled }
-            catch (failure: RepositoryFailure) {
-                feedback = if (failure.error.code == OperationErrorCode.RESOURCE_LIMIT) R.string.atelier_curve_resources else R.string.atelier_curve_not_found
             }
-            catch (_: Exception) { feedback = R.string.atelier_curve_not_found }
-            finally { analysis?.let(session::endCurveAnalysis); findingCurve = false }
+            feedback = when {
+                result == null -> R.string.atelier_curve_not_found
+                original === image && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && session.useDetectedCurve(analysis, result) -> null
+                else -> R.string.atelier_curve_not_replaced
+            }
+        } catch (canceled: CancellationException) { throw canceled }
+        catch (failure: RepositoryFailure) {
+            feedback = if (failure.error.code == OperationErrorCode.RESOURCE_LIMIT) R.string.atelier_curve_resources else R.string.atelier_curve_not_found
         }
+        catch (_: Exception) { feedback = R.string.atelier_curve_not_found }
+        finally { session.endCurveAnalysis(analysis); findingCurve = false }
+    }
+    if (session.supportsCurveAnalysis && session.hasRememberedCurveSeed) {
+        LaunchedEffect(session, image, enabled, curveRequest) {
+            if (enabled && !finding) curveRequest?.let { findCurve(it, remembered = true) }
+        }
+    }
+    if (session.supportsCurveAnalysis) Button(enabled = enabled && !finding && !findingCurve && curveRequest != null, onClick = {
+        val request = curveRequest ?: return@Button
+        // Register the ticket in this click before a later navigation or gesture can run on Main.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { findCurve(request, remembered = false) }
     }, modifier = Modifier.heightIn(min = 48.dp).testTag("atelier-detect-curve")) {
         Text(stringResource(if (findingCurve) R.string.atelier_finding_curve else R.string.atelier_find_curve))
     }
@@ -388,7 +398,7 @@ internal suspend fun detectAtelierFrame(bitmap: android.graphics.Bitmap): QuadPx
     val width = bitmap.width
     val height = bitmap.height
     if (width > 1024 || height > 1024) return@withContext null
-    val size = analysisSize(bitmap) ?: return@withContext null
+    val size = analysisSize(width, height) ?: return@withContext null
     val jobContext = coroutineContext
     // Average disjoint preview cells before taking color differences. Sampling just one Bayer-like pattern phase
     // can turn identical average colors into a spurious boundary. Read one short stripe, never a new display raster.
@@ -416,8 +426,7 @@ internal suspend fun detectAtelierFrame(bitmap: android.graphics.Bitmap): QuadPx
     }
 }
 
-private fun analysisSize(bitmap: android.graphics.Bitmap): PixelSize? {
-    val w = bitmap.width; val h = bitmap.height
+private fun analysisSize(w: Int, h: Int): PixelSize? {
     val scale = 384.0 / maxOf(w, h)
     val dw = minOf(w, (w * scale).roundToInt())
     val dh = minOf(h, (h * scale).roundToInt())
@@ -429,20 +438,25 @@ private suspend fun <R> withAtelierLuma(
     orientedSource: PixelSize,
     analyze: (Int, Int, () -> Unit, (Int, Int) -> Int) -> R?,
 ): R? = withContext(Dispatchers.Default) {
-    val w = bitmap.width; val h = bitmap.height
-    val size = analysisSize(bitmap) ?: return@withContext null
-    val dw = size.width
-    val dh = size.height
     val jobContext = coroutineContext
     fun luma(x: Int, y: Int): Int {
         val rgb = bitmap.getPixel(x, y)
         return (77 * (rgb shr 16 and 255) + 150 * (rgb shr 8 and 255) + 29 * (rgb and 255) + 128) shr 8
     }
+    analyzeAtelierPreviewLuma(PixelSize(bitmap.width, bitmap.height), orientedSource, { jobContext.ensureActive() }, ::luma, analyze)
+}
+
+internal fun <R> analyzeAtelierPreviewLuma(
+    preview: PixelSize, orientedSource: PixelSize, checkpoint: () -> Unit, luma: (Int, Int) -> Int,
+    analyze: (Int, Int, () -> Unit, (Int, Int) -> Int) -> R?,
+): R? {
+    val (w, h) = preview
+    val (dw, dh) = analysisSize(w, h) ?: return null
     fun inBitmap(p: Int, samples: Int, source: Int, display: Int): Double {
         val original = p.toDouble() * (source - 1) / (samples - 1)
         return ((original + .5) * display / source - .5).coerceIn(0.0, (display - 1).toDouble())
     }
-    analyze(dw, dh, { jobContext.ensureActive() }) { x, y ->
+    return analyze(dw, dh, checkpoint) { x, y ->
         // Sample the already half-pixel-resized preview at the detector's original-source-aligned sites.
         val bx = inBitmap(x, dw, orientedSource.width, w)
         val by = inBitmap(y, dh, orientedSource.height, h)

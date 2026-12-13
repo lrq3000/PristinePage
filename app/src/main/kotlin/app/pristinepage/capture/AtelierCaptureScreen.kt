@@ -129,9 +129,26 @@ import kotlinx.coroutines.withTimeoutOrNull
                 }
             }
             state.error?.let { Text(acquisitionError(it), color = MaterialTheme.colorScheme.error) }
+            state.unavailableCorrection?.takeIf { draft.step == 2 }?.let {
+                Text(stringResource(R.string.atelier_remembered_correction_unavailable, stringResource(it.label)),
+                    modifier = Modifier.padding(horizontal = 12.dp))
+            }
             Box(Modifier.weight(1f)) {
                 key(editor, draft.step) {
-                    PageEditorScreen(loadOriginal = loadOriginal, guidedStep = draft.step, guidedBusy = state.busy || state.saveNeedsCheck || confirmExit || confirmSkip)
+                    PageEditorScreen(loadOriginal = loadOriginal, guidedStep = draft.step,
+                         guidedBusy = state.busy || state.saveNeedsCheck || confirmExit || confirmSkip,
+                        guidedCorrectionSeedRevision = state.correctionSeedRevision,
+                        guidedOutlineMessage = when (state.outlineHint) {
+                            GuidedOutlineHint.NO_EDGES -> R.string.atelier_frame_no_edges
+                            GuidedOutlineHint.UNAVAILABLE -> R.string.atelier_remembered_outline_unavailable
+                            GuidedOutlineHint.NEURAL_REVIEW -> R.string.atelier_remembered_neural_outline
+                            GuidedOutlineHint.UNKNOWN -> R.string.atelier_remembered_outline_unknown
+                            null -> null
+                        },
+                         guidedNeuralOutline = state.outlineHint == GuidedOutlineHint.NEURAL_REVIEW,
+                         guidedRotationMessage = if (!state.unverifiedOrientation) null
+                             else if (state.selectedFolder) R.string.atelier_rotation_review
+                             else R.string.atelier_rotation_review_ocr)
                         .Content(editor, ::askBeforeLeaving)
                 }
             }
@@ -417,12 +434,43 @@ import kotlinx.coroutines.withTimeoutOrNull
                 Text("${batchStageLabel(stage)}: ${batchStatusLabel(stage, status)}",
                     style = MaterialTheme.typography.bodySmall, color = color)
             }
-            page.note?.let { note ->
+            val notes = page.fallbackNotes
+            val primary = page.note?.takeUnless {
+                (it == BatchPageNote.NEURAL_UNAVAILABLE || it == BatchPageNote.NEURAL_NO_PROPOSAL) &&
+                    (BatchPageNote.OUTLINE_CLASSICAL_FALLBACK in notes || BatchPageNote.OUTLINE_WHOLE_IMAGE_FALLBACK in notes)
+            }
+            for (note in notes + listOfNotNull(primary)) {
                 Text(batchNoteLabel(note), style = MaterialTheme.typography.bodySmall,
                     color = if (page.stages.values.any { it == BatchStageStatus.FAILED }) MaterialTheme.colorScheme.error
                         else MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
+    }
+}
+
+@Composable internal fun BatchFallbackNotice(notes: List<BatchPageNote>, dismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(stringResource(R.string.batch_fallback_title)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                notes.forEach { Text(batchNoteLabel(it)) }
+            }
+        },
+        confirmButton = { TextButton(dismiss) { Text(stringResource(R.string.atelier_close)) } },
+    )
+}
+
+@Composable internal fun SelectedRecoveryNotice(notice: SelectedAtelierNotice, dismiss: () -> Unit) {
+    if (notice.reviewRecoveredPages) {
+        AlertDialog(
+            onDismissRequest = dismiss,
+            title = { Text(stringResource(R.string.atelier_selected_recovered_saved)) },
+            text = { Text(stringResource(R.string.atelier_selected_recovered_review)) },
+            confirmButton = { TextButton(dismiss) { Text(stringResource(R.string.atelier_close)) } },
+        )
+    } else {
+        BatchFallbackNotice(notice.fallbacks.toList(), dismiss)
     }
 }
 
@@ -451,9 +499,12 @@ import kotlinx.coroutines.withTimeoutOrNull
     BatchPageNote.ORIENTATION_UPSIDE_DOWN -> R.string.batch_note_orientation_upside_down
     BatchPageNote.NEURAL_UNAVAILABLE -> R.string.batch_note_neural_unavailable
     BatchPageNote.NEURAL_NO_PROPOSAL -> R.string.batch_note_neural_no_proposal
+    BatchPageNote.OUTLINE_CLASSICAL_FALLBACK -> R.string.batch_note_outline_classical_fallback
+    BatchPageNote.OUTLINE_WHOLE_IMAGE_FALLBACK -> R.string.batch_note_outline_whole_image_fallback
     BatchPageNote.NO_PAGE_BOUNDARY -> R.string.batch_note_no_page_boundary
     BatchPageNote.GEOMETRY_FALLBACK -> R.string.batch_note_geometry_fallback
     BatchPageNote.APPEARANCE_FALLBACK -> R.string.batch_note_appearance_fallback
+    BatchPageNote.NO_ENHANCEMENT_FALLBACK -> R.string.batch_note_no_enhancement_fallback
     BatchPageNote.SOURCE_UNAVAILABLE -> R.string.batch_note_source_unavailable
     BatchPageNote.CONFLICT -> R.string.batch_note_conflict
     BatchPageNote.PROCESSING_FAILED -> R.string.batch_note_processing_failed
@@ -463,6 +514,11 @@ import kotlinx.coroutines.withTimeoutOrNull
     BatchPageNote.OCR_UNAVAILABLE -> R.string.batch_note_ocr_unavailable
     BatchPageNote.OCR_NEEDS_REVIEW -> R.string.batch_note_ocr_needs_review
     BatchPageNote.OSD_UNAVAILABLE -> R.string.batch_note_osd_unavailable
+    BatchPageNote.SHAPE_NO_FRAME -> R.string.batch_note_shape_no_frame
+    BatchPageNote.SHAPE_NO_PROPOSAL -> R.string.batch_note_shape_no_proposal
+    BatchPageNote.SHAPE_RESOURCE_LIMIT -> R.string.batch_note_shape_resources
+    BatchPageNote.SHAPE_RENDER_REFUSED -> R.string.batch_note_shape_render_refused
+    BatchPageNote.SHAPE_EDITED_PAGE_RETAINED -> R.string.batch_note_shape_existing_retained
 })
 
 @Composable private fun AtelierImportFeedback(issues: List<AtelierImportIssue>) {

@@ -35,7 +35,9 @@ class PreviewScheduler @JvmOverloads constructor(private val renderer: RenderCoo
     @JvmOverloads fun schedule(request: RenderRequest, view: EditorView = EditorView.RESULT) =
         schedule(request, view, interactive = false)
 
-    internal fun schedule(request: RenderRequest, view: EditorView, interactive: Boolean) {
+    internal fun schedule(request: RenderRequest, view: EditorView, interactive: Boolean,
+        onSettled: ((RenderRequest) -> Unit)? = null,
+    ) {
         check(!closed) { "Preview session is closed" }
         // Never reuse a generation after Undo, retry or a page switch. Pixel identity alone does not distinguish an obsolete in-flight request from a newly selected identical recipe (ABA).
         require(request.generation > generation && request.recipeRevision > 0) { "A preview request needs a newer positive generation and retained revision" }
@@ -44,6 +46,7 @@ class PreviewScheduler @JvmOverloads constructor(private val renderer: RenderCoo
         if (unsupportedSource == (request.sourceId to request.recipe.geometry.source)) {
             replace(PreviewState(request, failure = RenderStatus.UNAVAILABLE, view = view, storedConversionUnavailable = true),
                 request.pageId, request.sourceId, request.recipe.geometry.source)
+            if (isCurrent(request)) onSettled?.invoke(request)
             return
         }
         replace(PreviewState(request, processing = true, view = view), request.pageId, request.sourceId, request.recipe.geometry.source)
@@ -93,11 +96,28 @@ class PreviewScheduler @JvmOverloads constructor(private val renderer: RenderCoo
             } catch (_: Exception) {
                 // A broken adapter is not a user-visible exception message/path and must not erase a completed previous preview.
                 fail(request, RenderStatus.PROCESSING_FAILED)
-            } finally { try { display?.close() } finally { candidate?.close() } }
+            } finally {
+                try { display?.close() } finally { candidate?.close() }
+                if (isCurrent(request) && !current.value.processing) onSettled?.invoke(request)
+            }
         }
     }
 
-    private fun isCurrent(request: RenderRequest) = !closed && current.value.request == request
+    private fun isCurrent(request: RenderRequest) = !closed && request.generation == generation && current.value.request == request
+
+    /** Restore only the exact Result that was current before a refused optional preview. Its owners never left this scheduler. */
+    internal fun restoreResultAfterRefusal(refused: RenderRequest, retained: RenderRequest): Boolean {
+        val snapshot = current.value
+        val result = snapshot.preview ?: return false
+        if (!isCurrent(refused) || snapshot.processing || snapshot.failure == null || snapshot.storedConversionUnavailable ||
+            snapshot.view != EditorView.RESULT || !snapshot.previous || result.status != RenderStatus.OK || result.request != retained ||
+            retained.generation >= refused.generation || retained.pageId != refused.pageId || retained.sourceId != refused.sourceId ||
+            retained.recipeRevision != refused.recipeRevision || retained.recipe.geometry.source != refused.recipe.geometry.source) return false
+        // Keep the generation high-water mark: restoring the proven request does not reauthorize any older job.
+        current.value = PreviewState(retained, result, display = snapshot.display)
+        return true
+    }
+
     private fun fail(request: RenderRequest, status: RenderStatus, storedConversionUnavailable: Boolean = false) {
         if (!isCurrent(request)) return
         if (storedConversionUnavailable) unsupportedSource = request.sourceId to request.recipe.geometry.source
@@ -126,9 +146,11 @@ class PreviewScheduler @JvmOverloads constructor(private val renderer: RenderCoo
 
     /** Detach draw state before releasing both owners. Pause is reversible but never resets generation, so late work cannot exploit request reuse after resume. */
     fun clear() {
-        work?.cancel()
         val previous = current.value
+        val previousWork = work
+        work = null
         current.value = PreviewState()
+        previousWork?.cancel()
         release(previous)
     }
 

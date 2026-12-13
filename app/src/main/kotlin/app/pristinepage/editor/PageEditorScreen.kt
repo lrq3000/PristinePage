@@ -66,6 +66,10 @@ class PageEditorScreen(
     private val savedOcr: SavedPageOcrReader? = null,
     private val showOcrDiagnostics: Boolean = false,
     private val allowSave: Boolean = true,
+    private val guidedCorrectionSeedRevision: Long? = null,
+    private val guidedOutlineMessage: Int? = null,
+    private val guidedNeuralOutline: Boolean = false,
+    private val guidedRotationMessage: Int? = null,
 ) : EditorContent {
     @Composable override fun Content(session: EditorSession, onExit: () -> Unit) {
         val modelPicker = rememberNeuralModelPicker()
@@ -103,7 +107,10 @@ class PageEditorScreen(
         var seedFeedback by rememberSaveable(state.page?.pageId?.value) { mutableStateOf<Int?>(null) }
         var bezierSelection by remember(session) { mutableStateOf<BezierControl?>(null) }
         var placeBezierPoint by remember(session, panel, state.draft?.geometry is GeometryRecipe.Bezier) { mutableStateOf(false) }
-        val mayBrowse = editable && !state.dirty && !state.confirmExit && panel.isEmpty() && !information && ocrPanel == null
+        // The accepted page is already saved while its Apply-and-leave proof is pending, so browsing must not
+        // preempt that foreground exit.
+        val mayBrowse = editable && !session.pendingExit && !state.dirty && !state.confirmExit &&
+            panel.isEmpty() && !information && ocrPanel == null
         val swipePrevious by rememberUpdatedState(previousPage)
         val swipeNext by rememberUpdatedState(nextPage)
         val shapeBlocksApply = state.shapeBlocksApply(preview)
@@ -126,7 +133,7 @@ class PageEditorScreen(
             val galleryGesture = if (mayBrowse && (previousPage != null || nextPage != null)) Modifier.pointerInput(session) {
                 var distance = 0f
                 detectHorizontalDragGestures(onDragStart = { distance = 0f }, onDragEnd = {
-                    if (!session.state.value.dirty && !session.state.value.saving) {
+                    if (!session.state.value.dirty && !session.state.value.saving && !session.pendingExit) {
                         if (distance >= 56.dp.toPx()) swipePrevious?.invoke()
                         if (distance <= -56.dp.toPx()) swipeNext?.invoke()
                     }
@@ -212,7 +219,7 @@ class PageEditorScreen(
                     horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                     HistoryButton("editor-undo", R.drawable.ic_carnet_undo, R.string.editor_undo, editable && state.canUndo, session::undo)
                     HistoryButton("editor-redo", R.drawable.ic_carnet_redo, R.string.editor_redo, editable && state.canRedo, session::redo)
-                    HistoryButton("editor-discard", R.drawable.ic_carnet_discard, R.string.editor_discard, editable && state.dirty, session::discard)
+                    HistoryButton("editor-discard", R.drawable.ic_carnet_discard, R.string.editor_discard, editable && state.canDiscardDraft, session::discard)
                 }
             }
         }
@@ -264,12 +271,20 @@ class PageEditorScreen(
                 seedFeedback?.let { label -> Text(stringResource(label)) }
                 val page = state.page
                 val frame = it.geometry
-                val seed = guidedStep == 0 && !seedAttempted && page?.recipeRevision == 1L && frame is GeometryRecipe.None
+                val reviewNeural = guidedStep == 0 && guidedNeuralOutline && frame is GeometryRecipe.None && !state.dirty
+                if (guidedStep == 0 && frame is GeometryRecipe.None && !state.dirty) {
+                    val message = if (reviewNeural && modelPicker == null) R.string.neural_unavailable else guidedOutlineMessage
+                    message?.let { label -> Text(stringResource(label)) }
+                }
+                // A verified, automatic Correction checkpoint has not touched the frame.
+                val seed = guidedStep == 0 && !seedAttempted && page != null &&
+                    session.maySeedGuidedFrame(page, frame, guidedCorrectionSeedRevision)
                 if (!session.previewBindingSuspended(state) && page != null && loadOriginal != null &&
                     (frame is GeometryRecipe.Perspective || frame is GeometryRecipe.ManualCurve || frame is GeometryRecipe.ManualCurveFourSides ||
-                        frame is GeometryRecipe.Bezier || seed)) {
+                        frame is GeometryRecipe.Bezier || seed || (reviewNeural && modelPicker != null))) {
                     AtelierFrameCanvas(page.sourceId.value, frame, editable, loadOriginal, session, bezierSelection,
                         modelPicker = modelPicker,
+                        neuralOnWholeImage = reviewNeural,
                         onSelectBezier = { bezierSelection = it },
                         placeBezierPoint = placeBezierPoint,
                         onPointPlaced = { placeBezierPoint = false },
@@ -283,7 +298,7 @@ class PageEditorScreen(
                                 try {
                                     val quad = session.reserveFrameAnalysis(bitmap.allocationByteCount).use { detectAtelierFrame(bitmap) }
                                     if (session.state.value.draft?.geometry == frame) {
-                                        seedFeedback = if (quad != null && session.useDetectedFrame(analysis, quad)) null else R.string.atelier_frame_no_edges
+                                        seedFeedback = if (quad != null && session.useDetectedFrame(analysis, quad, automatic = true)) null else R.string.atelier_frame_no_edges
                                         // Switching the seed branch off before suspension completes would dispose its own canvas.
                                         seedAttempted = true
                                     }
@@ -320,12 +335,12 @@ class PageEditorScreen(
             if (state.saving) Text(stringResource(R.string.editor_saving))
             if (panel.isEmpty() && pageNumber != null && albumPageCount != null && albumPageCount > 1) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { previousPage?.invoke() }, enabled = mayBrowse && previousPage != null,
+                    IconButton(onClick = { if (!session.pendingExit) previousPage?.invoke() }, enabled = mayBrowse && previousPage != null,
                         modifier = Modifier.size(48.dp).testTag("carnet-previous-page")) {
                         Icon(painterResource(R.drawable.ic_atelier_back), stringResource(R.string.carnet_previous_page))
                     }
                     Text(stringResource(R.string.carnet_album_position, pageNumber, albumPageCount))
-                    IconButton(onClick = { nextPage?.invoke() }, enabled = mayBrowse && nextPage != null,
+                    IconButton(onClick = { if (!session.pendingExit) nextPage?.invoke() }, enabled = mayBrowse && nextPage != null,
                         modifier = Modifier.size(48.dp).testTag("carnet-next-page")) {
                         Icon(painterResource(R.drawable.ic_atelier_next), stringResource(R.string.carnet_next_page))
                     }
@@ -348,6 +363,9 @@ class PageEditorScreen(
             }
             if (panel == "rotate") {
                 val canRotate = state.draft?.geometry !is GeometryRecipe.RoughCropDewarp
+                if (guidedRotationMessage != null && state.draft?.geometry?.outputQuarterTurns == 0) {
+                    Text(stringResource(guidedRotationMessage), style = MaterialTheme.typography.bodySmall)
+                }
                 if (!canRotate) Text(stringResource(R.string.neural_curve_rotation))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
                     OutlinedIconButton(onClick = session::rotateCounterclockwise, enabled = editable && canRotate, modifier = Modifier.size(48.dp).testTag("editor-rotate-left")) {

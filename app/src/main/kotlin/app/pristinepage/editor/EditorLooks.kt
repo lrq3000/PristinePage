@@ -7,6 +7,15 @@ import app.pristinepage.core.recipe.GcdrNetGc
 
 /** These are documented complete presets, not labels for one hidden filter. The geometry/source binding is preserved; UI must disclose finishing changes and never substitute a recipe for an unknown/gated method. */
 object EditorLooks {
+    /** Compare the chosen method without treating ordinary strength/finishing edits as method choices. */
+    internal fun isMethod(recipe: Recipe, look: EditorLookCard): Boolean {
+        // Light and Medium are strength presets for the same provider and profile.
+        if (look.neural) return (recipe.appearance as? AppearanceRecipe.ProviderAppearanceV1)?.let(GcdrNetGc::supports) == true
+        val preset = select(recipe, look.id)
+        if (look == EditorLookCard.NONE) return recipe == preset
+        return recipe.appearance::class == preset.appearance::class && recipe.binary?.let { it::class } == preset.binary?.let { it::class }
+    }
+
     @JvmStatic fun select(recipe: Recipe, id: String): Recipe = when (id) {
         "none" -> recipe.copy(appearance = AppearanceRecipe.NoneV1, denoise = null, detail = null, binary = null)
         "paper" -> recipe.copy(appearance = AppearanceRecipe.PaperGainV1(), binary = null)
