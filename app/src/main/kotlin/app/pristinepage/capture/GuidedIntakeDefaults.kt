@@ -34,6 +34,7 @@ internal class GuidedIntakeOwner(private val preferences: AutomaticRecipePrefere
     var defaults: GuidedIntakeDefaults? = null
         private set
     private var retainedFrames: RetainedFrames? = null
+    private var resumedCorrection: GuidedCorrectionDefaults? = null
     private var keptFrames: RetainedFrames? = null
     private var orientationReview: GuidedOrientationReview? = null
 
@@ -63,6 +64,7 @@ internal class GuidedIntakeOwner(private val preferences: AutomaticRecipePrefere
     fun resetActive() {
         defaults = null
         retainedFrames = null
+        resumedCorrection = null
     }
 
     fun keep(activation: LibraryActivation, draft: AtelierDraftView?) {
@@ -94,6 +96,13 @@ internal class GuidedIntakeOwner(private val preferences: AutomaticRecipePrefere
             retainedFrames = RetainedFrames(activation, resumed.id, resumed.generation,
                 resumed.pages.associate { it.pageId to it.sourceId }, legacyPages)
         }
+        val known = retainedFrames?.takeIf { it.matches(activation, resumed) }
+        if (defaults == null && known != null && resumedCorrection == null) {
+            // A resumed snapshot has no live method ownership, but its remembered Correction may seed only the
+            // newly delivered suffix: pre-mark every page already present so only fresh page ids are candidates.
+            resumedCorrection = GuidedCorrectionDefaults { preferences?.correction() }
+                .also { it.retain(known.sources.keys) }
+        }
         return resumed
     }
 
@@ -107,9 +116,15 @@ internal class GuidedIntakeOwner(private val preferences: AutomaticRecipePrefere
                 preferences?.orientationSetting?.value == OrientationMethod.TEXT_LINES.id)
         }
         val active = defaults
+        val known = retainedFrames?.takeIf { it.matches(activation, draft) }
+        val resumed = resumedCorrection?.takeIf { known != null }
         val curveCandidate = active?.beginCurveSeed(draft)
         orientationFor(activation, draft)?.check(draft, load, analyzer)
-        val prepared = active?.finish(draft, load, checkpoint, refresh, analyzer) ?: draft
+        val prepared = when {
+            active != null -> active.finish(draft, load, checkpoint, refresh, analyzer)
+            resumed != null -> if (resumed.seed(draft, load, checkpoint)) refresh() else draft
+            else -> draft
+        }
         if (curveCandidate != null) active.bindCurveSeed(activation, prepared, curveCandidate)
         return prepared
     }
@@ -132,7 +147,9 @@ internal class GuidedIntakeOwner(private val preferences: AutomaticRecipePrefere
     fun correctionSeedRevision(activation: LibraryActivation, draft: AtelierDraftView, page: EditablePage?): Long? {
         if (page == null) return null
         defaults?.let { return it.correction.seededRevision(page.pageId) }
-        return retainedFrames?.takeIf { it.matches(activation, draft) }?.legacyPage(page)?.recipeRevision?.takeUnless { it == 1L }
+        val known = retainedFrames?.takeIf { it.matches(activation, draft) } ?: return null
+        return resumedCorrection?.seededRevision(page.pageId)
+            ?: known.legacyPage(page)?.recipeRevision?.takeUnless { it == 1L }
     }
 }
 

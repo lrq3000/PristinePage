@@ -107,7 +107,10 @@ class PageEditorScreen(
         var seedFeedback by rememberSaveable(state.page?.pageId?.value) { mutableStateOf<Int?>(null) }
         var bezierSelection by remember(session) { mutableStateOf<BezierControl?>(null) }
         var placeBezierPoint by remember(session, panel, state.draft?.geometry is GeometryRecipe.Bezier) { mutableStateOf(false) }
-        val mayBrowse = editable && !state.dirty && !state.confirmExit && panel.isEmpty() && !information && ocrPanel == null
+        // The accepted page is already saved while its Apply-and-leave proof is pending, so browsing must not
+        // preempt that foreground exit.
+        val mayBrowse = editable && !session.pendingExit && !state.dirty && !state.confirmExit &&
+            panel.isEmpty() && !information && ocrPanel == null
         val swipePrevious by rememberUpdatedState(previousPage)
         val swipeNext by rememberUpdatedState(nextPage)
         val shapeBlocksApply = state.shapeBlocksApply(preview)
@@ -130,7 +133,7 @@ class PageEditorScreen(
             val galleryGesture = if (mayBrowse && (previousPage != null || nextPage != null)) Modifier.pointerInput(session) {
                 var distance = 0f
                 detectHorizontalDragGestures(onDragStart = { distance = 0f }, onDragEnd = {
-                    if (!session.state.value.dirty && !session.state.value.saving) {
+                    if (!session.state.value.dirty && !session.state.value.saving && !session.pendingExit) {
                         if (distance >= 56.dp.toPx()) swipePrevious?.invoke()
                         if (distance <= -56.dp.toPx()) swipeNext?.invoke()
                     }
@@ -332,12 +335,12 @@ class PageEditorScreen(
             if (state.saving) Text(stringResource(R.string.editor_saving))
             if (panel.isEmpty() && pageNumber != null && albumPageCount != null && albumPageCount > 1) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { previousPage?.invoke() }, enabled = mayBrowse && previousPage != null,
+                    IconButton(onClick = { if (!session.pendingExit) previousPage?.invoke() }, enabled = mayBrowse && previousPage != null,
                         modifier = Modifier.size(48.dp).testTag("carnet-previous-page")) {
                         Icon(painterResource(R.drawable.ic_atelier_back), stringResource(R.string.carnet_previous_page))
                     }
                     Text(stringResource(R.string.carnet_album_position, pageNumber, albumPageCount))
-                    IconButton(onClick = { nextPage?.invoke() }, enabled = mayBrowse && nextPage != null,
+                    IconButton(onClick = { if (!session.pendingExit) nextPage?.invoke() }, enabled = mayBrowse && nextPage != null,
                         modifier = Modifier.size(48.dp).testTag("carnet-next-page")) {
                         Icon(painterResource(R.drawable.ic_atelier_next), stringResource(R.string.carnet_next_page))
                     }

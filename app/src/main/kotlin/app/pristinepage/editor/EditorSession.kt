@@ -85,6 +85,9 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
     private fun editable(): RecipeHistory? =
         if (closed || current.value.loading || current.value.saving || current.value.exitReady || pendingCorrection?.leave == true) null else history
 
+    /** True while the accepted page is waiting only for its Apply-and-leave proof or deadline. */
+    internal val pendingExit: Boolean get() = pendingCorrection?.leave == true
+
     fun edit(recipe: Recipe) {
         val edits = editable() ?: return
         endGestures()
@@ -670,7 +673,7 @@ class EditorSession @JvmOverloads constructor(documentId: String, pageId: String
         if (!closed && !current.value.saving && !current.value.saveNeedsReopen) current.value = current.value.copy(error = error)
     }
     fun requestBack() {
-        if (closed || current.value.saving) return
+        if (closed || current.value.saving || pendingExit) return
         cancelGeometryAnalysis()
         endShapeDrag()
         endFrameDrag(cancel = true)

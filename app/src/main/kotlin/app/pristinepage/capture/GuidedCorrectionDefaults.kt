@@ -12,7 +12,7 @@ import app.pristinepage.data.repository.AtelierDraftView
 import app.pristinepage.editor.EditorLookCard
 import app.pristinepage.editor.EditorLooks
 
-/** Once per live acquisition draft, keep the same confirmed Correction for every fresh page, including pages added later. */
+/** Once per live acquisition or verified resumed Add-pages pass, keep the same confirmed Correction for every fresh page. */
 internal class GuidedCorrectionDefaults(readCorrection: () -> EditorLookCard?) {
     // Both stored neural Look IDs identify one method. A fresh page uses its established Medium strength.
     private val preferred by lazy { readCorrection()?.let { if (it.neural) EditorLookCard.NEURAL_MEDIUM else it } }
@@ -22,6 +22,11 @@ internal class GuidedCorrectionDefaults(readCorrection: () -> EditorLookCard?) {
 
     fun seededRevision(page: PageId?): Long? = page?.let(seededRevisions::get)
     fun unavailableLook(page: PageId?): EditorLookCard? = if (page != null && page in unavailable) preferred else null
+
+    /** Keeps pages that predate a resumed Add-pages pass out of the fresh-page seed. */
+    fun retain(pages: Collection<PageId>) {
+        attempted.addAll(pages)
+    }
 
     /** The ordinary private checkpoint proves the method against the page before changing its recipe. */
     suspend fun seed(
