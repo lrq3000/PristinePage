@@ -49,6 +49,8 @@ import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.model.SaveRecipeResult
 import app.pristinepage.data.model.UndoId
 import app.pristinepage.editor.EditorIdentity
+import app.pristinepage.editor.BatchCorrectionProof
+import app.pristinepage.editor.BatchPreviewDelivery
 import app.pristinepage.editor.SelectedEditorSaveDelivery
 import app.pristinepage.data.library.CatalogRevisionSpendUnconfirmed
 import app.pristinepage.data.files.SourceInspector
@@ -1161,7 +1163,7 @@ class ApplicationServices internal constructor(context: Context, internal val bu
             .load(album, tile)
     }
 
-    internal suspend fun renderDefaultBatchPreview(issuedAt: LibraryActivation, page: EditablePage, request: RenderRequest): RenderedPreviewBitmap =
+    internal suspend fun renderDefaultBatchPreview(issuedAt: LibraryActivation, page: EditablePage, request: RenderRequest): BatchPreviewDelivery =
         activationPixels(issuedAt, revalidate = { graph ->
             requireBatchPage(graph, page)
             requireSameDefault(issuedAt)
@@ -1173,7 +1175,9 @@ class ApplicationServices internal constructor(context: Context, internal val bu
                 if (result.request != request || result.status != RenderStatus.OK) {
                     throw RepositoryFailure(OperationError(OperationErrorCode.PROCESSING_FAILED, true, "batch_preview_failed", null))
                 }
-                RenderedPreviewBitmapLoader(graph.budget).convert(result)
+                val stages = result.stages.toList()
+                val bitmap = RenderedPreviewBitmapLoader(graph.budget).convert(result)
+                BatchPreviewDelivery(bitmap, BatchCorrectionProof(request, stages))
             }
         }
 

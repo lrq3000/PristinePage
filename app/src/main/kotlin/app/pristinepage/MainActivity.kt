@@ -140,7 +140,8 @@ class MainActivity : ComponentActivity() {
         val batchOwner = ViewModelProvider(this, object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST") override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 require(modelClass == BatchEditViewModel::class.java)
-                return BatchEditViewModel(services, app.savedOcrSignals::onPagesSaved, app.savedOcrSignals::requireStartupReconciliation) as T
+                return BatchEditViewModel(services, app.savedOcrSignals::onPagesSaved,
+                    app.savedOcrSignals::requireStartupReconciliation, batchPreferences = app.automaticRecipes) as T
             }
         })[BatchEditViewModel::class.java]
         val pageCommandOwner = ViewModelProvider(this, object : ViewModelProvider.Factory {

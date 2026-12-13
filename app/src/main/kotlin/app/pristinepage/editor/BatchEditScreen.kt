@@ -40,7 +40,6 @@ import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.model.DocumentOverview
 import app.pristinepage.data.model.EditablePage
 import app.pristinepage.data.model.PageId
-import app.pristinepage.image.preview.RenderedPreviewBitmap
 import app.pristinepage.library.errorText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
@@ -158,9 +157,9 @@ import kotlin.math.roundToInt
                             Checkbox(isSelected, onCheckedChange = null)
                             Text(stringResource(R.string.page_number, index + 1))
                         }
-                        BatchPreview(activation, page, recipe, session.previewGeneration(page.pageId), services, permit) { request ->
-                            owner.state.value.draft === session && session.acceptsPreview(page, request)
-                        }
+                        BatchPreview(activation, page, recipe, session.previewGeneration(page.pageId), services, permit,
+                            accepts = { request -> owner.state.value.draft === session && session.acceptsPreview(page, request) },
+                            accept = { request, proof -> owner.acceptPreview(activation, session, page, request, proof) })
                         Text(stringResource(R.string.atelier_batch_angle, recipe.geometry.outputQuarterTurns * 90),
                             style = MaterialTheme.typography.labelMedium)
                         Text(recipe.batchCorrection().label(), style = MaterialTheme.typography.labelMedium)
@@ -336,25 +335,27 @@ import kotlin.math.roundToInt
 @Composable private fun BatchPreview(
     issuedAt: LibraryActivation, page: EditablePage, recipe: Recipe, generation: Long,
     services: ApplicationServices, permit: Semaphore, accepts: (RenderRequest) -> Boolean,
+    accept: (RenderRequest, BatchCorrectionProof) -> Boolean,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val currentAccepts by rememberUpdatedState(accepts)
-    var image by remember(issuedAt, page, recipe, generation) { mutableStateOf<RenderedPreviewBitmap?>(null) }
+    var image by remember(issuedAt, page, recipe, generation) { mutableStateOf<BatchPreviewDelivery?>(null) }
     var failed by remember(issuedAt, page, recipe, generation) { mutableStateOf(false) }
     LaunchedEffect(issuedAt, page, recipe, generation, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            var owned: RenderedPreviewBitmap? = null
+            var owned: BatchPreviewDelivery? = null
             try {
                 failed = false
                 permit.withPermit {
                     val request = batchPreviewRequest(page, recipe, generation)
                     if (!currentAccepts(request)) return@repeatOnLifecycle
-                    val rendered = services.renderDefaultBatchPreview(issuedAt, page, request)
-                    owned = rendered
+                    val delivered = services.renderDefaultBatchPreview(issuedAt, page, request)
+                    owned = delivered
                     coroutineContext.ensureActive()
                     if (!currentAccepts(request)) return@repeatOnLifecycle
-                    check(rendered.request == request)
-                    image = rendered
+                    check(delivered.request == request)
+                    image = delivered
+                    accept(request, delivered.proof)
                 }
                 awaitCancellation()
             } catch (canceled: CancellationException) { throw canceled }
@@ -363,9 +364,9 @@ import kotlin.math.roundToInt
         }
     }
     Box(Modifier.fillMaxWidth().heightIn(max = 180.dp).aspectRatio(1.18f), contentAlignment = Alignment.Center) {
-        val bitmap = image
-        if (bitmap != null) {
-            Image(bitmap.bitmap.asImageBitmap(), stringResource(R.string.atelier_batch_preview_ready),
+        val delivery = image
+        if (delivery != null) {
+            Image(delivery.bitmap.asImageBitmap(), stringResource(R.string.atelier_batch_preview_ready),
                 Modifier.fillMaxSize().testTag("atelier-batch-preview-ready-${page.pageId.value}"), contentScale = ContentScale.Fit)
         } else {
             Text(stringResource(if (failed) R.string.atelier_batch_preview_failed else R.string.atelier_batch_preview_pending),

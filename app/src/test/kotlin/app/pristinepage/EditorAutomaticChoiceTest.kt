@@ -28,6 +28,9 @@ import app.pristinepage.core.image.ProtectionMask
 import app.pristinepage.core.image.RgbImage
 import app.pristinepage.core.pipeline.PixelSize
 import app.pristinepage.core.pipeline.PointPx
+import kotlin.test.assertFailsWith
+import java.io.InputStream
+import app.pristinepage.core.recipe.ProviderReference
 import app.pristinepage.core.pipeline.QuadPx
 import app.pristinepage.core.pipeline.Recipe
 import app.pristinepage.core.pipeline.RenderCoordinator
@@ -35,6 +38,7 @@ import app.pristinepage.core.pipeline.RenderRequest
 import app.pristinepage.core.pipeline.RenderResult
 import app.pristinepage.core.pipeline.RenderStatus
 import app.pristinepage.core.pipeline.StageRecord
+import app.pristinepage.core.pipeline.ProviderIdentity
 import app.pristinepage.core.recipe.AppearanceRecipe
 import app.pristinepage.core.recipe.AutomaticAppearance
 import app.pristinepage.core.recipe.AutomaticGeometryChoice
@@ -47,7 +51,11 @@ import app.pristinepage.core.recipe.GeometryRecipe
 import app.pristinepage.core.recipe.RecipeCodec
 import app.pristinepage.core.recipe.SourceBinding
 import app.pristinepage.data.model.DocumentId
+import app.pristinepage.data.model.DocumentMutationResult
+import app.pristinepage.data.model.BatchRecipeChange
+import app.pristinepage.data.model.DocumentOverview
 import app.pristinepage.data.model.DocumentPage
+import app.pristinepage.data.model.DocumentSummary
 import app.pristinepage.data.model.EditablePage
 import app.pristinepage.data.model.OperationError
 import app.pristinepage.data.model.OperationErrorCode
@@ -55,10 +63,18 @@ import app.pristinepage.data.model.PageId
 import app.pristinepage.data.model.RepositoryFailure
 import app.pristinepage.data.model.SaveRecipeResult
 import app.pristinepage.data.model.SourceId
+import app.pristinepage.data.model.UndoId
 import app.pristinepage.data.library.LibraryActivation
 import app.pristinepage.data.repository.AtelierDraftView
 import app.pristinepage.design.CorrectionDefaultSettings
 import app.pristinepage.design.BatchMethodDefaultSettings
+import app.pristinepage.editor.BatchCorrectionProof
+import app.pristinepage.editor.BatchEditViewModel
+import app.pristinepage.editor.BatchEditOutcome
+import app.pristinepage.editor.BatchEditSession
+import app.pristinepage.editor.BatchHost
+import app.pristinepage.editor.BatchLook
+import app.pristinepage.editor.batchPreviewRequest
 import app.pristinepage.editor.EditorActions
 import app.pristinepage.editor.EditorLookCard
 import app.pristinepage.editor.EditorLooks
@@ -84,8 +100,12 @@ import kotlin.coroutines.Continuation
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.TestScope
@@ -1447,6 +1467,379 @@ class EditorAutomaticChoiceTest {
         } finally {
             editor.close()
         }
+    }
+
+    /** Capability-faithful provider stub for admission/proof structure. It never renders pixels and is not a neural execution witness. */
+    private class SupportedNeuralRuntime(providerReference: ProviderReference) : ProviderAppearanceRuntime {
+        override val reference = providerReference
+        override val runtime = "fixture"
+        override val precision = "fp32"
+        override val assetBytes = 1L
+        override val returnsDetachedImage = true
+        override fun availability(checkpoint: () -> Unit) = ProviderAppearanceRuntime.Availability.READY
+        override fun importModel(checkpoint: () -> Unit, source: () -> InputStream) = error("fixture provider imports no model")
+        override fun workspaceBytes(width: Int, height: Int) = 0L
+        override fun render(input: RgbImage, recipe: app.pristinepage.core.recipe.AppearanceRecipe.ProviderAppearanceV1,
+            protection: ProtectionMask?, checkpoint: () -> Unit): RgbImage = error("fixture provider renders no pixels")
+    }
+
+    private inner class BatchLearningFixture(
+        private val admission: ClassicalRecipeAdmission = ClassicalRecipeAdmission(),
+    ) : AutoCloseable {
+        val file = PreferenceFile()
+        val activation = LibraryActivation("00000000-0000-4000-8000-000000000008", 1)
+        val document = DocumentId("00000000-0000-0000-0000-000000000001")
+        val source = SourceId("00000000-0000-0000-0000-000000000003")
+        val original = Recipe(geometry = GeometryRecipe.None(binding))
+        var pages = listOf(
+            EditablePage(document, 1, PageId("00000000-0000-0000-0000-000000000010"), source, 1,
+                RecipeCodec.hash(original), original),
+            EditablePage(document, 1, PageId("00000000-0000-0000-0000-000000000011"), source, 1,
+                RecipeCodec.hash(original), original),
+        )
+        private val scope = CoroutineScope(Job() + Dispatchers.Unconfined)
+        var proof: BatchCorrectionProof? = null
+        val owner = BatchEditViewModel(
+            loadAlbum = { _, _ -> album() },
+            loadPages = { _, _ -> pages },
+            applyBatch = { _, id, revision, changes ->
+                assertEquals(document, id)
+                if (revision != pages.first().documentRevision) {
+                    DocumentMutationResult.Conflict(pages.first().documentRevision)
+                } else {
+                    val byId = changes.associateBy { it.pageId }
+                    // A document batch advances the album revision once even when only a later
+                    // page changed; otherwise a one-page edit of page two looks unconfirmed.
+                    val nextDocumentRevision = revision + 1
+                    pages = pages.map { page ->
+                        val change = byId[page.pageId]
+                        if (change == null) page.copy(documentRevision = nextDocumentRevision)
+                        else page.copy(documentRevision = nextDocumentRevision,
+                            recipeRevision = page.recipeRevision + 1, recipe = change.recipe,
+                            recipeHash = RecipeCodec.hash(change.recipe))
+                    }
+                    DocumentMutationResult.Applied(nextDocumentRevision,
+                        changes.map { it.pageId }, UndoId("00000000-0000-4000-8000-000000000012"))
+                }
+            },
+            undoBatch = { _, _, _ ->
+                DocumentMutationResult.Applied(pages.first().documentRevision, pages.map { it.pageId }, null)
+            },
+            onPagesSaved = { _, _, _ -> },
+            onUnconfirmedMutation = {},
+            scope = scope,
+            draftAdmission = { admission },
+            batchPreferences = file.reopen(),
+        )
+
+        fun album() = DocumentOverview(
+            DocumentSummary(document, "Synthetic album", pages.first().documentRevision, pages.size, false),
+            pages.mapIndexed { ordinal, page -> DocumentPage(page.pageId, page.sourceId, page.recipeRevision, ordinal) },
+        )
+
+        fun start() {
+            owner.open(activation, album())
+        }
+
+        fun grayOnFirst() {
+            owner.edit { toggle(pages.first().pageId); null }
+            owner.edit { chooseLook(BatchLook.GRAY) }
+            owner.edit { clearSelection(); null }
+        }
+
+        fun doneAndAssertSaved() {
+            owner.done()
+            val saved = owner.state.value
+            assertEquals(BatchHost(undo = UndoId("00000000-0000-4000-8000-000000000012"), savedDocument = document,
+                savedRevision = 2L, issuingActivation = activation), saved)
+            assertEquals(UndoId("00000000-0000-4000-8000-000000000012"), saved.undoFor(activation, album().document))
+        }
+
+        suspend fun makeProof(index: Int = 0): BatchCorrectionProof {
+            val session = checkNotNull(owner.draft)
+            val page = pages[index]
+            val request = batchPreviewRequest(page, session.recipes.getValue(page.pageId),
+                session.previewGeneration(page.pageId))
+            val rendered = realCorrectionRenderer().render(request).use {
+                BatchCorrectionProof(request, it.stages.toList())
+            }
+            proof = rendered
+            return rendered
+        }
+
+        fun accept(proof: BatchCorrectionProof, index: Int = 0): Boolean {
+            val session = checkNotNull(owner.draft)
+            return owner.acceptPreview(activation, session, pages[index], proof.request, proof)
+        }
+
+        fun selectAndLook(index: Int, look: BatchLook) {
+            owner.edit { toggle(pages[index].pageId); null }
+            owner.edit { chooseLook(look) }
+            owner.edit { clearSelection(); null }
+        }
+
+        override fun close() {
+            scope.cancel()
+        }
+    }
+
+    @Test fun albumDeliberateGrayIsRememberedOnceAfterConfirmedDone() = runTest {
+        val fixture = BatchLearningFixture()
+        try {
+            fixture.start()
+            fixture.grayOnFirst()
+            fixture.makeProof()
+            val proof = checkNotNull(fixture.proof)
+            val session = checkNotNull(fixture.owner.draft)
+            val page = fixture.pages.first()
+            assertEquals("The positive preview must match the exact pending page request",
+                batchPreviewRequest(page, session.recipes.getValue(page.pageId), session.previewGeneration(page.pageId)),
+                proof.request)
+            assertTrue("The positive preview must prove the deliberate Gray", proof.proves(BatchLook.GRAY))
+            assertTrue("The real accepted preview must reach the live session", fixture.accept(proof))
+            fixture.doneAndAssertSaved()
+            assertEquals("A confirmed album Done must save the exact deliberate Gray",
+                fixture.original.copy(binary = BinaryRecipe.GrayscaleV1), fixture.pages.first().recipe)
+            assertEquals("A confirmed album Done must remember the exact deliberate Gray once",
+                listOf("gray"), fixture.file.correctionWrites)
+        } finally { fixture.close() }
+    }
+
+    @Test fun albumTwoEligiblePagesLearnFromTheOneAcceptedPreview() = runTest {
+        // Regression witness for BatchEditSession.latestCorrection taking the first changed member
+        // of a multi-page Look and returning null because that particular page was never rendered.
+        // The command's other changed page has an exact accepted preview and must be the remembered one.
+        val fixture = BatchLearningFixture()
+        try {
+            fixture.start()
+            fixture.owner.edit { selectAll(); chooseLook(BatchLook.GRAY); clearSelection(); null }
+            val proof = fixture.makeProof(1)
+            assertTrue("Only the second page's preview was accepted", fixture.accept(proof, 1))
+            fixture.doneAndAssertSaved()
+            val gray = fixture.original.copy(binary = BinaryRecipe.GrayscaleV1)
+            assertEquals("Both changed pages must save the deliberate Gray", listOf(gray, gray),
+                fixture.pages.map { it.recipe })
+            assertEquals("The accepted second page must teach Gray exactly once even though the first was not rendered",
+                listOf("gray"), fixture.file.correctionWrites)
+        } finally { fixture.close() }
+    }
+
+    @Test fun albumMixedLookDoesNotLearnFromAStrengthOnlyPage() = runTest {
+        // Control that constrains the latestCorrection fix: the first page really changes method
+        // and has no accepted preview, while the second page already used Natural and only its
+        // strength is reset. A repair that merely skips unproven members must not learn the
+        // tuning-only page: method change, saved membership and exact delivery must coincide.
+        val tuned = EditorLooks.select(recipe, "natural").let {
+            it.copy(appearance = (it.appearance as AppearanceRecipe.NaturalLV1).copy(strength = .5))
+        }
+        val fixture = BatchLearningFixture()
+        try {
+            fixture.pages = listOf(fixture.pages[0], fixture.pages[1].copy(recipe = tuned, recipeHash = RecipeCodec.hash(tuned)))
+            fixture.start()
+            fixture.owner.edit { selectAll(); chooseLook(BatchLook.NATURAL); clearSelection(); null }
+            val proof = fixture.makeProof(1)
+            assertTrue(fixture.accept(proof, 1))
+            fixture.doneAndAssertSaved()
+            assertTrue("A strength-only page must never inherit another page's deliberate method change",
+                fixture.file.correctionWrites.isEmpty())
+        } finally { fixture.close() }
+    }
+
+    @Test fun albumRestoredSiblingDoesNotHideEarlierAcceptedGray() = runTest {
+        // A is the only saved method change. B starts Gray, deliberately goes to Natural, then
+        // deliberately returns to the exact original Gray. B is net unchanged and cannot be the
+        // learned page; A's older confirmation must still survive B's newer transient choices.
+        val fixture = BatchLearningFixture()
+        try {
+            val gray = EditorLooks.select(fixture.original, "gray")
+            fixture.pages = listOf(fixture.pages[0],
+                fixture.pages[1].copy(recipe = gray, recipeHash = RecipeCodec.hash(gray)))
+            fixture.start()
+            fixture.selectAndLook(0, BatchLook.GRAY)
+            assertTrue(fixture.accept(fixture.makeProof(0)))
+            fixture.selectAndLook(1, BatchLook.NATURAL)
+            fixture.selectAndLook(1, BatchLook.GRAY)
+            fixture.doneAndAssertSaved()
+            assertEquals("The only saved page must keep the deliberate Gray", gray, fixture.pages[0].recipe)
+            assertEquals("The restored sibling must not be saved again", 1L, fixture.pages[1].recipeRevision)
+            assertEquals("The restored sibling must be byte-identical to its original Gray", gray, fixture.pages[1].recipe)
+            assertEquals("Only A's exact accepted Gray may be remembered", listOf("gray"), fixture.file.correctionWrites)
+            assertEquals("Settings must retain the earlier A confirmation", "gray", fixture.file.values["confirmed-correction-v1"])
+        } finally { fixture.close() }
+    }
+
+    @Test fun albumNewerSavedMethodWithoutProofDoesNotReviveEarlierGray() = runTest {
+        // Counter-control: B really changes method and remains in the saved set, but lacks a
+        // matching preview. The newest surviving action is B, so A's earlier Gray must not be
+        // revived by a repair that merely continues past a command with no eligible member.
+        val fixture = BatchLearningFixture()
+        try {
+            fixture.start()
+            fixture.selectAndLook(0, BatchLook.GRAY)
+            assertTrue(fixture.accept(fixture.makeProof(0)))
+            fixture.selectAndLook(1, BatchLook.NATURAL)
+            fixture.doneAndAssertSaved()
+            assertEquals(fixture.original.copy(binary = BinaryRecipe.GrayscaleV1), fixture.pages[0].recipe)
+            assertEquals(EditorLooks.select(fixture.original, "natural"), fixture.pages[1].recipe)
+            assertEquals("B must really be saved", 2L, fixture.pages[1].recipeRevision)
+            assertTrue("A must not be revived past B's newer unproven saved method",
+                fixture.file.correctionWrites.isEmpty())
+        } finally { fixture.close() }
+    }
+
+    @Test fun albumDoneWithoutExactExecutionProofWritesNothing() = runTest {
+        for (mismatch in listOf(false, true)) {
+            val fixture = BatchLearningFixture()
+            try {
+                fixture.start()
+                fixture.grayOnFirst()
+                if (mismatch) {
+                    val proof = fixture.makeProof()
+                    assertFalse("A mismatched request must not be accepted",
+                        fixture.accept(proof.copy(request = proof.request.copy(
+                            recipeRevision = proof.request.recipeRevision + 99))))
+                }
+                fixture.doneAndAssertSaved()
+                assertTrue("Missing or mismatched execution must not teach", fixture.file.correctionWrites.isEmpty())
+            } finally { fixture.close() }
+        }
+    }
+
+    @Test fun albumDiscardedSessionProofCannotTeachTheNextSession() = runTest {
+        val fixture = BatchLearningFixture()
+        try {
+            fixture.start()
+            fixture.selectAndLook(0, BatchLook.GRAY)
+            val proof = fixture.makeProof()
+            assertTrue(fixture.accept(proof))
+            val oldSession = checkNotNull(fixture.owner.draft)
+            fixture.owner.cancel()
+            fixture.start()
+            assertFalse("A discarded session's preview must not be accepted by its successor",
+                fixture.owner.acceptPreview(fixture.activation, oldSession, fixture.pages.first(), proof.request, proof))
+            fixture.owner.done()
+            assertTrue(fixture.file.correctionWrites.isEmpty())
+        } finally { fixture.close() }
+    }
+
+    @Test fun albumRotationAfterAcceptedPreviewDoesNotTeach() = runTest {
+        val fixture = BatchLearningFixture()
+        try {
+            fixture.start()
+            fixture.selectAndLook(0, BatchLook.GRAY)
+            assertTrue(fixture.accept(fixture.makeProof()))
+            fixture.owner.edit { toggle(fixture.pages.first().pageId); rotateClockwise(); clearSelection(); null }
+            fixture.doneAndAssertSaved()
+            assertTrue("A rotation after the accepted preview invalidates the proof", fixture.file.correctionWrites.isEmpty())
+        } finally { fixture.close() }
+    }
+
+    @Test fun albumRotateThenGrayThenUndoDoesNotTeachNone() = runTest {
+        val fixture = BatchLearningFixture()
+        try {
+            fixture.start()
+            fixture.owner.edit { toggle(fixture.pages.first().pageId); rotateClockwise(); null }
+            fixture.owner.edit { chooseLook(BatchLook.GRAY) }
+            fixture.owner.edit { clearSelection(); null }
+            fixture.owner.edit { undo(); null }
+            fixture.doneAndAssertSaved()
+            assertTrue("Undo must not turn a rotated unreviewed page into a learned None", fixture.file.correctionWrites.isEmpty())
+        } finally { fixture.close() }
+    }
+
+    @Test fun albumUndoOfANewerNaturalKeepsTheEarlierGray() = runTest {
+        val fixture = BatchLearningFixture()
+        try {
+            fixture.start()
+            fixture.selectAndLook(0, BatchLook.GRAY)
+            assertTrue(fixture.accept(fixture.makeProof(0)))
+            fixture.selectAndLook(1, BatchLook.NATURAL)
+            assertTrue(fixture.accept(fixture.makeProof(1), 1))
+            fixture.owner.edit { undo(); null }
+            fixture.doneAndAssertSaved()
+            assertEquals("Undo of B must not erase A's surviving Gray",
+                listOf("gray"), fixture.file.correctionWrites)
+        } finally { fixture.close() }
+    }
+
+    @Test fun albumAlreadyGrayProofCannotTeachAnUnrenderedChangedPage() = runTest {
+        val gray = EditorLooks.select(recipe, "gray")
+        val fixture = BatchLearningFixture()
+        try {
+            fixture.pages = listOf(
+                fixture.pages[0].copy(recipe = gray, recipeHash = RecipeCodec.hash(gray)),
+                fixture.pages[1],
+            )
+            fixture.start()
+            fixture.owner.edit { toggle(fixture.pages[0].pageId); toggle(fixture.pages[1].pageId); null }
+            fixture.owner.edit { chooseLook(BatchLook.GRAY) }
+            fixture.owner.edit { clearSelection(); null }
+            assertTrue(fixture.accept(fixture.makeProof(0)))
+            fixture.doneAndAssertSaved()
+            assertTrue("An already-Gray page's proof must not teach an unrendered changed page",
+                fixture.file.correctionWrites.isEmpty())
+        } finally { fixture.close() }
+    }
+
+    @Test fun albumNeuralStrengthOnlyDoesNotTeach() = runTest {
+        // A real Light to Medium tuning on a supported provider seam: admission sees READY with the
+        // exact reference, the request carries an exact gcdr_gc proof, and the saved recipe is Medium.
+        // Only the method choice is absent, so Done must save Medium without teaching a method.
+        val light = EditorLooks.select(recipe, "neural-light")
+        val method = light.appearance as AppearanceRecipe.ProviderAppearanceV1
+        val runtime = SupportedNeuralRuntime(ProviderReference(method.providerId, method.contractVersion,
+            method.assetSha256, method.variantId, method.profileSha256))
+        val fixture = BatchLearningFixture(ClassicalRecipeAdmission(runtime))
+        try {
+            fixture.pages = fixture.pages.map { it.copy(recipe = light, recipeHash = RecipeCodec.hash(light)) }
+            fixture.start()
+            fixture.owner.edit { toggle(fixture.pages.first().pageId); chooseLook(BatchLook.NEURAL_MEDIUM); clearSelection(); null }
+            val session = checkNotNull(fixture.owner.draft)
+            val page = fixture.pages.first()
+            val request = batchPreviewRequest(page, session.recipes.getValue(page.pageId), session.previewGeneration(page.pageId))
+            val tuned = request.recipe.appearance as AppearanceRecipe.ProviderAppearanceV1
+            val proof = BatchCorrectionProof(request, listOf(StageRecord("gcdr_gc", 1,
+                ProviderIdentity(tuned.providerId, tuned.contractVersion, tuned.assetSha256, runtime.runtime, runtime.precision),
+                "OK", request.output.size, request.output.size, emptyList())))
+            assertTrue("The supported Light to Medium request must be accepted", fixture.accept(proof, 0))
+            fixture.doneAndAssertSaved()
+            val saved = fixture.pages.first().recipe.appearance as AppearanceRecipe.ProviderAppearanceV1
+            assertEquals("The current build must actually save the Medium tuning", GcdrNetGc.MEDIUM, saved.strength, 0.0)
+            assertEquals(method.providerId, saved.providerId)
+            assertTrue("A strength-only change must not teach a method", fixture.file.correctionWrites.isEmpty())
+        } finally { fixture.close() }
+    }
+
+    @Test fun albumNarrowPerspectiveSaveDoesNotReconstructPreview() = runTest {
+        // PointPx controls are source-center fractions. A 1000x10 source with a full quad and one
+        // clockwise output turn targets 10x1000; the 192 preview limit floors that to 1x192, which
+        // GeometrySizing rejects for geometric output. The rejection must happen at the preview
+        // boundary, not be replaced by a Done-time reconstruction or an unrelated constructor error.
+        val source = SourceBinding("c".repeat(64), PixelSize(1000, 10), "fixture-srgb-v1")
+        val quad = QuadPx(PointPx(0.0, 0.0), PointPx(1.0, 0.0), PointPx(1.0, 1.0), PointPx(0.0, 1.0))
+        val narrow = Recipe(geometry = GeometryRecipe.Perspective(source, quad))
+        val fixture = BatchLearningFixture()
+        try {
+            fixture.pages = listOf(EditablePage(fixture.document, 1,
+                PageId("00000000-0000-0000-0000-000000000020"), fixture.source, 1,
+                RecipeCodec.hash(narrow), narrow))
+            fixture.start()
+            fixture.owner.edit { selectAll(); rotateClockwise() }
+            val session = checkNotNull(fixture.owner.draft)
+            val page = fixture.pages.first()
+            val failure = assertFailsWith<IllegalArgumentException>("Thin geometric preview must fail at its own sizing boundary") {
+                batchPreviewRequest(page, session.recipes.getValue(page.pageId), session.previewGeneration(page.pageId))
+            }
+            assertTrue("The failure must be the geometric singleton-axis guard, not an unrelated error",
+                failure.message.orEmpty().contains("singleton axis"))
+            fixture.doneAndAssertSaved()
+            val saved = fixture.pages.first().recipe
+            assertEquals(1, saved.geometry.outputQuarterTurns)
+            assertEquals(narrow.appearance, saved.appearance)
+            assertEquals(narrow.binary, saved.binary)
+            assertTrue("Done must not reconstruct or learn from the rejected narrow preview",
+                fixture.file.correctionWrites.isEmpty())
+        } finally { fixture.close() }
     }
 
     private inner class SelectedReady(
