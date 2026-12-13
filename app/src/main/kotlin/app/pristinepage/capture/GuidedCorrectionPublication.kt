@@ -76,13 +76,29 @@ internal class GuidedDefaultMethodPublication(
         }
     }
 
-    fun acceptDefault(document: DocumentId, pageIds: List<PageId>, savedIdFor: (PageId) -> PageId?) {
+    fun acceptDefault(
+        document: DocumentId, pageIds: List<PageId>, savedIdFor: (PageId) -> PageId?,
+        orderedAppendDestinations: Boolean = false,
+    ) {
         if (!fresh.get() || document != (input.draft.target ?: input.reviewed.firstOrNull()?.documentId)) return
         val staged = input.reviewed.map { it.pageId }
-        val projected = staged.mapNotNull(savedIdFor)
-        if (staged.isEmpty() || projected.size != staged.size || projected.toSet().size != staged.size || projected != pageIds) return
-        if (input.draft.target == null && projected != staged) return
-        if (input.draft.target != null && projected.any { it in staged }) return
+        if (orderedAppendDestinations && input.draft.target != null) {
+            // Selected "Add pages" appends to an existing album. SelectedAtelierAcquisitionPlan assigns the
+            // planner's durable page ids by reviewed index and appends them in that order
+            // (SelectedAtelierAcquisitionPlan.kt:133-135); SelectedAtelierAcquisitionPlan rebinds each destination's
+            // ordinal and recipe history, and the data append test exercises that end to end
+            // (SelectedAtelierAcquisitionPlanTest.appendsOnlyToTheExactAlbumAndKeepsItsRowsHistoryOcrAndUndo,
+            // :60-72). The Selected publication deliberately has no stage-to-destination map, so this branch can
+            // prove only that the returned list is the frozen target's ordered, distinct, entirely new tail. It
+            // cannot prove which destination page received which reviewed recipe beyond that planner contract.
+            if (staged.isEmpty() || pageIds.size != staged.size || pageIds.toSet().size != staged.size ||
+                pageIds.any { it in staged }) return
+        } else {
+            val projected = staged.mapNotNull(savedIdFor)
+            if (staged.isEmpty() || projected.size != staged.size || projected.toSet().size != staged.size || projected != pageIds) return
+            if (input.draft.target == null && projected != staged) return
+            if (input.draft.target != null && projected.any { it in staged }) return
+        }
         if (!fresh.compareAndSet(true, false)) return
         // The existing per-field Settings counters accept at most one surviving choice each, with the newest action first.
         proven.getAndSet(emptyMap()).values.flatten().sortedByDescending { it.order }.forEach { it.remember() }

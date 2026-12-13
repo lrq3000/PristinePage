@@ -73,7 +73,7 @@ internal fun canLearnSelectedGuidedMethods(draft: AtelierDraftView, live: Boolea
  * Process-local deliberate Correction (and single-page Shape) ownership for the live Selected wizard.
  *
  * A choice is captured only from the displayed page after its exact checkpoint and only while the same
- * in-process new-album draft owns the wizard. An untouched automatic seed carries no deliberate choice, so
+ * in-process new-album or bound-append draft owns the wizard. An untouched automatic seed carries no deliberate choice, so
  * it can never be captured or taught. The retained choices become methods on one publication whose observer
  * proves each frozen page's actual final render; the normal Selected return then acknowledges that exact
  * ordered projection once, at the same point the single-page path already learned.
@@ -86,6 +86,9 @@ internal class SelectedGuidedMethods(
         fun matches(activation: LibraryActivation, view: AtelierDraftView): Boolean =
             this.activation == activation && draft.id == view.id && draft.target == view.target &&
                 draft.generation == view.generation && draft.editing == view.editing
+
+        fun sameOwner(activation: LibraryActivation, view: AtelierDraftView): Boolean =
+            this.activation == activation && draft.id == view.id && draft.target == view.target
     }
 
     private data class Choices(
@@ -115,7 +118,11 @@ internal class SelectedGuidedMethods(
     fun bindEditor(
         activation: LibraryActivation, draft: AtelierDraftView, page: EditablePage, actions: GuidedEditorActions,
     ): GuidedEditorActions {
-        if (live() && draft.editing && draft.target == null && draft.pages.isNotEmpty() && !owns(activation, draft)) {
+        val previous = binding
+        // A new-album draft keeps the legacy replacement rule; a bound append may replace its binding only within the
+        // same exact activation, draft and destination, so a switched target can never inherit append eligibility.
+        val mayReplace = draft.target == null || previous == null || previous.sameOwner(activation, draft)
+        if (live() && draft.editing && draft.pages.isNotEmpty() && mayReplace && !owns(activation, draft)) {
             // A new editing generation of the same wizard (for example after Add pages) starts a clean pass;
             // unverified older page choices are never carried across it, and an untouched seed is still not a choice.
             binding = Binding(activation, draft)
@@ -148,12 +155,14 @@ internal class SelectedGuidedMethods(
      * Bind the one publication this save may deliver. The freeze lambda runs only after the ordinary save
      * checkpoint, so every retained choice is matched to the exact frozen review and rendered page. A new-album
      * Selected save keeps staging page identity, so the normal return can acknowledge the ordered projection
-     * through [SelectedGuidedPublication]; append drafts return no publication and keep their existing behavior.
+     * through [SelectedGuidedPublication]; a bound append draft reaches the same pending eligibility and is
+     * delivered from the receipt's ordered destination tail, which is accepted only as the frozen target's
+     * complete, distinct, entirely new tail.
      */
     fun beginSave(
         activation: LibraryActivation, draft: AtelierDraftView, editor: EditorSession, preferences: AutomaticRecipePreferences?,
     ): (ApplicationServices.AtelierSave) -> SelectedGuidedPublication? {
-        val options = preferences?.takeIf { draft.editing && draft.target == null && owns(activation, draft) }
+        val options = preferences?.takeIf { draft.editing && owns(activation, draft) }
             ?: return { null }
         val owner = binding
         return freeze@{ input ->
@@ -221,15 +230,17 @@ internal class SelectedGuidedMethods(
 
 /**
  * Consumes this save's exact normal Selected return as its fresh delivery. A new album keeps the staging page
- * identity and order, so the frozen review maps to the delivered pages without another ID formula. A replay
- * that never renders through the observed writer proves nothing and therefore writes no preference.
+ * identity and order, so the frozen review maps to the delivered pages without another ID formula; a bound
+ * append has no such map, so it delivers the receipt's ordered destination tail. A replay that never renders
+ * through the observed writer proves nothing and therefore writes no preference.
  */
 internal class SelectedGuidedPublication(private val methods: GuidedDefaultMethodPublication) : SelectedAlbumPublicationObserver {
     override fun observe(renderer: RenderCoordinator): RenderCoordinator = methods.observe(renderer)
 
     fun accept(document: DocumentId, pageIds: List<PageId>) {
         methods.recordFreshDefaultPublication()
-        methods.acceptDefault(document, pageIds) { it }
+        // The Selected append receipt carries only the planner's ordered destination tail, not a stage-to-destination map.
+        methods.acceptDefault(document, pageIds, savedIdFor = { it }, orderedAppendDestinations = true)
     }
 }
 

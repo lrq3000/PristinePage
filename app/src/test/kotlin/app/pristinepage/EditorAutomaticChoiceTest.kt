@@ -116,6 +116,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -2154,6 +2155,140 @@ class EditorAutomaticChoiceTest {
             assertNull(ready.methods.beginSave(shapeActivation, ready.draft.copy(target = document),
                 ready.editor, ready.preferences)(ready.input))
         } finally { ready.close() }
+    }
+
+    @Test fun selectedAppendDeliberateGrayReachesPendingEligibilityWithoutPreferenceWrite() = runTest {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val a = GuidedPage(page)
+        val appendTarget = DocumentId("00000000-0000-4000-8000-000000000099")
+        val methods = SelectedGuidedMethods(preferences) { true }
+        // The private draft/staging document and the Selected destination are distinct identities; the page stays bound to the draft.
+        // The switched-target refusal remains selectedAppendDraftCannotLearn; this fixture binds a distinct append target from the start.
+        fun review() = AtelierDraftView(document.value, publicationGeneration, appendTarget, true, 2,
+            a.page.pageId, null, listOf(DocumentPage(a.page.pageId, a.page.sourceId, a.page.recipeRevision, 0)))
+        val draft = review()
+        val renderer = realCorrectionRenderer()
+        val editor = EditorSession(document.value, a.page.pageId.value,
+            methods.bindEditor(shapeActivation, draft, a.page, a.actions()), renderer, this)
+        editor.also { advanceUntilIdle() }
+        try {
+            editor.chooseLook("gray")
+            advanceUntilIdle()
+            val pending = methods.beginSave(shapeActivation, draft, editor, preferences)
+            assertTrue(editor.checkpointForNavigation())
+            val selected = checkNotNull(editor.state.value.page)
+            val input = freezeGuidedAtelierReview(shapeActivation, draft, selected) { a.page }
+            assertEquals("The reviewed new page must retain the deliberate Gray checkpoint",
+                BinaryRecipe.GrayscaleV1, input.reviewed.single().recipe.binary)
+            val publication = pending(input)
+            assertTrue("No preference write may occur through the pending source",
+                file.correctionWrites.isEmpty())
+            assertNotNull("A bound Selected append with a deliberate Gray checkpoint must reach pending final-render eligibility",
+                publication)
+        } finally {
+            editor.close()
+        }
+    }
+
+    private fun appendDraft(target: DocumentId, guided: GuidedPage): AtelierDraftView =
+        AtelierDraftView(document.value, publicationGeneration, target, true, 2,
+            guided.page.pageId, null, listOf(DocumentPage(guided.page.pageId, guided.page.sourceId, guided.page.recipeRevision, 0)))
+
+    private fun TestScope.appendEditor(
+        draft: AtelierDraftView,
+        guided: GuidedPage,
+        methods: SelectedGuidedMethods,
+        renderer: RenderCoordinator,
+    ): EditorSession = EditorSession(document.value, guided.page.pageId.value,
+        methods.bindEditor(shapeActivation, draft, guided.page, guided.actions()), renderer, this)
+        .also { advanceUntilIdle() }
+
+    @Test fun selectedAppendTargetSwitchCannotReuseBoundAppendEligibility() = runTest {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val methods = SelectedGuidedMethods(preferences) { true }
+        val a = GuidedPage(page)
+        val b = GuidedPage(page.copy(pageId = PageId("00000000-0000-4000-8000-000000000022"),
+            sourceId = SourceId("00000000-0000-4000-8000-000000000023")))
+        val renderer = realCorrectionRenderer()
+        val aDraft = appendDraft(DocumentId("00000000-0000-4000-8000-000000000099"), a)
+        val bDraft = appendDraft(DocumentId("00000000-0000-4000-8000-000000000098"), b)
+        val aEditor = appendEditor(aDraft, a, methods, renderer)
+        val bEditor = appendEditor(bDraft, b, methods, renderer)
+        try {
+            aEditor.chooseLook("gray")
+            advanceUntilIdle()
+            val aPending = methods.beginSave(shapeActivation, aDraft, aEditor, preferences)
+            assertTrue(aEditor.checkpointForNavigation())
+            val aInput = freezeGuidedAtelierReview(shapeActivation, aDraft, checkNotNull(aEditor.state.value.page)) { a.page }
+            assertNotNull("The bound append setup must reach pending eligibility", aPending(aInput))
+
+            bEditor.chooseLook("gray")
+            advanceUntilIdle()
+            val bPending = methods.beginSave(shapeActivation, bDraft, bEditor, preferences)
+            assertTrue(bEditor.checkpointForNavigation())
+            val bInput = freezeGuidedAtelierReview(shapeActivation, bDraft, checkNotNull(bEditor.state.value.page)) { b.page }
+            assertNull("A different append target must not inherit the bound A eligibility", bPending(bInput))
+            assertTrue("The switched-target control must not write preferences", file.correctionWrites.isEmpty())
+        } finally {
+            aEditor.close()
+            bEditor.close()
+        }
+    }
+
+    @Test fun selectedAppendAcceptWritesOnlyForExactPositionalDestinations() = runTest {
+        val file = PreferenceFile()
+        val preferences = file.reopen()
+        val a = GuidedPage(page)
+        val b = GuidedPage(page.copy(pageId = PageId("00000000-0000-4000-8000-000000000032"),
+            sourceId = SourceId("00000000-0000-4000-8000-000000000033")))
+        val staged = listOf(a, b)
+        val appendTarget = DocumentId("00000000-0000-4000-8000-000000000099")
+        val otherDocument = DocumentId("00000000-0000-4000-8000-000000000097")
+        // The planner returns destination ids in reviewed order; they are deliberately disjoint from the staged ids.
+        val destination = listOf(PageId("00000000-0000-4000-8000-000000000041"),
+            PageId("00000000-0000-4000-8000-000000000042"))
+        val methods = SelectedGuidedMethods(preferences) { true }
+        val draft = AtelierDraftView(document.value, publicationGeneration, appendTarget, true, 2,
+            a.page.pageId, null, staged.mapIndexed { ordinal, item ->
+                DocumentPage(item.page.pageId, item.page.sourceId, item.page.recipeRevision, ordinal)
+            })
+        val renderer = realCorrectionRenderer()
+        val editor = EditorSession(document.value, a.page.pageId.value,
+            methods.bindEditor(shapeActivation, draft, a.page, a.actions()), renderer, this)
+            .also { advanceUntilIdle() }
+        try {
+            editor.chooseLook("gray")
+            advanceUntilIdle()
+            val pending = methods.beginSave(shapeActivation, draft, editor, preferences)
+            assertTrue(editor.checkpointForNavigation())
+            val input = freezeGuidedAtelierReview(shapeActivation, draft, checkNotNull(editor.state.value.page)) { id ->
+                staged.single { it.page.pageId == id }.page
+            }
+            val publication = checkNotNull(pending(input))
+            publication.observe(renderer).render(publicationRequest(a.page)).use {
+                assertEquals(RenderStatus.OK, it.status)
+            }
+            assertTrue("A render proof alone must not write", file.correctionWrites.isEmpty())
+            publication.accept(otherDocument, destination)
+            assertTrue("A destination outside the frozen append target must not write", file.correctionWrites.isEmpty())
+            publication.accept(appendTarget, destination.take(1))
+            assertTrue("A wrong-length destination list must not write", file.correctionWrites.isEmpty())
+            publication.accept(appendTarget, listOf(a.page.pageId, destination[1]))
+            assertTrue("A destination repeating a staged id must not write", file.correctionWrites.isEmpty())
+            publication.accept(appendTarget, listOf(destination[0], destination[0]))
+            assertTrue("A destination list with a duplicate must not write", file.correctionWrites.isEmpty())
+            publication.accept(appendTarget, destination)
+            assertEquals("The positional append destination must confirm the reviewed Gray exactly once",
+                listOf("gray"), file.correctionWrites)
+            publication.accept(appendTarget, destination)
+            assertEquals("A second accept of the same returned list must not write again",
+                listOf("gray"), file.correctionWrites)
+            assertTrue("This conversion publishes no Shape", file.shapeWrites.isEmpty())
+        } finally {
+            editor.close()
+        }
     }
 
     @Test fun guidedDiscardRestoresTheAppliedGrayChoiceUntilExactFinalDelivery() = runTest {
