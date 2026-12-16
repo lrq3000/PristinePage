@@ -1,0 +1,1574 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<title>PristinePage · Three ways to scan</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;min-width:0}
+body{font:15px/1.4 "Segoe UI",system-ui,sans-serif;color:#273834;-webkit-font-smoothing:antialiased}
+@media(min-width:761px){body:not(.embedded){background:radial-gradient(ellipse at 38% 30%,#faf8f3,#ebece8 70%,#e6e9e5)}}
+button,select,input{font:inherit;color:inherit;min-width:0}
+button,select{cursor:pointer;touch-action:manipulation}
+button{display:inline-flex;align-items:center;justify-content:center;gap:7px;line-height:1.22;border:0;background:none;padding:0;position:relative;font-weight:600;transition:background .16s,transform .15s,filter .15s;-webkit-tap-highlight-color:transparent}
+button:disabled{opacity:.47;cursor:default}
+button:enabled:active{transform:scale(.965)}
+@media(hover:hover){button:hover:enabled{filter:brightness(.94)}.ghost:hover:enabled{background:var(--pale)}}
+:focus-visible{outline:3px solid #d4792f;outline-offset:-3px}
+h1,h2,h3,p{margin:0}
+button,div,section,header,article,nav,footer,aside,main,span{min-width:0}
+button,h1,h2,h3,b,strong,p,small{overflow-wrap:anywhere}
+svg.i{width:21px;height:21px;flex-shrink:0;vertical-align:middle;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+svg.sm{width:16px;height:16px}
+.row,.spread,.stack,.cluster,.center{display:flex;align-items:center;gap:8px}
+.spread{justify-content:space-between}
+.stack{flex-direction:column;align-items:stretch;gap:12px}
+.cluster{flex-wrap:wrap}
+.center{justify-content:center}
+.grow{flex:1}
+.row>.grow,.spread>.grow{flex:1 1 0}
+.equal>*{flex:1 1 0}
+.full{width:100%}
+.small,small{font-size:12px;line-height:1.4}
+.fine{font-size:13px}
+.light{font-weight:400}
+.tight{gap:4px}
+.zero{gap:0}
+.ta{text-align:left;justify-content:flex-start}
+.middle{text-align:center}
+.nowrap{white-space:nowrap}
+.hide,[hidden]{display:none!important}
+.rail{display:flex;gap:7px;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:thin;padding-block:2px;align-items:stretch;flex-shrink:0}
+.rail>*{flex-shrink:0}
+/* Demo controls live outside the phone. The switcher never navigates the selected design. */
+#studio{display:grid;grid-template-columns:minmax(0,406px) minmax(0,288px);grid-template-areas:"phone controls" "phone notes";align-content:center;grid-template-rows:auto auto;gap:20px clamp(28px,6vw,82px);justify-content:center;padding:24px;min-height:100svh;max-width:1100px;margin:auto}
+#controls{grid-area:controls;align-self:end}
+#notes{grid-area:notes;align-self:start;display:grid;gap:14px;font-size:14px}
+.outside{color:var(--foreground,#263a33);--faint:var(--muted-foreground,#56655f)}
+.outside p{color:var(--faint);line-height:1.48}
+.outside h1{font:500 32px/1.14 Georgia,serif;letter-spacing:-1px;margin:6px 0 12px}
+.outside .kicker{font-size:11px;letter-spacing:.14em;text-transform:uppercase;font-weight:700;color:var(--faint)}
+#choices{display:flex;flex-direction:column;gap:7px;margin:22px 0 12px}
+#choices button{min-height:63px;padding:8px 11px;justify-content:start;gap:12px;border-radius:16px;border:1px solid #8e9b932f;text-align:left;background:#ffffff34}
+#choices button[aria-pressed=true]{color:#1d342e;background:#fff;box-shadow:0 3px 14px #2b393014;border-color:#94a19a}
+#choices strong{font-weight:650;font-size:16px;display:block}
+#choices small{display:block;font-weight:400;margin-top:3px}
+.monogram{width:38px;height:38px;border-radius:13px;background:#dce7cb;color:#244f3e;display:grid;place-items:center;flex:none;font:600 19px/1 Georgia,serif}
+[data-switch="1"] .monogram{background:#142c2c;color:#bcf3d9;border-radius:50%;font-family:inherit}
+[data-switch="2"] .monogram{background:#e8e2f5;color:#503b73;border-radius:4px;font-style:italic}
+#choices .count{margin-left:auto;font-size:12px;font-variant-numeric:tabular-nums}
+.meter{display:flex;gap:7px;align-items:center;font-size:13px}
+.meter button,.outside summary{min-height:40px;padding:5px 7px;border-radius:9px}
+.meter button{font-weight:500;gap:4px}
+#taps{font-variant-numeric:tabular-nums;flex:1;white-space:nowrap}
+.outside summary{cursor:pointer;font-weight:600;padding-inline:0;display:list-item;line-height:28px}
+.outside details{border-top:1px solid #87978b55}
+.outside details p{margin:0 0 10px}
+.outside .mini{font-size:12px}
+#explainer{min-height:64px}
+#mobileguide{display:none}
+.device{grid-area:phone;align-self:center;display:flex;flex-direction:column;position:relative;height:clamp(670px,calc(100svh - 48px),832px);background:var(--bg);color:var(--ink);border-radius:34px;overflow:hidden;box-shadow:0 0 0 1px #14271c2e,0 13px 40px #1c301c18,0 36px 64px #162d2010;isolation:isolate;--pad:17px;--gap:12px;--radius:17px;--btn:14px;--title:600 25px/1.12 Georgia,serif;--display:500 37px/1.12 Georgia,serif;--bg:#f8f8ef;--paper:#fffdf4;--ink:#182d24;--accent:#244f3e;--on:#fffdf4;--pale:#e2ebd3;--dim:#51665a;--line:#d5ddc8;--edge:#839582;--mat:#d9dfcf;--warn:#794521;--warm:#f8ecd0;--good:#39634f}
+.device.v1{--bg:#0e2021;--paper:#172e30;--ink:#f2faf7;--accent:#b4f1d6;--on:#0a3028;--pale:#254943;--dim:#b3cbc5;--line:#32504c;--edge:#668a83;--mat:#20393a;--warn:#ffd29e;--warm:#443429;--good:#a0e3c2;--radius:21px;--btn:25px;--title:550 24px/1.12 "Segoe UI",system-ui,sans-serif;--display:500 34px/1.08 "Segoe UI",system-ui,sans-serif}
+.device.v2{--bg:#f7f5fa;--paper:#fff;--ink:#29203a;--accent:#4e386c;--on:#fff;--pale:#e7dff4;--dim:#675f75;--line:#ded8e8;--edge:#93899f;--mat:#e9e4ed;--warn:#804524;--warm:#fae3d3;--good:#3e6659;--radius:10px;--btn:9px;--title:500 26px/1.12 Georgia,serif;--display:italic 38px/1.1 Georgia,serif}
+.device *{scrollbar-color:var(--edge) transparent;scrollbar-width:thin}
+.device h1,.device h2{font:var(--title);letter-spacing:-.03em}
+.device h3{font-weight:650;font-size:16px;line-height:1.25;letter-spacing:-.022em}
+.device .display{font:var(--display);letter-spacing:-.04em}
+.device .muted,.device small{color:var(--dim)}
+.device .eyebrow{font-size:11px;text-transform:uppercase;letter-spacing:.13em;font-weight:700;color:var(--dim)}
+.device b,.device strong{font-weight:650}
+.device .mark{width:26px;height:32px;flex-shrink:0}
+.device .logo{color:var(--accent);font-weight:600;font-size:15px;letter-spacing:-.035em}
+.device .logo .mark{width:22px;height:27px}
+.device .logo.large{font:600 20px/1 Georgia,serif}
+.device .logo.large .mark{width:25px;height:31px}
+.screen{display:flex;flex-direction:column;height:100%;min-height:0}
+.pad{padding:var(--pad)}
+.sheet,.scroll{overflow:auto;min-height:0}
+.scroll{flex:1;overflow-x:hidden}
+.scroll.pad{padding-top:6px}
+.pagehead{padding:15px var(--pad) 10px;display:flex;align-items:center;gap:8px}
+.pagehead>.stack{gap:3px}
+.pagehead>.icon:first-child{margin-left:-9px}
+.pagehead>.icon:last-child{margin-right:-8px}
+.bottom{display:flex;gap:8px;align-items:center;padding:11px var(--pad) max(13px,env(safe-area-inset-bottom));background:var(--paper);border-top:1px solid var(--line);position:relative;z-index:2}
+.v1 .bottom{background:var(--bg)}
+.bottom.stack{align-items:stretch}
+.btn,.icon,.plain,.chip,.field,select{display:inline-flex;min-height:46px;align-items:center;gap:7px;padding:8px 13px;border:1px solid var(--edge);background:var(--paper);border-radius:var(--btn);color:var(--accent);font-size:14px;font-weight:600}
+.icon{width:45px;padding:0;flex-shrink:0}
+.icon svg{width:22px;height:22px}
+.ghost,.plain{padding:5px 7px;background:transparent;border-color:transparent}
+.plain{font-size:13px;text-decoration:underline;text-underline-offset:3px}
+.primary{background:var(--accent);color:var(--on);border-color:var(--accent);min-height:48px}
+.primary small{color:inherit}
+.soft{background:var(--pale);border-color:transparent;color:var(--ink)}
+.chip{min-height:42px;font-size:13px;padding:7px 10px}
+.device [aria-pressed=true]:not(.shutter):not(.primary){background:var(--pale);border-color:var(--accent);color:var(--ink)}
+.btn.danger{color:var(--warn);border-color:var(--warn)}
+.field,select{width:100%;color:var(--ink);font-weight:400;border-radius:12px;min-height:48px;font-size:16px}
+.field::placeholder{color:var(--dim);opacity:1}
+.search{position:relative}
+.search>.i{position:absolute;left:13px;top:14px;color:var(--dim);z-index:1}
+.search input{padding-left:42px;font-size:15px;padding-right:37px}
+.search .icon{position:absolute;right:2px;top:1px}
+.panel,.alert,.notice{background:var(--paper);border:1px solid var(--line);border-radius:var(--radius);padding:13px}
+.alert,.notice{font-size:13px;line-height:1.43;padding:11px 12px;border:0;border-radius:12px;background:var(--warm);color:var(--warn)}
+.notice{background:var(--pale);color:var(--ink)}
+.tag{font-size:12px;font-weight:550;display:inline-flex;align-items:center;gap:5px;border-radius:8px;padding:4px 8px;background:var(--pale);color:var(--accent);line-height:1.35}
+.tag.warn{background:var(--warm);color:var(--warn)}
+.pulse{display:inline-block;width:7px;height:7px;background:var(--good);border-radius:50%;margin-right:5px}
+.listline{display:flex;gap:11px;align-items:center;justify-content:flex-start;text-align:left;min-height:54px;width:100%;padding:12px 0;border-bottom:1px solid var(--line)}
+.listline:last-child{border-bottom:0}
+.listline small,.block{display:block;margin-top:4px;font-weight:400}
+.seg{display:flex;gap:5px}
+.seg>*{flex:1 1 0;font-size:13px;min-height:43px;padding:6px 4px;line-height:1.22}
+.views button{background:transparent;border-color:transparent;font-size:12px;min-height:40px;padding:5px 3px;flex:1 1 auto}
+.check{display:grid;place-items:center;color:var(--on);background:var(--accent);width:21px;height:21px;border-radius:50%;flex:none}
+.check:empty{border:1px solid var(--edge);background:var(--paper)}
+.brandline{display:flex;justify-content:space-between;align-items:center;padding:15px var(--pad) 5px}
+.mast{padding:3px var(--pad) 12px}
+.library{display:grid;align-content:start;grid-auto-rows:max-content;gap:11px}
+.album{padding:12px;display:flex;gap:16px;align-items:center;text-align:left;justify-content:flex-start;min-height:104px;width:100%;color:var(--ink)}
+.album strong{font-size:17px;letter-spacing:-.02em}
+.album .deck{width:94px;height:76px;position:relative;display:grid;place-items:center;flex-shrink:0}
+.deck .art{position:absolute;max-width:80%;max-height:92%;transform:translate(8px,-2px) rotate(9deg)}
+.deck .art:nth-child(2){transform:translate(-8px,-2px) rotate(-8deg)}
+.deck .art:first-child{transform:rotate(-2deg);z-index:1}
+.album.featured{display:grid;gap:0;padding:0;overflow:hidden;grid-template-columns:1fr}
+.featured .deck{width:100%;height:151px;background:linear-gradient(130deg,#d9e3cb,#c5d3c4);overflow:hidden}
+.featured .art:nth-child(1){transform:translate(0,6px) rotate(-4deg);max-height:93%}
+.featured .art:nth-child(2){transform:translate(61px,15px) rotate(12deg);max-height:89%}
+.featured .art:nth-child(3){transform:translate(-55px,17px) rotate(-15deg);max-height:86%}
+.featured .spread{padding:13px 15px}
+.featured strong{font:600 20px Georgia,serif}
+.album small{display:block;margin-top:4px;font-weight:400}
+.album.rows{flex-direction:column;align-items:stretch;gap:7px;overflow:hidden}
+.rows .contact{display:flex;align-items:center;gap:9px;height:95px;overflow-x:auto;padding:5px}
+.rows .contact .art{height:80px;width:auto;flex-shrink:0;max-width:126px}
+.v1 .album{border:0;background:transparent;border-radius:0;border-bottom:1px solid var(--line);padding-inline:0}
+.art{display:block;max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;box-shadow:0 3px 8px #18372935,0 1px 2px #18372918;flex-shrink:1}
+.homebar{justify-content:space-around;min-height:86px}
+.homebar .ghost,.camnav .ghost,.tool{display:flex;flex-direction:column;align-items:center;gap:4px;font-size:12px;min-height:54px;min-width:54px}
+.round{border-radius:50%;height:59px;width:59px;box-shadow:0 4px 10px #18372925;padding:0}
+.round svg{height:28px;width:28px}
+.folioHead{padding:8px var(--pad) 13px}
+.folioTitle{font:var(--display);letter-spacing:-.04em;margin:4px 0 6px}
+.folioHead .small{letter-spacing:.01em}
+.tabs{border-bottom:1px solid var(--line);gap:17px;margin-inline:var(--pad);display:flex}
+.tabs button{padding:4px 0 10px;min-height:43px;border-bottom:2px solid transparent;color:var(--dim);font-size:14px}
+.tabs button.current{border-color:var(--accent);color:var(--accent)}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px}
+.tile{position:relative;min-width:0}
+.tile button.preview{display:flex;align-items:stretch;flex-direction:column;width:100%;text-align:left;gap:7px;border-radius:var(--radius);color:var(--ink)}
+.proof{display:flex;align-items:center;justify-content:center;background:var(--mat);border-radius:var(--radius);position:relative;padding:13px;overflow:hidden;height:160px}
+.proof .art{max-width:100%;max-height:100%}
+.v2 .proof{border:1px solid #ded9e3;background:#eae6ed;height:166px}
+.v2 .tile:nth-child(4n+2) .proof{background:#e6e1d9}
+.v2 .tile:nth-child(4n+3) .proof{background:#e5e7e5}
+.v2 .tile:nth-child(4n) .proof{background:#ebe1da}
+.tile .pick{position:absolute;right:0;top:0;width:46px;height:46px;z-index:1;border-radius:10px}
+.tile .pick .check{box-shadow:0 1px 6px #0001}
+.tile.isPicked .proof{box-shadow:inset 0 0 0 2px var(--accent)}
+.tile .ordinal{font-size:12px;color:var(--dim);font-weight:500}
+.tile .flag{position:absolute;bottom:8px;left:8px;font-size:11px;box-shadow:0 2px 6px #0001;background:var(--paper);color:var(--accent)}
+.tile .flag.warn{color:var(--warn);background:var(--warm)}
+.tile .spread{gap:8px;font-size:13px;width:100%}
+.folioIndex{font-family:Georgia,serif;font-size:20px;font-style:italic;line-height:1;color:var(--dim)}
+.switchable{display:flex;flex-direction:column;align-items:stretch}
+.switchable .proof{height:88px;flex:0 0 105px;padding:9px}
+.runway{background:#10201f;color:#f4faf5;--accent:#b4f1d6;--dim:#b7c8c0;--ink:#f4faf5;--pale:#285044;--paper:#172e30;--edge:#668a83;--on:#0a3028;--line:#31514b}
+.runway .brandline{padding-top:12px;padding-bottom:10px}
+.runway .brandline .icon{color:#f4faf5}
+.runway .logo{color:#f4faf5}
+.runway .logo .mark{color:#c6efd2}
+.runway .camera{position:relative;background:linear-gradient(136deg,#a7967b,#73614b 76%,#948775);overflow:hidden;isolation:isolate;flex:1;min-height:210px}
+.camera:before,.camera:after{content:"";position:absolute;inset:0;pointer-events:none}
+.camera:before{background:repeating-linear-gradient(86deg,#34271609 1px,transparent 2px 4px,#20140c0b 5px 6px,transparent 7px 13px),repeating-linear-gradient(88deg,#5943271f 0px,transparent 12px 86px,#422c181a 118px),linear-gradient(31deg,#2716096b,transparent 44% 80%,#331c0baa);z-index:-1}
+.camera:after{background:linear-gradient(123deg,transparent 60%,#1009021f 66% 78%,transparent 86%);z-index:1}
+.lamp .camera:after{background:radial-gradient(ellipse,#fff5d54f,transparent 88%)}
+.view-art{position:absolute;inset:13% 11% 11%;display:flex;align-items:center;justify-content:center}
+.sample{max-height:100%;max-width:100%;position:relative;display:flex;align-items:center;justify-content:center;transform:perspective(950px) rotateX(7deg) rotate(-5deg);box-shadow:0 8px 19px #211e1266}
+.sample .art{width:100%;height:100%;max-height:100%;max-width:100%;object-fit:fill}
+.sample i{position:absolute;width:26px;height:26px;border:solid #beffdd;border-width:3px 0 0 3px;border-radius:5px 0 0;left:-6px;top:-6px;filter:drop-shadow(0 1px 2px #0005)}
+.sample i:nth-of-type(2){left:auto;right:-6px;transform:rotate(90deg)}
+.sample i:nth-of-type(3){left:auto;right:-6px;top:auto;bottom:-6px;transform:rotate(180deg)}
+.sample i:nth-of-type(4){top:auto;bottom:-6px;transform:rotate(-90deg)}
+.gridlines{position:absolute;inset:0;background:linear-gradient(90deg,transparent 33.2%,#fff4 33.33%,transparent 33.6% 66.3%,#fff4 66.6%,transparent 66.9%),linear-gradient(0deg,transparent 33.2%,#fff4 33.33%,transparent 33.6% 66.3%,#fff4 66.6%,transparent 66.9%);pointer-events:none}
+.camstatus{position:absolute;top:14px;left:0;right:0;z-index:2}
+.camstatus span,.samplechoose{background:#10211fe3;backdrop-filter:blur(8px);color:#f4faf5;border-radius:22px;font-size:12px;display:flex;gap:7px;align-items:center;padding:8px 13px;letter-spacing:.01em}
+.camstatus .pulse{background:#b4f1d6}
+.samplechoose{position:absolute;bottom:11px;right:12px;min-height:43px;z-index:2}
+.camnav{padding:10px 24px max(16px,env(safe-area-inset-bottom));display:grid;align-items:center;justify-items:center;grid-template-columns:1fr 1fr 1fr}
+.camnav .ghost{color:inherit}
+.shutter{border-radius:50%;width:74px;height:74px;background:#fafdfb;border:4px solid #10201f;outline:2px solid #e8faf0;box-shadow:0 0 0 6px #ffffff12}
+.modes{gap:8px;padding-top:10px}
+.camresume{padding:7px var(--pad) 0}
+.runway .tag,.runway .samplechoose{color:#f4faf5}
+.modes .chip{padding:6px 14px;color:var(--dim);border-color:transparent;background:none}
+.v1 .camera{margin:0 10px;border-radius:27px}
+.v1 .runway{background:#0e2021}
+.v1 .camnav{padding-bottom:22px}
+.v1 .shutter{background:#b4f1d6;outline-color:#a1e4c8;border-width:5px}
+.v2 .runway{background:#231b30;--accent:#e7dff4;--pale:#503e6b;--on:#291e3c}
+.v2 .shutter{border-color:#231b30}
+.v2 .camstatus .pulse{background:#e7dff4}
+.thumbs{padding:6px var(--pad);flex:none}
+.thumbs button{padding:4px 7px;border-radius:10px;min-width:52px;height:49px;gap:5px;border:1px solid var(--line);color:inherit;font-size:12px}
+.thumbs .art{max-width:40px;max-height:36px}
+.mat{height:clamp(214px,36svh,342px);border-radius:15px;position:relative;background:var(--mat);display:flex;align-items:center;justify-content:center;overflow:hidden;isolation:isolate;flex-shrink:0}
+.v1 .mat{border-radius:22px}
+.v2 .mat{border-radius:7px}
+.surface{position:absolute;inset:17px 18px;display:flex;align-items:center;justify-content:center}
+.surface>canvas{display:block;max-height:100%;max-width:100%;width:auto;height:auto;box-shadow:0 3px 8px #18372935}
+.mat.zoomed .surface{cursor:grab;touch-action:none}
+.mat.zoomed .surface:active{cursor:grabbing}
+.mat .zoom{position:absolute;right:7px;bottom:7px;background:var(--paper);border:1px solid var(--line);border-radius:50%;width:43px;min-height:43px;box-shadow:0 1px 6px #0001}
+.repairMat{height:clamp(196px,29svh,248px)}
+.repairMat .surface{inset:12px}
+.v0 .repairMat .surface{transform:rotate(-1.3deg)}
+.linegroup{position:absolute;pointer-events:none;overflow:visible}
+.handle{position:absolute;width:46px;height:46px;transform:translate(-50%,-50%);border-radius:50%;pointer-events:auto;touch-action:none;cursor:move;z-index:2}
+.handle:enabled:active{transform:translate(-50%,-50%)}
+.handle:before{content:"";position:absolute;inset:15px;border:2px solid white;border-radius:50%;background:#215743;box-shadow:0 0 0 1px #1d4638}
+.handle.chosen:before{background:#ea9e58;inset:13px}
+.handle.area:before{border-radius:4px}
+.handle.move:before{inset:8px;border-color:#fff8;background:#183729aa;z-index:-1;border-radius:50%}
+.handle.move{color:white}
+.editorarea{display:flex;flex-direction:column;gap:9px;padding:4px var(--pad) var(--pad)}
+.editorarea.activeTool{gap:6px;min-height:0;flex:1;padding-bottom:7px;overflow:hidden}
+.device .activeTool .mat{flex:1;min-height:134px;height:auto}
+.activeTool .toolPanel{flex:none;max-height:39%;overflow:auto;overscroll-behavior:contain;border-radius:var(--radius);background:var(--paper);border:1px solid var(--line);scrollbar-width:thin}
+.activeTool .toolPanel .panel{border:0;gap:7px;padding:10px 12px}
+.activeTool .toolPanel .panel h3{font-size:15px}
+.activeTool .toolPanel .panel .spread .icon{min-height:37px;width:40px}
+.activeTool .toolPanel .panel .spread .row{gap:3px}
+.activeTool .toolPanel .panel .spread{gap:5px}
+.activeTool .toolPanel .panel .rail{padding-top:0}
+.activeTool .toolPanel .panel .look{width:85px}
+.activeTool .toolPanel .panel .look .art{height:45px}
+.activeTool .toolPanel .panel .chip{min-height:41px}
+.activeTool .toolPanel .panel p{font-size:12.5px}
+.activeTool .ribbon{padding-top:0}
+.activeTool .tool{min-height:48px}
+.activeTool .comparisonRow{display:flex;gap:2px;align-items:center}
+.activeTool .comparisonRow .views{flex:1;gap:0}
+.activeTool .comparisonRow button{min-height:42px}
+.activeTool .comparisonRow .icon{width:41px}
+.activeTool .comparisonRow .icon .i{width:19px}
+.activeTool .meta{flex-shrink:0}
+.activeTool .mat .surface{inset:13px 15px}
+.activeTool .mat .zoom{width:38px;min-height:38px;right:5px;bottom:5px}
+.activeTool .toolPanel .panel .seg button{padding:6px 4px}
+.device .activeTool .toolPanel .panel .seg button{font-size:13px}
+.activeTool .toolPanel .panel select{font-size:13px;min-height:44px;padding-inline:5px}
+.activeTool .toolPanel .panel .row.tight .icon:not(.ghost){width:42px;min-height:43px}
+.activeTool .toolPanel .panel .row.tight .icon:not(.ghost) .i{width:17px}
+.activeTool .buttonTrail{margin-top:5px;padding:0 10px 8px}
+.activeTool .buttonTrail:empty{display:none}
+.activeTool .toolPanel .panel>.row+.seg{padding-top:4px}
+.activeTool .toolPanel .panel .tag{font-size:11px}
+.activeTool .toolPanel .setting{min-height:44px}
+.activeTool .toolPanel .panel .btn.full.ghost{min-height:43px;padding-block:6px}
+.activeTool .toolPanel .panel .btn.full.ghost:last-child{border-top:1px solid var(--line);border-radius:0}
+.editorarea.activeTool.short{overflow-y:auto}
+.editorarea.activeTool.short .toolPanel{overflow:visible;max-height:none}
+.editorarea.activeTool.short .mat{flex:none;height:177px}
+.device .activeTool .statusDot{font-size:12px;line-height:1.2;color:var(--dim)}
+.device .activeTool .statusDot .pulse{margin-right:4px}
+.activeTool .compareBar{font-size:12px}
+.row.miniLinks{gap:5px}
+.miniLinks button{min-height:39px}
+.editorarea .zoomed .surface{z-index:1}
+.editorarea .zoomed .zoom{z-index:2}
+.device .vignette{display:flex;align-items:center;gap:10px;padding:10px 13px;border-radius:var(--radius);background:var(--pale);color:var(--ink);font-size:13px}
+.device .vignette small{display:block;color:var(--dim)}
+.editorarea .meta{font-size:12px;line-height:1.3;color:var(--dim)}
+.steps{display:flex;margin-inline:var(--pad);gap:5px;padding:2px 0 9px}
+.steps button{display:flex;flex-direction:column;align-items:stretch;gap:6px;font-size:12px;min-height:41px;border-radius:5px;flex:1;color:var(--dim);text-align:left}
+.steps button:before{content:"";height:4px;border-radius:4px;background:var(--line)}
+.steps button.current{color:var(--accent)}
+.steps button.current:before{background:var(--accent)}
+.panel .explain{font-size:13px;line-height:1.45;color:var(--dim)}
+.ribbon{display:flex;gap:4px;padding-top:2px;width:100%}
+.tool{flex:1 1 0;border-radius:12px;color:var(--accent);border:1px solid transparent;min-width:0;gap:5px;padding:7px 1px;font-size:11.5px}
+.tool .i{width:22px;height:22px}
+.v1 .tool{border-radius:15px;background:var(--paper)}
+.v2 .tool{border-radius:6px}
+.device .tool{overflow-wrap:normal;white-space:nowrap;letter-spacing:-.01em}
+.device .tool[data-do="tool:look"]{flex-grow:1.27}
+.v1 .tool[aria-pressed=true]:after{content:"";height:3px;width:15px;background:var(--accent);border-radius:3px;position:absolute;bottom:2px}
+.v1 .film{background:var(--paper);border:0;border-radius:20px;padding:8px;margin:0 var(--pad) 8px;display:grid;grid-template-columns:1fr 1fr;gap:5px}
+.film button{border:1px solid transparent;min-height:44px;color:var(--dim);font-size:13px;border-radius:16px}
+.v1 .editorarea:not(.repair,.activeTool){gap:11px}
+.v1 .editorarea .heroMat{height:clamp(222px,36svh,361px)}
+.v1 .thumbs~.editorarea .heroMat{height:clamp(180px,30svh,307px)}
+.v1 .editorarea .heroMat .surface{inset:23px}
+.v2 .toolStack{display:flex;flex-direction:column;align-items:stretch;width:100%;gap:8px}
+.v2 .toolStack .thumbs{padding:0}
+.v2 .toolStack .thumbs button{height:45px;min-width:45px;padding:4px}
+.v2 .toolStack .thumbs .art{max-height:30px}
+.v2 .toolStack .thumbs [aria-pressed=true]{border-width:2px}
+.v2 .toolStack .ribbon{border-top:1px solid var(--line);padding-top:8px}
+.v2 .toolStack .tool{min-height:49px}
+.v2 .toolStack .folioPage{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.folioPage .rail{flex:1}
+.device .queueButton{justify-content:flex-start;text-align:left;gap:10px;width:100%;font-size:14px;min-height:51px;border-radius:var(--btn);padding:10px 12px}
+.queueButton small{display:block;color:inherit;font-weight:400;margin-top:3px}
+.v1 .queueButton{border-radius:17px}
+.v1 .queueButton .i{color:var(--accent)}
+.device .pillRow{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.device .pillRow .chip{flex:1;font-size:12px;line-height:1.2}
+.look{padding:4px 4px 8px;width:87px;background:var(--paper);border:1px solid var(--edge);color:var(--ink);border-radius:12px;display:flex;gap:6px;flex-direction:column;text-align:center;justify-content:flex-start;font-size:12px}
+.look .art{height:53px;width:100%;object-fit:cover;border-radius:8px;box-shadow:none}
+.look[aria-pressed=true],.model[aria-pressed=true]{box-shadow:inset 0 0 0 1px var(--accent)}
+.look .check,.model .check{position:absolute;right:4px;top:4px}
+.models{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+.model{padding:5px 4px 8px;background:var(--paper);border:1px solid var(--edge);border-radius:var(--btn);font-size:13px;display:block;color:var(--ink)}
+.model>svg{display:block;width:100%;height:41px;border-radius:9px;margin-bottom:6px}
+.model small{display:block;font-weight:500;margin-top:2px}
+.repair .panel{gap:9px}
+.repair .mat{position:sticky;top:0;z-index:3;box-shadow:0 -6px 0 0 var(--bg)}
+.repair .views{background:var(--bg);padding:3px 0}
+.repair .panel button,.repair input,.repair summary{scroll-margin-top:260px}
+.repair .headingbar{gap:6px}
+.repair .headingbar .tag{font-size:11px}
+.repair .headingbar h2{font-size:20px}
+.repair .mat .zoom{right:4px;bottom:4px}
+.repair .meta+div{margin-top:-4px}
+.repair summary{cursor:pointer;min-height:35px;display:list-item;padding-block:6px}
+.device .actionsPair{display:grid;grid-template-columns:1fr 1.3fr;gap:7px}
+.reviewActions.stack{gap:6px;align-items:stretch}
+.reviewActions.stack .btn{min-height:43px}
+.device .repairbar{display:grid;grid-template-columns:1fr auto auto auto;gap:3px;align-items:center}
+.repairbar .icon{min-height:45px;width:44px}
+.device .repairbar .btn{margin-left:3px}
+.device .repairbar .nextRepair{font-size:13px;padding-inline:9px}
+.device .repairbar .brief{font-size:12px;line-height:1.35;overflow-wrap:anywhere}
+.device .repairbar .brief small{display:block;color:var(--dim)}
+.device .repair .panel .alert{flex:none}
+.repair .panel p{line-height:1.36}
+.reviewActions{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.reviewActions .primary{flex:1}
+.device .reviewActions .btn{font-size:13px;padding:8px 10px}
+.quickselect{border:1.5px dashed var(--edge);background:none;width:100%;flex-direction:column;gap:7px;color:var(--accent);font-size:13px}
+.quickselect .i{height:25px;width:25px}
+.v2 .proof.quickselect{background:transparent;border:1.5px dashed #a199ae}
+.v2 .tile.flagged .flag{position:static;background:#fae3d3}
+.v2 .tile .flag{bottom:4px;left:4px}
+.v2 .folioIndex{margin-right:2px}
+.v2 .tile button.preview{gap:8px}
+.singleproof{height:clamp(235px,36svh,345px);display:flex;align-items:center;justify-content:center;padding:15px;background:var(--mat);border-radius:var(--radius)}
+.repair .plain{min-height:38px;padding:5px 4px;font-size:12px}
+.device input[type=range]{width:100%;margin:0;min-height:39px;accent-color:var(--accent);cursor:pointer}
+.setting{text-align:left;justify-content:flex-start;min-height:55px;width:100%;gap:16px}
+.switch{display:flex;align-items:center;border:1px solid var(--edge);width:44px;height:25px;padding:3px;border-radius:22px;flex:none}
+.switch:after{content:"";background:var(--dim);height:17px;width:17px;border-radius:50%}
+[aria-checked=true] .switch{background:var(--accent);justify-content:flex-end}
+[aria-checked=true] .switch:after{background:var(--on)}
+.settings label{font-size:14px;font-weight:600;display:flex;gap:10px;align-items:center;justify-content:space-between}
+.settings select{width:56%;font-size:14px}
+.dialogwrap{background:#0c1a2075;backdrop-filter:blur(3px);position:absolute;inset:0;z-index:7;display:flex;align-items:end}
+.sheet{background:var(--bg);padding:12px var(--pad) 20px;width:100%;max-height:92%;border-radius:24px 24px 0 0;box-shadow:0 -4px 22px #0001;animation:arrive .18s ease-out}
+.sheet>header{position:sticky;top:-12px;background:var(--bg);z-index:1;padding-top:3px}
+.sheet:before{content:"";display:block;width:34px;height:4px;border-radius:4px;background:var(--edge);margin:0 auto 2px}
+.sheet p{color:var(--dim);font-size:14px}
+.sheet .alert{color:var(--warn);font-size:14px}
+.toast{position:absolute;bottom:87px;left:12px;right:12px;display:flex;gap:10px;align-items:center;background:var(--ink);color:var(--bg);z-index:6;border-radius:14px;padding:12px 14px;font-size:13px;box-shadow:0 2px 10px #0003;pointer-events:none;animation:arrive .16s ease-out}
+.toast:empty{display:none}
+.seen{animation:appear .2s ease-out}
+@keyframes arrive{from{transform:translateY(12px);opacity:.2}}
+@keyframes appear{from{opacity:.58}}
+@media(prefers-reduced-motion:reduce){*,*:after,*:before{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
+@media(max-width:760px){
+ #studio{grid-template-areas:"controls" "phone" "notes";grid-template-columns:minmax(0,440px);padding:0;gap:8px;min-height:0;align-content:start}
+ #choices{margin:0 0 2px;flex-direction:row;gap:5px}
+ #choices button{flex:1;padding:5px;justify-content:center;gap:6px;min-height:43px;border-radius:12px;background:#f1f3f1;color:#37463e}
+ #choices strong{font-size:14px}
+ #choices small,#choices .count,.wideonly{display:none}
+ .monogram{width:25px;height:25px;font-size:15px;border-radius:8px}
+ #controls{padding:6px 6px 0}
+ .meter{padding:0 3px;font-size:12px;gap:4px}
+ .meter button{padding:2px 5px;min-height:35px}
+ #mobileguide{display:inline-flex}
+ #taps{font-size:12px}
+ #notes{padding:4px 13px 16px;gap:9px}
+ #notes:not(.open) #tips{display:none}
+ .device{height:clamp(585px,calc(100svh - 101px),828px);border-radius:21px;box-shadow:inset 0 0 0 1px #42574730}
+ .embedded .device{height:748px}
+ .embedded .outside{color:var(--foreground,#273834)}
+ .outside #explainer{min-height:0}
+ .device .mat{height:clamp(210px,34svh,307px)}
+ .device .repairMat{height:clamp(190px,29svh,238px)}
+}
+@media(max-height:710px){
+ .repair .mat,.repair .views{position:relative;top:auto}
+ .device .repair.reviewing .mat{height:164px}
+ .device .repair.reviewing{gap:6px}
+ .device .repair.reviewing .panel{gap:6px;padding:8px}
+ .device .repair.reviewing .alert{line-height:1.34;padding:8px 10px}
+ .device .repair.reviewing .meta{font-size:12px}
+ .device .repair.reviewing .views{margin:0;padding:0}
+ .device .repair.reviewing .headingbar h2{font-size:18px}
+}
+@media(max-width:375px){
+ .device{--pad:12px}
+ .device h1,.device h2{font-size:22px}
+ .pagehead{gap:5px;padding-top:10px}
+ .bottom{gap:6px}
+ .btn,.chip{padding-inline:9px}
+ .seg button{padding-inline:3px}
+ .bottom .ghost{padding-inline:4px}
+ .icon{width:43px}
+ .ribbon{gap:1px}
+ .tool{font-size:11px}
+ .album .deck:not(.featured .deck){width:77px}
+ .album{gap:11px}
+ .panel{padding:11px}
+ .tile .spread{font-size:12px}
+ .proof,.v2 .proof{height:147px}
+ .repair .panel{padding:10px}
+ .repair .views button{font-size:11.5px}
+}
+@media(max-height:755px){
+ .featured .deck{height:125px}
+ .v2 .proof{height:130px}
+ .brandline{padding-top:8px}
+ .homebar{min-height:70px}
+ .camnav{padding-block:7px 13px}
+ .camnav .shutter{height:64px;width:64px}
+ .pagehead{padding-block:8px 5px}
+ .bottom{padding-block:8px 10px}
+ .mat{height:227px}
+}
+</style>
+</head>
+<body>
+<main id="studio">
+ <aside class="outside" id="controls">
+  <div class="wideonly"><div class="kicker">PristinePage &nbsp; / &nbsp; Design study</div><h1>Three ways to scan.</h1><p>Try the same pages in each design. Switch at any time to pick up where you left off.</p></div>
+  <nav id="choices" aria-label="Choose a design"></nav>
+  <div class="meter"><strong id="taps" aria-live="polite"></strong><button id="mobileguide" aria-expanded="false">Guide</button><button id="return">Start</button><button id="reset">Reset</button></div>
+ </aside>
+ <section id="phone" class="device" aria-label="PristinePage prototype">
+  <div id="app" class="screen"></div>
+  <div id="toast" class="toast" role="status"></div>
+  <div id="layer"></div>
+ </section>
+ <aside id="notes" class="outside">
+  <p id="explainer"></p>
+  <div id="tips">
+   <details open><summary>Try the same three journeys</summary><div id="tasks"></div></details>
+   <details><summary>Why this order?</summary><p>Check that every edge is in view. Set the outline and flatten curves before judging light and ink. Rotate for reading. Compare corrections with the original. Repair last, only by choice.</p><p>Review recognized text separately. Export a copy when the order and destination are right.</p></details>
+   <details><summary>Tap log &amp; controls</summary><p class="mini">Each in-phone button, committed adjustment or drag counts once. Scrolling, typing, zoom gestures and demo controls do not. Start returns to launch and keeps your work. Reset starts this design over.</p><p class="mini" id="log"></p></details>
+  </div>
+  <p class="mini"><b>Offline simulation.</b> Invented pages only. Camera, files, OCR, edits, models and exports are illustrations. Nothing is sent or written to your library. Reloading clears all three.</p>
+ </aside>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), q=(selector,root=document)=>root.querySelector(selector);
+if(window.self!==window.top)document.body.classList.add('embedded');
+const clamp=(x,a,b)=>Math.max(a,Math.min(x,b)), copy=x=>JSON.parse(JSON.stringify(x)), same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+const esc=x=>String(x).replace(/[&<>"']/g,k=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[k]));
+const paths={
+ back:'M20 12H4m7-7-7 7 7 7',forward:'M4 12h16m-7-7 7 7-7 7',left:'M15 5l-7 7 7 7',right:'M9 5l7 7-7 7',down:'M5 9l7 7 7-7',up:'M5 15l7-7 7 7',plus:'M12 4v16M4 12h16',minus:'M4 12h16',check:'M4 12l5 5L20 6',close:'M5 5l14 14M19 5 5 19',search:'M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0m-2.2 5.7L21 21',
+ camera:'M3 7h4l2-3h6l2 3h4q1 0 1 2v9q0 2-2 2H4q-2 0-2-2V9q0-2 1-2M16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0',
+ albums:'M4 9h16a1 1 0 0 1 1 1v10H3V10a1 1 0 0 1 1-1ZM6 6h12M9 3h6',
+ folder:'M2 6q0-2 2-2h6l3 3h7q2 0 2 2v9q0 2-2 2H4q-2 0-2-2zM2 10h20',
+ photo:'M3 4H21V20H3ZM3 17l5-5 4 4 4-6 5 6M10 9a1.6 1.6 0 1 1-3.2 0 1.6 1.6 0 1 1 3.2 0',
+ sort:'M4 5h11m-11 5h8m-8 5h5m8-6v11m-4-4 4 4 4-4',
+ gear:'M10 2h4l.8 2.5 2 .9 2.5-1.1 2.2 3.5-1.9 2.1v4.2l1.9 2.1-2.2 3.5-2.5-1.1-2 .9L14 22h-4l-.8-2.5-2-.9-2.5 1.1-2.2-3.5 1.9-2.1V9.9L2.5 7.8l2.2-3.5 2.5 1.1 2-.9zM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0',
+ grid:'M8 3v18m8-18v18M3 8h18M3 16h18',flash:'M13.5 2 5 13h6l-1 9 9-12h-6z',swap:'M3 8h17l-4-4M21 16H4l4 4',
+ edit:'m4 15 12-12 5 5-12 12-6 1zM13 6l5 5',copy:'M8 8h13v13H8zM15 5V3H3v12h2',
+ trash:'M3 6h18M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7',
+ export:'M12 15V3m-5 5 5-5 5 5M4 13v7h16v-7',download:'M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5',
+ rotate:'M20 9V3m0 6h-6m6 0a8.5 8.5 0 1 0 .4 5',ccw:'M4 9V3m0 6h6M4 9a8.5 8.5 0 1 1-.4 5',
+ undo:'M9 4 3 10l6 6m-6-6h10q8 0 8 7v2',redo:'m15 4 6 6-6 6m6-6H11q-8 0-8 7v2',
+ repair:'m4 19 13-13 3 3L7 22H4zM14 9l3 3M5 2v6m-3-3h6M19 15v6m-3-3h6',
+ frame:'M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6M7 8l10-1v10l-10-1z',
+ shape:'M4 5q8-5 16 0v15q-8-5-16 0ZM8 9q4-2 8 0m-8 4q4-2 8 0',
+ look:'M3 7h5m4 0h9M3 17h9m4 0h5M8 4h4v6H8zM12 14h4v6h-4z',
+ eye:'M2 12q10-15 20 0-10 15-20 0M15.2 12a3.2 3.2 0 1 1-6.4 0 3.2 3.2 0 1 1 6.4 0',
+ ocr:'M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5M8 8h8m-4 0v9m-3 0h6',
+ more:'M5 12h.2M12 12h.2M19 12h.2',info:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 11v6m0-10v.4',
+ duplicate:'M6 3H3v18h3M10 3h11v18H10zM13 12h5m-2.5-2.5v5',
+ select:'M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2M7 12l3 3 7-7',
+ zoom:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6M7 10h6m-3-3v6',
+ fit:'M8 3v5H3m13-5v5h5m0 8h-5v5M3 16h5v5',
+ move:'M2 12h20m-3-3 3 3-3 3M5 9l-3 3 3 3M12 2v20M9 5l3-3 3 3m-6 14 3 3 3-3',
+ page:'M5 2h9l5 5v15H5zM14 2v6h5M8 12h8m-8 4h6',
+ clock:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6v6l4 2',
+ phone:'M7 2h10q2 0 2 2v16q0 2-2 2H7q-2 0-2-2V4q0-2 2-2M11 18h2',
+ star:'M12 2q0 10 10 10-10 0-10 10 0-10-10-10 10 0 10-10',alert:'M12 3 1.5 21h21zM12 9v5m0 3v.2'
+};
+function icon(k,small=false){return `<svg class="i${small?' sm':''}" viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[k]}"${k==='more'?' stroke-width="4"':''}/></svg>`}
+function logo(full=true){return `<span class="logo row ${full?'large':''}"><svg class="mark" viewBox="0 0 30 36" aria-hidden="true"><path d="M4 2h14l8 9v22H4z" fill="var(--pale)" stroke="currentColor" stroke-width="2"/><path d="M18 2v10h8M9 19h12M9 24h9" fill="none" stroke="currentColor" stroke-width="2"/></svg>${full?'PristinePage':''}</span>`}
+function button(act,html,cls='btn',label='',pressed=null,disabled=false){return `<button type="button" class="${cls}" data-do="${esc(act)}"${label?` aria-label="${esc(label)}" title="${esc(label)}"`:''}${pressed!==null?` aria-pressed="${pressed}"`:''}${disabled?' disabled':''}>${html}</button>`}
+const btn=(a,t,k='',cls='',disabled=false)=>button(a,(k?icon(k):'')+esc(t),'btn '+cls,t,null,disabled);
+const ico=(a,k,t,disabled=false,cls='ghost')=>button(a,icon(k),'icon '+cls,t,null,disabled);
+const choice=(a,t,on,k='',disabled=false)=>button(a,(k?icon(k,true):'')+esc(t),'chip',t,on,disabled);
+const tick=on=>`<span class="check">${on?icon('check',true):''}</span>`;
+const tag=(t,w=false)=>`<span class="tag${w?' warn':''}">${esc(t)}</span>`;
+const text=t=>`<p class="muted fine">${esc(t)}</p>`;
+const foot=(html,c='')=>`<footer class="bottom ${c}">${html}</footer>`;
+const options=(id,names,n)=>`<select data-change="${id}" aria-label="${esc(id.replace(/_/g,' '))}">${names.map((l,i)=>`<option value="${i}" ${i===n?'selected':''}>${esc(l)}</option>`).join('')}</select>`;
+const notice=(t,w=false)=>`<div class="${w?'alert':'notice'}">${esc(t)}</div>`;
+const line=(a,k,t,d='')=>button(a,icon(k)+`<span class="grow">${esc(t)}${d?`<small>${esc(d)}</small>`:''}</span>`+icon('right',true),'listline',t);
+function head(title,sub='',right='',back='back'){return `<header class="pagehead">${back?ico(back,'back','Back'):logo(false)}<div class="stack grow"><h1>${esc(title)}</h1>${sub?`<small>${esc(sub)}</small>`:''}</div>${right}</header>`}
+// The plates are hand drawn at startup. No external images, camera, model, font or file API is involved.
+const originals=[
+ {title:'Field notes',w:470,h:640,ocr:'HERBARIUM · Alpine flora\nField notes  /  Plate 07\nPapaver alpinum\nAlpine poppy. Limestone scree, near the ridge. Petals open in the early morning.\n24 June 1958   ·   1,840 m',format:'jpeg',date:'1958-06-24'},
+ {title:'Lac d’Annecy',w:460,h:385,ocr:'Lac d’Annecy\n1958',format:'jpeg',date:'1958-06-26'},
+ {title:'Lake crossing',w:460,h:315,ocr:'LAKE EXPRESS\nAnnecy → Talloires\nReturn 21 July 1958\nSeat 14    No. 03821',format:'png',date:'1958-07-21'},
+ {title:'Café receipt',w:525,h:350,ocr:'CAFÉ DU PORT\n21 July 1958\nCoffee × 2   4.00\nCroissant × 2   3.50\nOrange juice   3.00\nTOTAL   10.50',format:'webp',date:'1958-07-21'},
+ {title:'Evening light',w:464,h:545,ocr:'West shore, 1958',format:'jpeg',date:'1958-07-22'},
+ {title:'Pressed leaves',w:470,h:640,ocr:'HERBARIUM · Alpine flora\nField notes  /  Plate 08\nDryopteris filix-mas\nMale fern. Damp woods in the shade of the northern slope.\n28 June 1958   ·   940 m',format:'png',date:'1958-06-28'}
+];
+const looks=['Original color','Natural','White paper','Document color','Paper shadow','Boost','Grayscale','Black & white'];
+const shapes=['Flat page','Manual curve','Book dewarp'];
+const frames=['Find edges','Whole image','Tight frame'];
+const makeCanvas=(w,h)=>Object.assign(document.createElement('canvas'),{width:w,height:h});
+function plate(n){
+ const {w,h}=originals[n], c=makeCanvas(w*2,h*2), g=c.getContext('2d',{willReadFrequently:true});g.scale(2,2);
+ let seed=1057+n*771;const r=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/4294967296);
+ const box=(x,y,w,h,color)=>{g.fillStyle=color;g.fillRect(x,y,w,h)};
+ const fill=(d,color)=>{g.fillStyle=color;g.fill(new Path2D(d))};
+ const stroke=(d,color,width=1)=>{g.strokeStyle=color;g.lineWidth=width;g.stroke(new Path2D(d))};
+ const txt=(t,x,y,font,color='#293b35',align='left')=>{g.font=font;g.textAlign=align;g.fillStyle=color;g.fillText(t,x,y)};
+ const dot=(x,y,rad,color)=>{g.beginPath();g.arc(x,y,rad,0,Math.PI*2);g.fillStyle=color;g.fill()};
+ const grad=(y,dy,...colors)=>{let b=g.createLinearGradient(0,y,0,dy);colors.forEach((v,i)=>b.addColorStop(i/(colors.length-1),v));return b};
+ const local=(x,y,a,s,draw)=>{g.save();g.translate(x,y);g.rotate(a);g.scale(s,s);draw();g.restore()};
+ function lake(evening=false){
+  g.save();g.beginPath();g.rect(0,0,428,296);g.clip();
+  box(0,0,428,202,evening?grad(0,194,'#343c64','#b67c88','#ffd69a'):grad(0,190,'#507e93','#9dbaba','#f6d69d'));
+  dot(298,84,34,evening?'#ffb478':'#fbe3a2');
+  fill('M-16 51L72 48l19-7 11 4 22 2 34 8H5ZM249 37h171l-28-7-10 2-23-8-43 7Z','#fff2c58c');
+  fill('M0 142 47 97l22 10 69-69 27 33 24-6 68 75 54-57 14 9 44-48 83 92v71H0Z',evening?'#936877':'#708b86');
+  fill('M60 119l78-81 27 33 24-6 43 51-47-30-10 12-37-35-15 28-7-8-33 42 13-27ZM309 106l60-62 58 74-43-34-12-24-9 24-8-8Z',evening?'#f8bea0':'#faf1d4');
+  fill('M138 38l4 44 14 2 27 42-49-33-19 18 7-35ZM367 51l14 46 27 16-22-9-11 13-7-22-17 26Z',evening?'#825563':'#4d736a');
+  fill('M-5 86 43 106 75 145 120 132 153 148 179 143 209 164 289 140 314 112 349 123 413 85 450 103V200H0',evening?'#58465c':'#466b61');
+  fill('M0 123l53 25 52 3 61 24 61 8 85-22 60-29 69-12v84H0Z',evening?'#313852':'#244f4c');
+  box(0,185,428,122,evening?grad(185,296,'#e79a86','#46537a','#293d55'):grad(185,296,'#adc7a9','#588885','#25575b'));
+  for(let i=0;i<165;i++){
+   let y=185+r()*120,x=r()*425;box(x,y,r()*45+2,.25+r()*1.25,Math.abs(x-285)<28?'#fff5b480':r()>.34?'#f2edc850':'#213f4238');
+  }
+  fill('M-10 181 49 201 120 247 196 309H0M439 184l-37 18-21 45-69 27-66 28h201',evening?'#202337':'#244c43');
+  const tree=(x,y,h)=>local(x,y,0,h/100,()=>{
+   box(-1.3,1,2.6,112,'#193d37');
+   for(let j=0;j<20;j++){
+    const a=3+j*4.5,b=(j+1)*1.57;
+    fill(`M0 ${a-7}l${-b*(.5+r()*.65)} ${10+r()*7}l${b*.64} -4 -2 6 ${b*.73} -9 ${b*.63} 4 -3 -5 ${b*.63} 4Z`,evening?'#1e2133':'#153f3c');
+   }
+  });
+  for(let i=0;i<40;i++){const x=r()*135,y=182+x*.61;tree(x,y-20+r()*12,r()*30+11);tree(428-x,174+x*.68-12,r()*28+11)}
+  tree(24,60,158);tree(65,126,116);tree(388,105,117);tree(413,56,143);
+  local(evening?245:189,231,0,1,()=>{
+    fill('M-33 1H30L19 10h-38Z','#783c31');box(-1,-62,2,63,'#443424');
+    fill('M-4-56-35-5h31Z','#fff6d7');fill('M4-44 27-5H4Z','#df7242');
+    stroke('M-36 16q40 4 70 0M-23 21h41m-28 4h15','#e1e3ba',1.6);
+  });g.restore();
+ }
+ if(n===1||n===4){
+  box(0,0,w,h,n===1?'#fff1ce':'#f8eed8');
+  if(n===1){local(16,16,0,1,lake);txt('Lac d’Annecy',30,354,'italic 28px Georgia','#574833');txt('1 9 5 8',431,354,'23px Georgia','#574833','right')}
+  else{g.save();g.translate(17,17);g.scale(1.005,1.42);lake(true);g.restore();txt('West shore, 1958',w/2,495,'italic 29px Georgia','#594336','center')}
+ }else if(n===0||n===5){
+  box(0,0,w,h,grad(0,h,'#fffbed','#f3ecd5'));
+  stroke('M30 30h410v580H30zM52 82H418M52 517H418','#8b8b68',1);
+  txt('H E R B A R I U M',52,66,'bold 14px Georgia');
+  txt('ALPINE FLORA    /    '+(n?'08':'07'),418,66,'13px Arial','#516352','right');
+  txt('Field notes',48,141,'italic 54px Georgia','#263e35');
+  txt(n?'Dryopteris filix-mas':'Papaver alpinum',52,169,'18px Georgia','#68745d');
+  function leaf(x,y,ang,scale){
+   local(x,y,ang,scale,()=>{
+    const flip=r()>.5?1:-1;g.scale(flip,1);const shade=['#5a7853','#64744b','#44684c','#78834f'][Math.floor(r()*4)];
+    fill('M0 0Q-16-5-15-30Q-13-61 7-89Q9-55 18-34Q21-9 0 0',shade);
+    fill('M0 0Q1-35 7-89Q9-55 18-34Q21-9 0 0','#233d373b');
+    stroke('M0 5Q2-27 7-85','#c7c394',1);
+    for(let i=0;i<7;i++)stroke(`M${1+i*.7} ${-5-i*8}l${(15-i*.9)*flip} -12`, '#dfd4a844',.8)
+   })
+  }
+  function poppy(x,y,a,s){
+   local(x,y,a,s,()=>{
+    for(let j=0;j<7;j++)local(0,0,j*.9,.76+r()*.36,()=>{
+      const tone=j<3?'#ae3823':j%2?'#e46837':'#d8522e';
+      fill('M0 0Q-19-9-34-34Q-44-44-26-52Q-11-62 3-56Q33-57 34-40Q36-28 0 0',tone);
+      for(let i=0;i<17;i++)stroke(`M0 0Q${i-8} -18 ${i*3-24} ${-42-r()*11}`, '#ffeec555',.65);
+      fill('M0 0Q-7-8-6-12L0-17 8-12Q7-6 0 0','#693226');
+    });
+    dot(0,0,11,'#443125');
+    for(let i=0;i<28;i++)dot(Math.cos(i*1.1)*(10+r()*6),Math.sin(i*1.1)*(10+r()*6),1+r(),'#e8be59');
+    dot(0,0,6,'#a4a05f');
+   })
+  }
+  stroke('M178 500Q276 348 285 190M178 500Q240 325 145 273M179 500Q278 363 354 329','#426045',3);
+  for(let i=0;i<14;i++){let f=i/14;leaf(183+85*f,480-186*f,(i%2?-1.27:.66)+.24*f,(1.03-.42*f)*(.6+r()*.54))}
+  if(!n){
+   leaf(278,377,1.17,.82);leaf(162,452,-1.2,.9);leaf(192,390,-1.17,.78);leaf(193,360,.11,.58);leaf(272,273,1.05,.64);
+   poppy(290,209,-.34,1.06);poppy(142,272,.32,.82);poppy(351,326,-.17,.66);
+  }else{
+   for(let i=0;i<22;i++){let f=i/22;leaf(183+103*f,488-292*f,(i%2?-.88:1.28)-.25*f,1-f*.63);leaf(190-f*51,441-158*f,(i%2?-1.4:.3),.73-f*.44)}
+  }
+  local(330,453,-.15,1,()=>{txt(n?'damp woods':'on limestone',0,0,'italic 15px Georgia','#5c6e66','center');stroke('M-42 6h85','#7e9387',.65)});
+  txt(n?'Male fern. Damp woods in the shade of the':'Alpine poppy. Limestone scree, near the ridge.',52,545,'16px Georgia');
+  txt(n?'northern slope.':'Petals open in the early morning.',52,566,'16px Georgia');
+  txt(n?'28 JUNE 1958   ·   940 M':'24 JUNE 1958   ·   1,840 M',52,594,'bold 12px Arial','#8b4d34');
+  txt('PL. '+(n?'08':'07'),419,595,'12px Arial','#5c654f','right');
+ }else if(n===2){
+  box(0,0,w,h,'#f1deb3');box(12,12,436,291,'#b65138');box(15,15,430,285,'#f9e9c5');
+  box(23,23,414,58,'#b85139');
+  txt('L A K E   E X P R E S S',w/2,61,'bold 23px Georgia','#ffedcf','center');
+  for(let i=0;i<11;i++)stroke(`M28 ${171+i*3}q21-9 42 0t42 0t42 0t42 0t42 0t42 0t42 0t42 0t42 0t25 0`,'#417675',1);
+  fill('M25 168l52-41 24 19 41-48 35 33 20-10 33 40 51-61 31 24 28-26 40 40 23-25 34 56Z','#5a8478');
+  fill('M108 138l34-40 35 33-38-16-19 22ZM247 139l34-39 31 24-28-10-13 18Z','#fff1d2');
+  txt('Annecy  →  Talloires',29,238,'italic 31px Georgia','#283d36');txt('RETURN   21  JUL  1958',29,276,'16px Arial');txt('№ 03821',422,277,'bold 19px monospace','#9d3e2e','right');
+  local(366,201,-.25,1,()=>{g.beginPath();g.arc(0,0,46,0,7);g.strokeStyle='#923c31c9';g.lineWidth=3;g.stroke();txt('14',0,11,'bold 35px Georgia','#913829','center');txt('SEAT',0,-19,'12px Arial','#913829','center')});
+ }else{
+  box(0,0,w,h,'#fffdf4');g.translate(0,h);g.rotate(-Math.PI/2);txt('CAFÉ',175,78,'bold 52px Georgia','#363739','center');txt('D U   P O R T',175,110,'bold 23px Georgia','#363739','center');
+  txt('21 July 1958  /  08:42',175,151,'17px monospace','#343434','center');
+  for(let y of [171,331,402])for(let x=28;x<320;x+=9)box(x,y,5,1.5,'#4e4b46');
+  ['Coffee × 2','Croissant × 2','Orange juice','TOTAL'].forEach((a,i)=>{const y=i===3?375:216+i*40;txt(a,26,y,(i===3?'bold ':'')+'19px monospace');txt(['4.00','3.50','3.00','10.50'][i],322,y,'19px monospace','#343434','right')});
+  for(let x=55;x<290;x+=3+r()*5)box(x,432,1+r()*4,47,'#413937');
+  txt('0 7 3 1   8 4 9 0   1 4 2 7',175,498,'13px monospace','#27272a','center')
+ }
+ // Seeded grain belongs to the paper, not the application chrome.
+ const img=g.getImageData(0,0,c.width,c.height),bytes=img.data;
+ for(let i=0;i<bytes.length;i+=4){let noise=(r()-.5)*(n===1?32:17);for(let j=0;j<3;j++)bytes[i+j]+=noise}
+ g.putImageData(img,0,0);return c;
+}
+const plates=new Map(), rendered=new Map();
+const defaultCorners=()=>[[.095,.085],[.89,.06],[.92,.91],[.07,.945]];
+const cornerSets=()=>[defaultCorners(),[[0,0],[1,0],[1,1],[0,1]],[[.14,.135],[.84,.11],[.87,.86],[.12,.895]]];
+const originalView=p=>({...p,turn:0,frame:1,corners:cornerSets()[1],shape:0,curve:0,look:0,strength:0,repairs:[]});
+const ratio=p=>{let a=originals[p.n];return p.turn%2?a.h/a.w:a.w/a.h};
+const makePage=(n,defaults={})=>({n,turn:0,frame:defaults.frame??0,corners:cornerSets()[defaults.frame??0],shape:defaults.shape??0,curve:defaults.shape?70:0,look:defaults.look??(n===0||n===3?1:0),strength:defaults.strength??78,repairs:[],ocr:true});
+// A synthetic photo is sampled through a four-corner frame. The book example has a curved text baseline until the dewarp tool is used.
+function raster(p,max=610){
+ const key=JSON.stringify([p,max]);
+ if(rendered.has(key))return rendered.get(key);
+ const n=p.n,{w,h}=originals[n],W=Math.round(max*w/Math.max(w,h)),H=Math.round(max*h/Math.max(w,h));
+ if(!plates.has(n))plates.set(n,plate(n));
+ const clean=plates.get(n),src=clean.getContext('2d').getImageData(0,0,clean.width,clean.height).data;
+ const c=makeCanvas(W,H),g=c.getContext('2d',{willReadFrequently:true}),im=g.createImageData(W,H),d=im.data;
+ const a=p.corners,b=defaultCorners(),L=p.look,t=p.strength/100,scar=n===1,book=n===5,glare=scar||n===4;
+ const edits=p.repairs,colour=edits.some(x=>x.effect==='color'),noise=edits.some(x=>x.effect==='noise');
+ const covered=(effect,x,y)=>edits.some(e=>e.effect===effect&&(!e.area||x>=e.area[0]&&x<=e.area[2]&&y>=e.area[1]&&y<=e.area[3]));
+ for(let y=0;y<H;y++){
+  const v=y/H,ax=a[0][0]+v*(a[3][0]-a[0][0]),ay=a[0][1]+v*(a[3][1]-a[0][1]),bx=a[1][0]+v*(a[2][0]-a[1][0]),by=a[1][1]+v*(a[2][1]-a[1][1]);
+  for(let x=0;x<W;x++){
+   const u=x/W,px=ax+u*(bx-ax),py=ay+u*(by-ay),ix=(px-.095+.025*v)/(.795+.055*v);
+   let iy=(py-.085+.025*ix)/(.86-.01*ix);
+   const warp=Math.sin(Math.PI*ix)*Math.sin(Math.PI*iy)*.105;
+   iy+=warp*((book?1:0)-(p.shape===2?(book?1:0):p.shape===1?p.curve/100:0));
+   const i=(y*W+x)*4;
+   let red=117+Math.sin(px*160)*4,green=96,blue=77;
+   if(ix>=0&&iy>=0&&ix<1&&iy<1){
+    const j=(Math.floor(iy*clean.height)*clean.width+Math.floor(ix*clean.width))*4;
+    red=src[j];green=src[j+1];blue=src[j+2];
+    if(scar&&!colour&&iy<.815&&iy>.042&&ix>.033&&ix<.966){const gray=red*.32+green*.56+blue*.12;red=gray*1.055;green=gray;blue=gray*.91}
+    if(glare&&!covered('glare',u,v)&&iy<.8&&iy>.06){
+     const q=Math.max(0,1-((ix+.31*iy-.894)**2/.006+(iy-.4)**2/.12));
+     red+=(255-red)*q*.59;green+=(255-green)*q*.59;blue+=(255-blue)*q*.59;
+    }
+    if(!noise&&scar){const grain=((x*29^y*31)%35-17)*.95;red+=grain;green+=grain;blue+=grain}
+   }
+   if(!glare&&!covered('glare',u,v)&&ix>0&&ix<1&&iy>0&&iy<1){
+    const band=Math.max(0,1-((ix+.31*iy-.894)**2/.007+(iy-.4)**2/.107))*.39;
+    red+=(255-red)*band;green+=(255-green)*band;blue+=(255-blue)*band;
+   }
+   const shade=clamp((px*.69+.25-py)*7,0,1)*.19+Math.pow(1-px,4)*.085;
+   const light=1-shade*(L&&L!==5?1-t:1);
+   red*=light;green*=light*.98;blue*=light*.94;
+   const avg=.27*red+.61*green+.12*blue;
+   if(L===1||L===2||L===3||L===4){
+    const gain=[0,.077,.19,.095,.037][L]*t;red+=red*gain;green+=green*(gain+.025*t);blue+=blue*(gain+.079*t);
+    if(L===2||L===3){let sat=L===2?-.38:.18;red+=(red-avg)*sat*t;green+=(green-avg)*sat*t;blue+=(blue-avg)*sat*t}
+   }
+   if(L===5){red+=(red-avg)*t*.8;green+=(green-avg)*t*.8;blue+=(blue-avg)*t*.8}
+   if(L===6||L===7)red=green=blue=L===6?avg*1.055:avg>139?255:24;
+   d[i]=red;d[i+1]=green;d[i+2]=blue;d[i+3]=255;
+  }
+ }
+ g.putImageData(im,0,0);
+ // Composited tears are masked by accepted repair rectangles. The working version never overwrites a source plate.
+ if(scar||n===4){
+  const layer=makeCanvas(W,H),z=layer.getContext('2d');
+  z.scale(W,H);z.save();
+  if(p.frame===1){z.translate(.095,.085);z.scale(.8,.85)}
+  const crack=new Path2D('M.293 .057l.048 .125-.013 .073 .067 .096-.006 .039 .065 .042-.013 .031 .087 .119 .011 .07 .104 .135M.45 .43l.011-.045 .032-.016M.356 .29l.015-.05');
+  z.lineWidth=.012;z.strokeStyle='#3d302c88';z.stroke(crack);z.translate(-.003,-.002);z.strokeStyle='#fff7de';z.lineWidth=.005;z.stroke(crack);z.restore();
+  for(const e of edits)if(e.effect==='scratch'){let [x,y,r,b]=e.area||[0,0,1,1];z.clearRect(x,y,r-x,b-y)}
+  g.drawImage(layer,0,0);
+ }
+ let result=c;
+ if(p.turn){result=makeCanvas(p.turn%2?H:W,p.turn%2?W:H);const r=result.getContext('2d',{willReadFrequently:true});r.translate(result.width/2,result.height/2);r.rotate(p.turn*Math.PI/2);r.drawImage(c,-W/2,-H/2)}
+ if(rendered.size>=42)rendered.delete(rendered.keys().next().value);
+ rendered.set(key,result);return result;
+}
+let painting=[];
+function art(p,large=false,extra=''){
+ const a=originals[p.n],i=painting.push([p,large])-1;
+ return `<canvas role="img" aria-label="${esc(a.title)}${p.repairs.length?', AI-repaired':''}" class="art ${extra}" data-art="${i}"></canvas>`;
+}
+function paint(root=document){
+ root.querySelectorAll('canvas[data-art]').forEach(c=>{
+  const [p,large]=painting[c.dataset.art],image=raster(p,large?740:300);
+  c.width=image.width;c.height=image.height;c.getContext('2d').drawImage(image,0,0);
+ });
+}
+const concepts=[
+ ['Carnet','Guided library','Start in a familiar paper library. Check the frame, turn the page and compare corrections one step at a time.'],
+ ['Still','Camera first','The shutter opens a ready-to-check scan. Save from that view or expand just the tool you need. Series keeps the camera open.'],
+ ['Folio','Album first','Open on a contact sheet. Use a corner circle to edit a selection, or follow the review queue from one flagged page to the next.']
+];
+const stamp=['12 Dec · 10:42','9 Dec · 17:20','3 Dec · 08:15','18 Nov · 14:32'];
+function seed(v){
+ const albums=[['Summer album',[0,1,2]],['Botanical journal',[5,0]],['Travel receipts',[3,2,3,3]],['Evening prints',[4,1]]].map(([title,ns],i)=>({id:i,title,modified:stamp[i],created:stamp[i],pages:ns.map(n=>makePage(n)),history:[],rev:0}));
+ return {v,albums,album:0,scene:['home','camera','album'][v],tab:0,query:'',sort:0,settings:{grid:true,ocr:true,lang:0,look:1,shape:0,frame:0,thumbs:0,remember:false,strength:78},log:[],model:1,installed:[false,true,false],loaded:[false,false,false],mode:0,source:0,flash:false,dialog:'',view:'result',zoom:1,pan:[0,0],session:null,parked:null,tool:'',picked:[],exports:[],page:0,more:0};
+}
+let states=[0,1,2].map(seed),s=states[0],timer,lastFocus=null,drag=null;
+const album=()=>s.albums.find(a=>a.id===s.album);
+const work=()=>s.session?.pages[s.page], staged=()=>s.session?.kind==='scan',inEdit=()=>s.session?.kind==='edit';
+const repaired=p=>p.repairs.length>0;
+const changed=()=>!!s.session&&!same(s.session.pages,s.session.start);
+const pageName=p=>originals[p.n].title;
+const dates=['Modified','Created','A to Z','Z to A'];
+const plur=(n,m='page')=>`${n} ${m}${n===1?'':'s'}`;
+function begin(kind,pages,target){
+ s.session={kind,pages:copy(pages),start:copy(pages),target,undo:[],redo:[],from:s.scene};
+ s.page=0;s.tool='';s.selected=[];s.step=0;s.model=1;s.loaded=[false,false,false];s.pending=null;s.view='result';s.point=0;s.zoom=1;s.pan=[0,0];s.reviewed=false;s.dialog='';s.warn='';
+}
+function change(doIt,base=true){
+ const j=s.session,before=copy(j.pages);doIt(j.pages);
+ if(same(j.pages,before))return false;
+ if(base&&before.some((p,i)=>repaired(p)&&!same(p,j.pages[i]))){
+  if(j.kind==='batch'){j.pages=before;s.warn='A selected page has accepted repairs. Deselect it or start repairs over in its editor.';return false}
+  s.proposed=copy(j.pages);j.pages=before;s.dialog='restart';return false;
+ }
+ j.lastOrder=null;j.undo.push(before);j.redo=[];s.view='result';s.warn='';return true;
+}
+function replay(redo=false){
+ const j=s.session,src=redo?j.redo:j.undo;if(!src.length)return;
+ (redo?j.undo:j.redo).push(j.pages);j.pages=src.pop();s.view='result';s.warn='';
+ if(s.tool==='repair')resetPrompt();notify(redo?'Edit restored.':'Last change undone.');
+}
+function saveAlbum(a,pages,title=a.title){
+ if(same(a.pages,pages)&&title===a.title)return false;
+ a.history.push({pages:a.pages,title:a.title});a.pages=copy(pages);a.title=title;a.rev++;a.modified='12 Dec · 11:'+String(a.rev%60).padStart(2,'0');
+ s.albums=[a,...s.albums.filter(x=>x!==a)];return true;
+}
+function goAlbum(id=s.album){s.album=id;s.scene='album';s.session=null;s.tab=0;s.query='';s.dialog='';s.pending=null;s.tool='';s.warn=''}
+function goHome(){s.scene='home';s.query='';s.dialog='';s.tool='';s.session=null;s.pending=null;s.warn=''}
+function origin(){
+ s.dialog='';s.pending=null;s.session=null;s.query='';s.tool='';s.warn='';s.tab=0;s.source=0;s.mode=0;
+ if(s.v===0)goHome();else if(s.v===1)s.scene='camera';else goAlbum(0);
+}
+const draftKeys=['session','scene','page','step','tool','view','mode','source','album','pending','reviewed','model','instruction','area','whole','selected','loaded','point','returnScene','queue','batchLook'];
+function park(){
+ if(s.session&&((staged()&&s.session.pages.length)||changed()||s.pending||s.tool==='repair'||s.session.kind==='batch'&&s.selected.length)){
+  s.parked=Object.fromEntries(draftKeys.map(k=>[k,s[k]]));s.parked.view=s.pending?'preview':'result';
+ }
+ origin();s.zoom=1;s.pan=[0,0];
+}
+function resume(){if(!s.parked)return;Object.assign(s,s.parked);s.parked=null;s.dialog='';fit();notify('Draft resumed. Saved pages are unchanged.')}
+function resumeBar(){
+ if(!s.parked)return '';
+ const j=s.parked.session;
+ return `<div style="padding:5px var(--pad) 8px">${button('resume',icon('clock')+`<span class="grow ta">Resume ${j.kind==='scan'?plur(j.pages.length)+' · scan':j.kind==='edit'?'page edits':'batch edits'}</span>`+icon('right','sm'),'btn soft full','Resume draft')}</div>`;
+}
+function newCamera(target=null){
+ if(s.parked){s.dialog='existing';return}
+ begin('scan',[],target);s.scene='camera';s.source=0;s.mode=0;s.loaded=[false,false,false];
+}
+function pageEdit(i,flag=false){
+ if(s.parked){s.dialog='existing';return}
+ begin('edit',album().pages,s.album);s.page=i;s.scene='editor';s.queue=flag;
+}
+function openReview(){
+ if(!staged()||!s.session.pages.length)return;
+ s.scene=s.v===1?'editor':'review';s.tool='';s.step=0;s.view='result';s.warn='';s.loaded=[false,false,false];fit();
+}
+function addPages(ns){
+ if(!staged())begin('scan',[],null);
+ const j=s.session;
+ // An edit snapshot predates later acquisitions. Undo may reverse the edit, never the incoming pages.
+ j.lastOrder=null;
+ for(let n of ns){
+  const p=makePage(n,s.settings);p.ocr=s.settings.ocr;j.pages.push(p);
+  for(const snapshot of [j.start,...j.undo,...j.redo])snapshot.push(copy(p));
+ }
+ s.page=j.pages.length-ns.length;s.dialog='';s.picked=[];s.source=(ns.at(-1)+1)%6;
+}
+function done(leave=false){
+ if(!s.session||s.pending)return;
+ const j=s.session,changes=changed();
+ if(j.kind==='scan'){
+  if(!j.pages.length)return;
+  const a=j.target==null?null:album();
+  if(a){saveAlbum(a,[...a.pages,...j.pages]);goAlbum(a.id)}
+  else{const id=s.albums.length; s.albums.unshift({id,title:`Scan · 12 Dec${id>4?' ('+(id-3)+')':''}`,pages:copy(j.pages),created:'12 Dec · 11:00',modified:'12 Dec · 11:00',history:[],rev:0});goAlbum(id)}
+  notify(`${plur(j.pages.length)} saved. Originals kept.`);return;
+ }
+ const a=album();if(changes)saveAlbum(a,j.pages);
+ if(j.kind==='batch'||leave){goAlbum();notify(changes?'Changes saved together. Undo is available.':'No changes made.');return}
+ const i=s.page,queue=s.queue;begin('edit',a.pages,a.id);s.page=i;s.queue=queue;s.scene='editor';fit();if(changes)notify('Applied to this album. Original and OCR kept.');
+}
+function stepTo(i){
+ s.step=i;s.tool=['frame','rotate','look'][i];s.view='result';fit();s.point=0;s.warn='';
+}
+function setTool(t,force=false){
+ if(s.pending){s.dialog='pending';return}
+ fit();s.warn='';s.view='result';s.point=0;
+ const wizard=staged()&&s.v===0;
+ if(t==='repair'){
+  if(s.tool==='repair'&&!force){s.tool=wizard?'look':'';return}
+  s.model=1;s.tool='repair';resetPrompt();return;
+ }
+ if(wizard&&['frame','rotate','look'].includes(t)){stepTo(['frame','rotate','look'].indexOf(t));return}
+ s.tool=!force&&t===s.tool?'':t;
+}
+function fit(){s.zoom=1;s.pan=[0,0]}
+function setPage(i){
+ if(s.pending){s.dialog='pending';return}
+ s.page=i;s.view='result';s.point=0;s.warn='';fit();
+ if(s.tool==='repair')s.tool=staged()&&s.v===0?'look':'';
+ s.loaded=[false,false,false];
+}
+function discard(){
+ const j=s.session,saved=j?.target;
+ if(saved!=null)goAlbum(saved);else origin();
+ notify('Draft discarded. Saved pages are unchanged.');
+}
+function back(){
+ if(s.dialog){s.dialog='';s.warn='';return}
+ if(s.pending){s.dialog='pending';return}
+ if(s.scene==='settings'||s.scene==='export'){s.scene=s.returnScene;return}
+ if(s.scene==='receipt'){goAlbum();return}
+ if(s.scene==='home'){if(s.query){s.query='';return}if(s.v!==0)origin();return}
+ if(s.scene==='album'){goHome();return}
+ if(s.scene==='batch'){if(changed())s.dialog='leave';else goAlbum();return}
+ if(s.scene==='editor'){
+  if(s.tool==='repair'){s.tool=staged()&&s.v===0?'look':'';s.view='result';fit();return}
+  if(staged()&&s.v===0){if(s.step>0){stepTo(s.step-1);return}s.scene='review';s.tool='';return}
+  if(s.tool){s.tool='';s.view='result';fit();return}
+  if(inEdit()){if(changed())s.dialog='leave';else goAlbum();return}
+  if(staged()&&s.v===2){s.scene='review';return}
+ }
+ if(s.scene==='review'){s.scene='camera';return}
+ if(staged()&&s.session.pages.length){s.dialog='leave';return}
+ if(s.session?.target!=null)goAlbum();
+ else goHome();
+}
+function notify(t){
+ clearTimeout(timer);$('toast').textContent=t;
+ timer=setTimeout(()=>{$('toast').textContent=''},2600);
+}
+function historyTools(){
+ const j=s.session;
+ return ico('undo','undo','Undo',!j.undo.length)+ico('redo','redo','Redo',!j.redo.length);
+}
+function captureControl(){return button('camera',icon('plus'),'btn primary round','New scan')}
+function checkTurn(p){return p.n===3&&p.turn!==1}
+function isFlagged(p){return checkTurn(p)||(p.n===1&&!p.repairs.some(x=>x.effect==='scratch'))||(p.n===5&&!p.shape)}
+function flag(p){return checkTurn(p)?'Orientation':p.n===1?'Scratch':'Curved page'}
+function suggestedTool(p){return checkTurn(p)?'rotate':p.n===1?'repair':'shape'}
+function tip(p){return checkTurn(p)?'Check which way the text reads.':p.n===1?'Inspect the tear before trying Repair.':'Open Shape to check the curved baseline.'}
+function deck(a){
+ if(s.settings.thumbs)return `<span class="contact">${a.pages.map(p=>art(p)).join('')}</span>`;
+ return `<span class="deck">${a.pages.slice(0,3).map(p=>art(p)).join('')}</span>`;
+}
+function libraryList(){
+ const search=s.query.trim().toLowerCase(),items=s.albums.slice();
+ if(s.sort===1)items.sort((a,b)=>(b.id>=4?b.id+10:-b.id)-(a.id>=4?a.id+10:-a.id));
+ if(s.sort>=2)items.sort((a,b)=>(s.sort===2?1:-1)*a.title.localeCompare(b.title));
+ let matches=items.filter(a=>[a.title,a.created,a.modified].join(' ').toLowerCase().includes(search)),results=[];
+ if(search)for(const a of items)a.pages.forEach((p,i)=>{
+  const o=originals[p.n],byText=p.ocr&&o.ocr.toLowerCase().includes(search);
+  if(byText||search===`format:${o.format}`||search===`captured:${o.date}`){
+   results.push(button('hit:'+a.id+':'+i,`<span style="display:flex;width:60px;height:66px;justify-content:center">${art(p)}</span><span class="grow">${esc(a.title)} · ${i+1}<small>${byText?'Recognized text: '+esc(o.ocr.split('\n').find(l=>l.toLowerCase().includes(search))||o.title):esc(o.format.toUpperCase()+' · '+o.date)}</small></span>${icon('right',true)}`,'listline',`${a.title}, page ${i+1}, ${pageName(p)}`));
+  }
+ });
+ return `${search&&matches.length?'<h3>Albums</h3>':''}`+matches.map((a,i)=>{
+  const featured=!i&&!s.v&&!search;
+   return button('album:'+a.id,deck(a)+`<span class="spread grow"><span class="grow"><strong>${esc(a.title)}</strong><small>${plur(a.pages.length)} · ${s.sort===1?'Created':'Modified'} ${s.sort===1?a.created:a.modified}</small></span>${icon('right',true)}</span>`,`album panel ${s.settings.thumbs?'rows':featured?'featured':''}`,a.title);
+ }).join('')+(results.length?`<h3>Matching pages</h3>${results.join('')}`:!matches.length?notice('No matching scans. Try “Annecy”, “poppy” or “format:png”.'):'');
+}
+function library(){
+ return `<header class="brandline">${s.v?btn('origin',s.v===1?'Camera':'Workspace',s.v===1?'camera':'albums','ghost'):logo(true)}${ico('sort','sort','Sort albums')}</header>
+ <div class="mast stack"><div class="spread"><h1 class="display">${s.v===2?'Albums':'My scans'}</h1><span class="muted fine">${s.albums.length} albums</span></div>
+ <div class="search">${icon('search')}<input class="field" id="search" type="text" autocomplete="off" placeholder="Search albums or text on a page" aria-label="Search albums or recognized text" value="${esc(s.query)}">${ico('clear','close','Clear search',false,'ghost'+(s.query?'':' hide'))}</div></div>${resumeBar()}
+ <div id="results" class="scroll pad library">${libraryList()}</div>
+ ${foot(btn('import','Import','grid','ghost')+captureControl()+btn('settings','Settings','gear','ghost'),'homebar')}`;
+}
+function pageTile(p,i,mode){
+ const batch=mode==='batch',review=mode==='review',selectable=mode==='album'&&s.v===2;
+ const on=batch&&s.selected.includes(i),edited=batch&&!same(s.session.start[i],p);
+ let label=repaired(p)?tag('AI-repaired'):isFlagged(p)?tag(flag(p),true):'';
+ const title=pageName(p),action=batch?'pick':review?'inspect':'page';
+ const image=`<span class="proof">${art(p)}${label?`<span class="flag ${isFlagged(p)&&!repaired(p)?'warn':''} tag">${repaired(p)?'AI-repaired':flag(p)}</span>`:''}${batch?`<span class="pick center" style="position:absolute;right:9px;top:9px">${tick(on)}</span>`:''}</span>`;
+ const sub=batch?`${p.turn*90}° · ${looks[p.look]}${edited?' · Edited':''}`:`${title}`;
+ return `<div class="tile ${on?'isPicked':''}">${button(action+':'+i,image+`<span class="spread"><span class="${s.v===2?'folioIndex':'ordinal'}">${String(i+1).padStart(2,'0')}</span><span class="grow ${batch?'small':''}">${esc(sub)}</span>${!batch?icon('right',true):''}</span>`,'preview',`${batch?'Select':'Open'} page ${i+1}: ${title}`,batch?on:null)}${selectable?button('batch:'+i,tick(false),'pick',`Select page ${i+1}`):''}</div>`;
+}
+function albumView(){
+ const a=album(),folio=s.v===2,flags=a.pages.filter(isFlagged).length;
+ const top=folio?`<div class="brandline">${btn('home','All albums','albums','ghost')}<span class="row tight">${ico('find','search','Search library')}${ico('settings','gear','Settings')}</span></div>
+ <div class="folioHead"><div class="spread"><button class="folioTitle ta" data-do="rename" aria-label="Rename album">${esc(a.title)} ${icon('edit',true)}</button>${ico('more','more','Album actions')}</div><div class="spread small muted"><span>${plur(a.pages.length)} · Modified ${a.modified}</span><span>PristinePage</span></div></div>
+ <div class="tabs">${['All pages','Review · '+flags,'Text'].map((t,i)=>button('tab:'+i,t,s.tab===i?'current':'',t)).join('')}</div>`:
+ head(a.title,`${plur(a.pages.length)} · Modified ${a.modified}`,ico('rename','edit','Rename album')+ico('more','more','Album actions'),'home');
+ const actions=folio?`<div class="spread">${btn('batch','Select','select','ghost')}${btn('append','Add pages','plus','ghost')}</div>`:`<div class="spread">${btn('batch','Select','select','ghost')}${btn('append','Add pages','plus','soft')}</div>`;
+ const body=s.tab===2?`<div class="stack"><h3>Original OCR</h3>${text('Text is taken from scans before any Repair. Review it against each original.')}${a.pages.map((p,i)=>line('read:'+i,'ocr',`Page ${i+1}`,p.ocr?originals[p.n].ocr:'Not recognized')).join('')}</div>`:
+ s.tab===1?`<div class="stack"><p class="fine muted">Check these pages first. Suggestions do not change a scan.</p>${a.pages.map((p,i)=>isFlagged(p)?button('issue:'+i,`<span class="proof">${art(p)}</span><span class="grow">Page ${i+1} · ${flag(p)}<small>${tip(p)}</small></span>${icon('right')}`,'listline','Review page '+(i+1)):'').join('')||notice('No remaining suggestions. Check all pages before export.')}</div>`:
+ `<div class="grid">${a.pages.map((p,i)=>pageTile(p,i,'album')).join('')}${folio&&a.pages.length%2?button('append',icon('plus')+'Add a page','proof quickselect','Append a page'):''}</div>`;
+ const undo=a.history.length?btn('savedundo','Undo save','undo','ghost'):'';
+ return top+resumeBar()+`<div class="scroll pad stack">${s.tab===0?actions:''}${body}
+ ${a.history.length?`<div>${undo}</div>`:''}<div class="row fine muted">${icon('copy',true)}Originals kept · ${a.pages.filter(p=>p.ocr).length} with text</div></div>`+
+ foot(folio?btn('camera','New scan','camera','grow')+btn('export','Export','export','primary grow'):btn('home','Library','albums','ghost')+btn('export','Export','export','primary grow'));
+}
+function strip(pages,mode='page'){
+ return `<nav class="rail thumbs" aria-label="Pages">${pages.map((p,i)=>button(mode+':'+i,`${i+1}${art(p)}`,'',`Page ${i+1}`,i===s.page)).join('')}</nav>`;
+}
+function camera(){
+ const has=staged()&&s.session.pages.length,count=has||0,o=originals[s.source],ratio=o.w/o.h;
+ const top=has?btn('back',`${count} in draft`,'close','ghost'):s.v===1?logo(true):btn('back',staged()&&s.session.target!==null?'Album':'My scans','back','ghost');
+ return `<section class="screen runway ${s.flash?'lamp':''}">
+ <header class="brandline">${top}<div class="row tight">${button('grid',icon('grid'),'icon ghost','Viewfinder grid',s.settings.grid)}${button('flash',icon('flash'),'icon ghost','Flash',s.flash)}${s.v===1?ico('settings','gear','Settings'):''}</div></header>
+ ${resumeBar()}
+ <div class="camera"><div class="view-art"><div class="sample" style="aspect-ratio:${ratio}">${art(makePage(s.source,{look:0}),true)}<i></i><i></i><i></i><i></i></div></div>
+ ${s.settings.grid?'<div class="gridlines"></div>':''}<div class="center camstatus"><span><i class="pulse"></i>${s.source===5?'Curved page · check the spine':s.source===3?'Text is sideways · check rotation':'All four edges in view'}</span></div>
+ ${button('sample',icon('swap',true)+esc(o.title),'samplechoose','Change sample')}</div>
+ ${has?strip(s.session.pages,'captured'):''}
+ <div class="center modes">${['Single','Series'].map((a,i)=>choice('mode:'+i,a,s.mode===i)).join('')}${button('methods',icon('look',true)+'Methods','chip','Scan methods')}</div>
+ <div class="camnav">${btn('import','Import','grid','ghost')}${button('shutter','','shutter','Take photo')}${has?btn('review','Review '+count,'check','ghost'):s.v===1?btn('home','Library','albums','ghost'):btn('back','Cancel','close','ghost')}</div></section>`;
+}
+function review(){
+ const j=s.session,p=j.pages[s.page],folio=s.v===2;
+ const targets=j.target==null?'New album':album().title;
+ return head(folio?'Review scans':'Review pages',`${targets} · ${plur(j.pages.length)} in draft`,ico('leave','clock','Pause draft'))+
+ `<div class="scroll pad stack">${folio?`${j.pages.length===1?button('inspect:0',art(p,true),'singleproof','Open page 1'):`<div class="grid">${j.pages.map((x,i)=>pageTile(x,i,'review')).join('')}</div>`}
+ ${text('Open a page to check its frame, rotation and light. Save adds every draft page together.')}`:
+ `<div class="mat"><div class="surface">${art(originalView(p),true)}</div></div><div class="spread fine"><strong>Original · ${s.page+1} of ${j.pages.length}</strong>${tag(isFlagged(p)?flag(p):'Ready for review',isFlagged(p))}</div>
+ ${strip(j.pages,'draftPage')}${text('Keep the whole page in view. You can adjust the outline, rotation and light next.')}`}
+ <div class="row equal">${btn('add','Take another','camera')}${btn('import','Import','grid')}</div>
+ ${folio?btn('inspect:'+s.page,'Check page '+(s.page+1),'eye','full'):''}
+ ${btn('order','Arrange pages','sort','full ghost')}</div>`+
+ foot(btn('leave','Pause','','ghost')+btn(folio?'save':'wizard',folio?'Save album':'Finish importing',folio?'check':'forward','primary grow'));
+}
+const toolNames=['Frame','Rotate','Shape','Correct','Repair','Text'];
+const tools=['frame','rotate','shape','look','repair','ocr'];
+const titleMap={frame:'Outline',rotate:'Rotation',shape:'Page shape',look:'Correction',repair:'Repair',ocr:'Recognized text'};
+const toolIcon=t=>t;
+function ribbon(){
+ const order=s.v===1?['rotate','frame','shape','look','repair','ocr']:tools;
+ return `<nav class="ribbon" aria-label="Page tools">${order.map(k=>button('tool:'+k,icon(toolIcon(k))+toolNames[tools.indexOf(k)],'tool',k==='look'?'Correction':toolNames[tools.indexOf(k)],s.tool===k)).join('')}</nav>`;
+}
+function viewPage(){
+ const p=work();
+ if(s.view==='original'||(s.tool==='frame'&&s.view!=='proof'))return originalView(p);
+ if(s.view==='input'){
+  const input={...p,look:0,repairs:[]};
+  if(s.tool==='shape')return {...input,shape:0,curve:0};
+  if(s.tool==='rotate')return {...input,turn:0};
+  return input;
+ }
+ if(s.view==='base')return {...p,repairs:[]};
+ if(s.view==='preview'&&s.pending)return {...p,repairs:[...p.repairs,s.pending]};
+ return p;
+}
+function views(repair=false){
+ const choices=repair?[['base','After correction'],['original','Original'],['result','Before this repair'],...(s.pending?[['preview','Preview']]:[])]:
+ s.tool==='frame'?[['result','Outline'],['proof','Result']]:[['original','Original'],['input',s.tool?'Input':'After shape'],['result','Result']];
+ return `<div class="seg views">${choices.map(([v,t])=>choice('view:'+v,t,s.view===v)).join('')}</div>`;
+}
+function preview(repair=false){
+ const p=work(),a=viewPage(),frame=s.tool==='frame'&&s.view!=='proof';
+ return `<div class="mat ${repair?'repairMat':!s.tool?'heroMat':''} ${s.zoom>1?'zoomed':''}" id="mat"><div id="surface" class="surface">${art(a,true)}<div id="outline" class="linegroup"></div></div>${frame?'':ico('zoom',s.zoom>1?'fit':'zoom',s.zoom>1?'Fit preview':'Zoom in',false,'zoom')}</div>`;
+}
+function dimensions(p){
+ const o=originals[p.n],w=p.n===1?2400:Math.round(o.w*5),h=p.n===1?2000:Math.round(o.h*5);
+ return (p.turn%2?[h,w]:[w,h]).map(n=>n.toLocaleString('en-US')).join(' × ');
+}
+function framePanel(p){
+ return `<section class="panel stack"><div class="spread"><h3>Keep every edge</h3>${tag(p.frame<0?'Custom':frames[p.frame])}</div>
+ <div class="seg">${frames.map((t,i)=>choice('frame:'+i,t,p.frame===i)).join('')}</div>
+ <div class="row tight">${options('Corner',['Top left','Top right','Bottom right','Bottom left'],s.point)}${['left','up','down','right'].map(k=>ico('nudge:'+k,k,'Move '+k,false,'')).join('')}</div>
+ ${btn('tool:shape',p.n===5?'Curved page · Check shape':'Shape & dewarp','shape','full ghost')}
+ ${text('Drag a corner, or choose it and use the arrows. Check the result before judging light.')}</section>`;
+}
+function rotatePanel(p){
+ return `<section class="panel stack"><div class="spread"><h3>Read it upright</h3>${tag(p.turn*90+'°')}</div>
+ <div class="seg">${btn('turn:3','Left 90°','ccw')}${btn('turn:1','Right 90°','rotate')}</div>${text(checkTurn(p)?'This receipt looks sideways. Check it before recognizing text.':'Only the result turns. Keep small type upright before checking the light.')}</section>`;
+}
+function slider(id,label,n,min=0,max=100){
+ return `<div><label class="spread fine" for="${id}"><b>${esc(label)}</b><output id="${id}Value">${n}%</output></label><input id="${id}" data-change="${id}" type="range" min="${min}" max="${max}" value="${n}"></div>`;
+}
+function shapePanel(p){
+ return `<section class="panel stack"><div class="spread"><h3>Flatten the page</h3>${p.n===5?tag('Curved page',true):''}</div>
+ <div class="seg">${shapes.map((t,i)=>choice('shape:'+i,t,p.shape===i)).join('')}</div>
+ ${p.shape===1?slider('curve','Curve depth',p.curve,-100,100):''}
+ ${text(p.shape===2?(p.n===5?'Book dewarp straightens this sample’s text lines. Check the outer margins.':'No strong curve in this example. The flat shape is retained.'):'Use Flat page for loose sheets. For books, check the text along the spine before correction.')}
+ ${p.n===5&&p.shape===0?btn('shape:2','Try book dewarp','shape','soft full'):''}
+ ${btn('tool:frame','Adjust outline','frame','ghost full')}</section>`;
+}
+function looksRail(p,batch=false){
+ const active=batch?common('look'):p.look;
+ return `<div class="rail" id="looks">${looks.map((t,i)=>button((batch?'bulkLook:':'look:')+i,art({...p,look:i,strength:p.strength||78,repairs:[]})+esc(t)+(active===i?tick(true):''),'look',t,active===i)).join('')}</div>`;
+}
+function lookPanel(p){
+ const hints=['No light or color correction. Your frame and rotation are kept.','Lift dark areas gently and keep the paper tone.','Brighten the paper. Compare faint strokes with the original.','Balance colored light without losing ink.','Even out a shadow on light paper.','Deepen colors without whitening the paper.','Remove color but keep shades of gray.','Use two tones. Faint pencil lines can disappear.'];
+ return `<section class="panel stack"><div class="spread"><h3>${looks[p.look]}</h3><span class="row tight">${ico('prevLook','left','Previous correction')}${ico('nextLook','right','Next correction')}</span></div>
+ ${looksRail(p)}${text(hints[p.look])}${p.look&&p.look<6?slider('strength','Strength',p.strength):''}</section>`;
+}
+function ocrPanel(p){
+ const o=originals[p.n];
+ return `<section class="panel stack"><div class="spread"><h3>Original OCR</h3>${tag(p.ocr?'Text available':'Off')}</div>
+ ${p.ocr?`<p style="white-space:pre-line;user-select:text;font:17px/1.48 Georgia,serif">${esc(o.ocr)}</p>`:''}
+ ${text('Read from the scan before Repair. Check names and numbers against the original.')}
+ ${staged()?text('This sample text becomes searchable after you save the album.'):btn('ocrRun',p.ocr?'Read text again':'Recognize text','ocr','full')}
+ ${p.ocr?btn('view:original','Check original','eye','ghost'):''}</section>`;
+}
+function overviewPanel(p){
+ const problem=isFlagged(p),proposal=problem?`${flag(p)} · ${checkTurn(p)?'Check rotation':p.n===1?'Optional repair':'Check shape'}`:'Adjust light and color';
+ const detail=`${p.turn*90}° · ${p.frame<0?'Custom outline':frames[p.frame]} · ${shapes[p.shape]} · ${looks[p.look]}`;
+ if(s.v===1)return button('tool:'+(problem?suggestedTool(p):'look'),icon(problem?'alert':'look')+`<span class="grow">${proposal}<small>${esc(detail)}</small></span>`+icon('right',true),'btn soft queueButton',proposal);
+ if(s.v===2)return `<div class="spread">${text(problem?'Suggested check: '+flag(p).toLowerCase()+'.':'Check margins, type and color.')}${btn('tool:'+(problem?suggestedTool(p):'look'),problem?'Inspect':'Adjust','eye','soft')}</div>`;
+ return text(repaired(p)?'AI-repaired · Original and text kept':detail);
+}
+function editor(){
+ if(s.tool==='repair')return repair();
+ const p=work(),j=s.session,guided=staged()&&s.v===0,showStrip=j.pages.length>1,folio=s.v===2&&inEdit()&&!s.queue,still=s.v===1;
+ const title=guided?(s.tool==='shape'?'Page shape':['Perspective','Rotation','Correction'][s.step]):s.tool?titleMap[s.tool]:staged()?'Check your scan':pageName(p);
+ const subtitle=guided?`Step ${s.step+1} of 3 · Page ${s.page+1} of ${j.pages.length}`:`${staged()?'Draft':album().title} · ${s.page+1} of ${j.pages.length}`;
+ const dirty=changed(),finish=inEdit()?btn('apply','Apply','','primary',!dirty&&!s.tool):guided&&s.step!==2?ico('info','info','Page info'):ico('leave','clock','Pause draft');
+ const toolPanel=({frame:framePanel,rotate:rotatePanel,shape:shapePanel,look:lookPanel,ocr:ocrPanel}[s.tool]||overviewPanel)(p);
+ let bottom='';
+ if(guided){
+  const action=s.step===0?'Rotation':s.step===1?'Correction':'Save album';
+  bottom=foot((s.step===2?btn('tool:repair','Use repair','repair','ghost'):btn('leave','Pause','clock','ghost'))+btn(s.step===2?'save':'step:'+(s.step+1),action,s.step===2?'check':'forward','primary grow'));
+ }else if(staged()){
+  bottom=foot(btn(s.v===2?'toProof':'add',s.v===2?'All pages':'Add page',s.v===2?'albums':'plus','ghost')+btn('save','Save album','check','primary grow'));
+ }else if(s.v===2&&s.queue){
+  const another=j.pages.findIndex((a,k)=>k!==s.page&&isFlagged(a));
+  bottom=foot(btn('back','Back','','ghost')+btn(another<0?'applyLeave':'nextFlag',another<0?'Done reviewing':'Next check','check','primary grow'));
+ }else if(folio){
+  bottom=foot(`<div class="toolStack">${showStrip?`<div class="folioPage">${strip(j.pages,'editPage')}${ico('previousPage','left','Previous page',s.page===0)}${ico('nextPage','right','Next page',s.page===j.pages.length-1)}</div>`:''}${ribbon()}</div>`);
+ }else bottom=foot(ribbon());
+ const singleFocus=still&&!s.tool;
+ const comparison=singleFocus?`<div class="seg film">${choice('view:original','Original',s.view==='original','eye')}${choice('view:result','Result',s.view==='result','check')}</div>`:'';
+ const history=`<div class="row tight"><div class="grow meta"><span class="pulse"></span>${s.view==='original'?'Uncropped original':s.view==='input'?'Before correction':dirty||staged()?'Working copy · original kept':'Saved · original kept'}</div>${j.undo.length||j.redo.length||!singleFocus?historyTools():''}${ico('info','info','Page details')}</div>`;
+ const top=head(title,subtitle,finish)+(guided?`<nav class="steps">${['Outline','Rotate','Correct'].map((t,i)=>button('step:'+i,`${i+1} · ${t}`,s.step===i?'current':'',t)).join('')}</nav>`:'')+(showStrip&&!folio?strip(j.pages,'editPage'):'')+comparison;
+ const pause=inEdit()&&dirty?btn('leave','Pause or discard','clock','plain'):'';
+ if(s.tool){
+  const inputLabel=s.tool==='shape'?'Before flattening':s.tool==='rotate'?'Before rotation':'After shape, before correction';
+  const state=s.view==='original'?'Uncropped original':s.view==='input'?inputLabel:guided&&s.step===2?(repaired(p)?'Repair accepted · original kept':'Skip repair by default · original kept'):dirty||staged()?'Working copy · original kept':'Saved · original kept';
+  return top+`<div class="editorarea activeTool">
+  ${preview()}<div class="comparisonRow">${views()}${historyTools()}${guided&&s.step!==2?'':ico('info','info','Page details')}</div>
+  <div class="statusDot"><span class="pulse"></span>${state}</div>
+  <div class="toolPanel">${s.warn?notice(s.warn,true):''}${toolPanel}<div class="buttonTrail">${inEdit()?btn('collapse','Close tool','down','ghost full'):''}${pause}</div></div>
+  ${!guided&&staged()?ribbon():''}</div>${bottom}`;
+ }
+ return top+`<div class="scroll editorarea">
+ ${preview()}${singleFocus?'':views()}${history}
+ ${staged()?ribbon():''}${s.warn?notice(s.warn,true):''}${toolPanel}${staged()&&still&&showStrip?btn('order','Arrange pages','sort','ghost full'):''}${pause}
+ </div>${bottom}`;
+}
+function resetPrompt(){
+ const p=work(),o=p.repairs;
+ const scratch=(p.n===1||p.n===4)&&!o.some(x=>x.effect==='scratch'),glare=(p.n===1||p.n===4)&&!o.some(x=>x.effect==='glare');
+ setInstruction(s.model===2?'noise':scratch?'scratch':glare?'glare':p.n===1&&!o.some(x=>x.effect==='color')?'color':'glare');
+ s.warn='';s.pending=null;s.reviewed=false;s.view='result';
+}
+const instructions={scratch:'Remove this scratch',color:'Colorize this photograph',glare:'Reduce glare here',noise:'Reduce noise'};
+function setInstruction(k){
+  s.instruction=instructions[k];s.area=k==='glare'?[.57,.025,.946,.81]:[.275,.044,.666,.81];s.whole=k==='color'||k==='noise';s.warn='';
+ // The illustrative damage is tied to the page. Rotate the suggested rectangle with the currently displayed scan.
+ for(let i=0;i<work().turn;i++){
+  const [l,t,r,b]=s.area;s.area=[1-b,l,1-t,r];
+ }
+}
+const actionFor=t=>/scratch|tear/i.test(t)?'scratch':/glare|reflect/i.test(t)?'glare':/colou?r/i.test(t)?'color':/grain|noise/i.test(t)?'noise':'';
+function makeRepair(){
+ if(s.pending||!s.model||!s.loaded[s.model])return;
+ const effect=actionFor(s.instruction),p=work();
+ if(!effect||s.model===2&&effect!=='noise'||s.model===1&&effect==='noise'){s.warn='Try one of the sample instructions. This study recognizes only those examples.';return}
+ if(![1,4].includes(p.n)&&effect==='scratch'||effect==='color'&&p.n!==1||effect==='noise'&&p.n!==1){s.warn='This effect is illustrated on the scratched postcard. Try Summer album, page 2.';return}
+ if(effect==='color'&&!s.whole){s.warn='Choose Whole image to estimate colors for this photograph.';return}
+ if(p.repairs.some(x=>x.effect===effect&&!x.area)){s.warn='This edit already covers the whole scan. Try another suggestion or undo it.';return}
+ let area=s.whole?null:copy(s.area);
+ if(area){for(let i=0;i<p.turn;i++)area=[area[1],1-area[2],area[3],1-area[0]]}
+ const cand={effect,area,method:['PhotoFix','Edit','Restore'][s.model],instruction:s.instruction};
+ const before=raster(p,300),after=raster({...p,repairs:[...p.repairs,cand]},300);
+ const pixels=c=>new Uint32Array(c.getContext('2d').getImageData(0,0,c.width,c.height).data.buffer);
+ const b=pixels(before),a=pixels(after);
+ if(!b.some((v,i)=>v!==a[i])){s.warn='No visible change here. Move the area over the damage or choose another example.';return}
+ s.pending=cand;s.reviewed=false;s.view='preview';s.warn='';fit();
+}
+function modelIcon(i){
+ return `<svg viewBox="0 0 80 46" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><rect width="80" height="46" fill="${['#d5c6a9','#b1c7bd','#dbbf8b'][i]}"/>${[
+ '<circle cx="51" cy="15" r="8" fill="#ffe3a2"/><path d="M0 43L20 18 42 39 61 24 80 42V47H0Z" fill="#708677"/><path d="M17 7v12m-6-6h12" stroke="#fffdf4" stroke-width="2"/>',
+ '<path d="M0 39L22 11l19 21L57 16 80 44H0Z" fill="#416654"/><path d="M32 2l5 8-2 7 11 11" fill="none" stroke="#fffdf4" stroke-width="2"/><rect x="27" y="5" width="26" height="29" fill="none" stroke="#fffdf4" stroke-dasharray="3 2"/>',
+ '<path d="M0 40L28 9l21 24 14-16 20 26H0Z" fill="#607964"/><path d="M40 1v44" stroke="#fffdf4" stroke-width="2"/>'+Array.from({length:110},(_,i)=>`<circle cx="${i*23%39}" cy="${i*13%46}" r=".8" fill="${i%2?'#fff5ce':'#2e5042'}"/>`).join('')
+ ][i]}</svg>`;
+}
+function repair(){
+ const p=work(),j=s.session,m=s.model,loaded=s.loaded[m],installed=s.installed[m],pending=s.pending;
+ const count=p.repairs.length,area=m===1&&!s.whole;
+ const headline=staged()?`Page ${s.page+1} of ${j.pages.length}`:`${album().title} · Page ${s.page+1} of ${j.pages.length}`;
+ const current=({base:'After correction',result:'Before this repair',original:'Original scan',preview:'Preview · unsaved'})[s.view];
+ const caption=pending?(area?'The dashed box shows the reviewed area.':'This edit can affect the entire page.'):!loaded?'Your last accepted version stays visible.':s.whole?'This edit can affect the entire page.':'Drag the dashed box or its corners. Only this area will change.';
+ const pack=m===0?'PhotoFix Natural is unavailable. Private research only.':!installed?'Example pack · 96 MB download · 104 MB installed · 205 MB free space needed. No real transfer.':!loaded?'Example pack ready. No download needed. Load it to edit this page.':'Loaded · '+(m===1?'scratch, color or glare':'reduce image noise');
+ const nextRepair=m?btn(!installed?'pack':!loaded?'load':'run',!installed?'Download model':!loaded?'Load model':'Preview repair','','primary nextRepair'):'';
+ const suggest=loaded?s.instruction||'Add an instruction':!m?'Unavailable':installed?'Ready on device':'96 MB · example';
+ const nextLabel=loaded?(area?'Selected area':'Whole image'):['PhotoFix','Edit','Restore'][m];
+ const firstTry=!count&&!!m;
+ const firstAction=`<div class="brief"><b>${esc(nextLabel)}</b><small>${esc(suggest.length>36?suggest.slice(0,34)+'…':suggest)}</small></div>`;
+ const accepted=`<div><b class="fine">${count?plur(count,'repair'):'No repairs'} accepted</b><small class="block">Original kept</small></div>`;
+ const save=btn(staged()?'save':'apply',staged()?'Save album':'Apply','','primary',!staged()&&!changed());
+ const normalBar=foot((firstTry?firstAction:accepted)+ico('undo','undo','Undo',!j.undo.length)+ico('redo','redo','Redo',!j.redo.length)+(firstTry?nextRepair:save),'repairbar');
+ const candidates=`<div class="spread"><h3>Repair model</h3>${tag('On device')}</div>
+ <div class="models">${['PhotoFix','Edit','Restore'].map((k,i)=>button('model:'+i,modelIcon(i)+k+`<small>${i?'Prompt':'Automatic'}</small>`+(i===m?tick(true):''),'model',k,i===m)).join('')}</div>
+ ${text(pack)}
+ ${loaded?`<div class="seg">${choice('scope:0','Selected area',!s.whole,'',m===2)}${choice('scope:1','Whole image',s.whole)}</div>
+ ${area?`<details id="boxDetails"><summary class="fine">Adjust area without dragging</summary><div class="row equal">${['left','up','down','right'].map(k=>ico('rect:'+k,k,'Move selection '+k)).join('')}${ico('rect:smaller','minus','Shrink selection')}${ico('rect:bigger','plus','Grow selection')}</div></details>`:''}
+ <label for="prompt" class="fine"><strong>Instruction</strong></label><input class="field" id="prompt" maxlength="120" autocomplete="off" value="${esc(s.instruction)}">
+ ${m===1?`<div class="row">${['Scratch','Colorize','Reduce glare'].map((k,i)=>btn('example:'+['scratch','color','glare'][i],k,'','plain')).join('')}</div>`:''}`:''}
+ ${s.warn?notice(s.warn,true):''}
+  ${firstTry?'':nextRepair}`;
+ const comparison=pending?`<div class="spread headingbar"><h2>Review this scan</h2>${tag('Pending · not saved')}</div>
+ ${text(s.instruction+' · '+(area?'Selected area':'Whole image'))}
+ ${notice('AI repair may change letters, numbers or marks '+(area?'inside the selection.':'across the entire scan.')+' Compare before accepting. Your original scan and recognized text are kept.'+(pending.effect==='color'?' Colors are estimated.':''),true)}`:'';
+ return `<header class="pagehead">${logo(false)}<div class="grow stack tight"><h1>Repair</h1><small>${esc(headline)}</small></div>${pending?'':btn('skip','Skip repair','','plain')}</header>
+  <div class="scroll editorarea repair ${pending?'reviewing':''}">${preview(true)}
+ <div class="spread meta"><span>${current}</span><span>${dimensions(p)}</span></div>
+ ${views(true)}${pending?'':text(caption)}<section class="panel stack">${pending?comparison:candidates}</section>
+ ${j.pages.length>1&&!pending?strip(j.pages,'editPage'):''}</div>
+  ${pending?foot(`${btn('compare',s.reviewed?s.view==='result'?'Show preview':'Show before':'Compare before and after','eye','full')}<div class="actionsPair">${btn('reject','Reject repair')}${btn('accept','Accept edited scan','','primary',!s.reviewed)}</div>`,'reviewActions stack'):normalBar}`;
+}
+function common(prop){
+ const vals=s.selected.map(i=>s.session.pages[i][prop]);
+ return vals.length&&vals.every(v=>v===vals[0])?vals[0]:-1;
+}
+function batch(){
+ const j=s.session,p=j.pages,n=s.selected.length,edits=p.filter((x,i)=>!same(x,j.start[i])).length;
+ const mixed=common('look'),str=common('strength');
+ const label=n?`${n} selected · ${mixed<0?'Mixed':looks[mixed]}`:'Select pages to adjust';
+ return head('Batch edit',album().title,btn('leave','Cancel','','plain'))+
+ `<div class="row" style="padding-inline:var(--pad)">${btn('all',n===p.length?'Clear selection':'Select all','select','ghost')}<span class="grow"></span>${historyTools()}</div>
+ <div class="scroll pad stack"><div class="grid">${p.map((x,i)=>pageTile(x,i,'batch')).join('')}</div>
+ ${text('Selection changes keep earlier edits. Done saves all edited pages, including those now deselected.')}</div>`+
+ foot(`${s.warn?notice(s.warn,true):''}<div class="spread"><strong class="fine">${esc(label)}</strong><small>${edits} edited</small></div>
+ ${s.batchLook&&n?`<div class="stack tight">${looksRail(p[s.selected[0]],true)}${mixed>0&&mixed<6?slider('batchStrength',str<0?'Strength · mixed':'Strength',str<0?75:str):''}</div>`:''}
+ <div class="row">${btn('bulkTurn','90°','rotate','grow',!n)}${btn('batchLook',s.batchLook?'Close':'Looks','look','grow',!n)}${btn('done','Done','check','primary grow')}</div>`,'stack');
+}
+function toggle(key,name,helper){
+ return `<button role="switch" aria-checked="${s.settings[key]}" data-do="toggle:${key}" aria-label="${esc(name)}" class="setting listline"><span class="grow">${esc(name)}<small>${esc(helper)}</small></span><span class="switch"></span></button>`;
+}
+const settingSelect=(key,label,values)=>`<label>${esc(label)}${options(key,values,s.settings[key])}</label>`;
+function methods(){
+ return `<div class="stack settings">
+ ${text('Used for new pages only. Manual corners, rotations and Repair are never copied.')}
+ ${settingSelect('frame','Outline',frames)}
+ ${settingSelect('shape','Page shape',shapes)}
+ ${settingSelect('look','Correction',looks)}
+ ${s.settings.look&&s.settings.look<6?slider('Default_strength','Strength',s.settings.strength):''}
+ ${toggle('remember','Remember methods','Use the last saved method choices for future scans.')}
+ ${text('Repair stays off until you choose it for a page.')}</div>`;
+}
+function settings(){
+ return head('Settings','Changes apply in this design')+
+ `<div class="scroll pad stack settings"><section class="panel stack"><h3>Scan defaults</h3>${methods()}</section>
+ <section class="panel stack"><h3>Camera &amp; albums</h3>${toggle('grid','Viewfinder grid','Guides stay out of the scan.')}
+ <label>Sort albums${options('sort',dates,s.sort)}</label>
+ ${settingSelect('thumbs','Home thumbnails',['Stack','Row'])}</section>
+ <section class="panel stack"><h3>Text recognition</h3>${toggle('ocr','Read new scans','Recognize text for library search, before Repair.')}${settingSelect('lang','OCR language',['English','French','English + French'])}
+ ${text('Fixed example text is used in this study. Existing pages are unchanged.')}</section>
+ <section class="panel stack"><h3>Library &amp; storage</h3>${line('storage','folder','On this device','Originals, edits and export copies')}${line('packs','repair','Repair models','Example packs and availability')}</section></div>`+foot(btn('back','Done','check','primary full'));
+}
+function orderList(){
+ const j=staged(),pages=j?s.session.pages:album().pages;
+ return `<div class="stack">${text(j?'Changes stay in this draft until Save album.':'Changes are saved to the album. Undo is available from the album.')}
+ ${pages.map((p,i)=>`<div class="row tight"><div style="width:39px;height:53px;display:grid;place-items:center">${art(p)}</div><span class="fine grow">${i+1}. ${pageName(p)}</span>${ico('earlier:'+i,'up','Move page '+(i+1)+' earlier',!i)}${ico('later:'+i,'down','Move page '+(i+1)+' later',i===pages.length-1)}${ico('duplicate:'+i,'copy','Duplicate page '+(i+1))}${ico('remove:'+i,'trash','Remove page '+(i+1),pages.length===1)}</div>`).join('')}
+ ${j&&s.session.lastOrder?btn('undoOrder','Undo arrangement','undo'):''}
+ ${btn('close','Done','check','primary full')}</div>`;
+}
+const formats=['PDF','JPEG','PNG'],destinations=['PristinePage · On this device','Files · Documents','Files · Pictures'];
+function exportReview(){
+ const x=s.exportDraft,selected=x.indexes.length,a=album();
+ return head('Export a copy',a.title,btn('back','Cancel','','plain'))+
+ `<div class="scroll pad stack"><div class="spread"><h3>Pages in order</h3>${btn('exportAll',selected===a.pages.length?'Clear all':'Select all','select','ghost')}</div>
+ <div class="rail">${a.pages.map((p,i)=>button('exportPage:'+i,art(p)+`<span>Page ${i+1}</span>`+(x.indexes.includes(i)?tick(true):'')+(repaired(p)?'<small>AI-repaired</small>':''),'look','Export page '+(i+1),x.indexes.includes(i))).join('')}</div>
+ ${x.indexes.some(i=>repaired(a.pages[i]))?notice('AI-repaired pages are included. Check the original if accuracy matters.',true):''}
+ <section class="panel stack"><h3>Format</h3><div class="seg">${formats.map((t,i)=>choice('format:'+i,t,i===x.format)).join('')}</div>
+ ${text(x.format?'One image per selected page.':'One image-only PDF. Recognized text stays in the library.')}
+ ${options('Size',['Full page size','Smaller copy · 1,600 px long edge'],x.size)}</section>
+ <section class="panel stack"><h3>Destination</h3>${destinations.map((d,i)=>button('dest:'+i,icon(i?'folder':'phone')+`<span class="grow">${d}</span>`+tick(x.dest===i),'listline',d,x.dest===i)).join('')}
+ ${text(x.dest?'This creates a separate copy outside the app. It does not replace a previous export.':'Only in the app. No file is sent to another person.')}</section>
+ ${text('This preview uses the saved page order. Cancel leaves your album and originals untouched.')}</div>`+
+ foot(`<div class="grow"><b>${selected?plur(selected):'Select pages'}</b><small class="block">${destinations[x.dest]}</small></div>`+btn('exportConfirm','Review copy','right','primary',!selected));
+}
+function fileName(){
+ const x=s.exportDraft;
+ return `${album().title} – ${s.exports.length+1}${x.format&&x.indexes.length>1?' – 01…':''}.${formats[x.format].toLowerCase()}`;
+}
+function receipt(){
+ const x=s.exports.at(-1);
+ return head('Copy ready',x.title,'','receiptBack')+`<div class="scroll pad stack">
+ <section class="panel stack"><div class="mat"><div class="surface">${art(x.pages[0],true)}</div></div>
+ <div class="row">${tick(true)}<h3>Export simulated</h3></div>
+ <p>${esc(x.name)}</p>${text(plur(x.pages.length)+' · '+formats[x.format]+' · '+(x.size?'Smaller copy':'Full page size'))}
+ <div class="row">${icon('folder')}<span>${destinations[x.dest]}</span></div></section>
+ ${notice('Your album and originals are unchanged. This study creates no real file.')}</div>`+foot(btn('receiptBack','Back to album','albums','primary full'));
+}
+function dialog(){
+ if(!s.dialog)return '';
+ const j=s.session,p=work(),a=album(),x=s.exportDraft;
+ let t='',b='';
+ switch(s.dialog){
+ case 'sort':
+  t='Sort albums';b=dates.map((d,i)=>button('sortBy:'+i,`<span class="grow">${d}</span>`+tick(i===s.sort),'listline',d,i===s.sort)).join('');break;
+ case 'source':
+  t='Import photos';b=text('Choose a source. The examples below are illustrations, not your files.')+line('picker:gallery','photo','From gallery','Choose one or more sample photos')+line('picker:files','folder','From files','JPEG, PNG and WebP examples');break;
+ case 'picker':
+  t=s.picker==='files'?'From files':'From gallery';
+  b=text('Select in the order you want. Only added pages enter the draft.')+`<div class="grid">${originals.map((o,i)=>{
+   let ix=s.picked.indexOf(i);
+   return button('choose:'+i,`<span class="proof" style="height:119px;width:100%">${art(originalView(makePage(i)))}<span style="position:absolute;top:7px;right:7px" class="check">${ix<0?'':ix+1}</span></span><span>${esc(s.picker==='files'?o.title+'.'+o.format:o.title)}</span>`,'stack tight fine',o.title,ix!==-1);
+  }).join('')}</div><div class="row" style="position:sticky;bottom:-20px;background:var(--bg);padding-block:10px">${btn('close','Cancel','','ghost')}${btn('addPicked',s.picked.length?'Add '+plur(s.picked.length):'Select pages','plus','primary grow',!s.picked.length)}</div>`;break;
+ case 'methods':t='Scan methods';b=methods()+btn('close','Done','check','primary');break;
+ case 'storage':t='On this device';b=text('The library keeps the original and separate edits. Export creates a copy only where you choose.')+notice('This prototype keeps sample changes in memory until you reset or reload. It has no access to your storage.')+btn('close','Done','','primary');break;
+ case 'packs':t='Repair models';b=text('Illustrative packs. Loading a model always requires a choice on the page.')+['PhotoFix · Unavailable','Edit · Example installed',s.installed[2]?'Restore · Example installed':'Restore · Not installed'].map(k=>`<div class="panel">${k}</div>`).join('')+btn('close','Done','','primary');break;
+ case 'rename':t='Rename album';b=`<label class="stack tight">Album title<input class="field" id="name" maxlength="160" value="${esc(a.title)}"></label>`+btn('renameDone','Save title','check','primary');break;
+ case 'more':t=a.title;b=line('rename','edit','Rename album')+line('order','sort','Arrange pages','Move, duplicate or remove')+line('batch','select','Batch edit')+(a.history.length?line('savedundo','undo','Undo save','Restore the previous album version'):'')+line('settings','gear','Settings');break;
+ case 'order':t='Arrange pages';b=orderList();break;
+ case 'remove':t='Remove page '+(s.more+1)+'?';b=text(staged()?'Only this draft changes.':'The page will leave this album. Undo save restores it. Copies you exported stay where they are.')+btn('removeNow','Remove page','trash','danger')+btn('order','Keep page','','primary');break;
+ case 'leave':{
+  t=staged()?'Pause this scan?':inEdit()?'Keep your edits?':'Leave batch editing?';
+  b=text(staged()?`${plur(j.pages.length)} in this draft. Saving adds them together. Other albums are unchanged.`:inEdit()?'Apply updates this album. Discard returns to the last saved version.':'Discard removes every unsaved change, including edits to pages you deselected.')+
+  btn('close',staged()?'Continue scanning':'Continue editing','','primary')+btn('park','Keep draft & return','clock')+
+  (inEdit()&&changed()?btn('applyLeave','Apply and leave','check'):'')+btn('discard',staged()?'Discard this draft':'Discard edits','trash','danger');break;
+ }
+ case 'existing':t='A draft is waiting';b=text('Resume the draft first. You can save or discard it before starting another.')+btn('resume','Resume draft','clock','primary')+btn('close','Go back');break;
+ case 'restart':t='Start repairs over?';b=text('Changing the frame, rotation or light changes the input for Repair. Keep the current version or start again with this new correction. You can undo this change.')+btn('close','Keep current edits','','primary')+btn('restartYes','Start repairs over','undo');break;
+ case 'skip':t='Correction complete';b=text('Would you like to repair this page?')+btn('skipYes','Skip repair','check','soft')+btn('close','Use repair','repair')+text('Skipping keeps your corrections and any repairs you already accepted.');break;
+ case 'pending':t='Preview not saved';b=text('Compare this repair, then accept it or reject it. It cannot be saved by leaving this page.')+btn('close','Keep reviewing','eye','primary')+btn('reject','Reject repair','','danger');break;
+ case 'info':t='Page info';b=`<h3>${pageName(p)}</h3>`+text(`Page ${s.page+1} of ${j.pages.length} · ${originals[p.n].format.toUpperCase()} · ${dimensions(p)} example pixels`)+
+  `<div class="stack panel"><b>${repaired(p)?'AI-repaired':'Corrected scan'}</b><span>${p.frame<0?'Custom outline':frames[p.frame]} · ${shapes[p.shape]} · ${p.turn*90}°</span><span>${looks[p.look]} ${p.look&&p.look<6?'· '+p.strength+'%':''}</span>${p.repairs.map(e=>`<span>${e.method} · ${e.effect} · ${e.area?'Selected area':'Whole image'}</span>`).join('')}</div>`+
+  text('Preview only. Processing and dimensions are simulated. Original and pre-Repair text are kept separately.')+btn('fromInfo','Show original','eye')+btn('close','Done','','primary');break;
+ case 'pack':t='Add example pack?';b=text('Restore · 96 MB transfer · 104 MB installed · 205 MB free space needed. This is a simulation. No data will be downloaded.')+btn('install','Simulate download','download','primary')+btn('close','Cancel');break;
+ case 'confirmExport':t='Create this copy?';b=`<h3>${esc(fileName())}</h3>`+text(`Pages ${x.indexes.map(i=>i+1).join(', ')} · ${formats[x.format]} · ${x.size?'Smaller copy':'Full page size'}`)+notice(destinations[x.dest])+text('No original will be replaced.'+(x.dest?' The copy would be outside the app.':' This copy would stay in the app.'))+btn('create','Create copy','export','primary')+btn('cancelExport','Cancel export');break;
+ default:return '';
+ }
+ return `<div class="dialogwrap"><section class="sheet stack" role="dialog" aria-modal="true" aria-labelledby="modalHeading"><header class="spread"><h2 id="modalHeading">${esc(t)}</h2>${ico('close','close','Close dialog')}</header>${b}<div role="alert" id="modalAlert"></div></section></div>`;
+}
+function demo(){
+ const names=['A','B','C'],[name,,cue]=concepts[s.v];
+ $('choices').innerHTML=concepts.map(([n,d],i)=>`<button data-switch="${i}" aria-label="${n}, ${d}" aria-pressed="${s.v===i}"><span class="monogram">${names[i]}</span><span><strong>${n}</strong><small>${d}</small></span><span class="count">${states[i].log.length}</span></button>`).join('');
+ $('return').innerHTML=icon('back',true)+'Start';$('reset').innerHTML=icon('ccw',true)+'Reset';
+ $('explainer').textContent=cue;
+ $('tasks').innerHTML=`<p><b>Save a scan.</b> ${['Tap +, take a photo and review it. Finish importing, then follow the three steps.','Tap the shutter. Inspect the result, then save. For several pages, choose Series first.','Tap New scan, take a photo and review the contact sheet. Open a page for finer control.'][s.v]}</p>
+ <p><b>Restore a print.</b> ${['Open Summer album','Open Library → Summer album','In Summer album'][s.v]}, page 2. Choose Repair → Load model → Preview repair. Compare before accepting.</p>
+ <p><b>Batch edit.</b> ${s.v===1?'Library → ':''}Summer album → Select all via Select. Rotate, deselect one and rotate again. Try Undo after Done.</p>`;
+ updateLog();
+}
+function updateLog(){
+ const n=s.log.length;$('taps').textContent=`Demo · ${plur(n,'tap')}`;
+ const pos=q('[data-switch="'+s.v+'"] .count');if(pos)pos.textContent=n;
+ $('log').textContent=n?s.log.map((a,i)=>`${i+1}. ${a}`).join('  ·  '):'No taps yet. Reset for a fresh comparison.';
+}
+function count(t){s.log.push(t);updateLog()}
+function render(keep=false,autoFocus=''){
+ const root=$('app'),prevMain=q('.scroll',root),scroll=keep&&prevMain?prevMain.scrollTop:0,oldModal=q('.sheet'),modalY=keep&&oldModal?oldModal.scrollTop:0;
+ const panelY=keep?q('.toolPanel')?.scrollTop||0:0;
+ const openBox=$('boxDetails')?.open&&keep,appearance=q('#looks'),x=appearance?.scrollLeft||0;
+ const active=document.activeElement,wasKeyboard=active?.matches(':focus-visible'),target=active?.dataset.do||'',isSheet=!!oldModal;
+ if(s.dialog&&!isSheet)lastFocus=target;
+ painting=[];$('phone').className='device v'+s.v;
+ root.innerHTML=({home:library,album:albumView,camera,review,editor,batch,settings,export:exportReview,receipt})[s.scene]();
+ $('layer').innerHTML=dialog();root.inert=!!s.dialog;paint();
+ const main=q('.scroll',root);if(main)main.scrollTop=scroll;
+ if(q('.toolPanel'))q('.toolPanel').scrollTop=panelY;
+ if(q('.sheet'))q('.sheet').scrollTop=modalY;
+ if(!keep&&!s.dialog)root.classList.add('seen');
+ const selected=q('.thumbs [aria-pressed=true]');if(selected)selected.parentElement.scrollLeft=Math.max(0,selected.offsetLeft-selected.parentElement.offsetWidth/2+30);
+ if($('boxDetails'))$('boxDetails').open=!!openBox;
+ const rail=$('looks');if(rail){const current=q('[aria-pressed=true]',rail);rail.scrollLeft=x;if(current){const a=current.getBoundingClientRect(),b=rail.getBoundingClientRect();if(a.left<b.left||a.right>b.right)rail.scrollLeft+=a.left-b.left-24}}
+ layout();updateLog();
+ let focus=autoFocus?$(autoFocus):null;
+ if(!focus&&s.dialog)focus=isSheet&&target?q(`[data-do="${target}"]`,$('layer')):null;
+ if(!focus&&s.dialog)focus=q('input,button',$('layer'));
+ if(!focus&&isSheet&&lastFocus)focus=q(`[data-do="${lastFocus}"]`,root);
+ if(!focus&&!s.dialog&&wasKeyboard&&target)focus=q(`[data-do="${target}"]`,root);
+ if(!focus&&wasKeyboard)focus=q('button',root);
+ if(focus)focus.focus({preventScroll:true});
+}
+function batchStart(i){
+ if(s.parked){s.dialog='existing';return}
+ begin('batch',album().pages,s.album);s.scene='batch';s.selected=i===undefined?[]:[i];s.batchLook=false;
+}
+function setLook(value){
+ change(()=>{work().look=value;if(value===0)work().strength=0;else if(!work().strength)work().strength=78});
+}
+function remember(){
+ const p=work(),j=s.session;if(!p||!s.settings.remember||(!staged()&&!changed())||j.kind==='batch')return;
+ Object.assign(s.settings,{frame:p.frame<0?s.settings.frame:p.frame,shape:p.shape,look:p.look,strength:p.strength});
+}
+function arrangement(action,i){
+ const editing=staged(),j=s.session,pages=editing?j.pages:album().pages,arr=pages.slice(),focus=arr[s.page];
+ if(action==='duplicate')arr.splice(i+1,0,copy(arr[i]));
+ else if(action==='removeNow')arr.splice(i,1);
+ else{const to=action==='earlier'?i-1:i+1;if(to<0||to>=arr.length)return;[arr[to],arr[i]]=[arr[i],arr[to]]}
+ if(editing){
+  j.lastOrder={pages:j.pages,start:j.start,page:s.page};j.pages=arr;j.start=copy(arr);j.undo=[];j.redo=[];s.page=Math.max(0,arr.indexOf(focus));
+ }else saveAlbum(album(),arr);
+}
+function changeArea(rect,key){
+ const [x,y,a,b]=rect,w=a-x,h=b-y,d=.04;
+ if(key==='smaller'&&w>.18&&h>.18)return [x+d,y+d,a-d,b-d];
+ if(key==='bigger')return [Math.max(0,x-d),Math.max(0,y-d),Math.min(1,a+d),Math.min(1,b+d)];
+ return moveArea(rect,key==='left'?-d:key==='right'?d:0,key==='up'?-d:key==='down'?d:0);
+}
+function moveArea([x,y,a,b],dx,dy){const u=clamp(dx,-x,1-a),v=clamp(dy,-y,1-b);return [x+u,y+v,a+u,b+v]}
+function movePoint(corners,i,x,y){
+ const a=copy(corners),right=i===1||i===2,bottom=i>=2;
+ a[i]=[clamp(x,right?.62:0,right?1:.38),clamp(y,bottom?.62:0,bottom?1:.38)];
+ return a;
+}
+function setFrame(corners){change(()=>{const p=work();p.corners=corners;p.frame=cornerSets().findIndex(x=>same(x,corners))})}
+function action(command){
+ const [act,val,other]=command.split(':'),i=val===undefined?undefined:+val,j=s.session,p=work(),a=album(),x=s.exportDraft;
+ let keep=false,focus='';
+ clearTimeout(timer);$('toast').textContent='';
+ if(s.parked?.session.target===s.album&&['rename','order','savedundo'].includes(act)){s.dialog='existing';render(true);return}
+ switch(act){
+ case 'origin':origin();break;
+ case 'back':back();break;
+ case 'close':s.dialog='';keep=true;break;
+ case 'home':goHome();break;
+ case 'find':goHome();focus='search';break;
+ case 'clear':s.query='';focus='search';break;
+ case 'album':goAlbum(i);break;
+ case 'page':pageEdit(i);break;
+ case 'issue':pageEdit(i,true);if(!s.dialog)setTool(suggestedTool(work()),true);break;
+ case 'nextFlag':{
+  const next=j.pages.findIndex((a,k)=>k!==s.page&&isFlagged(a));
+  if(next>=0){setPage(next);setTool(suggestedTool(work()),true)}break;
+ }
+ case 'read':pageEdit(i);if(!s.dialog)setTool('ocr');break;
+ case 'hit':s.album=i;pageEdit(+other);if(!s.dialog)setTool('ocr');break;
+ case 'tab':s.tab=i;break;
+ case 'settings':s.returnScene=s.scene;s.scene='settings';s.dialog='';break;
+ case 'sort':case 'methods':case 'storage':case 'packs':case 'rename':case 'more':case 'order':case 'leave':case 'info':case 'pack':case 'skip':
+  s.dialog=act;if(act==='rename')focus='name';keep=true;break;
+ case 'sortBy':s.sort=i;s.dialog='';break;
+ case 'toggle':s.settings[val]=!s.settings[val];keep=true;break;
+ case 'renameDone':{
+  const title=$('name').value.trim();if(!title){$('modalAlert').textContent='Enter an album title.';return}
+  saveAlbum(a,a.pages,title);s.dialog='';break;
+ }
+ case 'savedundo':{
+  const previous=a.history.pop();if(!previous)return;
+  a.pages=previous.pages;a.title=previous.title;a.modified='12 Dec · 11:'+String(++a.rev%60).padStart(2,'0');s.dialog='';s.tab=0;notify('Previous album version restored.');break;
+ }
+ case 'remove':s.more=i;s.dialog='remove';break;
+ case 'earlier':case 'later':case 'duplicate':case 'removeNow':
+  arrangement(act,act==='removeNow'?s.more:i);s.dialog='order';keep=true;break;
+ case 'undoOrder':s.page=j.lastOrder.page;j.pages=j.lastOrder.pages;j.start=j.lastOrder.start;j.lastOrder=null;keep=true;break;
+ case 'camera':newCamera();break;
+ case 'append':newCamera(s.album);break;
+ case 'grid':s.settings.grid=!s.settings.grid;break;
+ case 'flash':s.flash=!s.flash;break;
+ case 'mode':s.mode=i;break;
+ case 'sample':s.source=(s.source+1)%originals.length;break;
+ case 'shutter':
+  if(s.parked){s.dialog='existing';break}
+  addPages([s.source]);if(!s.mode)openReview();else notify(`Page ${s.session.pages.length} added to draft.`);break;
+ case 'import':s.dialog=s.parked?'existing':'source';break;
+ case 'picker':s.picker=val;s.picked=[];s.dialog='picker';break;
+ case 'choose':s.picked=s.picked.includes(i)?s.picked.filter(k=>k!==i):[...s.picked,i];keep=true;break;
+ case 'addPicked':addPages(s.picked);openReview();break;
+ case 'review':openReview();break;
+ case 'captured':s.page=i;openReview();break;
+ case 'draftPage':s.page=i;break;
+ case 'add':s.scene='camera';s.tool='';s.view='result';s.loaded=[false,false,false];break;
+ case 'wizard':s.scene='editor';s.page=0;stepTo(0);break;
+ case 'inspect':setPage(i);s.scene='editor';break;
+ case 'toProof':s.scene='review';s.tool='';break;
+ case 'editPage':setPage(i);break;
+ case 'previousPage':case 'nextPage':setPage(s.page+(act==='nextPage'?1:-1));break;
+ case 'step':stepTo(i);break;
+ case 'view':
+  s.view=val;if(s.pending&&val==='result')s.reviewed=true;if(s.tool==='frame')fit();break;
+ case 'zoom':if(s.zoom>1)fit();else s.zoom=2;keep=true;break;
+ case 'tool':setTool(val);break;
+ case 'collapse':s.tool='';s.view='result';fit();break;
+ case 'fromInfo':s.dialog='';s.view='original';if(!staged()||s.v!==0)s.tool='';fit();break;
+ case 'turn':change(()=>{p.turn=(p.turn+i)%4});break;
+ case 'frame':setFrame(cornerSets()[i]);break;
+ case 'nudge':{
+  const [x,y]=p.corners[s.point],d=.02;
+  setFrame(movePoint(p.corners,s.point,x+(val==='left'?-d:val==='right'?d:0),y+(val==='up'?-d:val==='down'?d:0)));break;
+ }
+ case 'shape':change(()=>{p.shape=i;p.curve=i===1?70:0});break;
+ case 'look':case 'prevLook':case 'nextLook':setLook(act==='look'?i:(p.look+(act==='prevLook'?looks.length-1:1))%looks.length);break;
+ case 'ocrRun':change(()=>{p.ocr=true},false);notify('Sample text recognized from the pre-Repair scan.');keep=true;break;
+ case 'skipYes':s.dialog='';s.tool=staged()&&s.v===0?'look':'';s.view='result';fit();notify('Skipping keeps all accepted edits.');break;
+ case 'model':s.model=i;resetPrompt();fit();keep=true;break;
+ case 'install':s.installed[2]=true;s.dialog='';keep=true;notify('Example pack ready. No transfer took place.');break;
+ case 'load':s.loaded[s.model]=true;keep=true;break;
+ case 'example':setInstruction(val);s.view='result';fit();keep=true;break;
+ case 'scope':s.whole=!!i;s.warn='';keep=true;break;
+ case 'rect':s.area=changeArea(s.area,val);keep=true;break;
+ case 'run':makeRepair();keep=!s.pending;if(s.warn)notify(s.warn);break;
+ case 'compare':s.reviewed=true;s.view=s.view==='result'?'preview':'result';break;
+ case 'reject':s.dialog='';s.pending=null;s.reviewed=false;s.view='result';s.warn='';notify('Preview rejected. Your previous version is intact.');break;
+ case 'accept':
+  if(!s.reviewed||!s.pending)return;
+  change(()=>p.repairs.push(copy(s.pending)),false);resetPrompt();notify('Accepted in draft. Your next repair starts here.');break;
+ case 'restartYes':{
+  const proposed=s.proposed;proposed[s.page].repairs=[];s.dialog='';change(pages=>{pages[s.page]=proposed[s.page]},false);s.proposed=null;break;
+ }
+ case 'undo':case 'redo':replay(act==='redo');keep=s.scene==='batch';break;
+ case 'batch':batchStart(i);break;
+ case 'pick':s.selected=s.selected.includes(i)?s.selected.filter(k=>k!==i):[...s.selected,i];s.warn='';keep=true;break;
+ case 'all':s.selected=s.selected.length===j.pages.length?[]:j.pages.map((_,k)=>k);s.warn='';keep=true;break;
+ case 'bulkTurn':change(pages=>s.selected.forEach(k=>pages[k].turn=(pages[k].turn+1)%4));keep=true;break;
+ case 'batchLook':s.batchLook=!s.batchLook;keep=true;break;
+ case 'bulkLook':change(pages=>s.selected.forEach(k=>{pages[k].look=i;if(!pages[k].strength)pages[k].strength=78}));keep=true;break;
+ case 'done':done();break;
+ case 'save':case 'apply':case 'applyLeave':remember();done(act==='applyLeave');break;
+ case 'park':park();notify('Draft kept for this session. Use Resume to return.');break;
+ case 'discard':discard();break;
+ case 'resume':resume();break;
+ case 'export':s.exportDraft={indexes:a.pages.map((_,k)=>k),format:0,size:0,dest:0};s.returnScene='album';s.scene='export';break;
+ case 'exportPage':x.indexes=x.indexes.includes(i)?x.indexes.filter(k=>k!==i):[...x.indexes,i].sort((a,b)=>a-b);keep=true;break;
+ case 'exportAll':x.indexes=x.indexes.length===a.pages.length?[]:a.pages.map((_,k)=>k);keep=true;break;
+ case 'format':x.format=i;keep=true;break;
+ case 'dest':x.dest=i;keep=true;break;
+ case 'exportConfirm':s.dialog='confirmExport';keep=true;break;
+ case 'cancelExport':goAlbum();notify('Export canceled. No copy created.');break;
+ case 'create':s.exports.push({...copy(x),pages:x.indexes.map(i=>copy(a.pages[i])),name:fileName(),title:a.title});s.dialog='';s.scene='receipt';break;
+ case 'receiptBack':goAlbum();break;
+ default:return;
+ }
+ render(keep,focus);
+}
+function layout(){
+ const editor=q('.activeTool');
+ if(editor)editor.classList.toggle('short',editor.clientHeight<355);
+ const sample=q('.sample');
+ if(sample){
+  const {w,h}=originals[s.source],box=sample.parentElement,scale=Math.min(box.clientWidth/w,box.clientHeight/h);
+  sample.style.width=(w*scale)+'px';sample.style.height=(h*scale)+'px';
+ }
+ const surface=$('surface'),outline=$('outline');if(!surface||!outline)return;
+ const c=q('canvas',surface);if(!c)return;
+ const [cw,ch]=[c.offsetWidth,c.offsetHeight],x=(surface.clientWidth-cw)/2,y=(surface.clientHeight-ch)/2;
+ s.pan=[clamp(s.pan[0],-cw*(s.zoom-1)/2,cw*(s.zoom-1)/2),clamp(s.pan[1],-ch*(s.zoom-1)/2,ch*(s.zoom-1)/2)];
+ const transform=`translate(${s.pan[0]}px,${s.pan[1]}px) scale(${s.zoom})`;
+ c.style.transform=transform;
+ Object.assign(outline.style,{width:cw+'px',height:ch+'px',left:x+'px',top:y+'px',transform});
+ const frame=s.tool==='frame'&&s.view!=='proof',area=s.tool==='repair'&&s.model===1&&s.loaded[1]&&!s.whole&&['result','preview'].includes(s.view);
+ if(!frame&&!area){outline.innerHTML='';return}
+ const [l,t,r,b]=area?s.area:[0,0,0,0];
+ const pts=frame?work().corners:[[l,t],[r,t],[r,b],[l,b]];
+ const coords=pts.map(([x,y])=>`${x*cw},${y*ch}`).join(' ');
+ const polygon=`<polygon points="${coords}" fill="none" stroke="#164e3a" stroke-width="${frame?4:2.5}" ${area?'stroke-dasharray="5 5"':''}/><polygon points="${coords}" fill="none" stroke="#fffef0" stroke-width="${frame?2:2.5}" ${area?'stroke-dasharray="5 5" stroke-dashoffset="5"':''}/>`;
+ const handles=(points,kind)=>points.map(([x,y],i)=>`<button aria-label="${kind==='move'?'Move selected area':(frame?'Outline':'Selection')+' '+['top left','top right','bottom right','bottom left'][i]}" class="handle ${kind} ${frame&&i===s.point?'chosen':''}" data-point="${kind==='move'?4:i}" style="left:${x*100}%;top:${y*100}%;scale:${1/s.zoom};transform-origin:top left">${kind==='move'?icon('move',true):''}</button>`).join('');
+ outline.innerHTML=`<svg width="${cw}" height="${ch}" style="overflow:visible;display:block">${polygon}</svg>`+
+  (s.pending?'':handles(pts,frame?'corner':'area')+(area?handles([[(l+r)/2,(t+b)/2]],'move'):''));
+}
+const phone=$('phone');
+phone.addEventListener('pointerdown',e=>{
+ const handle=e.target.closest('[data-point]'),surface=e.target.closest('#surface');
+ if(s.dialog||!surface||!handle&&s.zoom===1||drag)return;
+ const point=handle?+handle.dataset.point:-1,rect=$('outline').getBoundingClientRect();
+ drag={id:e.pointerId,x:e.clientX,y:e.clientY,point,frame:s.tool==='frame',corners:copy(work().corners),area:s.area?.slice(),pan:s.pan.slice(),rect};
+ if(point>=0&&drag.frame)s.point=point;
+ phone.setPointerCapture(e.pointerId);e.preventDefault();
+});
+phone.addEventListener('pointermove',e=>{
+ const d=drag;if(!d||d.id!==e.pointerId)return;
+ const dx=(e.clientX-d.x)/d.rect.width,dy=(e.clientY-d.y)/d.rect.height,i=d.point;
+ if(i===-1)s.pan=[d.pan[0]+e.clientX-d.x,d.pan[1]+e.clientY-d.y];
+ else if(d.frame){const [x,y]=d.corners[i];work().corners=movePoint(d.corners,i,x+dx,y+dy)}
+ else if(i===4)s.area=moveArea(d.area,dx,dy);
+ else{
+  const [l,t,r,b]=d.area,rt=i===1||i===2,bt=i>1;
+  s.area=[rt?l:clamp(l+dx,0,r-.09),bt?t:clamp(t+dy,0,b-.09),rt?clamp(r+dx,l+.09,1):r,bt?clamp(b+dy,t+.09,1):b];
+ }
+ layout();
+});
+function finishGesture(e,cancel=false){
+ const d=drag;if(!d||d.id!==e.pointerId)return;drag=null;
+ if(d.point===-1){if(cancel)s.pan=d.pan;layout();return}
+ if(cancel){work().corners=d.corners;s.area=d.area;layout();return}
+ if(d.frame){const corners=work().corners;work().corners=d.corners;if(!same(corners,d.corners))setFrame(corners)}
+ count(d.frame?'Adjust outline':'Adjust selection');render(true);
+}
+phone.addEventListener('pointerup',e=>finishGesture(e));
+phone.addEventListener('pointercancel',e=>finishGesture(e,true));
+phone.addEventListener('click',e=>{
+ const b=e.target.closest('button[data-do]');
+ if(!b||b.disabled)return;
+ count(b.getAttribute('aria-label')||b.textContent.trim());action(b.dataset.do);
+});
+phone.addEventListener('input',e=>{
+ const input=e.target,v=input.value;
+ if(input.id==='search'){
+  s.query=v;q('[data-do="clear"]').classList.toggle('hide',!v);
+  const results=$('results');painting=[];results.innerHTML=libraryList();paint(results);results.scrollTop=0;
+ }
+ if(input.id==='prompt'){
+  s.instruction=v;
+  const summary=q('.repairbar .brief small');
+  if(summary)summary.textContent=v.length>36?v.slice(0,34)+'…':v||'Add an instruction';
+ }
+ if(input.type==='range'){
+  $(input.id+'Value').textContent=v+'%';
+  if(['curve','strength'].includes(input.id)&&!repaired(work())){
+   const c=q('#surface canvas'),image=raster({...work(),[input.id]:+v},450);
+   if(c&&s.view==='result')c.getContext('2d').drawImage(image,0,0,c.width,c.height);
+  }
+ }
+});
+phone.addEventListener('change',e=>{
+ const {value,dataset}=e.target,k=dataset.change,i=+value;if(!k)return;
+ count(k.replaceAll('_',' ')+' · '+(e.target.selectedOptions?.[0]?.textContent||value));
+ if(k==='Corner')s.point=i;
+ else if(k==='strength'||k==='curve')change(()=>work()[k]=i);
+ else if(k==='batchStrength')change(pages=>s.selected.forEach(id=>pages[id].strength=i));
+ else if(k==='sort')s.sort=i;
+ else if(k==='Size')s.exportDraft.size=i;
+ else if(k==='Default_strength')s.settings.strength=i;
+ else s.settings[k]=i;
+ render(true);q(`[data-change="${k}"]`)?.focus({preventScroll:true});
+});
+phone.addEventListener('keydown',e=>{
+ if(e.key==='Escape'){e.preventDefault();count('Back');action('back');return}
+ if(e.key==='Enter'&&e.target.id==='name'){count('Save title');action('renameDone');return}
+ if(e.key==='Tab'&&s.dialog){
+  const nodes=[...q('.sheet').querySelectorAll('button:not(:disabled),select,input')];
+  if(e.target===nodes.at(-1)&&!e.shiftKey){e.preventDefault();nodes[0].focus()}
+  if(e.target===nodes[0]&&e.shiftKey){e.preventDefault();nodes.at(-1).focus()}
+ }
+ const h=e.target.closest('[data-point]');
+ if(h&&e.key.startsWith('Arrow')){
+  e.preventDefault();s.point=+h.dataset.point;const command=(s.tool==='frame'?'nudge:':'rect:')+e.key.slice(5).toLowerCase();count(command);action(command);q(`[data-point="${s.point}"]`)?.focus();
+ }
+});
+$('app').addEventListener('animationend',()=>$('app').classList.remove('seen'));
+function switchTo(i){
+ if(drag)return;
+ s=states[i];clearTimeout(timer);$('toast').textContent='';demo();render();
+}
+$('choices').addEventListener('click',e=>{const b=e.target.closest('[data-switch]');if(b)switchTo(+b.dataset.switch)});
+$('reset').onclick=()=>{states[s.v]=seed(s.v);switchTo(s.v)};
+$('return').onclick=()=>{park();switchTo(s.v)};
+$('mobileguide').onclick=()=>{const open=$('notes').classList.toggle('open');$('mobileguide').setAttribute('aria-expanded',open);if(open)$('notes').scrollIntoView({block:'start'})};
+window.addEventListener('resize',layout);
+if(window.ResizeObserver)new ResizeObserver(()=>layout()).observe(phone);
+switchTo(0);
+</script>
+</body>
+</html>
